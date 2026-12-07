@@ -682,9 +682,16 @@ impl AgentTool for ExecTool {
 
         // Argv-based path deny check for container-less host execution
         // (`[tools.exec].fs_deny_paths`). Applied before approval gating so
-        // denied host paths fail fast.
+        // denied host paths fail fast. Expand `~` using the child shell's
+        // effective `HOME` (`/tmp` for `RestrictedHostSandbox`, host home
+        // otherwise).
+        let child_home: Option<PathBuf> = if is_sandboxed && backend_name == "restricted-host" {
+            Some(PathBuf::from("/tmp"))
+        } else {
+            moltis_config::home_dir()
+        };
         if runs_on_host && let Some(ref policy) = self.fs_deny_policy {
-            policy.check(command, working_dir.as_deref())?;
+            policy.check_with_home(command, working_dir.as_deref(), child_home.as_deref())?;
         }
 
         // Approval gating.
@@ -711,6 +718,15 @@ impl AgentTool for ExecTool {
             .collect();
         inject_moltis_data_dir(&mut env, runs_on_host);
         inject_moltis_files_dir(&mut env, files_dir);
+
+        // If injected environment variables override `HOME`, re-check
+        // `fs_deny_paths` against that effective `HOME` before spawning.
+        if runs_on_host
+            && let Some(ref policy) = self.fs_deny_policy
+            && let Some((_, env_home)) = env.iter().rev().find(|(k, _)| k == "HOME")
+        {
+            policy.check_with_home(command, working_dir.as_deref(), Some(Path::new(env_home)))?;
+        }
 
         let opts = ExecOpts {
             timeout: Duration::from_secs(timeout_secs),

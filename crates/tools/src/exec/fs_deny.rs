@@ -90,8 +90,26 @@ impl ExecFsDenyPolicy {
         }))
     }
 
-    /// Evaluate `command` and optional `working_dir` against `fs_deny_paths`.
+    /// Evaluate `command` and optional `working_dir` against `fs_deny_paths`,
+    /// expanding `~` against the configured host home directory.
     pub fn check(&self, command: &str, working_dir: Option<&Path>) -> Result<()> {
+        let host_home = moltis_config::home_dir();
+        self.check_with_home(command, working_dir, host_home.as_deref())
+    }
+
+    /// Evaluate `command`, optional `working_dir`, and the child shell's
+    /// effective `HOME` directory (`home_dir`) against `fs_deny_paths`.
+    ///
+    /// Pass the exact `HOME` the target execution backend will inject (for
+    /// example `/tmp` for `RestrictedHostSandbox`, or `moltis_config::home_dir()`
+    /// for unsandboxed host execution) so `~` and bare `cd` expand to the same
+    /// path the child shell actually opens.
+    pub fn check_with_home(
+        &self,
+        command: &str,
+        working_dir: Option<&Path>,
+        home_dir: Option<&Path>,
+    ) -> Result<()> {
         if let Some(ref reason) = self.fail_closed_reason {
             return Err(Error::message(format!(
                 "exec denied: invalid tools.exec.fs_deny_paths configuration ({reason})"
@@ -129,16 +147,74 @@ impl ExecFsDenyPolicy {
         }
 
         let mut candidate_dirs: Vec<Option<PathBuf>> = vec![working_dir.map(Path::to_path_buf)];
+        let mut candidate_homes: Vec<Option<PathBuf>> = vec![home_dir.map(Path::to_path_buf)];
 
         for segment in split_command_segments(&tokens) {
+            // Record inline `HOME=...` assignments (e.g. `HOME=/tmp cat ~/creds/key`)
+            // before inspecting arguments in the same segment.
+            self.record_home_assignments(segment, &candidate_dirs, &mut candidate_homes)?;
             for token in segment {
                 for dir in &candidate_dirs {
-                    self.check_token(token, dir.as_deref())?;
+                    for home in &candidate_homes {
+                        self.check_token(token, dir.as_deref(), home.as_deref())?;
+                    }
                 }
             }
-            self.record_dir_change(segment, &mut candidate_dirs)?;
+            self.record_dir_change(segment, &mut candidate_dirs, &candidate_homes)?;
         }
 
+        Ok(())
+    }
+
+    /// Track inline `HOME=<path>` assignments so `~` / `~/...` and bare `cd`
+    /// in the same or later segments are also checked against the overridden
+    /// home directory.
+    fn record_home_assignments(
+        &self,
+        segment: &[ShellToken],
+        candidate_dirs: &[Option<PathBuf>],
+        candidate_homes: &mut Vec<Option<PathBuf>>,
+    ) -> Result<()> {
+        let mut new_homes: Vec<PathBuf> = Vec::new();
+        for tok in segment {
+            if !tok.is_command_pos {
+                break;
+            }
+            let Some(rhs) = tok.value.strip_prefix("HOME=") else {
+                continue;
+            };
+            if rhs.is_empty() {
+                continue;
+            }
+            for dir in candidate_dirs {
+                for home in candidate_homes.iter() {
+                    if let Some(resolved) =
+                        resolve_candidate_path(rhs, dir.as_deref(), home.as_deref(), true)?
+                    {
+                        let real = resolve_real_path_components(&resolved);
+                        let lexical = normalize_lexical(&resolved);
+                        if !new_homes.contains(&real) {
+                            new_homes.push(real);
+                        }
+                        if !new_homes.contains(&lexical) {
+                            new_homes.push(lexical);
+                        }
+                    }
+                }
+            }
+        }
+        for home in new_homes {
+            let entry = Some(home);
+            if !candidate_homes.contains(&entry) {
+                if candidate_homes.len() >= MAX_TRACKED_DIRS {
+                    return Err(Error::message(
+                        "exec denied: command exceeds tracked HOME limit while \
+                         tools.exec.fs_deny_paths is configured",
+                    ));
+                }
+                candidate_homes.push(entry);
+            }
+        }
         Ok(())
     }
 
@@ -150,6 +226,7 @@ impl ExecFsDenyPolicy {
         &self,
         segment: &[ShellToken],
         candidate_dirs: &mut Vec<Option<PathBuf>>,
+        candidate_homes: &[Option<PathBuf>],
     ) -> Result<()> {
         let Some((bin, args)) = resolve_effective_command(segment) else {
             return Ok(());
@@ -161,21 +238,36 @@ impl ExecFsDenyPolicy {
         let mut new_dirs: Vec<PathBuf> = Vec::new();
         match extract_cd_target(bin, args) {
             CdTarget::Home => {
-                if let Some(home) = moltis_config::home_dir() {
-                    new_dirs.push(home);
+                for home in candidate_homes {
+                    if let Some(dir) = home {
+                        if !new_dirs.contains(dir) {
+                            new_dirs.push(dir.clone());
+                        }
+                    } else {
+                        return Err(Error::message(
+                            "exec denied: cannot resolve target home directory for bare `cd` \
+                             while tools.exec.fs_deny_paths is configured",
+                        ));
+                    }
                 }
             },
             CdTarget::Path(raw_target) => {
                 for dir in candidate_dirs.iter() {
-                    if let Some(resolved) = resolve_candidate_path(raw_target, dir.as_deref(), true)
-                    {
-                        let real = resolve_real_path_components(&resolved);
-                        let lexical = normalize_lexical(&resolved);
-                        if !new_dirs.contains(&real) {
-                            new_dirs.push(real);
-                        }
-                        if !new_dirs.contains(&lexical) {
-                            new_dirs.push(lexical);
+                    for home in candidate_homes {
+                        if let Some(resolved) = resolve_candidate_path(
+                            raw_target,
+                            dir.as_deref(),
+                            home.as_deref(),
+                            true,
+                        )? {
+                            let real = resolve_real_path_components(&resolved);
+                            let lexical = normalize_lexical(&resolved);
+                            if !new_dirs.contains(&real) {
+                                new_dirs.push(real);
+                            }
+                            if !new_dirs.contains(&lexical) {
+                                new_dirs.push(lexical);
+                            }
                         }
                     }
                 }
@@ -216,7 +308,12 @@ impl ExecFsDenyPolicy {
 
     /// Inspect a single tokenized shell word against `fs_deny_paths`, streaming
     /// candidate paths one at a time without accumulating a growing `Vec`.
-    fn check_token(&self, token: &ShellToken, working_dir: Option<&Path>) -> Result<()> {
+    fn check_token(
+        &self,
+        token: &ShellToken,
+        working_dir: Option<&Path>,
+        home_dir: Option<&Path>,
+    ) -> Result<()> {
         let val = token.value.as_str();
         if val.is_empty() {
             return Ok(());
@@ -226,7 +323,7 @@ impl ExecFsDenyPolicy {
         // inspect the value portion as a candidate path.
         if let Some((_, rhs)) = val.split_once('=')
             && !rhs.is_empty()
-            && let Some(p) = resolve_candidate_path(rhs, working_dir, true)
+            && let Some(p) = resolve_candidate_path(rhs, working_dir, home_dir, true)?
         {
             self.check_candidate(&p)?;
         }
@@ -241,10 +338,12 @@ impl ExecFsDenyPolicy {
         // (e.g. `grep -f/data/secrets/patterns`, `grep -nnnnnnnnf.env`,
         // `grep -f../secrets/key`, `tar -C/data/secrets`).
         if !token.is_redirect_target && val.starts_with('-') {
-            return self.check_attached_option_paths(val, working_dir);
+            return self.check_attached_option_paths(val, working_dir, home_dir);
         }
 
-        if let Some(p) = resolve_candidate_path(val, working_dir, token.is_redirect_target) {
+        if let Some(p) =
+            resolve_candidate_path(val, working_dir, home_dir, token.is_redirect_target)?
+        {
             self.check_candidate(&p)?;
         }
 
@@ -254,7 +353,12 @@ impl ExecFsDenyPolicy {
     /// Stream-check path values attached directly to CLI options while keeping
     /// peak memory O(PATH_MAX) and failing closed on oversized single-dash options
     /// whose splits exceed `MAX_OPTION_PATH_BYTES`.
-    fn check_attached_option_paths(&self, val: &str, working_dir: Option<&Path>) -> Result<()> {
+    fn check_attached_option_paths(
+        &self,
+        val: &str,
+        working_dir: Option<&Path>,
+        home_dir: Option<&Path>,
+    ) -> Result<()> {
         if val.starts_with('-') && !val.starts_with("--") {
             if val.len() > MAX_OPTION_PATH_BYTES {
                 return Err(Error::message(
@@ -271,7 +375,7 @@ impl ExecFsDenyPolicy {
                 if rest.is_empty() {
                     break;
                 }
-                if let Some(p) = resolve_candidate_path(rest, working_dir, true) {
+                if let Some(p) = resolve_candidate_path(rest, working_dir, home_dir, true)? {
                     self.check_candidate(&p)?;
                 }
             }
@@ -295,7 +399,7 @@ impl ExecFsDenyPolicy {
                      while tools.exec.fs_deny_paths is configured",
                 ));
             }
-            if let Some(p) = resolve_candidate_path(candidate_slice, working_dir, true) {
+            if let Some(p) = resolve_candidate_path(candidate_slice, working_dir, home_dir, true)? {
                 self.check_candidate(&p)?;
             }
         }
@@ -833,7 +937,41 @@ fn opaque_command_reason(bin: &str) -> Option<&'static str> {
     ) {
         return Some("shell delegation");
     }
-    if matches!(bin, "eval" | "exec" | "source" | "." | "env" | "xargs") {
+    if matches!(
+        bin,
+        "eval"
+            | "exec"
+            | "source"
+            | "."
+            | "env"
+            | "xargs"
+            | "nohup"
+            | "nice"
+            | "ionice"
+            | "timeout"
+            | "stdbuf"
+            | "setsid"
+            | "script"
+            | "sudo"
+            | "doas"
+            | "su"
+            | "runuser"
+            | "chroot"
+            | "unshare"
+            | "nsenter"
+            | "strace"
+            | "ltrace"
+            | "watch"
+            | "parallel"
+            | "flock"
+            | "taskset"
+            | "chrt"
+            | "numactl"
+            | "prlimit"
+            | "expect"
+            | "busybox"
+            | "toybox"
+    ) {
         return Some("indirect command execution");
     }
     if matches!(
@@ -934,10 +1072,11 @@ fn hex_nibble(b: u8) -> Option<u8> {
 fn resolve_candidate_path(
     raw: &str,
     working_dir: Option<&Path>,
+    home_dir: Option<&Path>,
     allow_bare_name: bool,
-) -> Option<PathBuf> {
+) -> Result<Option<PathBuf>> {
     if raw.is_empty() || is_url_like(raw) {
-        return None;
+        return Ok(None);
     }
 
     // Extract and normalize local filesystem paths from `file://` URLs
@@ -957,30 +1096,37 @@ fn resolve_candidate_path(
         } else if let Some((_, after_host)) = without_query.split_once('/') {
             // Strip arbitrary host authority (`file://127.0.0.1/data/secrets/key`)
             // and inspect the rooted path component.
-            return Some(PathBuf::from(format!(
+            return Ok(Some(PathBuf::from(format!(
                 "/{}",
                 percent_decode_path(after_host)
-            )));
+            ))));
         } else {
             without_query
         };
-        return Some(PathBuf::from(percent_decode_path(path_part)));
+        return Ok(Some(PathBuf::from(percent_decode_path(path_part))));
     }
 
-    // Expand `~` and `~/...` against the configured home directory.
+    // Expand `~` and `~/...` against the child shell's effective `HOME`
+    // directory. Fail closed when `HOME` is unknown so an unexpanded tilde
+    // cannot slip past `fs_deny_paths`.
     if raw == "~" || raw.starts_with("~/") {
-        let home = moltis_config::home_dir()?;
+        let home = home_dir.ok_or_else(|| {
+            Error::message(format!(
+                "exec denied: cannot resolve '~' home directory for '{raw}' while \
+                 tools.exec.fs_deny_paths is configured"
+            ))
+        })?;
         let rest = raw.strip_prefix("~/").unwrap_or("");
-        return Some(if rest.is_empty() {
-            home
+        return Ok(Some(if rest.is_empty() {
+            home.to_path_buf()
         } else {
             home.join(rest)
-        });
+        }));
     }
 
     let path = Path::new(raw);
     if path.is_absolute() {
-        return Some(path.to_path_buf());
+        return Ok(Some(path.to_path_buf()));
     }
 
     // Relative paths, dot-files (like `.env`), and redirect targets are resolved
@@ -990,13 +1136,13 @@ fn resolve_candidate_path(
         || raw.starts_with('.')
         || working_dir.is_some()
     {
-        return Some(match working_dir {
+        return Ok(Some(match working_dir {
             Some(dir) => dir.join(path),
             None => path.to_path_buf(),
-        });
+        }));
     }
 
-    None
+    Ok(None)
 }
 
 /// Resolve symlinks component-by-component left-to-right before applying `..`,
@@ -1082,402 +1228,5 @@ fn canonicalize_with_ancestor(path: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use super::*;
-
-    fn policy(patterns: &[&str], on_opaque: ExecOpaquePolicy) -> ExecFsDenyPolicy {
-        let owned: Vec<String> = patterns.iter().map(|s| (*s).to_string()).collect();
-        ExecFsDenyPolicy::new(&owned, on_opaque)
-            .unwrap()
-            .expect("non-empty policy")
-    }
-
-    #[test]
-    fn empty_patterns_returns_none() {
-        assert!(
-            ExecFsDenyPolicy::new(&[], ExecOpaquePolicy::Deny)
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn blocks_direct_absolute_and_glued_redirect_paths() {
-        let p = policy(
-            &["/data/secrets/**", "/etc/shadow"],
-            ExecOpaquePolicy::Allow,
-        );
-
-        assert!(p.check("cat /data/secrets/api_key", None).is_err());
-        assert!(p.check("cat</etc/shadow", None).is_err());
-        assert!(p.check("echo leak>/data/secrets/out.txt", None).is_err());
-        assert!(p.check("echo ok; cat /etc/shadow", None).is_err());
-        assert!(p.check("dd if=/data/secrets/api_key", None).is_err());
-        assert!(p.check("cat --file=/data/secrets/api_key", None).is_err());
-        assert!(p.check("cat /tmp/../etc/shadow", None).is_err());
-        assert!(p.check("cat \"/data/secrets/my key\"", None).is_err());
-        assert!(p.check("touch /data/secrets/new_secret.txt", None).is_err());
-        // `file://` URLs must be unpacked and checked like local paths.
-        assert!(p.check("curl file:///data/secrets/api_key", None).is_err());
-        assert!(
-            p.check("curl file://localhost/data/secrets/api_key", None)
-                .is_err()
-        );
-        assert!(p.check("curl FILE:///data/secrets/api_key", None).is_err());
-        assert!(
-            p.check("curl file:///data/sec%72ets/api_key", None)
-                .is_err()
-        );
-        assert!(p.check("wget -i file:///data/secrets/list", None).is_err());
-        assert!(p.check("git clone file:///data/secrets", None).is_err());
-        assert!(
-            p.check("curl --url=file:///data/secrets/api_key", None)
-                .is_err()
-        );
-        assert!(
-            p.check("curl file://127.0.0.1/data/secrets/api_key", None)
-                .is_err()
-        );
-        assert!(p.check("curl file:///tmp/public.txt", None).is_ok());
-        // Multi-byte UTF-8 paths spanning byte index 7 must not panic.
-        assert!(p.check("cat /tmp/日本語.txt", None).is_ok());
-
-        // Benign commands pass.
-        assert!(p.check("git status", Some(Path::new("/tmp"))).is_ok());
-        assert!(p.check("ls -la /tmp", None).is_ok());
-        assert!(p.check("echo hello world", None).is_ok());
-    }
-
-    #[test]
-    fn blocks_relative_paths_and_dotenv_globs_and_working_dir() {
-        let p = policy(&["/data/secrets/**", "**/.env*"], ExecOpaquePolicy::Allow);
-
-        // Basename glob against working_dir.
-        assert!(
-            p.check("cat .env", Some(Path::new("/tmp/project")))
-                .is_err()
-        );
-        assert!(
-            p.check("head .env.production", Some(Path::new("/tmp/project")))
-                .is_err()
-        );
-        // Relative traversal into denied directory.
-        assert!(
-            p.check("cat ../secrets/key", Some(Path::new("/data/work")))
-                .is_err()
-        );
-        // Denied working_dir itself.
-        assert!(p.check("ls", Some(Path::new("/data/secrets"))).is_err());
-        assert!(
-            p.check("cat README.md", Some(Path::new("/tmp/project")))
-                .is_ok()
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn resolves_symlinks_to_denied_targets() {
-        let dir = tempfile::tempdir().unwrap();
-        let secrets = dir.path().join("secrets");
-        std::fs::create_dir(&secrets).unwrap();
-        let key = secrets.join("api_key");
-        std::fs::write(&key, "topsecret").unwrap();
-
-        let link = dir.path().join("innocent.txt");
-        std::os::unix::fs::symlink(&key, &link).unwrap();
-
-        let canon_secrets = std::fs::canonicalize(&secrets).unwrap();
-        let pattern = format!("{}/**", canon_secrets.display());
-        let p = policy(&[&pattern], ExecOpaquePolicy::Allow);
-
-        let cmd = format!("cat {}", link.display());
-        assert!(
-            p.check(&cmd, None).is_err(),
-            "symlink pointing into denied directory must be blocked"
-        );
-
-        // Regression: symlink to a subdirectory followed by `..` must resolve
-        // the symlink BEFORE folding `..`, catching `/tmp/link/../api_key`
-        // (both existing and non-existent targets).
-        let sub = secrets.join("private");
-        std::fs::create_dir(&sub).unwrap();
-        let sub_link = dir.path().join("sub_link");
-        std::os::unix::fs::symlink(&sub, &sub_link).unwrap();
-
-        let traversal_existing = format!("cat {}/../api_key", sub_link.display());
-        assert!(
-            p.check(&traversal_existing, None).is_err(),
-            "symlink followed by `..` to existing denied file must be blocked"
-        );
-        let traversal_nonexistent = format!("touch {}/../new_key", sub_link.display());
-        assert!(
-            p.check(&traversal_nonexistent, None).is_err(),
-            "symlink followed by `..` to non-existent denied file must be blocked"
-        );
-    }
-
-    #[test]
-    fn blocks_paths_attached_to_short_cli_options() {
-        let p = policy(
-            &["/data/secrets/**", "**/.env*", "**/*.key", "/etc/shadow"],
-            ExecOpaquePolicy::Allow,
-        );
-
-        assert!(
-            p.check("grep -f/data/secrets/patterns input.txt", None)
-                .is_err()
-        );
-        assert!(
-            p.check("grep -nf/data/secrets/patterns input.txt", None)
-                .is_err()
-        );
-        assert!(
-            p.check(
-                "grep -nfsecrets/patterns input.txt",
-                Some(Path::new("/data"))
-            )
-            .is_err()
-        );
-        assert!(p.check("tar -C/data/secrets -cf - .", None).is_err());
-        assert!(
-            p.check(
-                "grep -f../secrets/key input.txt",
-                Some(Path::new("/data/work"))
-            )
-            .is_err()
-        );
-        assert!(
-            p.check("grep -f.env input.txt", Some(Path::new("/tmp/project")))
-                .is_err()
-        );
-        assert!(
-            p.check("grep -nf.env input.txt", Some(Path::new("/tmp/project")))
-                .is_err()
-        );
-        // Many repeated flags before an attached filename must still be caught.
-        assert!(
-            p.check(
-                "grep -nnnnnnnnf.env public.txt",
-                Some(Path::new("/tmp/project"))
-            )
-            .is_err(),
-            "long bundled short-option prefix must not bypass fs_deny_paths"
-        );
-        assert!(
-            p.check(
-                "grep -fsecret.key input.txt",
-                Some(Path::new("/tmp/project"))
-            )
-            .is_err()
-        );
-        // Normal flags without denied paths remain allowed.
-        assert!(p.check("ls -la /tmp", Some(Path::new("/tmp"))).is_ok());
-        assert!(
-            p.check("grep -rn foo /tmp/src", Some(Path::new("/tmp")))
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn fail_closed_policy_denies_all_commands() {
-        let p = ExecFsDenyPolicy::fail_closed("invalid glob".into());
-        let err = p.check("echo hello", None).unwrap_err();
-        assert!(err.to_string().contains("invalid tools.exec.fs_deny_paths"));
-    }
-
-    #[test]
-    fn opaque_constructs_honor_on_opaque_policy() {
-        let deny = policy(&["/data/secrets/**"], ExecOpaquePolicy::Deny);
-        let allow = policy(&["/data/secrets/**"], ExecOpaquePolicy::Allow);
-        let warn_p = policy(&["/data/secrets/**"], ExecOpaquePolicy::Warn);
-
-        let opaque_cmds = [
-            "cat $(echo /data/secrets/key)",
-            "cat `echo /data/secrets/key`",
-            "cat $SECRET_PATH",
-            "cat ${SECRET_PATH}",
-            "cat <(echo hi)",
-            "echo L2V0Yy9zaGFkb3c= | base64 -d",
-            "eval 'cat /data/secrets/key'",
-            "sh -c 'cat /data/secrets/key'",
-            "bash -c 'cat /data/secrets/key'",
-            "python3 -c 'print(open(\"/data/secrets/key\").read())'",
-            "perl -e 'open(F, \"/data/secrets/key\")'",
-            "node -e 'require(\"fs\").readFileSync(\"/data/secrets/key\")'",
-            "cat /tmp/list | xargs cat",
-            "env cat /tmp/safe.txt",
-            "find /tmp -exec cat {} +",
-            "cat /data/sec*/key",
-            "cat .e*",
-            "cat /data/secret?/key",
-            "cat /data/s[e]crets/key",
-            "cat /data/{secrets}/key",
-            "cat /data/{a,secrets}/key",
-            "cat ~root/.ssh/id_rsa",
-            "cat ~+/.env",
-            "cat<~root/.ssh/id_rsa",
-            "dd if=~root/.ssh/id_rsa",
-            "PATH=/bin:~root/bin ls",
-            "cd - && cat key",
-            "popd && cat key",
-            "pushd +1 && cat key",
-            "command sh -c 'cat /tmp/a'",
-        ];
-
-        for cmd in opaque_cmds {
-            assert!(
-                deny.check(cmd, None).is_err(),
-                "on_opaque=deny must reject '{cmd}'"
-            );
-            assert!(
-                allow.check(cmd, None).is_ok() || cmd.contains("/data/secrets/"),
-                "on_opaque=allow should not fail on opaque construct alone for '{cmd}'"
-            );
-        }
-
-        // Default ExecOpaquePolicy is Deny (fail-closed when fs_deny_paths is configured).
-        assert_eq!(ExecOpaquePolicy::default(), ExecOpaquePolicy::Deny);
-
-        // Quoted literals, escaped metacharacters, and mid-word tildes (such as
-        // Git revisions) are NOT expanded by the shell and must not trigger
-        // false positives under on_opaque = deny.
-        for safe_cmd in [
-            "echo '$HOME'",
-            "grep \"foo*\" /tmp/file.txt",
-            "echo 'a?b'",
-            "echo \"[0-9]\"",
-            "echo \"{a,b}\"",
-            "echo \"~root/.ssh/id_rsa\"",
-            r"echo \*",
-            "cat ~/safe.txt",
-            "[ -f /tmp/safe.txt ]",
-            "git diff HEAD~1 HEAD",
-            "git log HEAD~3..HEAD",
-            "git show main~2",
-            "command -v python3",
-        ] {
-            assert!(
-                deny.check(safe_cmd, Some(Path::new("/tmp"))).is_ok(),
-                "quoted/safe command '{safe_cmd}' must not be rejected as opaque"
-            );
-        }
-        assert!(warn_p.check("echo $HOME", None).is_ok());
-    }
-
-    #[test]
-    fn tracks_cd_and_pushd_working_directory_changes() {
-        let deny = policy(&["/data/secrets/**"], ExecOpaquePolicy::Deny);
-        let allow = policy(&["/data/secrets/**"], ExecOpaquePolicy::Allow);
-
-        let bypass_cmds = [
-            "cd /data; cat secrets/key",
-            "cd /data && cat secrets/key",
-            "cd -P /data && cat secrets/key",
-            "cd -- /data && cat secrets/key",
-            "cd /data 2>/dev/null; cat secrets/key",
-            "pushd /data && cat secrets/key",
-            "pushd -n /data && cat secrets/key",
-            "cd /data/secrets && ls",
-            "cd /data/sub && cd .. && cat secrets/key",
-            "command cd /data; cat secrets/key",
-            "builtin cd /data; cat secrets/key",
-            "if true; then cd /data; fi; cat secrets/key",
-        ];
-
-        for cmd in bypass_cmds {
-            assert!(
-                deny.check(cmd, Some(Path::new("/tmp"))).is_err(),
-                "on_opaque=deny must block cd/pushd bypass '{cmd}'"
-            );
-            assert!(
-                allow.check(cmd, Some(Path::new("/tmp"))).is_err(),
-                "on_opaque=allow must still block cd/pushd path bypass '{cmd}'"
-            );
-        }
-
-        // Conditional or subshell `cd` away from `/data` must not drop `/data`
-        // from the tracked candidate directories for subsequent segments.
-        assert!(
-            deny.check(
-                "false && cd /tmp; cat secrets/key",
-                Some(Path::new("/data"))
-            )
-            .is_err()
-        );
-        assert!(
-            deny.check(
-                "(cd /tmp; echo ok); cat secrets/key",
-                Some(Path::new("/data"))
-            )
-            .is_err()
-        );
-
-        // Benign `cd` commands outside denied paths still pass.
-        assert!(deny.check("cd /tmp && ls", Some(Path::new("/tmp"))).is_ok());
-        assert!(
-            deny.check("cd /tmp && cat README.md", Some(Path::new("/tmp")))
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn huge_single_dash_argument_fails_closed_without_excessive_allocation() {
-        let p = policy(&["/data/secrets/**"], ExecOpaquePolicy::Deny);
-        let huge_arg = format!("-{}", "a".repeat(65_536));
-        let cmd = format!("echo {huge_arg}");
-        let err = p.check(&cmd, Some(Path::new("/tmp"))).unwrap_err();
-        assert!(
-            err.to_string().contains("path-inspection length limit"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[tokio::test]
-    async fn exec_tool_enforces_fs_deny_policy_on_host() {
-        use {crate::exec::ExecTool, moltis_agents::tool_registry::AgentTool, std::sync::Arc};
-
-        let dir = tempfile::tempdir().unwrap();
-        let secrets = dir.path().join("secrets");
-        std::fs::create_dir(&secrets).unwrap();
-        let secret_file = secrets.join("token.txt");
-        std::fs::write(&secret_file, "secret-value").unwrap();
-        let safe_file = dir.path().join("public.txt");
-        std::fs::write(&safe_file, "public-value").unwrap();
-
-        let canon_secrets = std::fs::canonicalize(&secrets).unwrap();
-        let pattern = format!("{}/**", canon_secrets.display());
-        let policy = Arc::new(policy(&[&pattern], ExecOpaquePolicy::Deny));
-        let tool = ExecTool::default().with_fs_deny_policy(policy);
-
-        // Denied host path fails before spawning.
-        let denied = tool
-            .execute(serde_json::json!({
-                "command": format!("cat '{}'", secret_file.display())
-            }))
-            .await;
-        assert!(denied.is_err(), "denied path must be rejected by ExecTool");
-        assert!(
-            denied.unwrap_err().to_string().contains("fs_deny_paths"),
-            "error should mention fs_deny_paths"
-        );
-
-        // Opaque construct rejected when on_opaque = deny.
-        let opaque = tool
-            .execute(serde_json::json!({
-                "command": "cat $(echo /tmp/x)"
-            }))
-            .await;
-        assert!(opaque.is_err());
-
-        // Non-denied path succeeds.
-        let ok = tool
-            .execute(serde_json::json!({
-                "command": format!("cat '{}'", safe_file.display())
-            }))
-            .await
-            .unwrap();
-        assert_eq!(ok["exit_code"], 0);
-        assert_eq!(ok["stdout"].as_str().unwrap().trim(), "public-value");
-    }
-}
+#[path = "fs_deny_tests.rs"]
+mod tests;

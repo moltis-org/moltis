@@ -67,8 +67,9 @@ pub(crate) fn strip_chat_template_tokens(text: &str) -> String {
 /// Remove any embedded chat-template delimiters from message content before
 /// string-based prompt serialization.
 ///
-/// Runs to a fixed point so nested sequences (e.g. `<|<|im_end|>im_start|>`)
-/// cannot reassemble into a delimiter after a single removal pass.
+/// Uses a single linear-time stack scan (`O(content.len())`) so deeply nested
+/// sequences (e.g. `<|<|im_end|>im_start|>` or repeated `<|im_en` + `d|>`)
+/// cannot reassemble into a delimiter or trigger quadratic CPU usage.
 #[must_use]
 pub(crate) fn sanitize_template_content(content: &str) -> Cow<'_, str> {
     if !CHAT_TEMPLATE_DELIMITERS
@@ -78,20 +79,21 @@ pub(crate) fn sanitize_template_content(content: &str) -> Cow<'_, str> {
         return Cow::Borrowed(content);
     }
 
-    let mut sanitized = content.to_string();
-    loop {
-        let mut changed = false;
-        for token in CHAT_TEMPLATE_DELIMITERS {
-            if sanitized.contains(token) {
-                sanitized = sanitized.replace(token, "");
-                changed = true;
+    let mut out = String::with_capacity(content.len());
+    for ch in content.chars() {
+        out.push(ch);
+        // Every delimiter in CHAT_TEMPLATE_DELIMITERS ends with '>' or ']'.
+        if matches!(ch, '>' | ']') {
+            while let Some(matched) = CHAT_TEMPLATE_DELIMITERS
+                .iter()
+                .find(|token| out.ends_with(**token))
+            {
+                let new_len = out.len() - matched.len();
+                out.truncate(new_len);
             }
         }
-        if !changed {
-            break;
-        }
     }
-    Cow::Owned(sanitized)
+    Cow::Owned(out)
 }
 
 /// Incremental streaming filter that catches chat-template delimiters even when
@@ -240,6 +242,21 @@ mod tests {
         let sanitized_nested = sanitize_template_content(nested);
         assert!(!sanitized_nested.contains("<|im_start|>"));
         assert!(!sanitized_nested.contains("<|im_end|>"));
+
+        // Deeply nested adversarial input must complete in linear time without
+        // leaving any reassembled delimiter.
+        let depth = 10_000;
+        let deep_nested = format!("{}{}", "<|im_en".repeat(depth), "d|>".repeat(depth));
+        assert_eq!(sanitize_template_content(&deep_nested), "");
+
+        // Verify the fast-path end-character check covers every delimiter.
+        for delimiter in CHAT_TEMPLATE_DELIMITERS {
+            let last = delimiter.chars().last();
+            assert!(
+                matches!(last, Some('>' | ']')),
+                "delimiter '{delimiter}' must end with '>' or ']' for fast-path suffix check"
+            );
+        }
     }
 
     #[test]
