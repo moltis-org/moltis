@@ -11,7 +11,8 @@ async fn chat_event_subscription_requires_session_key() {
     let mock = MockDispatch::new();
     let (schema, _) = build_test_schema(mock);
 
-    let mut stream = schema.execute_stream(authed_request(r#"subscription { chatEvent { data } }"#));
+    let mut stream =
+        schema.execute_stream(authed_request(r#"subscription { chatEvent { data } }"#));
     let resp = stream.next().await.expect("subscription response");
 
     assert!(

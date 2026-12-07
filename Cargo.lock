@@ -9076,6 +9076,7 @@ dependencies = [
  "secrecy 0.8.0",
  "serde",
  "serde_json",
+ "sqlx",
  "sysinfo",
  "tempfile",
  "thiserror 2.0.18",

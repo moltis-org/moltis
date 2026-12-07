@@ -935,7 +935,5 @@ pub(crate) fn build_test_schema(
 }
 
 pub(crate) fn authed_request(query: impl Into<async_graphql::Request>) -> async_graphql::Request {
-    query
-        .into()
-        .data(moltis_graphql::GqlAuth::unrestricted())
+    query.into().data(moltis_graphql::GqlAuth::unrestricted())
 }

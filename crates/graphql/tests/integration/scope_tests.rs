@@ -37,6 +37,10 @@ async fn schema_enforces_scopes_on_queries_mutations_and_subscriptions() {
         ),
         (
             r#"mutation { node { invoke(input: "{}") } }"#,
+            scopes::ADMIN,
+        ),
+        (
+            r#"mutation { node { pairApprove(requestId: "r1") { ok } } }"#,
             scopes::PAIRING,
         ),
         (r#"query { config { get } }"#, scopes::ADMIN),
@@ -98,6 +102,10 @@ async fn schema_enforces_scopes_on_queries_mutations_and_subscriptions() {
         ),
         (
             r#"mutation { node { invoke(input: "{}") } }"#,
+            scopes::ADMIN,
+        ),
+        (
+            r#"mutation { node { pairApprove(requestId: "r1") { ok } } }"#,
             scopes::PAIRING,
         ),
         (r#"query { config { get } }"#, scopes::ADMIN),

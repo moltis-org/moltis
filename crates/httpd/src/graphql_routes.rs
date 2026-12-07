@@ -269,19 +269,20 @@ async fn resolve_graphql_auth(
 
     // In headless builds (graphql enabled without web-ui), `auth_gate` does not
     // run, so fall back to `check_auth` directly using request headers/peer info.
-    if let Some(id) = auth_middleware::check_auth(
-        store,
-        headers,
-        state.gateway.localhost_only,
-        state.gateway.behind_proxy,
-        remote_addr,
-    )
-    .await
-    {
-        return resolve_graphql_auth_inner(true, Some(&id));
+    let is_local = remote_addr.is_some_and(|addr| {
+        moltis_auth::is_local_connection(
+            headers,
+            addr,
+            state.gateway.behind_proxy,
+            state.gateway.trust_docker_loopback,
+        )
+    });
+    match auth_middleware::check_auth(store, headers, is_local).await {
+        auth_middleware::AuthResult::Allowed(id) => resolve_graphql_auth_inner(true, Some(&id)),
+        auth_middleware::AuthResult::SetupRequired | auth_middleware::AuthResult::Unauthorized => {
+            resolve_graphql_auth_inner(true, None)
+        },
     }
-
-    resolve_graphql_auth_inner(true, None)
 }
 
 fn resolve_graphql_auth_inner(
@@ -308,8 +309,10 @@ fn is_valid_graphql_ws_origin(headers: &HeaderMap, behind_proxy: bool) -> bool {
     let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
         return true;
     };
-    let host = websocket_origin_host(headers, behind_proxy);
-    is_same_origin(origin, host)
+    let Some(host) = websocket_origin_host(headers, behind_proxy) else {
+        return false;
+    };
+    is_same_origin(origin, &host)
 }
 
 /// Handle GET `/graphql`:
@@ -626,7 +629,10 @@ mod tests {
         #[cfg(not(feature = "push-notifications"))]
         let (_router, app_state) = build_gateway_base(gateway, methods, None);
 
-        let remote = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 44321));
+        let remote = Some(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+            44321,
+        ));
 
         // Missing credentials with no AuthIdentity extension still fails closed.
         let unauthed = resolve_graphql_auth(&app_state, None, &HeaderMap::new(), remote).await;

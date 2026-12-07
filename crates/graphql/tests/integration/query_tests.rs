@@ -29,7 +29,9 @@ async fn status_query_returns_data() {
     let (schema, _) = build_test_schema(mock);
 
     let res = schema
-        .execute(authed_request("{ status { hostname version connections } }"))
+        .execute(authed_request(
+            "{ status { hostname version connections } }",
+        ))
         .await;
 
     assert!(res.errors.is_empty(), "errors: {:?}", res.errors);
