@@ -52,10 +52,8 @@ async fn start_scoped_test_server() -> TestCluster {
             .await
             .unwrap(),
     );
-    store
-        .set_initial_password("test-admin-password-123456")
-        .await
-        .unwrap();
+    let test_password = format!("test-{}", uuid::Uuid::new_v4());
+    store.set_initial_password(&test_password).await.unwrap();
 
     let (_, read_key) = store
         .create_api_key("readonly", Some(&["operator.read".to_string()]))

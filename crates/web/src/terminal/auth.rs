@@ -146,10 +146,8 @@ mod tests {
     async fn terminal_ws_auth_rejects_non_admin_api_keys_and_allows_admin_and_session() {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         let store = Arc::new(CredentialStore::new(pool).await.unwrap());
-        store
-            .set_initial_password("test-password-12345")
-            .await
-            .unwrap();
+        let test_password = format!("test-{}", uuid::Uuid::new_v4());
+        store.set_initial_password(&test_password).await.unwrap();
 
         let (_, read_key) = store
             .create_api_key("readonly", Some(&["operator.read".to_string()]))

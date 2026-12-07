@@ -13,13 +13,10 @@ pub(crate) const CHECK_PACKAGES_SCRIPT: &str = r#"for pkg do
     fi
 done"#;
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug)]
 struct ImageRequest {
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
     base: Option<String>,
-    #[serde(default)]
     packages: Option<Vec<String>>,
 }
 
@@ -173,12 +170,61 @@ pub(crate) fn package_check_args(request: &ValidatedImageRequest) -> Vec<&str> {
     args
 }
 
+fn extract_optional_string(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Result<Option<String>, ImageInputError> {
+    match map.remove(field) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(ImageInputError::RequestInvalid(format!(
+            "`{field}` must be a string"
+        ))),
+    }
+}
+
+fn extract_optional_packages(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<Vec<String>>, ImageInputError> {
+    match map.remove("packages") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Array(items)) => {
+            if items.len() > MAX_PACKAGE_COUNT {
+                return Err(ImageInputError::TooManyPackages);
+            }
+            let mut packages = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    serde_json::Value::String(s) => packages.push(s),
+                    _ => {
+                        return Err(ImageInputError::RequestInvalid(
+                            "`packages` entries must be strings".to_string(),
+                        ));
+                    },
+                }
+            }
+            Ok(Some(packages))
+        },
+        Some(_) => Err(ImageInputError::RequestInvalid(
+            "`packages` must be an array of strings".to_string(),
+        )),
+    }
+}
+
 impl TryFrom<serde_json::Value> for ValidatedImageRequest {
     type Error = ImageInputError;
 
     fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
-        let request: ImageRequest = serde_json::from_value(value)
-            .map_err(|error| ImageInputError::RequestInvalid(error.to_string()))?;
+        let serde_json::Value::Object(mut map) = value else {
+            return Err(ImageInputError::RequestInvalid(
+                "expected a JSON object".to_string(),
+            ));
+        };
+        let request = ImageRequest {
+            name: extract_optional_string(&mut map, "name")?,
+            base: extract_optional_string(&mut map, "base")?,
+            packages: extract_optional_packages(&mut map)?,
+        };
         Self::try_from(request)
     }
 }
@@ -383,6 +429,18 @@ mod tests {
         let malformed = serde_json::json!({ "packages": ["curl", 42] });
         assert!(matches!(
             ValidatedImageRequest::try_from(malformed),
+            Err(ImageInputError::RequestInvalid(_))
+        ));
+        assert!(matches!(
+            ValidatedImageRequest::try_from(serde_json::json!("not-an-object")),
+            Err(ImageInputError::RequestInvalid(_))
+        ));
+        assert!(matches!(
+            ValidatedImageRequest::try_from(serde_json::json!({ "base": 123 })),
+            Err(ImageInputError::RequestInvalid(_))
+        ));
+        assert!(matches!(
+            ValidatedImageRequest::try_from(serde_json::json!({ "packages": "curl" })),
             Err(ImageInputError::RequestInvalid(_))
         ));
     }
