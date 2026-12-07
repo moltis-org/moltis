@@ -893,8 +893,11 @@ fn is_url_like(s: &str) -> bool {
 }
 
 fn strip_file_url_prefix(s: &str) -> Option<&str> {
-    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("file://") {
-        Some(&s[7..])
+    if s.as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file://"))
+    {
+        s.get(7..)
     } else {
         None
     }
@@ -1137,6 +1140,8 @@ mod tests {
                 .is_err()
         );
         assert!(p.check("curl file:///tmp/public.txt", None).is_ok());
+        // Multi-byte UTF-8 paths spanning byte index 7 must not panic.
+        assert!(p.check("cat /tmp/日本語.txt", None).is_ok());
 
         // Benign commands pass.
         assert!(p.check("git status", Some(Path::new("/tmp"))).is_ok());
