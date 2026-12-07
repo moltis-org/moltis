@@ -54,20 +54,31 @@ pub enum UpstreamProxyTarget {
     /// Configured proxy uses an unsupported scheme (e.g. `https://`); refused
     /// rather than silently downgrading proxy credentials over plaintext TCP.
     UnsupportedScheme(String),
+    /// Configured proxy URL is malformed (unparseable, missing host/port, or
+    /// contains whitespace); refused rather than silently bypassing the
+    /// corporate proxy via direct egress.
+    Invalid,
 }
 
 impl UpstreamProxyEndpoint {
     /// Parse an upstream proxy URL (e.g. `http://user:pass@proxy.corp:8080` or
     /// `proxy.corp:8080`).
     ///
-    /// Rejects `https://` and other non-HTTP schemes explicitly via
-    /// [`UpstreamProxyTarget::UnsupportedScheme`] so TLS proxy credentials are
-    /// never silently sent over a plaintext TCP connection.
+    /// Rejects `https://` and other non-HTTP schemes via
+    /// [`UpstreamProxyTarget::UnsupportedScheme`], and fails closed with
+    /// [`UpstreamProxyTarget::Invalid`] for malformed non-empty URLs so a typo
+    /// never silently bypasses corporate proxy egress.
     #[must_use]
     pub fn parse_target(raw: &str) -> UpstreamProxyTarget {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return UpstreamProxyTarget::Direct;
+        }
+        if trimmed.chars().any(char::is_whitespace) {
+            warn!(
+                "malformed upstream proxy URL containing whitespace; refusing direct egress fallback"
+            );
+            return UpstreamProxyTarget::Invalid;
         }
         let with_scheme = if trimmed.contains("://") {
             trimmed.to_string()
@@ -75,8 +86,8 @@ impl UpstreamProxyEndpoint {
             format!("http://{trimmed}")
         };
         let Ok(parsed) = Url::parse(&with_scheme) else {
-            warn!("ignoring unparseable upstream proxy URL");
-            return UpstreamProxyTarget::Direct;
+            warn!("unparseable upstream proxy URL; refusing direct egress fallback");
+            return UpstreamProxyTarget::Invalid;
         };
         let scheme = parsed.scheme();
         if scheme != "http" {
@@ -87,10 +98,12 @@ impl UpstreamProxyEndpoint {
             return UpstreamProxyTarget::UnsupportedScheme(scheme.to_string());
         }
         let Some(host) = parsed.host_str() else {
-            return UpstreamProxyTarget::Direct;
+            warn!("upstream proxy URL missing host; refusing direct egress fallback");
+            return UpstreamProxyTarget::Invalid;
         };
         let Some(port) = parsed.port_or_known_default() else {
-            return UpstreamProxyTarget::Direct;
+            warn!("upstream proxy URL missing port; refusing direct egress fallback");
+            return UpstreamProxyTarget::Invalid;
         };
         let proxy_auth_header = if !parsed.username().is_empty() || parsed.password().is_some() {
             let user = percent_decode(parsed.username());
@@ -546,6 +559,11 @@ pub async fn connect_tunnel(
                 "{scheme}:// upstream proxy transport is not supported (refusing plaintext downgrade); configure an http:// proxy URL"
             )));
         },
+        UpstreamProxyTarget::Invalid => {
+            return Err(Error::message(
+                "configured upstream proxy URL is malformed; refusing direct egress fallback",
+            ));
+        },
         UpstreamProxyTarget::Http(ep) => ep,
     };
 
@@ -654,6 +672,9 @@ pub async fn connect_and_write_http_request(
         UpstreamProxyTarget::UnsupportedScheme(scheme) => Err(Error::message(format!(
             "{scheme}:// upstream proxy transport is not supported (refusing plaintext downgrade); configure an http:// proxy URL"
         ))),
+        UpstreamProxyTarget::Invalid => Err(Error::message(
+            "configured upstream proxy URL is malformed; refusing direct egress fallback",
+        )),
         UpstreamProxyTarget::Direct => {
             let sanitized_headers = build_sanitized_headers(domain, port, headers, false)?;
             let mut stream = TcpStream::connect((domain, port)).await?;
@@ -691,6 +712,45 @@ mod tests {
         assert!(debug.contains("[REDACTED]"));
         assert!(!debug.contains("s3cr3t"));
         assert!(!debug.contains("YWxpY2U"));
+    }
+
+    #[tokio::test]
+    async fn malformed_proxy_url_fails_closed_instead_of_direct_egress() {
+        for raw in [
+            "proxy.corp:8080:8080",
+            "http://:8080",
+            "http://proxy.corp:8080 extra",
+        ] {
+            assert!(
+                matches!(
+                    UpstreamProxyEndpoint::parse_target(raw),
+                    UpstreamProxyTarget::Invalid
+                ),
+                "expected Invalid for malformed proxy URL {raw:?}"
+            );
+        }
+
+        let env = HashMap::from([
+            ("HTTP_PROXY", "proxy.corp:8080:8080".to_string()),
+            ("HTTPS_PROXY", "proxy.corp:8080:8080".to_string()),
+        ]);
+        let cfg = UpstreamProxyConfig::from_lookup(|k| env.get(k).cloned());
+
+        let connect_err = connect_tunnel("example.com", 443, &cfg).await.unwrap_err();
+        assert!(connect_err.to_string().contains("malformed"));
+
+        let http_err = connect_and_write_http_request(
+            "example.com",
+            80,
+            "GET",
+            "http://example.com/",
+            "/",
+            "Host: example.com\r\n",
+            &cfg,
+        )
+        .await
+        .unwrap_err();
+        assert!(http_err.to_string().contains("malformed"));
     }
 
     #[tokio::test]
