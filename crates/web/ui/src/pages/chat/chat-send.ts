@@ -19,6 +19,7 @@ import {
 	channelBindingLabel,
 	clearSessionSendErrors,
 	isActiveChannelBoundSession,
+	parseChannelBinding,
 	seedSessionPreviewFromUserText,
 	setSessionActiveRunId,
 	setSessionReplying,
@@ -27,6 +28,7 @@ import * as S from "../../state";
 import { modelStore } from "../../stores/model-store";
 import { sessionStore } from "../../stores/session-store";
 import type { RpcResponse } from "../../types/rpc";
+import type { SessionMeta } from "../../types/session";
 import { requestConfirm } from "../../ui";
 import { handleSlashCommand, parseSlashCommand, shouldHandleSlashLocally, slashHideMenu } from "./slash-commands";
 
@@ -231,17 +233,38 @@ export function setMaybeRefreshFullContextFn(fn: () => void): void {
 }
 
 let sendInProgress = false;
-const confirmedChannelSendSessions = new Set<string>();
+const confirmedChannelSendTargets = new Set<string>();
 
 export function sendChat(): void {
 	void sendChatAsync();
+}
+
+function channelSendConfirmationKey(sessionKey: string, meta: SessionMeta): string {
+	const binding = parseChannelBinding(meta);
+	return [
+		sessionKey,
+		binding?.channel_type || "",
+		binding?.account_id || "",
+		binding?.chat_id || "",
+		binding?.thread_id || "",
+	].join("\0");
+}
+
+function slashCommandRequiresChannelConfirmation(text: string, hasAttachments: boolean): boolean {
+	if (text.charAt(0) !== "/" || hasAttachments) return false;
+	const slash = parseSlashCommand(text);
+	// `/btw` runs with `_ephemeral: true` and is kept strictly local server-side;
+	// `/fast` still invokes non-ephemeral `chat.send_sync` on the active session.
+	return Boolean(slash && shouldHandleSlashLocally(slash.name, slash.args) && slash.name === "fast");
 }
 
 async function confirmActiveChannelSend(sessionKey: string): Promise<boolean> {
 	const session = sessionStore.getByKey(sessionKey);
 	if (!session) return true;
 	const meta = session.toMeta();
-	if (!isActiveChannelBoundSession(meta) || confirmedChannelSendSessions.has(sessionKey)) {
+	if (!isActiveChannelBoundSession(meta)) return true;
+	const confirmationKey = channelSendConfirmationKey(sessionKey, meta);
+	if (confirmedChannelSendTargets.has(confirmationKey)) {
 		return true;
 	}
 	const label = channelBindingLabel(meta);
@@ -250,7 +273,7 @@ async function confirmActiveChannelSend(sessionKey: string): Promise<boolean> {
 		`This session is bound to ${targetDescription}. The assistant's reply will be delivered to that chat (if permitted by the channel account's access policy), and this turn runs without tools or private context. Send anyway?`,
 		{ confirmLabel: "Send to channel", danger: false },
 	);
-	if (confirmed) confirmedChannelSendSessions.add(sessionKey);
+	if (confirmed) confirmedChannelSendTargets.add(confirmationKey);
 	return confirmed;
 }
 
@@ -263,6 +286,12 @@ async function sendChatAsync(): Promise<void> {
 	sendInProgress = true;
 	warmAudioPlayback();
 	try {
+		if (
+			slashCommandRequiresChannelConfirmation(text, hasAttachments) &&
+			!(await confirmActiveChannelSend(sessionKey))
+		) {
+			return;
+		}
 		if (tryHandleLocalSlashCommand(text, hasAttachments)) return;
 		if (!(await confirmActiveChannelSend(sessionKey))) return;
 		const outgoingText = normalizeOutgoingText(text, hasAttachments);

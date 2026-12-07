@@ -1,7 +1,7 @@
 // Channel-bound sessions run without tools or private context and can deliver
 // replies back to the external chat. The web UI must make that unmistakable
 // when viewing the session and require confirmation before sending the first
-// message to an active channel-bound session.
+// message to an active channel-bound session (and again if the destination changes).
 
 const { expect, test } = require("../base-test");
 const { createSession, navigateAndWait, waitForWsConnected } = require("../helpers");
@@ -76,8 +76,8 @@ test.describe("Channel-bound session warning and send confirmation", () => {
 		await waitForWsConnected(page);
 		await createSession(page);
 
-		const banner = page.getByTestId("channel-bound-banner");
-		const chatInput = page.locator("#chatInput");
+		const banner = page.getByRole("status", { name: "Channel-bound session warning" });
+		const chatInput = page.getByRole("textbox", { name: "Chat message", exact: true });
 		await expect(banner).toHaveCount(0);
 		await expect(chatInput).toHaveAttribute("placeholder", "Type a message...");
 
@@ -95,7 +95,7 @@ test.describe("Channel-bound session warning and send confirmation", () => {
 		await expect(banner).toContainText("Channel-bound session (whatsapp · wa-main · 12345@g.us)");
 		await expect(banner).toContainText("Replies sent here will be delivered to this chat");
 		await expect(banner).toContainText("without tools or private context");
-		await expect(page.getByTestId("channel-bound-banner-new-session")).toBeVisible();
+		await expect(banner.getByRole("button", { name: "New private session", exact: true })).toBeVisible();
 		await expect(chatInput).toHaveAttribute(
 			"placeholder",
 			"Message whatsapp · wa-main · 12345@g.us (replies delivered to channel)...",
@@ -117,7 +117,7 @@ test.describe("Channel-bound session warning and send confirmation", () => {
 		expect(pageErrors).toEqual([]);
 	});
 
-	test("prompts for confirmation before sending to an active channel-bound session", async ({ page }) => {
+	test("prompts for confirmation before sending and re-prompts if destination changes", async ({ page }) => {
 		const pageErrors = await navigateAndWait(page, "/");
 		await waitForWsConnected(page);
 		await createSession(page);
@@ -131,13 +131,14 @@ test.describe("Channel-bound session warning and send confirmation", () => {
 			},
 			{ activeChannel: true },
 		);
-		await expect(page.getByTestId("channel-bound-banner")).toBeVisible({ timeout: 10_000 });
-		await expect(page.getByTestId("channel-bound-banner-release")).toBeVisible();
+		const banner = page.getByRole("status", { name: "Channel-bound session warning" });
+		await expect(banner).toBeVisible({ timeout: 10_000 });
+		await expect(banner.getByRole("button", { name: "Release channel", exact: true })).toBeVisible();
 
 		await captureChatSendRpc(page);
 
-		const chatInput = page.locator("#chatInput");
-		const sendBtn = page.locator("#sendBtn");
+		const chatInput = page.getByRole("textbox", { name: "Chat message", exact: true });
+		const sendBtn = page.getByRole("button", { name: "Send", exact: true });
 		await chatInput.fill("Do not leak this accidentally");
 		await sendBtn.click();
 
@@ -155,6 +156,25 @@ test.describe("Channel-bound session warning and send confirmation", () => {
 		await confirmBtn.click();
 
 		await expect.poll(() => page.evaluate(() => window.__capturedChatSends.length)).toBe(1);
+
+		// Rebinding the same session to a different chat destination must require confirmation again.
+		await bindActiveSession(
+			page,
+			{
+				channel_type: "whatsapp",
+				account_id: "wa-main",
+				chat_id: "88888@g.us",
+			},
+			{ activeChannel: true },
+		);
+		await expect(banner).toContainText("Channel-bound session (whatsapp · wa-main · 88888@g.us)");
+
+		await chatInput.fill("Message after destination change");
+		await sendBtn.click();
+		await expect(confirmBtn).toBeVisible({ timeout: 10_000 });
+		await page.getByRole("button", { name: "Cancel", exact: true }).click();
+		expect(await page.evaluate(() => window.__capturedChatSends.length)).toBe(1);
+
 		expect(pageErrors).toEqual([]);
 	});
 });

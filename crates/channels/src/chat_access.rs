@@ -6,8 +6,16 @@
 //! channel-bound session bypass those inbound adapters, so before delivering
 //! their replies back to the bound chat we evaluate the account's chat access
 //! policy here, failing closed whenever permission cannot be verified.
+//!
+//! Access-policy scope selection is deliberately decoupled from
+//! [`ChannelReplyTarget::is_shared_chat`], which governs tool/private-context
+//! trust rather than whether `dm_policy` or `group_policy` applies (for
+//! example, telephony calls are always untrusted because caller ID is
+//! spoofable, yet are governed by `dm_policy` / `inbound_policy`, whereas
+//! Microsoft Teams targets do not encode DM-vs-group topology and must fail
+//! closed).
 
-use std::fmt;
+use thiserror::Error;
 
 use crate::{
     config_view::ChannelConfigView,
@@ -16,44 +24,118 @@ use crate::{
 };
 
 /// Reason outbound delivery to a channel chat was refused by policy.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ChannelChatAccessDenial {
     /// Channel registry is unavailable in this runtime.
+    #[error("channel registry unavailable")]
     RegistryUnavailable,
     /// Target channel account is not active, unknown, or mismatches channel type.
+    #[error("channel account is not configured or active")]
     AccountNotConfigured,
+    /// Conversation kind (DM vs group) cannot be verified for this channel target.
+    #[error("conversation kind cannot be verified for this channel target")]
+    ConversationKindUnverifiable,
     /// Direct messages are disabled for this channel account.
+    #[error("DMs are disabled for this channel account")]
     DmsDisabled,
     /// Direct chat is not permitted by the account's DM allowlist.
+    #[error("DM chat is not permitted by the account allowlist")]
     DmNotOnAllowlist,
     /// Group/shared chats are disabled for this channel account.
+    #[error("group chats are disabled for this channel account")]
     GroupsDisabled,
     /// Group/shared chat is not permitted by the account's group allowlist.
+    #[error("group chat is not permitted by the account allowlist")]
     GroupNotOnAllowlist,
 }
 
-impl fmt::Display for ChannelChatAccessDenial {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::RegistryUnavailable => write!(f, "channel registry unavailable"),
-            Self::AccountNotConfigured => write!(f, "channel account is not configured or active"),
-            Self::DmsDisabled => write!(f, "DMs are disabled for this channel account"),
-            Self::DmNotOnAllowlist => {
-                write!(f, "DM chat is not permitted by the account allowlist")
-            },
-            Self::GroupsDisabled => write!(f, "group chats are disabled for this channel account"),
-            Self::GroupNotOnAllowlist => {
-                write!(f, "group chat is not permitted by the account allowlist")
-            },
-        }
-    }
+/// Which account access policy governs a [`ChannelReplyTarget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccessPolicyScope {
+    Dm,
+    Group,
+    Unverifiable,
 }
 
-impl std::error::Error for ChannelChatAccessDenial {}
+/// Resolve whether `target` is governed by `dm_policy` or `group_policy`.
+///
+/// Separate from [`ChannelReplyTarget::is_shared_chat`] so trust-only rules
+/// (like telephony caller-ID spoofing or Teams' lack of topology hints) cannot
+/// route a target to the wrong access policy.
+fn resolve_access_policy_scope(target: &ChannelReplyTarget) -> AccessPolicyScope {
+    let chat_id = target.chat_id.as_str();
+    if chat_id.is_empty() {
+        return AccessPolicyScope::Unverifiable;
+    }
+
+    match target.channel_type {
+        ChannelType::Telegram => {
+            if chat_id.chars().all(|c| c.is_ascii_digit()) {
+                AccessPolicyScope::Dm
+            } else if chat_id.starts_with('-')
+                && chat_id.len() > 1
+                && chat_id[1..].chars().all(|c| c.is_ascii_digit())
+            {
+                AccessPolicyScope::Group
+            } else {
+                AccessPolicyScope::Unverifiable
+            }
+        },
+        ChannelType::Signal => {
+            if chat_id.starts_with("group:") {
+                AccessPolicyScope::Group
+            } else {
+                AccessPolicyScope::Dm
+            }
+        },
+        ChannelType::Slack => {
+            if chat_id.starts_with('D') {
+                AccessPolicyScope::Dm
+            } else if chat_id.starts_with('C') || chat_id.starts_with('G') {
+                AccessPolicyScope::Group
+            } else {
+                AccessPolicyScope::Unverifiable
+            }
+        },
+        ChannelType::Whatsapp => {
+            if chat_id.ends_with("@s.whatsapp.net") || chat_id.ends_with("@lid") {
+                AccessPolicyScope::Dm
+            } else if chat_id.ends_with("@g.us") {
+                AccessPolicyScope::Group
+            } else {
+                AccessPolicyScope::Unverifiable
+            }
+        },
+        ChannelType::Nostr => {
+            if chat_id.starts_with("group:") {
+                AccessPolicyScope::Group
+            } else {
+                AccessPolicyScope::Dm
+            }
+        },
+        ChannelType::Discord | ChannelType::Matrix => {
+            if target.direct_chat {
+                AccessPolicyScope::Dm
+            } else {
+                AccessPolicyScope::Group
+            }
+        },
+        // Telephony calls are always 1:1 calls governed by `dm_policy`
+        // (`inbound_policy`) and caller `allowlist`, even though caller ID is
+        // untrusted for tool/private-context privilege (`is_shared_chat() == true`).
+        ChannelType::Telephony => AccessPolicyScope::Dm,
+        // Microsoft Teams chat IDs do not carry DM-vs-group topology into
+        // `ChannelReplyTarget`, so applying `group_policy` could bypass
+        // `dm_policy = disabled` on personal chats. Fail closed.
+        ChannelType::MsTeams => AccessPolicyScope::Unverifiable,
+    }
+}
 
 /// Check whether `target` is permitted by `config`'s chat access policy.
 ///
 /// Fails closed when:
+/// - The target's conversation kind (DM vs group) cannot be verified (e.g.
+///   Microsoft Teams or malformed chat IDs).
 /// - The chat's policy is `Disabled`.
 /// - The policy is `Allowlist` and the allowlist is empty.
 /// - The policy is `Allowlist` and `target.chat_id` is not on the allowlist, or
@@ -65,13 +147,12 @@ pub fn check_channel_chat_access(
     target: &ChannelReplyTarget,
     config: &dyn ChannelConfigView,
 ) -> Result<(), ChannelChatAccessDenial> {
-    let is_group = target.is_shared_chat()
-        || (target.channel_type == ChannelType::Nostr && target.chat_id.starts_with("group:"));
-
-    if is_group {
-        check_group_chat_access(target, config)
-    } else {
-        check_dm_chat_access(target, config)
+    match resolve_access_policy_scope(target) {
+        AccessPolicyScope::Dm => check_dm_chat_access(target, config),
+        AccessPolicyScope::Group => check_group_chat_access(target, config),
+        AccessPolicyScope::Unverifiable => {
+            Err(ChannelChatAccessDenial::ConversationKindUnverifiable)
+        },
     }
 }
 
@@ -357,7 +438,7 @@ mod tests {
             Err(ChannelChatAccessDenial::GroupNotOnAllowlist)
         );
         assert_eq!(
-            check_channel_chat_access(&target(ChannelType::Matrix, "!dm:example.org", true), &cfg,),
+            check_channel_chat_access(&target(ChannelType::Matrix, "!dm:example.org", true), &cfg),
             Err(ChannelChatAccessDenial::DmNotOnAllowlist)
         );
         assert_eq!(
@@ -416,8 +497,116 @@ mod tests {
             Err(ChannelChatAccessDenial::DmsDisabled)
         );
         assert_eq!(
-            check_channel_chat_access(&target(ChannelType::Discord, "12345", false), &disabled_cfg,),
+            check_channel_chat_access(&target(ChannelType::Discord, "12345", false), &disabled_cfg),
             Err(ChannelChatAccessDenial::GroupsDisabled)
+        );
+    }
+
+    #[test]
+    fn msteams_fails_closed_even_when_group_policy_is_open() {
+        // Teams targets do not distinguish personal DMs from group chats, so a
+        // personal chat must never bypass `dm_policy = Disabled` via `group_policy = Open`.
+        let dm_disabled_group_open = MockConfig {
+            dm_policy: DmPolicy::Disabled,
+            group_policy: GroupPolicy::Open,
+            ..Default::default()
+        };
+        assert_eq!(
+            check_channel_chat_access(
+                &target(ChannelType::MsTeams, "a:personal-chat", false),
+                &dm_disabled_group_open,
+            ),
+            Err(ChannelChatAccessDenial::ConversationKindUnverifiable)
+        );
+
+        let both_open = MockConfig {
+            dm_policy: DmPolicy::Open,
+            group_policy: GroupPolicy::Open,
+            ..Default::default()
+        };
+        assert_eq!(
+            check_channel_chat_access(
+                &target(ChannelType::MsTeams, "19:group@thread.v2", false),
+                &both_open,
+            ),
+            Err(ChannelChatAccessDenial::ConversationKindUnverifiable)
+        );
+    }
+
+    #[test]
+    fn telephony_uses_dm_policy_even_though_group_policy_is_disabled() {
+        let open_calls = MockConfig {
+            dm_policy: DmPolicy::Open,
+            group_policy: GroupPolicy::Disabled,
+            ..Default::default()
+        };
+        assert_eq!(
+            check_channel_chat_access(
+                &target(ChannelType::Telephony, "+15551234567", false),
+                &open_calls
+            ),
+            Ok(())
+        );
+
+        let allowlisted_calls = MockConfig {
+            dm_policy: DmPolicy::Allowlist,
+            allowlist: vec!["+15551234567".into()],
+            group_policy: GroupPolicy::Disabled,
+            ..Default::default()
+        };
+        assert_eq!(
+            check_channel_chat_access(
+                &target(ChannelType::Telephony, "+15551234567", false),
+                &allowlisted_calls,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_channel_chat_access(
+                &target(ChannelType::Telephony, "+15559999999", false),
+                &allowlisted_calls,
+            ),
+            Err(ChannelChatAccessDenial::DmNotOnAllowlist)
+        );
+
+        let disabled_calls = MockConfig::default();
+        assert_eq!(
+            check_channel_chat_access(
+                &target(ChannelType::Telephony, "+15551234567", false),
+                &disabled_calls,
+            ),
+            Err(ChannelChatAccessDenial::DmsDisabled)
+        );
+    }
+
+    #[test]
+    fn malformed_or_unrecognized_chat_ids_fail_closed() {
+        let open_all = MockConfig {
+            dm_policy: DmPolicy::Open,
+            group_policy: GroupPolicy::Open,
+            ..Default::default()
+        };
+        assert_eq!(
+            check_channel_chat_access(
+                &target(ChannelType::Telegram, "not-a-number", false),
+                &open_all
+            ),
+            Err(ChannelChatAccessDenial::ConversationKindUnverifiable)
+        );
+        assert_eq!(
+            check_channel_chat_access(
+                &target(ChannelType::Whatsapp, "status@broadcast", false),
+                &open_all,
+            ),
+            Err(ChannelChatAccessDenial::ConversationKindUnverifiable)
+        );
+        assert_eq!(
+            check_channel_chat_access(&target(ChannelType::Slack, "X123", false), &open_all),
+            Err(ChannelChatAccessDenial::ConversationKindUnverifiable)
+        );
+        assert_eq!(
+            check_channel_chat_access(&target(ChannelType::Telegram, "", false), &open_all),
+            Err(ChannelChatAccessDenial::ConversationKindUnverifiable)
         );
     }
 

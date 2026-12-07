@@ -79,6 +79,7 @@ export function ChannelBoundBanner(): VNode {
 			{binding && (
 				<div
 					role="status"
+					aria-label="Channel-bound session warning"
 					data-testid="channel-bound-banner"
 					data-channel-active={isActive ? "true" : "false"}
 					className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs border-b border-[color-mix(in_srgb,var(--warn)_35%,var(--border))] bg-[color-mix(in_srgb,var(--warn)_10%,var(--surface))] text-[var(--text)]"

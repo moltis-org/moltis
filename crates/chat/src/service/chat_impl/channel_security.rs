@@ -62,6 +62,11 @@ pub(super) async fn apply_channel_bound_public_context_with(
          private context. Clear the binding to restore full access."
     );
 
+    let ephemeral = params
+        .get("_ephemeral")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
     match serde_json::from_str::<moltis_channels::ChannelReplyTarget>(binding_json) {
         Ok(target) => {
             params["channel"]["channel_type"] =
@@ -78,7 +83,12 @@ pub(super) async fn apply_channel_bound_public_context_with(
                 || target.default_session_key() == session_key,
                 |active| active == session_key,
             );
-            if is_active && allow_channel_bound_delivery(state, session_key, &target).await {
+            // Ephemeral side questions (e.g. `/btw`) must stay strictly local
+            // and never deliver their replies to the external channel.
+            if !ephemeral
+                && is_active
+                && allow_channel_bound_delivery(state, session_key, &target).await
+            {
                 params[crate::params::CHANNEL_REPLY_TARGET] = serde_json::to_value(&target)
                     .map_err(|error| {
                         format!("failed to serialize channel reply target: {error}")
@@ -392,6 +402,37 @@ mod tests {
             serde_json::from_value(params[crate::params::CHANNEL_REPLY_TARGET].clone()).unwrap();
         assert_eq!(attached.chat_id, "allowed-group@g.us");
         assert_eq!(attached.account_id, "acct");
+    }
+
+    #[tokio::test]
+    async fn ephemeral_turn_suppresses_reply_target_but_keeps_public_ceiling() {
+        let metadata = test_metadata().await;
+        let target = whatsapp_group_target("allowed-group@g.us");
+        let session_key = target.default_session_key();
+        metadata.upsert(&session_key, None).await.unwrap();
+        metadata
+            .set_channel_binding(&session_key, Some(serde_json::to_string(&target).unwrap()))
+            .await;
+
+        let runtime = PolicyTestRuntime::into_runtime(Ok(()));
+        let mut params = serde_json::json!({
+            "text": "private side question",
+            "_ephemeral": true,
+            crate::params::CHANNEL_REPLY_TARGET: &target,
+        });
+
+        let bound =
+            apply_channel_bound_public_context_with(&metadata, &runtime, &mut params, &session_key)
+                .await
+                .unwrap();
+
+        assert!(bound);
+        assert_eq!(params["_private_context"], false);
+        assert_eq!(params["_tool_audience"], "public");
+        assert!(
+            params.get(crate::params::CHANNEL_REPLY_TARGET).is_none(),
+            "ephemeral side questions must never deliver to the channel"
+        );
     }
 
     #[tokio::test]
