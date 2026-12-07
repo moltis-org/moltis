@@ -5,12 +5,17 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::{Context, Poll},
 };
 
 use {
     tokio::{
-        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
         net::{TcpListener, TcpStream},
     },
     tracing::{debug, info, instrument, warn},
@@ -460,6 +465,44 @@ async fn handle_connect(
     Ok(())
 }
 
+/// `AsyncWrite` adapter that records bytes written incrementally into an atomic
+/// counter so canceled or partially completed relays preserve their exact byte count.
+struct CountingWriter<'a, W> {
+    inner: W,
+    bytes_written: &'a AtomicU64,
+}
+
+impl<'a, W> CountingWriter<'a, W> {
+    fn new(inner: W, bytes_written: &'a AtomicU64) -> Self {
+        Self {
+            inner,
+            bytes_written,
+        }
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for CountingWriter<'_, W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = poll {
+            self.bytes_written.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        poll
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 /// Handle a plain HTTP forward request (non-CONNECT).
 ///
 /// Used when `HTTP_PROXY` is set and the client sends a full URL request.
@@ -675,22 +718,24 @@ async fn handle_http_forward(
     let (mut client_read, mut client_write) = client_stream.split();
     let (mut upstream_read, mut upstream_write) = upstream.into_split();
 
-    let (bytes_sent, client_body_err, bytes_received, u2c_err) = {
+    let sent_counter = AtomicU64::new(0);
+    let (client_body_err, bytes_received, u2c_err) = {
+        let mut counting_upstream = CountingWriter::new(&mut upstream_write, &sent_counter);
         let c2u = async {
             let mut client_body = std::io::Cursor::new(leftover).chain(&mut client_read);
             let result: Result<u64> = match body_framing {
                 RequestBodyFraming::Empty => Ok(0),
                 RequestBodyFraming::ContentLength(len) => {
                     let mut limited = (&mut client_body).take(len);
-                    tokio::io::copy(&mut limited, &mut upstream_write)
+                    tokio::io::copy(&mut limited, &mut counting_upstream)
                         .await
                         .map_err(Into::into)
                 },
                 RequestBodyFraming::Chunked => {
-                    copy_single_chunked_body(&mut client_body, &mut upstream_write).await
+                    copy_single_chunked_body(&mut client_body, &mut counting_upstream).await
                 },
             };
-            let _ = upstream_write.shutdown().await;
+            let _ = counting_upstream.shutdown().await;
             result
         };
         let u2c = async {
@@ -705,28 +750,26 @@ async fn handle_http_forward(
         tokio::select! {
             biased;
             c2u_result = &mut c2u => {
-                let (sent, c_err) = match c2u_result {
-                    Ok(n) => (n, None),
-                    Err(e) => (0, Some(e.to_string())),
-                };
+                let c_err = c2u_result.err().map(|e| e.to_string());
                 let (recv, u_err) = match u2c.await {
                     Ok(n) => (n, None),
                     Err(e) => (0, Some(e.to_string())),
                 };
-                (sent, c_err, recv, u_err)
+                (c_err, recv, u_err)
             },
             u2c_result = &mut u2c => {
                 // Upstream finished and closed its response early (e.g. 401/413/417
                 // before the client finished uploading). Drop the unfinished body
-                // relay immediately so the handler and client never deadlock.
+                // relay immediately while preserving bytes already written.
                 let (recv, u_err) = match u2c_result {
                     Ok(n) => (n, None),
                     Err(e) => (0, Some(e.to_string())),
                 };
-                (0, None, recv, u_err)
+                (None, recv, u_err)
             },
         }
     };
+    let bytes_sent = sent_counter.load(Ordering::Relaxed);
     let error = client_body_err.or(u2c_err);
 
     #[cfg(feature = "metrics")]
@@ -1155,6 +1198,101 @@ mod tests {
         );
         let entry = audit_res.unwrap().unwrap();
         assert_eq!(entry.domain, "allowed.example");
+        assert!(entry.bytes_received > 0);
+
+        upstream_task.await.unwrap();
+        let _ = tx.send(true);
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_http_forward_canceled_partial_upload_preserves_bytes_sent() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+
+        let partial_payload = b"0123456789abcdef";
+        let upstream_task = tokio::spawn(async move {
+            let (mut sock, _) = upstream_listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                sock.read_exact(&mut b).await.unwrap();
+                head.push(b[0]);
+            }
+            // Read the partial body chunk that the client already uploaded,
+            // then reject early with 413 and close before the remaining bytes arrive.
+            let mut received = [0u8; 16];
+            sock.read_exact(&mut received).await.unwrap();
+            assert_eq!(&received, partial_payload);
+            sock.write_all(
+                b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\nContent-Length: 9\r\n\r\ntoo large",
+            )
+            .await
+            .unwrap();
+            let _ = sock.shutdown().await;
+        });
+
+        let filter = Arc::new(DomainApprovalManager::new(
+            &["allowed.example".to_string()],
+            std::time::Duration::from_secs(5),
+        ));
+        let (audit_tx, mut audit_rx) = tokio::sync::mpsc::channel(8);
+        let env =
+            std::collections::HashMap::from([("HTTP_PROXY", format!("http://{upstream_addr}"))]);
+        let upstream_cfg = UpstreamProxyConfig::from_lookup(|k| env.get(k).cloned());
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let server = NetworkProxyServer::with_upstream_proxy(
+            proxy_addr,
+            filter,
+            Some(audit_tx),
+            upstream_cfg,
+        );
+        drop(proxy_listener);
+
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let server_task = tokio::spawn(async move {
+            let _ = server.run(rx).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        // Client declares a 1 MiB body, sends only 16 bytes, and keeps the socket open.
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        client
+            .write_all(
+                b"POST http://allowed.example/huge HTTP/1.1\r\nHost: allowed.example\r\nContent-Length: 1048576\r\n\r\n0123456789abcdef",
+            )
+            .await
+            .unwrap();
+
+        let mut resp = String::new();
+        let read_res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.read_to_string(&mut resp),
+        )
+        .await;
+        assert!(
+            read_res.is_ok(),
+            "early 413 after partial upload must not stall"
+        );
+        read_res.unwrap().unwrap();
+        assert!(resp.starts_with("HTTP/1.1 413 Payload Too Large"));
+        assert!(resp.ends_with("too large"));
+
+        let audit_res =
+            tokio::time::timeout(std::time::Duration::from_secs(2), audit_rx.recv()).await;
+        assert!(
+            audit_res.is_ok(),
+            "proxy handler must emit audit entry promptly"
+        );
+        let entry = audit_res.unwrap().unwrap();
+        assert_eq!(entry.domain, "allowed.example");
+        assert_eq!(
+            entry.bytes_sent,
+            partial_payload.len() as u64,
+            "canceled partial upload must preserve bytes already written to upstream"
+        );
         assert!(entry.bytes_received > 0);
 
         upstream_task.await.unwrap();

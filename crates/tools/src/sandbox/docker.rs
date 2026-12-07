@@ -17,8 +17,8 @@ const MANAGED_FILES_POLICY_LABEL: &str = "org.moltis.managed-files-mount";
 
 use {
     super::{
+        container_proxy::{host_container_build_args, host_podman_export_build_args},
         containers::{
-            host_container_build_args, host_podman_export_build_args,
             rebuildable_sandbox_image_tag, sandbox_image_dockerfile, sandbox_image_exists,
             sandbox_image_tag,
         },

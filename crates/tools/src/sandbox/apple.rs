@@ -17,10 +17,13 @@ use tracing::{debug, info, warn};
 use tokio::sync::{Mutex, RwLock};
 
 #[cfg(target_os = "macos")]
+use super::container_proxy::{
+    apple_container_trusted_proxy_prefix, collect_host_proxy_env, collect_sandbox_dns_servers,
+};
+#[cfg(target_os = "macos")]
 use super::containers::{
     ContainerRunState, apple_container_exec_args, apple_container_run_args_with_network,
-    apple_container_run_state_from_inspect, apple_container_trusted_proxy_prefix,
-    collect_host_proxy_env, collect_sandbox_dns_servers, is_apple_container_daemon_stale_error,
+    apple_container_run_state_from_inspect, is_apple_container_daemon_stale_error,
     is_apple_container_exists_error, is_apple_container_service_error,
     rebuildable_sandbox_image_tag, sandbox_image_exists, unmark_zombie,
     validate_apple_container_resource_limits,

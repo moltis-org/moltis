@@ -142,8 +142,9 @@ impl DockerImageBuilder {
         context: &Path,
     ) -> Result<std::process::Output> {
         debug!(cli, tag, context = %context.display(), "spawning image build");
-        let args =
-            crate::sandbox::containers::host_container_build_args(cli, tag, dockerfile, context);
+        let args = crate::sandbox::container_proxy::host_container_build_args(
+            cli, tag, dockerfile, context,
+        );
         tokio::process::Command::new(cli)
             .args(&args)
             .stdout(std::process::Stdio::piped())
