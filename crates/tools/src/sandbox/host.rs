@@ -37,6 +37,10 @@ pub(crate) async fn provision_packages(
 
 /// Install configured packages inside a container via `apt-get`, prepending
 /// `env_prefix` (such as `export HTTP_PROXY=...; `) to the provisioning shell.
+#[tracing::instrument(
+    skip(packages, env_prefix),
+    fields(cli, container = %container_name, package_count = packages.len())
+)]
 pub(crate) async fn provision_packages_with_env_prefix(
     cli: &str,
     container_name: &str,

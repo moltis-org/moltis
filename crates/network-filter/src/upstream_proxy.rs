@@ -14,7 +14,7 @@ use {
     base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD},
     secrecy::{ExposeSecret, Secret},
     tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
+        io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
         net::TcpStream,
     },
     tracing::{debug, warn},
@@ -268,6 +268,37 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+/// Returns `true` if `s` is a non-empty RFC 9110 HTTP token (`tchar+`).
+pub fn is_valid_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Returns `true` if `line` (after stripping its single terminating `\r\n` or `\n`)
+/// contains any forbidden control character (including mid-line bare `\r` or `\0`).
+fn has_forbidden_header_control_chars(line: &str) -> bool {
+    line.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+}
+
 /// Request body framing extracted from HTTP headers to prevent request
 /// smuggling or pipelining additional unfiltered requests over an upstream
 /// proxy connection.
@@ -277,27 +308,48 @@ pub enum RequestBodyFraming {
     Empty,
     /// Request has an explicit `Content-Length` body of `N` bytes.
     ContentLength(u64),
+    /// Request uses `Transfer-Encoding: chunked` (single chunked body).
+    Chunked,
 }
 
-/// Inspect client HTTP headers to determine single-request body framing.
+/// Validate raw `\n`-delimited HTTP header lines and extract single-request
+/// body framing.
 ///
-/// Rejects conflicting `Content-Length` headers and `Transfer-Encoding`
-/// smuggling combinations so the proxy only ever forwards one approved request
-/// per connection.
+/// Rejects:
+/// - Mid-line bare `CR` (`\r`), `NUL`, or any other control character besides `HTAB`
+/// - Malformed header names (not valid RFC 9110 tokens, or obs-fold whitespace)
+/// - Conflicting `Content-Length` headers
+/// - Simultaneous `Transfer-Encoding` + `Content-Length` (CL.TE / TE.CL smuggling)
+/// - Unsupported or duplicate `Transfer-Encoding` values (only exact `chunked` allowed)
 pub fn parse_single_request_body_framing(headers: &str) -> Result<RequestBodyFraming> {
     let mut content_length: Option<u64> = None;
-    for line in headers.lines() {
-        let Some((name, value)) = line.split_once(':') else {
+    let mut chunked = false;
+
+    for raw_line in headers.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
             continue;
-        };
-        let name = name.trim();
-        let value = value.trim();
-        if name.eq_ignore_ascii_case("transfer-encoding") {
+        }
+        if has_forbidden_header_control_chars(line) {
             return Err(Error::message(
-                "Transfer-Encoding is not supported on plain HTTP proxy forward requests",
+                "forbidden control character in HTTP header line",
             ));
         }
-        if name.eq_ignore_ascii_case("content-length") {
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(Error::message("malformed HTTP header line missing ':'"));
+        };
+        if !is_valid_http_token(name) {
+            return Err(Error::message("invalid HTTP header name"));
+        }
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            if chunked || !value.eq_ignore_ascii_case("chunked") {
+                return Err(Error::message(
+                    "only a single Transfer-Encoding: chunked header is supported",
+                ));
+            }
+            chunked = true;
+        } else if name.eq_ignore_ascii_case("content-length") {
             let parsed = value
                 .parse::<u64>()
                 .map_err(|_| Error::message("invalid Content-Length header"))?;
@@ -309,17 +361,34 @@ pub fn parse_single_request_body_framing(headers: &str) -> Result<RequestBodyFra
             content_length = Some(parsed);
         }
     }
-    match content_length {
-        Some(n) if n > 0 => Ok(RequestBodyFraming::ContentLength(n)),
-        _ => Ok(RequestBodyFraming::Empty),
+
+    if chunked && content_length.is_some() {
+        return Err(Error::message(
+            "conflicting Transfer-Encoding and Content-Length headers",
+        ));
+    }
+
+    if chunked {
+        Ok(RequestBodyFraming::Chunked)
+    } else if let Some(n) = content_length
+        && n > 0
+    {
+        Ok(RequestBodyFraming::ContentLength(n))
+    } else {
+        Ok(RequestBodyFraming::Empty)
     }
 }
 
-/// Sanitize client HTTP headers before forwarding: strip hop-by-hop connection
-/// and auth headers plus any client `Host` header, then inject the canonical
-/// `Host` header and force `Connection: close` / `Proxy-Connection: close` so
-/// persistent connections cannot be abused to pipeline unfiltered requests.
-fn build_sanitized_headers(domain: &str, port: u16, headers: &str, via_proxy: bool) -> String {
+/// Sanitize validated client HTTP headers before forwarding: strip hop-by-hop
+/// connection and auth headers plus any client `Host` header, then inject the
+/// canonical `Host` header and force `Connection: close` / `Proxy-Connection: close`
+/// so persistent connections cannot be abused to pipeline unfiltered requests.
+fn build_sanitized_headers(
+    domain: &str,
+    port: u16,
+    headers: &str,
+    via_proxy: bool,
+) -> Result<String> {
     let host_value = if port == 80 {
         domain.to_string()
     } else {
@@ -327,31 +396,138 @@ fn build_sanitized_headers(domain: &str, port: u16, headers: &str, via_proxy: bo
     };
     let mut out = String::with_capacity(headers.len() + 96);
     out.push_str(&format!("Host: {host_value}\r\n"));
-    for line in headers.lines() {
-        let trimmed = line.trim_end_matches('\r');
-        if trimmed.is_empty() {
+    for raw_line in headers.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
             continue;
         }
-        let Some((name, _)) = trimmed.split_once(':') else {
-            continue;
+        if has_forbidden_header_control_chars(line) {
+            return Err(Error::message(
+                "forbidden control character in HTTP header line",
+            ));
+        }
+        let Some((name, _)) = line.split_once(':') else {
+            return Err(Error::message("malformed HTTP header line missing ':'"));
         };
-        let key = name.trim();
-        if key.eq_ignore_ascii_case("host")
-            || key.eq_ignore_ascii_case("connection")
-            || key.eq_ignore_ascii_case("proxy-connection")
-            || key.eq_ignore_ascii_case("keep-alive")
-            || key.eq_ignore_ascii_case("proxy-authorization")
+        if !is_valid_http_token(name) {
+            return Err(Error::message("invalid HTTP header name"));
+        }
+        if name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case("connection")
+            || name.eq_ignore_ascii_case("proxy-connection")
+            || name.eq_ignore_ascii_case("keep-alive")
+            || name.eq_ignore_ascii_case("proxy-authorization")
         {
             continue;
         }
-        out.push_str(trimmed);
+        out.push_str(line);
         out.push_str("\r\n");
     }
     out.push_str("Connection: close\r\n");
     if via_proxy {
         out.push_str("Proxy-Connection: close\r\n");
     }
-    out
+    Ok(out)
+}
+
+/// Copy exactly one HTTP/1.1 `Transfer-Encoding: chunked` request body from
+/// `reader` to `writer` and stop immediately after the terminating `0\r\n`
+/// chunk and its trailer section so no pipelined second request is ever sent.
+#[tracing::instrument(skip(reader, writer))]
+pub async fn copy_single_chunked_body<R, W>(reader: &mut R, writer: &mut W) -> Result<u64>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    const MAX_LINE_BYTES: usize = 8192;
+    const MAX_TRAILER_LINES: usize = 64;
+    let mut total_written: u64 = 0;
+
+    loop {
+        let line = read_crlf_line(reader, MAX_LINE_BYTES).await?;
+        let trimmed = line
+            .strip_suffix("\r\n")
+            .ok_or_else(|| Error::message("chunk size line missing CRLF"))?;
+        if has_forbidden_header_control_chars(trimmed) {
+            return Err(Error::message(
+                "forbidden control character in chunk size line",
+            ));
+        }
+        let size_hex = trimmed.split(';').next().unwrap_or_default().trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::message("invalid chunk size in chunked body"));
+        }
+        let chunk_size = u64::from_str_radix(size_hex, 16)
+            .map_err(|_| Error::message("chunk size overflow in chunked body"))?;
+
+        // Forward canonical chunk-size line (stripping any chunk extensions).
+        let canonical_size = format!("{chunk_size:x}\r\n");
+        writer.write_all(canonical_size.as_bytes()).await?;
+        total_written += canonical_size.len() as u64;
+
+        if chunk_size == 0 {
+            // Read and forward optional trailers until empty CRLF line.
+            for _ in 0..MAX_TRAILER_LINES {
+                let trailer = read_crlf_line(reader, MAX_LINE_BYTES).await?;
+                if trailer == "\r\n" {
+                    writer.write_all(b"\r\n").await?;
+                    total_written += 2;
+                    return Ok(total_written);
+                }
+                let body = trailer
+                    .strip_suffix("\r\n")
+                    .ok_or_else(|| Error::message("chunk trailer missing CRLF"))?;
+                if has_forbidden_header_control_chars(body) {
+                    return Err(Error::message(
+                        "forbidden control character in chunk trailer",
+                    ));
+                }
+                let Some((name, _)) = body.split_once(':') else {
+                    return Err(Error::message("malformed chunk trailer line"));
+                };
+                if !is_valid_http_token(name) {
+                    return Err(Error::message("invalid chunk trailer header name"));
+                }
+                writer.write_all(trailer.as_bytes()).await?;
+                total_written += trailer.len() as u64;
+            }
+            return Err(Error::message("too many chunk trailer lines"));
+        }
+
+        let mut chunk_reader = reader.take(chunk_size);
+        let copied = tokio::io::copy(&mut chunk_reader, writer).await?;
+        if copied != chunk_size {
+            return Err(Error::message("truncated chunked request body"));
+        }
+        total_written += copied;
+
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf).await?;
+        if crlf != *b"\r\n" {
+            return Err(Error::message("missing CRLF after chunk payload"));
+        }
+        writer.write_all(&crlf).await?;
+        total_written += 2;
+    }
+}
+
+async fn read_crlf_line<R: AsyncRead + Unpin>(reader: &mut R, max_bytes: usize) -> Result<String> {
+    let mut buf = Vec::with_capacity(64);
+    let mut byte = [0u8; 1];
+    loop {
+        if buf.len() >= max_bytes {
+            return Err(Error::message("HTTP chunk line exceeded maximum length"));
+        }
+        let n = reader.read(&mut byte).await?;
+        if n == 0 {
+            return Err(Error::message("unexpected EOF reading chunk line"));
+        }
+        buf.push(byte[0]);
+        if byte[0] == b'\n' {
+            break;
+        }
+    }
+    String::from_utf8(buf).map_err(|_| Error::message("non-UTF-8 HTTP chunk line"))
 }
 
 /// Establish a TCP tunnel to `domain:port`, chaining through `upstream_cfg`
@@ -378,7 +554,10 @@ pub async fn connect_tunnel(
         target = %format!("{domain}:{port}"),
         "chaining CONNECT tunnel through upstream proxy"
     );
-    let mut stream = TcpStream::connect(&proxy_addr).await?;
+    let mut stream = TcpStream::connect(&proxy_addr).await.map_err(|e| {
+        warn!(proxy = %proxy_addr, error = %e, "failed to connect to upstream proxy");
+        Error::message("upstream proxy connection failed")
+    })?;
     let mut req = format!("CONNECT {domain}:{port} HTTP/1.1\r\nHost: {domain}:{port}\r\n");
     if let Some(auth) = proxy.auth_header() {
         req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
@@ -393,9 +572,10 @@ pub async fn connect_tunnel(
     let mut byte = [0u8; 1];
     loop {
         if response_buf.len() >= MAX_RESPONSE_HEADER_BYTES {
-            return Err(Error::message(format!(
-                "upstream proxy {proxy_addr} CONNECT response headers exceeded {MAX_RESPONSE_HEADER_BYTES} bytes"
-            )));
+            warn!(proxy = %proxy_addr, "upstream proxy CONNECT response headers exceeded limit");
+            return Err(Error::message(
+                "upstream proxy CONNECT response headers exceeded limit",
+            ));
         }
         let n = stream.read(&mut byte).await?;
         if n == 0 {
@@ -414,8 +594,14 @@ pub async fn connect_tunnel(
         .nth(1)
         .is_some_and(|code| code.starts_with('2'));
     if !status_ok {
+        warn!(
+            proxy = %proxy_addr,
+            target = %format!("{domain}:{port}"),
+            status = status_line.trim(),
+            "upstream proxy rejected CONNECT tunnel"
+        );
         return Err(Error::message(format!(
-            "upstream proxy {proxy_addr} rejected CONNECT {domain}:{port}: {}",
+            "upstream proxy rejected CONNECT {domain}:{port}: {}",
             status_line.trim()
         )));
     }
@@ -437,6 +623,10 @@ pub async fn connect_and_write_http_request(
     headers: &str,
     upstream_cfg: &UpstreamProxyConfig,
 ) -> Result<TcpStream> {
+    if !is_valid_http_token(method) {
+        return Err(Error::message("invalid HTTP request method"));
+    }
+
     match upstream_cfg.route_for_http(domain, port) {
         UpstreamProxyTarget::Http(proxy) => {
             let proxy_addr = proxy.addr();
@@ -446,12 +636,15 @@ pub async fn connect_and_write_http_request(
                 domain,
                 "forwarding HTTP request through upstream proxy"
             );
-            let mut stream = TcpStream::connect(&proxy_addr).await?;
+            let sanitized_headers = build_sanitized_headers(domain, port, headers, true)?;
+            let mut stream = TcpStream::connect(&proxy_addr).await.map_err(|e| {
+                warn!(proxy = %proxy_addr, error = %e, "failed to connect to upstream proxy");
+                Error::message("upstream proxy connection failed")
+            })?;
             let mut head = format!("{method} {canonical_absolute_target} HTTP/1.1\r\n");
             if let Some(auth) = proxy.auth_header() {
                 head.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
             }
-            let sanitized_headers = build_sanitized_headers(domain, port, headers, true);
             stream.write_all(head.as_bytes()).await?;
             stream.write_all(sanitized_headers.as_bytes()).await?;
             stream.write_all(b"\r\n").await?;
@@ -461,9 +654,9 @@ pub async fn connect_and_write_http_request(
             "{scheme}:// upstream proxy transport is not supported (refusing plaintext downgrade); configure an http:// proxy URL"
         ))),
         UpstreamProxyTarget::Direct => {
+            let sanitized_headers = build_sanitized_headers(domain, port, headers, false)?;
             let mut stream = TcpStream::connect((domain, port)).await?;
             let request_line = format!("{method} {relative_path} HTTP/1.1\r\n");
-            let sanitized_headers = build_sanitized_headers(domain, port, headers, false);
             stream.write_all(request_line.as_bytes()).await?;
             stream.write_all(sanitized_headers.as_bytes()).await?;
             stream.write_all(b"\r\n").await?;
@@ -566,7 +759,7 @@ mod tests {
     }
 
     #[test]
-    fn single_request_framing_detects_smuggling_and_lengths() {
+    fn single_request_framing_detects_bare_cr_smuggling_and_chunked() {
         assert_eq!(
             parse_single_request_body_framing("Host: example.com\r\n").unwrap(),
             RequestBodyFraming::Empty
@@ -575,11 +768,42 @@ mod tests {
             parse_single_request_body_framing("Content-Length: 42\r\n").unwrap(),
             RequestBodyFraming::ContentLength(42)
         );
+        assert_eq!(
+            parse_single_request_body_framing("Transfer-Encoding: chunked\r\n").unwrap(),
+            RequestBodyFraming::Chunked
+        );
+        // Reject bare CR mid-line (request smuggling vector).
+        assert!(
+            parse_single_request_body_framing(
+                "Content-Length: 100\r\nX-Tab: foo\rContent-Length: 5\r\n"
+            )
+            .is_err()
+        );
+        // Reject CL + TE smuggling.
+        assert!(
+            parse_single_request_body_framing(
+                "Content-Length: 10\r\nTransfer-Encoding: chunked\r\n"
+            )
+            .is_err()
+        );
+        // Reject duplicate conflicting Content-Length.
         assert!(
             parse_single_request_body_framing("Content-Length: 5\r\nContent-Length: 10\r\n")
                 .is_err()
         );
-        assert!(parse_single_request_body_framing("Transfer-Encoding: chunked\r\n").is_err());
+        // Reject non-chunked Transfer-Encoding.
+        assert!(parse_single_request_body_framing("Transfer-Encoding: gzip, chunked\r\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn copy_single_chunked_body_stops_before_pipelined_request() {
+        let wire = b"5\r\nhello\r\n0\r\n\r\nGET http://evil.example/ HTTP/1.1\r\n\r\n";
+        let mut reader = std::io::Cursor::new(&wire[..]);
+        let mut out = Vec::new();
+        copy_single_chunked_body(&mut reader, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(out, b"5\r\nhello\r\n0\r\n\r\n");
     }
 
     #[tokio::test]
@@ -620,6 +844,24 @@ mod tests {
         let n = stream.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"tunneled-ok");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_tunnel_error_does_not_leak_proxy_address() {
+        // Bind and drop a listener to get an unused local port that refuses connections.
+        let tmp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unused_addr = tmp.local_addr().unwrap();
+        drop(tmp);
+
+        let env = HashMap::from([("HTTPS_PROXY", format!("http://{unused_addr}"))]);
+        let cfg = UpstreamProxyConfig::from_lookup(|k| env.get(k).cloned());
+
+        let err = connect_tunnel("github.com", 443, &cfg).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            !msg.contains(&unused_addr.to_string()),
+            "error message leaked proxy address: {msg}"
+        );
     }
 
     #[tokio::test]

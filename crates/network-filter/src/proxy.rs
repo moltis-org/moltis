@@ -25,7 +25,7 @@ use crate::{
     domain_approval::DomainApprovalManager,
     upstream_proxy::{
         RequestBodyFraming, UpstreamProxyConfig, connect_and_write_http_request, connect_tunnel,
-        parse_single_request_body_framing,
+        copy_single_chunked_body, is_valid_http_token, parse_single_request_body_framing,
     },
 };
 
@@ -374,7 +374,8 @@ async fn handle_connect(
         Err(e) => {
             #[cfg(feature = "metrics")]
             counter!("proxy_upstream_errors_total", "error" => "connect_failed").increment(1);
-            let resp = format!("HTTP/1.1 502 Bad Gateway\r\n\r\n{e}");
+            debug!(domain = %domain, port, error = %e, "upstream proxy connection failed");
+            let resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
             reader.get_mut().write_all(resp.as_bytes()).await?;
             let action = if action == FilterAction::NeedsApproval {
                 FilterOutcome::ApprovedByUser
@@ -473,6 +474,12 @@ async fn handle_http_forward(
     upstream_proxy: Arc<UpstreamProxyConfig>,
 ) -> Result<()> {
     let start = std::time::Instant::now();
+
+    if !is_valid_http_token(method) {
+        let resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+        reader.get_mut().write_all(resp.as_bytes()).await?;
+        return Ok(());
+    }
 
     // Parse and validate the target URL strictly so userinfo (`allowed:1@evil`)
     // can never confuse the domain allowlist vs. an upstream corporate proxy.
@@ -631,7 +638,8 @@ async fn handle_http_forward(
         Err(e) => {
             #[cfg(feature = "metrics")]
             counter!("proxy_upstream_errors_total", "error" => "connect_failed").increment(1);
-            let resp = format!("HTTP/1.1 502 Bad Gateway\r\n\r\n{e}");
+            debug!(domain = %domain, port, error = %e, "upstream proxy connection failed");
+            let resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
             reader.get_mut().write_all(resp.as_bytes()).await?;
             let audit_action = if action == FilterAction::NeedsApproval {
                 FilterOutcome::ApprovedByUser
@@ -658,32 +666,44 @@ async fn handle_http_forward(
         },
     };
 
-    // Forward ONLY the single approved request body (bounded by Content-Length),
-    // then immediately half-close the upstream write stream so pipelined
-    // follow-up requests can never reach an upstream corporate proxy.
-    let (mut upstream_read, mut upstream_write) = upstream.into_split();
-    let mut client_body_err = None;
-    let bytes_sent = match body_framing {
-        RequestBodyFraming::Empty => 0,
-        RequestBodyFraming::ContentLength(len) => {
-            let mut limited = (&mut reader).take(len);
-            match tokio::io::copy(&mut limited, &mut upstream_write).await {
-                Ok(n) => n,
-                Err(e) => {
-                    client_body_err = Some(e.to_string());
-                    0
-                },
-            }
-        },
-    };
-    let _ = upstream_write.shutdown().await;
-
+    // Relay the bounded single request body AND upstream response concurrently
+    // so `Expect: 100-continue` and early error responses never stall, while
+    // immediately half-closing upstream writes after the single request body
+    // so pipelined follow-up requests can never reach an upstream proxy.
+    let leftover = reader.buffer().to_vec();
     let mut client_stream = reader.into_inner();
-    let (bytes_received, u2c_err) =
-        match tokio::io::copy(&mut upstream_read, &mut client_stream).await {
-            Ok(n) => (n, None),
-            Err(e) => (0, Some(e.to_string())),
+    let (mut client_read, mut client_write) = client_stream.split();
+    let (mut upstream_read, mut upstream_write) = upstream.into_split();
+
+    let c2u = async move {
+        let mut client_body = std::io::Cursor::new(leftover).chain(&mut client_read);
+        let result: Result<u64> = match body_framing {
+            RequestBodyFraming::Empty => Ok(0),
+            RequestBodyFraming::ContentLength(len) => {
+                let mut limited = (&mut client_body).take(len);
+                tokio::io::copy(&mut limited, &mut upstream_write)
+                    .await
+                    .map_err(Into::into)
+            },
+            RequestBodyFraming::Chunked => {
+                copy_single_chunked_body(&mut client_body, &mut upstream_write).await
+            },
         };
+        let _ = upstream_write.shutdown().await;
+        result
+    };
+    let u2c = tokio::io::copy(&mut upstream_read, &mut client_write);
+
+    let (c2u_result, u2c_result) = tokio::join!(c2u, u2c);
+
+    let (bytes_sent, client_body_err) = match c2u_result {
+        Ok(n) => (n, None),
+        Err(e) => (0, Some(e.to_string())),
+    };
+    let (bytes_received, u2c_err) = match u2c_result {
+        Ok(n) => (n, None),
+        Err(e) => (0, Some(e.to_string())),
+    };
     let error = client_body_err.or(u2c_err);
 
     #[cfg(feature = "metrics")]
@@ -919,6 +939,116 @@ mod tests {
             seen[0]
         );
 
+        let _ = tx.send(true);
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_http_forward_supports_chunked_and_expect_continue_and_rejects_bare_cr() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+
+        let upstream_task = tokio::spawn(async move {
+            // Connection 1: Expect: 100-continue upload (verifies concurrent response relay).
+            {
+                let (mut sock1, _) = upstream_listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                let mut b = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    sock1.read_exact(&mut b).await.unwrap();
+                    head.push(b[0]);
+                }
+                sock1
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut body = Vec::new();
+                sock1.read_to_end(&mut body).await.unwrap();
+                assert_eq!(body, b"payload");
+                sock1
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone")
+                    .await
+                    .unwrap();
+            }
+
+            // Connection 2: Chunked upload followed by pipelined evil request (must be dropped).
+            {
+                let (mut sock2, _) = upstream_listener.accept().await.unwrap();
+                let mut raw2 = Vec::new();
+                sock2.read_to_end(&mut raw2).await.unwrap();
+                let text2 = String::from_utf8_lossy(&raw2);
+                assert!(text2.contains("5\r\nhello\r\n0\r\n\r\n"));
+                assert!(!text2.contains("evil.example"));
+                sock2
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nchunked")
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let filter = Arc::new(DomainApprovalManager::new(
+            &["allowed.example".to_string()],
+            std::time::Duration::from_secs(5),
+        ));
+        let env =
+            std::collections::HashMap::from([("HTTP_PROXY", format!("http://{upstream_addr}"))]);
+        let upstream_cfg = UpstreamProxyConfig::from_lookup(|k| env.get(k).cloned());
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let server =
+            NetworkProxyServer::with_upstream_proxy(proxy_addr, filter, None, upstream_cfg);
+        drop(proxy_listener);
+
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let server_task = tokio::spawn(async move {
+            let _ = server.run(rx).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        // 0. Bare CR mid-header must be rejected with 400 (never touches upstream).
+        let mut smuggle = TcpStream::connect(proxy_addr).await.unwrap();
+        smuggle
+            .write_all(
+                b"POST http://allowed.example/upload HTTP/1.1\r\nContent-Length: 100\r\nX-Tab: foo\rContent-Length: 5\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut smuggle_resp = String::new();
+        smuggle.read_to_string(&mut smuggle_resp).await.unwrap();
+        assert!(smuggle_resp.starts_with("HTTP/1.1 400"));
+
+        // 1. Expect: 100-continue upload: client waits for 100 Continue BEFORE sending body.
+        let mut cont = TcpStream::connect(proxy_addr).await.unwrap();
+        cont.write_all(
+            b"POST http://allowed.example/upload HTTP/1.1\r\nHost: allowed.example\r\nExpect: 100-continue\r\nContent-Length: 7\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut status_buf = vec![0u8; 64];
+        let n = cont.read(&mut status_buf).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&status_buf[..n]).contains("100 Continue"),
+            "expected 100 Continue response"
+        );
+        cont.write_all(b"payload").await.unwrap();
+        let mut rest = String::new();
+        cont.read_to_string(&mut rest).await.unwrap();
+        assert!(rest.ends_with("done"));
+
+        // 2. Chunked upload with pipelined evil follow-up.
+        let mut chunk_client = TcpStream::connect(proxy_addr).await.unwrap();
+        chunk_client
+            .write_all(
+                b"POST http://allowed.example/chunk HTTP/1.1\r\nHost: allowed.example\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\nGET http://evil.example/pwn HTTP/1.1\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut chunk_resp = String::new();
+        chunk_client.read_to_string(&mut chunk_resp).await.unwrap();
+        assert!(chunk_resp.ends_with("chunked"));
+
+        upstream_task.await.unwrap();
         let _ = tx.send(true);
         let _ = server_task.await;
     }

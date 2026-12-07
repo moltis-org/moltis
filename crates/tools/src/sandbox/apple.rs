@@ -119,6 +119,7 @@ impl AppleContainerSandbox {
         gateway
     }
 
+    #[tracing::instrument(skip(self), fields(container = %container_name))]
     async fn trusted_proxy_shell_prefix(&self, container_name: &str) -> Option<String> {
         if self.config.network != NetworkPolicy::Trusted {
             return None;
