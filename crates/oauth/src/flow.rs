@@ -67,8 +67,7 @@ impl OAuthFlow {
         let pkce = generate_pkce();
         let state = generate_state();
 
-        let mut url = Url::parse(&self.config.auth_url)
-            .map_err(|source| Error::external(format!("invalid auth_url: {source}"), source))?;
+        let mut url = validate_oauth_endpoint_url(&self.config.auth_url, "authorization")?;
         url.query_pairs_mut()
             .append_pair("response_type", "code")
             .append_pair("client_id", &self.config.client_id)
@@ -284,5 +283,21 @@ mod tests {
         assert!(validate_oauth_endpoint_url("http://auth.example.com/token", "token").is_err());
         assert!(validate_oauth_endpoint_url("http://10.0.0.1/token", "token").is_err());
         assert!(validate_oauth_endpoint_url("ftp://auth.example.com/token", "token").is_err());
+    }
+
+    #[test]
+    fn oauth_flow_start_rejects_remote_cleartext_auth_url() {
+        let flow = OAuthFlow::new(OAuthConfig {
+            client_id: "client-123".into(),
+            client_secret: None,
+            auth_url: "http://auth.example.com/authorize".into(),
+            token_url: "https://auth.example.com/token".into(),
+            redirect_uri: "http://127.0.0.1:1455/auth/callback".into(),
+            resource: None,
+            scopes: vec![],
+            extra_auth_params: vec![],
+            device_flow: false,
+        });
+        assert!(flow.start().is_err());
     }
 }
