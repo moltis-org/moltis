@@ -10,7 +10,7 @@ use {
     async_graphql::http::{GraphiQLPlugin, GraphiQLSource},
     async_trait::async_trait,
     axum::{
-        Json,
+        Extension, Json,
         extract::{FromRequestParts, Request, State, WebSocketUpgrade},
         http::{HeaderMap, StatusCode, header},
         response::{Html, IntoResponse, Response},
@@ -19,6 +19,7 @@ use {
 };
 
 use moltis_gateway::{
+    auth::{AuthIdentity, AuthMethod},
     services::{ChatService, ServiceResult},
     state::GatewayState,
 };
@@ -249,6 +250,33 @@ impl moltis_service_traits::SystemInfoService for GatewaySystemInfoService {
     }
 }
 
+fn resolve_graphql_auth(
+    state: &AppState,
+    identity: Option<&AuthIdentity>,
+) -> Result<moltis_graphql::GqlAuth, Box<Response>> {
+    resolve_graphql_auth_inner(state.gateway.credential_store.is_some(), identity)
+}
+
+fn resolve_graphql_auth_inner(
+    has_credential_store: bool,
+    identity: Option<&AuthIdentity>,
+) -> Result<moltis_graphql::GqlAuth, Box<Response>> {
+    match identity {
+        Some(id) if id.method == AuthMethod::ApiKey => {
+            Ok(moltis_graphql::GqlAuth::with_scopes(id.scopes.clone()))
+        },
+        Some(_) => Ok(moltis_graphql::GqlAuth::unrestricted()),
+        None if has_credential_store => Err(Box::new(
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "not authenticated" })),
+            )
+                .into_response(),
+        )),
+        None => Ok(moltis_graphql::GqlAuth::unrestricted()),
+    }
+}
+
 /// Handle GET `/graphql`:
 ///
 /// - Standard HTTP GET: returns GraphiQL.
@@ -261,6 +289,11 @@ pub async fn graphql_get_handler(State(state): State<AppState>, req: Request) ->
     let (mut parts, _body) = req.into_parts();
 
     if is_websocket_upgrade_request(&parts.headers) {
+        let gql_auth = match resolve_graphql_auth(&state, parts.extensions.get::<AuthIdentity>()) {
+            Ok(auth) => auth,
+            Err(resp) => return *resp,
+        };
+
         let protocol =
             match async_graphql_axum::GraphQLProtocol::from_request_parts(&mut parts, &()).await {
                 Ok(protocol) => protocol,
@@ -272,7 +305,7 @@ pub async fn graphql_get_handler(State(state): State<AppState>, req: Request) ->
             Err(rejection) => return rejection.into_response(),
         };
 
-        return graphql_ws_response(&state, protocol, ws);
+        return graphql_ws_response(&state, protocol, ws, gql_auth);
     }
 
     graphiql_response()
@@ -281,25 +314,40 @@ pub async fn graphql_get_handler(State(state): State<AppState>, req: Request) ->
 /// Handle GraphQL queries and mutations.
 pub async fn graphql_handler(
     State(state): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
     req: async_graphql_axum::GraphQLRequest,
 ) -> impl IntoResponse {
     if !state.gateway.is_graphql_enabled() {
         return graphql_disabled_response();
     }
 
-    async_graphql_axum::GraphQLResponse::from(state.graphql_schema.execute(req.into_inner()).await)
-        .into_response()
+    let gql_auth = match resolve_graphql_auth(&state, identity.as_ref().map(|Extension(id)| id)) {
+        Ok(auth) => auth,
+        Err(resp) => return *resp,
+    };
+
+    async_graphql_axum::GraphQLResponse::from(
+        state
+            .graphql_schema
+            .execute(req.into_inner().data(gql_auth))
+            .await,
+    )
+    .into_response()
 }
 
 fn graphql_ws_response(
     state: &AppState,
     protocol: async_graphql_axum::GraphQLProtocol,
     ws: WebSocketUpgrade,
+    gql_auth: moltis_graphql::GqlAuth,
 ) -> Response {
     let schema = state.graphql_schema.clone();
     ws.protocols(["graphql-transport-ws", "graphql-ws"])
         .on_upgrade(move |socket| {
-            let resp = async_graphql_axum::GraphQLWebSocket::new(socket, schema, protocol);
+            let mut data = async_graphql::Data::default();
+            data.insert(gql_auth);
+            let resp =
+                async_graphql_axum::GraphQLWebSocket::new(socket, schema, protocol).with_data(data);
             async move {
                 resp.serve().await;
             }
@@ -409,4 +457,45 @@ fn is_websocket_upgrade_request(headers: &HeaderMap) -> bool {
         .unwrap_or(false);
 
     has_upgrade_header || headers.contains_key(header::SEC_WEBSOCKET_KEY)
+}
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_key_identity_preserves_scoped_permissions() {
+        let readonly = AuthIdentity {
+            method: AuthMethod::ApiKey,
+            scopes: vec!["operator.read".into()],
+        };
+        let auth = resolve_graphql_auth_inner(true, Some(&readonly)).unwrap();
+        assert!(auth.can_read());
+        assert!(!auth.can_write());
+        assert!(!auth.is_admin());
+
+        let admin = AuthIdentity {
+            method: AuthMethod::ApiKey,
+            scopes: vec!["operator.admin".into()],
+        };
+        let auth = resolve_graphql_auth_inner(true, Some(&admin)).unwrap();
+        assert!(auth.is_admin());
+    }
+
+    #[test]
+    fn password_session_is_unrestricted() {
+        let session = AuthIdentity {
+            method: AuthMethod::Password,
+            scopes: Vec::new(),
+        };
+        let auth = resolve_graphql_auth_inner(true, Some(&session)).unwrap();
+        assert!(auth.is_admin());
+    }
+
+    #[test]
+    fn missing_identity_fails_closed_when_credential_store_is_enabled() {
+        let err = resolve_graphql_auth_inner(true, None).unwrap_err();
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+    }
 }

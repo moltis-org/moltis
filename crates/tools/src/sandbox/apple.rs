@@ -27,16 +27,20 @@ use super::containers::{
 #[cfg(target_os = "macos")]
 use super::host::provision_packages;
 #[cfg(target_os = "macos")]
-use super::paths::{
-    ManagedFilesPath, ensure_managed_files_host_dir, ensure_managed_files_none_mask_host_dir,
-    ensure_sandbox_home_persistence_host_dir, resolve_home_persistence_guest_path_on_host,
-    resolve_managed_files_guest_path_on_host, resolve_workspace_guest_path_on_host,
-};
-#[cfg(target_os = "macos")]
 use super::types::{
     BuildImageResult, DEFAULT_SANDBOX_IMAGE, ManagedFilesMount, NetworkPolicy, ResourceLimits,
     SANDBOX_FILES_DIR, SANDBOX_HOME_DIR, Sandbox, SandboxConfig, SandboxId,
     truncate_output_for_display,
+};
+#[cfg(target_os = "macos")]
+use super::{
+    host_write::native_host_write_file_within_root,
+    paths::{
+        ManagedFilesPath, MountedHostPath, check_sandbox_host_write_policy,
+        ensure_managed_files_host_dir, ensure_managed_files_none_mask_host_dir,
+        ensure_sandbox_home_persistence_host_dir, resolve_home_persistence_guest_path_rooted,
+        resolve_managed_files_guest_path_on_host, resolve_workspace_guest_path_rooted,
+    },
 };
 #[cfg(target_os = "macos")]
 use crate::error::{Error, Result};
@@ -45,8 +49,8 @@ use crate::exec::{ExecOpts, ExecResult};
 #[cfg(target_os = "macos")]
 use crate::sandbox::file_system::{
     SandboxListFilesResult, SandboxReadResult, command_list_files, command_read_file,
-    command_write_file, native_host_list_files, native_host_read_file, native_host_write_file,
-    permission_denied_payload, remap_host_list_result_to_guest,
+    command_write_file, native_host_list_files, native_host_read_file, permission_denied_payload,
+    remap_host_list_result_to_guest,
 };
 
 /// Apple Container sandbox using the `container` CLI (macOS 26+, Apple Silicon).
@@ -200,11 +204,11 @@ impl AppleContainerSandbox {
         Ok(volumes)
     }
 
-    fn mounted_host_path(&self, id: &SandboxId, guest_path: &str) -> Option<std::path::PathBuf> {
+    fn mounted_host_target(&self, id: &SandboxId, guest_path: &str) -> Option<MountedHostPath> {
         let guest_path = std::path::Path::new(guest_path);
-        resolve_workspace_guest_path_on_host(&self.config, Some("container"), guest_path).or_else(
+        resolve_workspace_guest_path_rooted(&self.config, Some("container"), guest_path).or_else(
             || {
-                resolve_home_persistence_guest_path_on_host(
+                resolve_home_persistence_guest_path_rooted(
                     &self.config,
                     Some("container"),
                     id,
@@ -212,6 +216,11 @@ impl AppleContainerSandbox {
                 )
             },
         )
+    }
+
+    fn mounted_host_path(&self, id: &SandboxId, guest_path: &str) -> Option<std::path::PathBuf> {
+        self.mounted_host_target(id, guest_path)
+            .map(|target| target.full)
     }
 
     fn managed_files_path(&self, guest_path: &str) -> ManagedFilesPath {
@@ -1222,11 +1231,17 @@ impl Sandbox for AppleContainerSandbox {
             ManagedFilesPath::Unmanaged => {},
         }
 
-        if let Some(host_path) = self.mounted_host_path(id, file_path) {
-            return native_host_write_file(
-                host_path
-                    .to_str()
-                    .ok_or_else(|| Error::message("mounted host path contains invalid UTF-8"))?,
+        if let Some(payload) =
+            check_sandbox_host_write_policy(&self.config, Some("container"), file_path)
+        {
+            return Ok(Some(payload));
+        }
+
+        if let Some(target) = self.mounted_host_target(id, file_path) {
+            return native_host_write_file_within_root(
+                &target.root,
+                &target.relative,
+                file_path,
                 content,
             )
             .await;

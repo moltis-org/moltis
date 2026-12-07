@@ -20,6 +20,7 @@ pub mod manager;
 pub mod registry;
 pub mod remote;
 pub mod sse_transport;
+pub mod stdio_policy;
 pub mod tool_bridge;
 pub mod traits;
 pub mod transport;
@@ -32,6 +33,7 @@ pub use {
     error::{Context, Error, Result},
     manager::McpManager,
     registry::{McpOAuthConfig, McpRegistry, McpServerConfig, TransportType},
+    stdio_policy::validate_stdio_config,
     tool_bridge::{McpAgentTool, McpToolBridge},
     traits::{McpClientTrait, McpTransport},
     transport::StdioLaunchOptions,

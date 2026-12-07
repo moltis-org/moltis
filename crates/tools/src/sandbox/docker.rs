@@ -22,11 +22,13 @@ use {
             sandbox_image_tag,
         },
         host::provision_packages,
+        host_write::native_host_write_file_within_root,
         paths::{
-            ManagedFilesPath, ensure_managed_files_host_dir,
-            ensure_sandbox_home_persistence_host_dir, host_visible_data_dir,
-            host_visible_managed_files_dir, resolve_home_persistence_guest_path_on_host,
-            resolve_managed_files_guest_path_on_host, resolve_workspace_guest_path_on_host,
+            ManagedFilesPath, MountedHostPath, check_sandbox_host_write_policy,
+            ensure_managed_files_host_dir, ensure_sandbox_home_persistence_host_dir,
+            host_visible_data_dir, host_visible_managed_files_dir,
+            protected_workspace_ro_mask_args, resolve_home_persistence_guest_path_rooted,
+            resolve_managed_files_guest_path_on_host, resolve_workspace_guest_path_rooted,
         },
         types::{
             BuildImageResult, DEFAULT_SANDBOX_IMAGE, ManagedFilesMount, NetworkPolicy,
@@ -294,11 +296,11 @@ impl DockerSandbox {
         format!("{:x}", Sha256::digest(input.as_bytes()))
     }
 
-    fn mounted_host_path(&self, id: &SandboxId, guest_path: &str) -> Option<PathBuf> {
+    fn mounted_host_target(&self, id: &SandboxId, guest_path: &str) -> Option<MountedHostPath> {
         let guest_path = Path::new(guest_path);
-        resolve_workspace_guest_path_on_host(&self.config, Some(self.cli), guest_path).or_else(
+        resolve_workspace_guest_path_rooted(&self.config, Some(self.cli), guest_path).or_else(
             || {
-                resolve_home_persistence_guest_path_on_host(
+                resolve_home_persistence_guest_path_rooted(
                     &self.config,
                     Some(self.cli),
                     id,
@@ -306,6 +308,11 @@ impl DockerSandbox {
                 )
             },
         )
+    }
+
+    fn mounted_host_path(&self, id: &SandboxId, guest_path: &str) -> Option<PathBuf> {
+        self.mounted_host_target(id, guest_path)
+            .map(|target| target.full)
     }
 
     fn managed_files_path(&self, guest_path: &str) -> ManagedFilesPath {
@@ -574,10 +581,17 @@ impl DockerSandbox {
                 "-v".to_string(),
                 format!("{host_workspace_dir_str}:{guest_workspace_dir_str}:ro"),
             ],
-            WorkspaceMount::Rw => vec![
-                "-v".to_string(),
-                format!("{host_workspace_dir_str}:{guest_workspace_dir_str}:rw"),
-            ],
+            WorkspaceMount::Rw => {
+                let mut args = vec![
+                    "-v".to_string(),
+                    format!("{host_workspace_dir_str}:{guest_workspace_dir_str}:rw"),
+                ];
+                args.extend(protected_workspace_ro_mask_args(
+                    &host_workspace_dir,
+                    &guest_workspace_dir,
+                ));
+                args
+            },
             WorkspaceMount::None => Vec::new(),
         }
     }
@@ -1147,17 +1161,26 @@ impl Sandbox for DockerSandbox {
             ManagedFilesPath::Unmanaged => {},
         }
 
-        if let Some(host_path) = self.mounted_host_path(id, file_path) {
-            let host_result = match host_path.to_str() {
-                Some(host_path) => native_host_write_file(host_path, content).await,
-                None => Err(Error::message("mounted host path contains invalid UTF-8")),
-            };
-            match host_result {
+        if let Some(payload) =
+            check_sandbox_host_write_policy(&self.config, Some(self.cli), file_path)
+        {
+            return Ok(Some(payload));
+        }
+
+        if let Some(target) = self.mounted_host_target(id, file_path) {
+            match native_host_write_file_within_root(
+                &target.root,
+                &target.relative,
+                file_path,
+                content,
+            )
+            .await
+            {
                 Ok(payload) => return Ok(payload),
                 Err(error) => {
                     debug!(
                         guest_path = file_path,
-                        host_path = %host_path.display(),
+                        host_path = %target.full.display(),
                         %error,
                         "mounted host write failed; falling back to container write"
                     );

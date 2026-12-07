@@ -14,6 +14,7 @@ pub mod edit;
 pub mod glob;
 pub mod grep;
 pub mod multi_edit;
+pub mod protected_paths;
 pub mod read;
 pub mod sandbox_bridge;
 pub mod shared;

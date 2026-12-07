@@ -251,16 +251,6 @@ const WRITE_METHODS: &[&str] = &[
     "skills.install_dep",
     "skills.skill.save",
     "skills.bundled.toggle_category",
-    "mcp.add",
-    "mcp.remove",
-    "mcp.enable",
-    "mcp.disable",
-    "mcp.restart",
-    "mcp.reauth",
-    "mcp.update",
-    "mcp.config.update",
-    "mcp.oauth.start",
-    "mcp.oauth.complete",
     "cron.add",
     "cron.update",
     "cron.remove",
@@ -289,10 +279,6 @@ const WRITE_METHODS: &[&str] = &[
     #[cfg(feature = "graphql")]
     "graphql.config.set",
     "memory.config.update",
-    "hooks.enable",
-    "hooks.disable",
-    "hooks.save",
-    "hooks.reload",
     "location.result",
     "openclaw.import",
     "voicecall.initiate",
@@ -798,7 +784,7 @@ mod tests {
     }
 
     #[test]
-    fn hooks_write_methods_require_write() {
+    fn hooks_mutation_methods_require_admin() {
         for method in &[
             "hooks.enable",
             "hooks.disable",
@@ -806,12 +792,51 @@ mod tests {
             "hooks.reload",
         ] {
             assert!(
-                authorize_method(method, "operator", &scopes(&["operator.write"])).is_none(),
-                "write scope should authorize {method}"
+                authorize_method(method, "operator", &scopes(&["operator.admin"])).is_none(),
+                "admin scope should authorize {method}"
+            );
+            assert_error_code(
+                authorize_method(method, "operator", &scopes(&["operator.write"])),
+                "UNAUTHORIZED",
             );
             assert_error_code(
                 authorize_method(method, "operator", &scopes(&["operator.read"])),
                 "UNAUTHORIZED",
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_mutation_methods_require_admin() {
+        for method in &[
+            "mcp.add",
+            "mcp.remove",
+            "mcp.enable",
+            "mcp.disable",
+            "mcp.restart",
+            "mcp.reauth",
+            "mcp.update",
+            "mcp.config.update",
+            "mcp.oauth.start",
+            "mcp.oauth.complete",
+        ] {
+            assert!(
+                authorize_method(method, "operator", &scopes(&["operator.admin"])).is_none(),
+                "admin scope should authorize {method}"
+            );
+            assert_error_code(
+                authorize_method(method, "operator", &scopes(&["operator.write"])),
+                "UNAUTHORIZED",
+            );
+            assert_error_code(
+                authorize_method(method, "operator", &scopes(&["operator.read"])),
+                "UNAUTHORIZED",
+            );
+        }
+        for read_method in &["mcp.list", "mcp.status", "mcp.tools", "mcp.config.get"] {
+            assert!(
+                authorize_method(read_method, "operator", &scopes(&["operator.read"])).is_none(),
+                "read scope should authorize {read_method}"
             );
         }
     }
@@ -927,7 +952,7 @@ mod tests {
             }),
             client_conn_id: "conn-1".into(),
             client_role: "operator".into(),
-            client_scopes: scopes(&["operator.write"]),
+            client_scopes: scopes(&["operator.admin"]),
             state: GatewayState::new(
                 ResolvedAuth {
                     mode: AuthMode::Token,
