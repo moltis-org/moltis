@@ -259,29 +259,14 @@ async fn resolve_graphql_auth(
     headers: &HeaderMap,
     remote_addr: Option<SocketAddr>,
 ) -> Result<moltis_graphql::GqlAuth, Box<Response>> {
-    if let Some(id) = identity {
-        return resolve_graphql_auth_inner(state.gateway.credential_store.is_some(), Some(id));
-    }
-
-    let Some(ref store) = state.gateway.credential_store else {
-        return Ok(moltis_graphql::GqlAuth::unrestricted());
-    };
-
-    // In headless builds (graphql enabled without web-ui), `auth_gate` does not
-    // run, so fall back to `check_auth` directly using request headers/peer info.
-    let is_local = remote_addr.is_some_and(|addr| {
-        moltis_auth::is_local_connection(
-            headers,
-            addr,
-            state.gateway.behind_proxy,
-            state.gateway.trust_docker_loopback,
-        )
-    });
-    match auth_middleware::check_auth(store, headers, is_local).await {
-        auth_middleware::AuthResult::Allowed(id) => resolve_graphql_auth_inner(true, Some(&id)),
-        auth_middleware::AuthResult::SetupRequired | auth_middleware::AuthResult::Unauthorized => {
-            resolve_graphql_auth_inner(true, None)
+    match auth_middleware::resolve_request_identity(&state.gateway, identity, headers, remote_addr)
+        .await
+    {
+        Ok(Some(id)) => {
+            resolve_graphql_auth_inner(state.gateway.credential_store.is_some(), Some(&id))
         },
+        Ok(None) => Ok(moltis_graphql::GqlAuth::unrestricted()),
+        Err(()) => resolve_graphql_auth_inner(true, None),
     }
 }
 

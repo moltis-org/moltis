@@ -98,6 +98,38 @@ pub async fn check_auth(
     AuthResult::Unauthorized
 }
 
+/// Resolve caller [`AuthIdentity`] from request extensions (inserted by
+/// `auth_gate`) or fall back to [`check_auth`] in headless builds where
+/// `auth_gate` (`web-ui`) is not mounted.
+///
+/// Returns `Ok(Some(identity))` when authenticated, `Ok(None)` when no
+/// credential store is configured, or `Err(())` when authentication fails.
+pub(crate) async fn resolve_request_identity(
+    gateway: &GatewayState,
+    identity: Option<&AuthIdentity>,
+    headers: &HeaderMap,
+    remote_addr: Option<SocketAddr>,
+) -> Result<Option<AuthIdentity>, ()> {
+    if let Some(id) = identity {
+        return Ok(Some(id.clone()));
+    }
+    let Some(ref store) = gateway.credential_store else {
+        return Ok(None);
+    };
+    let is_local = remote_addr.is_some_and(|addr| {
+        is_local_connection(
+            headers,
+            addr,
+            gateway.behind_proxy,
+            gateway.trust_docker_loopback,
+        )
+    });
+    match check_auth(store, headers, is_local).await {
+        AuthResult::Allowed(id) => Ok(Some(id)),
+        AuthResult::SetupRequired | AuthResult::Unauthorized => Err(()),
+    }
+}
+
 // ── auth_gate — covers the entire router ────────────────────────────────────
 
 /// Middleware that applies auth to **all** routes.
