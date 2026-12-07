@@ -413,7 +413,7 @@ impl AgentTool for ExecTool {
 
     fn description(&self) -> &str {
         if self.has_connected_nodes() {
-            "Execute a shell command on the server or a structured process command on a remote node. Returns stdout, stderr, and exit code."
+            "Execute a shell command on the server or an SSH target, or run a single allowlisted program directly without a shell on a paired remote node. Returns stdout, stderr, and exit code."
         } else {
             "Execute a shell command on the server. Returns stdout, stderr, and exit code."
         }
@@ -421,10 +421,15 @@ impl AgentTool for ExecTool {
 
     fn parameters_schema(&self) -> serde_json::Value {
         let timeout_default = self.default_timeout.as_secs();
+        let command_description = if self.has_connected_nodes() {
+            "The shell command to execute. On a paired remote node (not SSH), it is not run through a shell: it is split into a program and arguments (shell-style quoting only), so pipes, redirects, `&&`, `||`, `;`, globs, variable expansion, and shell builtins like `cd` do not work (use `working_dir` instead), and the program must be allowed by that node."
+        } else {
+            "The shell command to execute"
+        };
         let mut properties = serde_json::json!({
             "command": {
                 "type": "string",
-                "description": "The shell command to execute"
+                "description": command_description
             },
             "timeout": {
                 "type": "integer",

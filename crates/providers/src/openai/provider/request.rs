@@ -1001,28 +1001,35 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_v4_auto_detects_reasoning_content() {
-        let p = provider("deepseek-v4-flash", "deepseek", "https://api.deepseek.com")
-            .with_capabilities(OpenAiProviderCapabilities {
-                reasoning_content_model_prefixes: &["deepseek-v4"],
-                ..OpenAiProviderCapabilities::DEFAULT
-            });
-        assert!(
-            p.requires_reasoning_content_on_tool_messages(),
-            "DeepSeek V4 thinking-mode tool calls require reasoning_content replay (issue #959)"
-        );
+    fn deepseek_v4_and_flash_auto_detect_reasoning_content() {
+        let caps = OpenAiProviderCapabilities {
+            reasoning_content_model_prefixes: &["deepseek-v4", "deepseek-flash"],
+            ..OpenAiProviderCapabilities::DEFAULT
+        };
+        for model in [
+            "deepseek-v4-flash",
+            "deepseek-flash",
+            "deepseek-flash-preview",
+            "DeepSeek-V4.1-Flash",
+        ] {
+            let p = provider(model, "deepseek", "https://api.deepseek.com").with_capabilities(caps);
+            assert!(
+                p.requires_reasoning_content_on_tool_messages(),
+                "DeepSeek thinking model `{model}` requires reasoning_content replay"
+            );
+        }
     }
 
     #[test]
     fn deepseek_non_v4_does_not_auto_detect_reasoning_content() {
         let p = provider("deepseek-chat", "deepseek", "https://api.deepseek.com")
             .with_capabilities(OpenAiProviderCapabilities {
-                reasoning_content_model_prefixes: &["deepseek-v4"],
+                reasoning_content_model_prefixes: &["deepseek-v4", "deepseek-flash"],
                 ..OpenAiProviderCapabilities::DEFAULT
             });
         assert!(
             !p.requires_reasoning_content_on_tool_messages(),
-            "DeepSeek reasoning_content replay should stay scoped to V4 thinking models"
+            "DeepSeek reasoning_content replay should stay scoped to V4/Flash thinking models"
         );
     }
 
