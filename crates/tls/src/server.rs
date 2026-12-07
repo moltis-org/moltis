@@ -420,4 +420,283 @@ mod tests {
             "in use"
         )));
     }
+
+    struct TestTlsServer {
+        addr: SocketAddr,
+        ca_path: std::path::PathBuf,
+        handle: tokio::task::JoinHandle<()>,
+        _tmp: tempfile::TempDir,
+    }
+
+    impl Drop for TestTlsServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    async fn start_test_tls_server() -> TestTlsServer {
+        use {
+            crate::CertManager as _,
+            axum::extract::ws::{Message, WebSocketUpgrade},
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = crate::FsCertManager::with_dir(tmp.path().to_path_buf());
+        let (ca_path, cert_path, key_path) = mgr.ensure_certs(&[]).unwrap();
+        let tls_config = Arc::new(mgr.build_rustls_config(&cert_path, &key_path).unwrap());
+
+        let app = Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .route(
+                "/events",
+                get(|| async {
+                    (
+                        [
+                            (axum::http::header::CONTENT_TYPE, "text/event-stream"),
+                            (axum::http::header::CACHE_CONTROL, "no-cache"),
+                        ],
+                        "data: ping\n\n",
+                    )
+                }),
+            )
+            .route(
+                "/ws",
+                get(|ws: WebSocketUpgrade| async move {
+                    ws.on_upgrade(|mut socket| async move {
+                        let _ = socket.send(Message::Text("hello-ws".into())).await;
+                        let _ = socket.send(Message::Close(None)).await;
+                    })
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ =
+                serve_tls_with_http_redirect(listener, tls_config, app, addr.port(), "127.0.0.1")
+                    .await;
+        });
+
+        TestTlsServer {
+            addr,
+            ca_path,
+            handle,
+            _tmp: tmp,
+        }
+    }
+
+    fn tls_client_config(
+        ca_path: &Path,
+        alpn_protocols: Vec<Vec<u8>>,
+    ) -> Arc<rustls::ClientConfig> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let ca_bytes = std::fs::read(ca_path).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        for der in rustls_pemfile::certs(&mut std::io::BufReader::new(ca_bytes.as_slice())) {
+            roots.add(der.unwrap()).unwrap();
+        }
+        let mut config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = alpn_protocols;
+        Arc::new(config)
+    }
+
+    async fn read_http_head<S>(stream: &mut S) -> (String, Vec<u8>)
+    where
+        S: tokio::io::AsyncRead + Unpin,
+    {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let remainder = buf.split_off(pos + 4);
+                let head = String::from_utf8(buf).unwrap();
+                return (head, remainder);
+            }
+            let n =
+                tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut chunk))
+                    .await
+                    .expect("timed out reading HTTP response head")
+                    .unwrap();
+            assert!(n > 0, "EOF before HTTP response head completed");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    async fn read_exact_buffered<S>(stream: &mut S, buf: &mut Vec<u8>, target_len: usize)
+    where
+        S: tokio::io::AsyncRead + Unpin,
+    {
+        let mut chunk = [0u8; 1024];
+        while buf.len() < target_len {
+            let n =
+                tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut chunk))
+                    .await
+                    .expect("timed out reading TLS stream payload")
+                    .unwrap();
+            assert!(
+                n > 0,
+                "EOF after {} bytes while expecting {target_len}",
+                buf.len()
+            );
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_alpn_negotiates_http11_and_upgrades_websocket() {
+        let server = start_test_tls_server().await;
+        // Simulate a fresh browser connection offering h2 first, then http/1.1.
+        let connector = tokio_rustls::TlsConnector::from(tls_client_config(&server.ca_path, vec![
+            b"h2".to_vec(),
+            b"http/1.1".to_vec(),
+        ]));
+        let tcp = TcpStream::connect(server.addr).await.unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut tls = connector.connect(server_name, tcp).await.unwrap();
+
+        assert_eq!(
+            tls.get_ref().1.alpn_protocol(),
+            Some(b"http/1.1".as_slice()),
+            "server must negotiate http/1.1 rather than h2"
+        );
+
+        let upgrade_req = format!(
+            "GET /ws HTTP/1.1\r\n\
+             Host: localhost:{}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             \r\n",
+            server.addr.port()
+        );
+        tls.write_all(upgrade_req.as_bytes()).await.unwrap();
+        tls.flush().await.unwrap();
+
+        let (head, mut body) = read_http_head(&mut tls).await;
+        assert!(
+            head.starts_with("HTTP/1.1 101 "),
+            "expected 101 Switching Protocols, got:\n{head}"
+        );
+        let accept = head.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("sec-websocket-accept")
+                .then(|| value.trim().to_string())
+        });
+        assert_eq!(accept.as_deref(), Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+
+        // Verify the upgraded WebSocket stream delivers the server's text frame.
+        read_exact_buffered(&mut tls, &mut body, 2 + "hello-ws".len()).await;
+        assert_eq!(body[0], 0x81, "expected FIN + text WebSocket frame");
+        assert_eq!(body[1], 8, "expected unmasked 8-byte payload");
+        assert_eq!(&body[2..10], b"hello-ws");
+    }
+
+    #[tokio::test]
+    async fn tls_alpn_serves_http_and_sse_over_http11() {
+        let server = start_test_tls_server().await;
+        let connector = tokio_rustls::TlsConnector::from(tls_client_config(&server.ca_path, vec![
+            b"h2".to_vec(),
+            b"http/1.1".to_vec(),
+        ]));
+
+        // Regular HTTP endpoint.
+        let tcp = TcpStream::connect(server.addr).await.unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut tls = connector.connect(server_name, tcp).await.unwrap();
+        assert_eq!(
+            tls.get_ref().1.alpn_protocol(),
+            Some(b"http/1.1".as_slice())
+        );
+
+        let req = format!(
+            "GET /health HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n",
+            server.addr.port()
+        );
+        tls.write_all(req.as_bytes()).await.unwrap();
+        tls.flush().await.unwrap();
+        let (head, mut body) = read_http_head(&mut tls).await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "got:\n{head}");
+        read_exact_buffered(&mut tls, &mut body, 2).await;
+        assert_eq!(&body[..2], b"ok");
+
+        // SSE endpoint.
+        let tcp = TcpStream::connect(server.addr).await.unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut tls = connector.connect(server_name, tcp).await.unwrap();
+        assert_eq!(
+            tls.get_ref().1.alpn_protocol(),
+            Some(b"http/1.1".as_slice())
+        );
+
+        let req = format!(
+            "GET /events HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n",
+            server.addr.port()
+        );
+        tls.write_all(req.as_bytes()).await.unwrap();
+        tls.flush().await.unwrap();
+        let (head, mut body) = read_http_head(&mut tls).await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "got:\n{head}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("content-type: text/event-stream"),
+            "expected text/event-stream header, got:\n{head}"
+        );
+        read_exact_buffered(&mut tls, &mut body, "data: ping\n\n".len()).await;
+        assert_eq!(&body[.."data: ping\n\n".len()], b"data: ping\n\n");
+    }
+
+    #[tokio::test]
+    async fn tls_rejects_h2_only_alpn_client() {
+        let server = start_test_tls_server().await;
+        let connector = tokio_rustls::TlsConnector::from(tls_client_config(&server.ca_path, vec![
+            b"h2".to_vec(),
+        ]));
+        let tcp = TcpStream::connect(server.addr).await.unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let err = connector
+            .connect(server_name, tcp)
+            .await
+            .expect_err("server must not negotiate h2 when client only offers h2");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("protocol")
+                || err.kind() == std::io::ErrorKind::InvalidData
+                || err.kind() == std::io::ErrorKind::UnexpectedEof,
+            "unexpected TLS handshake error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_without_client_alpn_still_upgrades_websocket() {
+        let server = start_test_tls_server().await;
+        let connector =
+            tokio_rustls::TlsConnector::from(tls_client_config(&server.ca_path, Vec::new()));
+        let tcp = TcpStream::connect(server.addr).await.unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut tls = connector.connect(server_name, tcp).await.unwrap();
+
+        assert_eq!(tls.get_ref().1.alpn_protocol(), None);
+
+        let upgrade_req = format!(
+            "GET /ws HTTP/1.1\r\n\
+             Host: localhost:{}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             \r\n",
+            server.addr.port()
+        );
+        tls.write_all(upgrade_req.as_bytes()).await.unwrap();
+        tls.flush().await.unwrap();
+
+        let (head, mut body) = read_http_head(&mut tls).await;
+        assert!(head.starts_with("HTTP/1.1 101 "), "got:\n{head}");
+        read_exact_buffered(&mut tls, &mut body, 2 + "hello-ws".len()).await;
+        assert_eq!(body[0], 0x81);
+        assert_eq!(body[1], 8);
+        assert_eq!(&body[2..10], b"hello-ws");
+    }
 }
