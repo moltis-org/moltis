@@ -253,24 +253,26 @@ impl moltis_service_traits::SystemInfoService for GatewaySystemInfoService {
 fn resolve_graphql_auth(
     state: &AppState,
     identity: Option<&AuthIdentity>,
-) -> Result<moltis_graphql::GqlAuth, Response> {
+) -> Result<moltis_graphql::GqlAuth, Box<Response>> {
     resolve_graphql_auth_inner(state.gateway.credential_store.is_some(), identity)
 }
 
 fn resolve_graphql_auth_inner(
     has_credential_store: bool,
     identity: Option<&AuthIdentity>,
-) -> Result<moltis_graphql::GqlAuth, Response> {
+) -> Result<moltis_graphql::GqlAuth, Box<Response>> {
     match identity {
         Some(id) if id.method == AuthMethod::ApiKey => {
             Ok(moltis_graphql::GqlAuth::with_scopes(id.scopes.clone()))
         },
         Some(_) => Ok(moltis_graphql::GqlAuth::unrestricted()),
-        None if has_credential_store => Err((
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": "not authenticated" })),
-        )
-            .into_response()),
+        None if has_credential_store => Err(Box::new(
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "not authenticated" })),
+            )
+                .into_response(),
+        )),
         None => Ok(moltis_graphql::GqlAuth::unrestricted()),
     }
 }
@@ -289,7 +291,7 @@ pub async fn graphql_get_handler(State(state): State<AppState>, req: Request) ->
     if is_websocket_upgrade_request(&parts.headers) {
         let gql_auth = match resolve_graphql_auth(&state, parts.extensions.get::<AuthIdentity>()) {
             Ok(auth) => auth,
-            Err(resp) => return resp,
+            Err(resp) => return *resp,
         };
 
         let protocol =
@@ -321,7 +323,7 @@ pub async fn graphql_handler(
 
     let gql_auth = match resolve_graphql_auth(&state, identity.as_ref().map(|Extension(id)| id)) {
         Ok(auth) => auth,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
     async_graphql_axum::GraphQLResponse::from(
