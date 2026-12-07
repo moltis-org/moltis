@@ -12,6 +12,7 @@ pub(crate) mod file_system;
 #[cfg(target_os = "linux")]
 pub(crate) mod firecracker;
 pub(crate) mod host;
+pub(crate) mod host_write;
 pub(crate) mod paths;
 pub(crate) mod platform;
 pub mod router;

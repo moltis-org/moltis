@@ -212,7 +212,7 @@ fn relative_is_strictly_normal(path: &FsPath) -> bool {
 /// When `root` exists, the deepest existing ancestor of `candidate` must
 /// canonicalize inside `canonicalize(root)`, and no intermediate component may
 /// resolve outside `root`.
-fn host_path_stays_within_root(root: &FsPath, candidate: &FsPath) -> bool {
+pub(crate) fn host_path_stays_within_root(root: &FsPath, candidate: &FsPath) -> bool {
     let Ok(canon_root) = std::fs::canonicalize(root) else {
         return candidate.starts_with(root);
     };
@@ -276,11 +276,21 @@ fn contains_parent_dir(path: &FsPath) -> bool {
         .any(|component| matches!(component, Component::ParentDir))
 }
 
-pub(crate) fn resolve_workspace_guest_path_on_host(
+/// A guest path resolved to a host bind-mount root plus its strictly-normal
+/// relative path beneath that root, enabling TOCTOU-free `openat(..., O_NOFOLLOW)`
+/// writes that cannot escape the mount root via concurrent symlink swaps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MountedHostPath {
+    pub(crate) root: PathBuf,
+    pub(crate) relative: PathBuf,
+    pub(crate) full: PathBuf,
+}
+
+pub(crate) fn resolve_workspace_guest_path_rooted(
     config: &SandboxConfig,
     cli: Option<&str>,
     guest_path: &FsPath,
-) -> Option<PathBuf> {
+) -> Option<MountedHostPath> {
     // Do not lexically fold `..` on host bind-mount shortcuts: if a prefix
     // segment is a symlink inside the container, removing `link/..` lexically
     // would target a different file than the container kernel. Fall back to
@@ -288,10 +298,38 @@ pub(crate) fn resolve_workspace_guest_path_on_host(
     if contains_parent_dir(guest_path) {
         return None;
     }
-    match resolve_workspace_guest_path_policy(config, cli, guest_path) {
-        WorkspaceHostPath::Unmounted => None,
-        WorkspaceHostPath::ReadOnly(path) | WorkspaceHostPath::ReadWrite(path) => Some(path),
+    if config.workspace_mount == WorkspaceMount::None {
+        return None;
     }
+    let normalized = normalize_guest_path(guest_path);
+    let guest_workspace_dir = normalize_guest_path(&moltis_config::data_dir());
+    let relative_path = normalized.strip_prefix(&guest_workspace_dir).ok()?;
+    if !relative_is_strictly_normal(relative_path) {
+        return None;
+    }
+    let host_workspace_dir = host_visible_data_dir(config, cli);
+    let host_path = if relative_path.as_os_str().is_empty() {
+        host_workspace_dir.clone()
+    } else {
+        host_workspace_dir.join(relative_path)
+    };
+    if !host_path_stays_within_root(&host_workspace_dir, &host_path) {
+        return None;
+    }
+    Some(MountedHostPath {
+        root: host_workspace_dir,
+        relative: relative_path.to_path_buf(),
+        full: host_path,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_workspace_guest_path_on_host(
+    config: &SandboxConfig,
+    cli: Option<&str>,
+    guest_path: &FsPath,
+) -> Option<PathBuf> {
+    resolve_workspace_guest_path_rooted(config, cli, guest_path).map(|target| target.full)
 }
 
 /// Enforce protected control-plane paths and read-only workspace mounts before
@@ -355,6 +393,10 @@ pub(crate) fn protected_workspace_ro_mask_args(
                 host_file.display(),
                 guest_file.display()
             ));
+        } else if cfg!(unix) && crate::fs::protected_paths::ALWAYS_MASKED_DATA_FILES.contains(file)
+        {
+            args.push("-v".to_string());
+            args.push(format!("/dev/null:{}:ro", guest_file.display()));
         }
     }
 
@@ -410,12 +452,12 @@ pub(crate) fn sandbox_home_persistence_host_dir(
     }
 }
 
-pub(crate) fn resolve_home_persistence_guest_path_on_host(
+pub(crate) fn resolve_home_persistence_guest_path_rooted(
     config: &SandboxConfig,
     cli: Option<&str>,
     id: &SandboxId,
     guest_path: &FsPath,
-) -> Option<PathBuf> {
+) -> Option<MountedHostPath> {
     // Reject paths containing `..` from taking the host bind-mount shortcut:
     // lexical normalization cannot know whether a preceding component is a
     // symlink inside the container, so falling back to in-container execution
@@ -438,7 +480,22 @@ pub(crate) fn resolve_home_persistence_guest_path_on_host(
     if !host_path_stays_within_root(&host_home_dir, &host_path) {
         return None;
     }
-    Some(host_path)
+    Some(MountedHostPath {
+        root: host_home_dir,
+        relative: relative_path.to_path_buf(),
+        full: host_path,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_home_persistence_guest_path_on_host(
+    config: &SandboxConfig,
+    cli: Option<&str>,
+    id: &SandboxId,
+    guest_path: &FsPath,
+) -> Option<PathBuf> {
+    resolve_home_persistence_guest_path_rooted(config, cli, id, guest_path)
+        .map(|target| target.full)
 }
 
 pub(crate) fn guest_visible_sandbox_home_persistence_host_dir(

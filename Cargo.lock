@@ -8887,6 +8887,7 @@ dependencies = [
  "regex",
  "reqwest 0.13.2",
  "rstest",
+ "rustix 1.1.4",
  "secrecy 0.8.0",
  "serde",
  "serde_json",

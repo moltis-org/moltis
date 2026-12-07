@@ -94,6 +94,16 @@ async fn test_docker_workspace_rw_still_blocks_hook_writes_and_masks_protected_p
             )),
         "workspace_mount=rw must mask existing protected control files read-only: {args:?}"
     );
+    #[cfg(unix)]
+    {
+        let guest_disabled_hooks = moltis_config::data_dir().join("disabled_hooks.json");
+        assert!(
+            args.iter().any(|arg| arg
+                == &format!("/dev/null:{}:ro", guest_disabled_hooks.display())
+                || arg.ends_with(&format!(":{}:ro", guest_disabled_hooks.display()))),
+            "workspace_mount=rw must also mask non-existent control files read-only: {args:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -197,5 +207,65 @@ fn test_home_persistence_resolver_blocks_parent_dir_traversal_and_symlinks() {
             )
             .is_none()
         );
+    }
+}
+
+#[tokio::test]
+async fn test_rooted_host_write_rejects_intermediate_and_target_symlinks() {
+    use crate::sandbox::host_write::native_host_write_file_within_root;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let mount_root = temp_dir.path().join("mount-root");
+    let sub_dir = mount_root.join("sub");
+    let outside_dir = temp_dir.path().join("outside");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    // Normal write inside the mount root succeeds.
+    let ok = native_host_write_file_within_root(
+        &mount_root,
+        Path::new("sub/ok.txt"),
+        "/home/sandbox/sub/ok.txt",
+        b"hello",
+    )
+    .await
+    .unwrap();
+    assert!(ok.is_none());
+    assert_eq!(
+        std::fs::read_to_string(sub_dir.join("ok.txt")).unwrap(),
+        "hello"
+    );
+
+    #[cfg(unix)]
+    {
+        // Intermediate directory symlink escaping mount_root must be denied by O_NOFOLLOW.
+        std::os::unix::fs::symlink(&outside_dir, mount_root.join("dir-link")).unwrap();
+        let denied = native_host_write_file_within_root(
+            &mount_root,
+            Path::new("dir-link/escaped.txt"),
+            "/home/sandbox/dir-link/escaped.txt",
+            b"pwned",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(denied["kind"], "path_denied");
+        assert!(!outside_dir.join("escaped.txt").exists());
+
+        // Destination file symlink inside mount_root must also be denied.
+        let outside_file = outside_dir.join("secret.txt");
+        std::fs::write(&outside_file, "intact").unwrap();
+        std::os::unix::fs::symlink(&outside_file, sub_dir.join("file-link.txt")).unwrap();
+        let denied = native_host_write_file_within_root(
+            &mount_root,
+            Path::new("sub/file-link.txt"),
+            "/home/sandbox/sub/file-link.txt",
+            b"pwned",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(denied["kind"], "path_denied");
+        assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "intact");
     }
 }

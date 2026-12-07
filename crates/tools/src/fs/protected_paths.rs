@@ -18,10 +18,19 @@ use serde_json::{Value, json};
 pub(crate) const PROTECTED_DATA_FILES: &[&str] = &[
     "disabled_hooks.json",
     "moltis.toml",
+    "moltis.yaml",
+    "moltis.yml",
+    "moltis.json",
     "mcp-servers.json",
     "credentials.json",
     "provider_keys.json",
 ];
+
+/// Data-dir control files masked read-only inside `workspace_mount = "rw"`
+/// containers even before they exist on the host (via `/dev/null` on Unix),
+/// preventing a sandboxed process from creating them on disk.
+pub(crate) const ALWAYS_MASKED_DATA_FILES: &[&str] =
+    &["disabled_hooks.json", "moltis.toml", "mcp-servers.json"];
 
 /// Normalize `.` and `..` lexically without touching the filesystem.
 #[must_use]
