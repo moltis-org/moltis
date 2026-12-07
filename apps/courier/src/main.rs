@@ -333,6 +333,22 @@ mod tests {
 
     // ── APNS payload tests ──────────────────────────────────────────────────
 
+    #[derive(Deserialize, Debug, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    struct TestApnsPayload {
+        aps: TestAps,
+    }
+
+    #[derive(Deserialize, Debug, PartialEq)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    struct TestAps {
+        content_available: Option<u8>,
+        mutable_content: Option<u8>,
+        alert: Option<String>,
+        badge: Option<u32>,
+        sound: Option<String>,
+    }
+
     #[test]
     fn silent_push_payload_sets_background_headers_and_content_available() {
         use apns_h2::request::payload::PayloadLike;
@@ -345,11 +361,14 @@ mod tests {
         assert!(matches!(options.apns_push_type, Some(PushType::Background)));
         assert!(matches!(options.apns_priority, Some(Priority::Normal)));
 
-        let json: serde_json::Value =
+        let parsed: TestApnsPayload =
             serde_json::from_str(&payload.to_json_string().unwrap()).unwrap();
-        assert_eq!(json["aps"]["content-available"], 1);
-        assert!(json["aps"]["alert"].is_null());
-        assert!(json["aps"]["badge"].is_null());
-        assert!(json["aps"]["sound"].is_null());
+        assert_eq!(parsed.aps, TestAps {
+            content_available: Some(1),
+            mutable_content: Some(0),
+            alert: None,
+            badge: None,
+            sound: None,
+        });
     }
 }
