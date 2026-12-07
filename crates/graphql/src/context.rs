@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use {moltis_service_traits::Services, serde_json::Value, tokio::sync::broadcast};
+use {
+    async_graphql::ErrorExtensions, moltis_service_traits::Services, serde_json::Value,
+    tokio::sync::broadcast,
+};
 
 /// Scope names matching `moltis_protocol::scopes`.
 pub mod scopes {
@@ -77,50 +80,50 @@ impl GqlAuth {
     }
 }
 
-/// Enforce read access when [`GqlAuth`] is attached to the request context.
+fn auth_from_ctx<'a>(ctx: &'a async_graphql::Context<'_>) -> async_graphql::Result<&'a GqlAuth> {
+    ctx.data_opt::<GqlAuth>().ok_or_else(|| {
+        async_graphql::Error::new("unauthorized: missing authentication context")
+            .extend_with(|_, e| e.set("code", "UNAUTHORIZED"))
+    })
+}
+
+fn forbidden_scope_error(scope: &str) -> async_graphql::Error {
+    async_graphql::Error::new(format!("unauthorized: missing scope '{scope}'"))
+        .extend_with(|_, e| e.set("code", "FORBIDDEN"))
+}
+
+/// Enforce read access; fails closed if [`GqlAuth`] is missing from context.
 pub fn require_read(ctx: &async_graphql::Context<'_>) -> async_graphql::Result<()> {
-    if let Some(auth) = ctx.data_opt::<GqlAuth>()
-        && !auth.can_read()
-    {
-        return Err(async_graphql::Error::new(
-            "unauthorized: missing scope 'operator.read'",
-        ));
+    let auth = auth_from_ctx(ctx)?;
+    if !auth.can_read() {
+        return Err(forbidden_scope_error(scopes::READ));
     }
     Ok(())
 }
 
-/// Enforce write access when [`GqlAuth`] is attached to the request context.
+/// Enforce write access; fails closed if [`GqlAuth`] is missing from context.
 pub fn require_write(ctx: &async_graphql::Context<'_>) -> async_graphql::Result<()> {
-    if let Some(auth) = ctx.data_opt::<GqlAuth>()
-        && !auth.can_write()
-    {
-        return Err(async_graphql::Error::new(
-            "unauthorized: missing scope 'operator.write'",
-        ));
+    let auth = auth_from_ctx(ctx)?;
+    if !auth.can_write() {
+        return Err(forbidden_scope_error(scopes::WRITE));
     }
     Ok(())
 }
 
-/// Enforce admin access when [`GqlAuth`] is attached to the request context.
+/// Enforce admin access; fails closed if [`GqlAuth`] is missing from context.
 pub fn require_admin(ctx: &async_graphql::Context<'_>) -> async_graphql::Result<()> {
-    if let Some(auth) = ctx.data_opt::<GqlAuth>()
-        && !auth.is_admin()
-    {
-        return Err(async_graphql::Error::new(
-            "unauthorized: missing scope 'operator.admin'",
-        ));
+    let auth = auth_from_ctx(ctx)?;
+    if !auth.is_admin() {
+        return Err(forbidden_scope_error(scopes::ADMIN));
     }
     Ok(())
 }
 
-/// Enforce a specific scope (or `operator.admin`) when [`GqlAuth`] is attached.
+/// Enforce a specific scope (or `operator.admin`); fails closed if [`GqlAuth`] is missing.
 pub fn require_scope(ctx: &async_graphql::Context<'_>, scope: &str) -> async_graphql::Result<()> {
-    if let Some(auth) = ctx.data_opt::<GqlAuth>()
-        && !auth.has_scope(scope)
-    {
-        return Err(async_graphql::Error::new(format!(
-            "unauthorized: missing scope '{scope}'"
-        )));
+    let auth = auth_from_ctx(ctx)?;
+    if !auth.has_scope(scope) {
+        return Err(forbidden_scope_error(scope));
     }
     Ok(())
 }

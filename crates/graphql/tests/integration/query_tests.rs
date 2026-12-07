@@ -1,6 +1,6 @@
-use {async_graphql::Request, serde_json::json};
+use serde_json::json;
 
-use crate::common::{MockDispatch, build_test_schema};
+use crate::common::{MockDispatch, authed_request, build_test_schema};
 
 #[tokio::test]
 async fn health_query_returns_data() {
@@ -9,7 +9,7 @@ async fn health_query_returns_data() {
     let (schema, _) = build_test_schema(mock.clone());
 
     let res = schema
-        .execute(Request::new("{ health { ok connections } }"))
+        .execute(authed_request("{ health { ok connections } }"))
         .await;
 
     assert!(res.errors.is_empty(), "errors: {:?}", res.errors);
@@ -29,7 +29,7 @@ async fn status_query_returns_data() {
     let (schema, _) = build_test_schema(mock);
 
     let res = schema
-        .execute(Request::new("{ status { hostname version connections } }"))
+        .execute(authed_request("{ status { hostname version connections } }"))
         .await;
 
     assert!(res.errors.is_empty(), "errors: {:?}", res.errors);
@@ -49,7 +49,7 @@ async fn cron_list_query() {
     let (schema, _) = build_test_schema(mock);
 
     let res = schema
-        .execute(Request::new("{ cron { list { id name enabled } } }"))
+        .execute(authed_request("{ cron { list { id name enabled } } }"))
         .await;
 
     assert!(res.errors.is_empty(), "errors: {:?}", res.errors);
@@ -66,7 +66,7 @@ async fn cron_runs_query_forwards_job_id() {
     let (schema, _) = build_test_schema(mock.clone());
 
     let res = schema
-        .execute(Request::new(
+        .execute(authed_request(
             r#"{ cron { runs(jobId: "job-1") { status } } }"#,
         ))
         .await;
@@ -87,7 +87,7 @@ async fn sessions_list_query() {
     let (schema, _) = build_test_schema(mock);
 
     let res = schema
-        .execute(Request::new("{ sessions { list { key label } } }"))
+        .execute(authed_request("{ sessions { list { key label } } }"))
         .await;
 
     assert!(res.errors.is_empty(), "errors: {:?}", res.errors);
@@ -109,7 +109,7 @@ async fn system_presence_query_returns_typed_shape() {
     let (schema, _) = build_test_schema(mock);
 
     let res = schema
-        .execute(Request::new(
+        .execute(authed_request(
             r#"{ system { presence { clients { connId role connectedAt } nodes { nodeId displayName } } } }"#,
         ))
         .await;
@@ -137,7 +137,7 @@ async fn logs_status_query_returns_typed_shape() {
     let (schema, _) = build_test_schema(mock);
 
     let res = schema
-        .execute(Request::new(
+        .execute(authed_request(
             r#"{ logs { status { unseenWarns unseenErrors enabledLevels { debug trace } } } }"#,
         ))
         .await;
@@ -155,7 +155,7 @@ async fn chat_history_query_forwards_session_key() {
     let (schema, _) = build_test_schema(mock.clone());
 
     let res = schema
-        .execute(Request::new(
+        .execute(authed_request(
             r#"query { chat { history(sessionKey: "sess1") } }"#,
         ))
         .await;
@@ -174,7 +174,7 @@ async fn nested_query_namespaces() {
     let (schema, _) = build_test_schema(mock);
 
     let res = schema
-        .execute(Request::new(
+        .execute(authed_request(
             "{ tts { status { enabled provider } } mcp { list { name enabled } } }",
         ))
         .await;

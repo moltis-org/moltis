@@ -8,12 +8,13 @@
 
 use {
     axum::{
-        Json,
+        Extension, Json,
         body::Bytes,
         extract::{Path, Query, State},
         http::{HeaderMap, StatusCode},
         response::IntoResponse,
     },
+    moltis_gateway::auth::AuthIdentity,
     serde::Deserialize,
     tracing::warn,
 };
@@ -52,12 +53,19 @@ fn upload_error(code: &str, error: impl Into<String>) -> serde_json::Value {
 /// Accepts raw binary body. `Content-Type` header is required.
 /// Optional `X-Filename` header for custom filenames.
 pub async fn session_upload(
+    identity: Option<Extension<AuthIdentity>>,
     State(state): State<crate::server::AppState>,
     Path(session_key): Path<String>,
     Query(query): Query<UploadQuery>,
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
+    if let Err(resp) =
+        crate::auth_middleware::require_scope(identity.as_deref(), moltis_protocol::scopes::WRITE)
+    {
+        return resp.into_response();
+    }
+
     // Reject empty body.
     if body.is_empty() {
         return (

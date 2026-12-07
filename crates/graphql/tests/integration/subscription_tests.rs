@@ -1,18 +1,17 @@
 use {
-    async_graphql::Request,
     serde_json::json,
     tokio::time::{Duration, timeout},
     tokio_stream::StreamExt,
 };
 
-use crate::common::{MockDispatch, build_test_schema};
+use crate::common::{MockDispatch, authed_request, build_test_schema};
 
 #[tokio::test]
 async fn chat_event_subscription_requires_session_key() {
     let mock = MockDispatch::new();
     let (schema, _) = build_test_schema(mock);
 
-    let mut stream = schema.execute_stream(Request::new(r#"subscription { chatEvent { data } }"#));
+    let mut stream = schema.execute_stream(authed_request(r#"subscription { chatEvent { data } }"#));
     let resp = stream.next().await.expect("subscription response");
 
     assert!(
@@ -43,7 +42,7 @@ async fn subscription_event_stream_variants_emit_payloads() {
 
     for (field, event_name) in cases {
         let query = format!("subscription {{ {field} {{ data }} }}");
-        let mut stream = schema.execute_stream(Request::new(query));
+        let mut stream = schema.execute_stream(authed_request(query));
         let _ = timeout(Duration::from_millis(20), stream.next()).await;
         tx.send((event_name.to_string(), json!({ "kind": event_name })))
             .expect("broadcast");
@@ -61,7 +60,7 @@ async fn subscription_event_stream_variants_emit_payloads() {
 async fn chat_event_subscription_filters_by_session_key() {
     let mock = MockDispatch::new();
     let (schema, tx) = build_test_schema(mock);
-    let mut stream = schema.execute_stream(Request::new(
+    let mut stream = schema.execute_stream(authed_request(
         r#"subscription { chatEvent(sessionKey: "s1") { data } }"#,
     ));
     let _ = timeout(Duration::from_millis(20), stream.next()).await;
@@ -93,7 +92,7 @@ async fn tick_approval_and_all_events_subscriptions_emit() {
     let mock = MockDispatch::new();
     let (schema, tx) = build_test_schema(mock);
 
-    let mut tick = schema.execute_stream(Request::new(
+    let mut tick = schema.execute_stream(authed_request(
         "subscription { tick { ts mem { process available total } } }",
     ));
     let _ = timeout(Duration::from_millis(20), tick.next()).await;
@@ -115,7 +114,7 @@ async fn tick_approval_and_all_events_subscriptions_emit() {
     assert_eq!(tick_json["tick"]["mem"]["total"], 4);
 
     let mut approval =
-        schema.execute_stream(Request::new("subscription { approvalEvent { data } }"));
+        schema.execute_stream(authed_request("subscription { approvalEvent { data } }"));
     let _ = timeout(Duration::from_millis(20), approval.next()).await;
     tx.send((
         "exec.approval.requested".to_string(),
@@ -134,7 +133,7 @@ async fn tick_approval_and_all_events_subscriptions_emit() {
     let approval_json = approval_resp.data.into_json().expect("json");
     assert_eq!(approval_json["approvalEvent"]["data"]["requestId"], "a1");
 
-    let mut all = schema.execute_stream(Request::new("subscription { allEvents { data } }"));
+    let mut all = schema.execute_stream(authed_request("subscription { allEvents { data } }"));
     let _ = timeout(Duration::from_millis(20), all.next()).await;
     tx.send(("custom.event".to_string(), json!({ "x": 1 })))
         .expect("broadcast all");

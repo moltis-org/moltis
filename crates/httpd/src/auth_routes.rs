@@ -21,7 +21,7 @@ use {
 };
 
 use crate::{
-    auth_middleware::{AuthResult, AuthSession, SESSION_COOKIE, check_auth},
+    auth_middleware::{AuthResult, RequireAdmin, SESSION_COOKIE, check_auth},
     login_guard::LoginGuard,
 };
 
@@ -460,7 +460,7 @@ async fn logout_handler(
 // ── Reset all auth (requires session) ─────────────────────────────────────────
 
 async fn reset_auth_handler(
-    _session: AuthSession,
+    _admin: RequireAdmin,
     State(state): State<AuthState>,
     headers: axum::http::HeaderMap,
 ) -> impl IntoResponse {
@@ -495,7 +495,7 @@ struct ChangePasswordRequest {
 }
 
 async fn change_password_handler(
-    _session: AuthSession,
+    _admin: RequireAdmin,
     State(state): State<AuthState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
@@ -654,7 +654,7 @@ async fn change_password_handler(
 // ── API Keys (require session) ───────────────────────────────────────────────
 
 async fn list_api_keys_handler(
-    _session: AuthSession,
+    _admin: RequireAdmin,
     State(state): State<AuthState>,
 ) -> impl IntoResponse {
     match state.credential_store.list_api_keys().await {
@@ -671,7 +671,7 @@ struct CreateApiKeyRequest {
 }
 
 async fn create_api_key_handler(
-    _session: AuthSession,
+    RequireAdmin(identity): RequireAdmin,
     State(state): State<AuthState>,
     Json(body): Json<CreateApiKeyRequest>,
 ) -> impl IntoResponse {
@@ -687,6 +687,15 @@ async fn create_api_key_handler(
                     .into_response();
             }
         }
+    }
+
+    // Defense in depth: never allow minting scopes broader than the caller's own.
+    if !identity.can_grant_scopes(body.scopes.as_deref()) {
+        return (
+            StatusCode::FORBIDDEN,
+            "cannot mint API key with scopes broader than caller",
+        )
+            .into_response();
     }
 
     match state
@@ -710,7 +719,7 @@ async fn create_api_key_handler(
 }
 
 async fn revoke_api_key_handler(
-    _session: AuthSession,
+    _admin: RequireAdmin,
     State(state): State<AuthState>,
     axum::extract::Path(id): axum::extract::Path<i64>,
 ) -> impl IntoResponse {
@@ -729,7 +738,7 @@ async fn revoke_api_key_handler(
 // ── Passkeys (require session) ───────────────────────────────────────────────
 
 async fn list_passkeys_handler(
-    _session: AuthSession,
+    _admin: RequireAdmin,
     State(state): State<AuthState>,
 ) -> impl IntoResponse {
     match state.credential_store.list_passkeys().await {
@@ -739,7 +748,7 @@ async fn list_passkeys_handler(
 }
 
 async fn remove_passkey_handler(
-    _session: AuthSession,
+    _admin: RequireAdmin,
     State(state): State<AuthState>,
     axum::extract::Path(id): axum::extract::Path<i64>,
 ) -> impl IntoResponse {
@@ -766,7 +775,7 @@ struct RenamePasskeyRequest {
 }
 
 async fn rename_passkey_handler(
-    _session: AuthSession,
+    _admin: RequireAdmin,
     State(state): State<AuthState>,
     axum::extract::Path(id): axum::extract::Path<i64>,
     Json(body): Json<RenamePasskeyRequest>,
@@ -907,7 +916,7 @@ fn cookie_host(headers: &axum::http::HeaderMap, behind_proxy: bool) -> Option<&s
 // ── Passkey registration (requires session) ──────────────────────────────────
 
 async fn passkey_register_begin_handler(
-    _session: AuthSession,
+    _admin: RequireAdmin,
     State(state): State<AuthState>,
     Host(host): Host,
 ) -> impl IntoResponse {
@@ -944,7 +953,7 @@ struct PasskeyRegisterFinishRequest {
 }
 
 async fn passkey_register_finish_handler(
-    _session: AuthSession,
+    _admin: RequireAdmin,
     State(state): State<AuthState>,
     Host(host): Host,
     Json(body): Json<PasskeyRegisterFinishRequest>,

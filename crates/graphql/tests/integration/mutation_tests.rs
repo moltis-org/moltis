@@ -1,6 +1,6 @@
 use {async_graphql::Request, serde_json::json};
 
-use crate::common::{MockDispatch, build_test_schema};
+use crate::common::{MockDispatch, authed_request, build_test_schema};
 
 #[tokio::test]
 async fn config_set_mutation() {
@@ -9,7 +9,7 @@ async fn config_set_mutation() {
     let (schema, _) = build_test_schema(mock.clone());
 
     let res = schema
-        .execute(Request::new(
+        .execute(authed_request(
             r#"mutation { config { set(path: "theme", value: "dark") { ok } } }"#,
         ))
         .await;
@@ -28,7 +28,7 @@ async fn chat_send_mutation() {
     let (schema, _) = build_test_schema(mock.clone());
 
     let res = schema
-        .execute(Request::new(
+        .execute(authed_request(
             r#"mutation { chat { send(message: "Hello", sessionKey: "sess1") { ok } } }"#,
         ))
         .await;
@@ -43,7 +43,7 @@ async fn chat_send_mutation() {
 async fn assert_requires_session_key(query: &str, label: &str) {
     let mock = MockDispatch::new();
     let (schema, _) = build_test_schema(mock);
-    let res = schema.execute(Request::new(query)).await;
+    let res = schema.execute(authed_request(query)).await;
     assert!(
         !res.errors.is_empty(),
         "{label} without sessionKey should fail"
@@ -116,7 +116,7 @@ async fn agents_update_identity_mutation_returns_ok_on_success() {
     let (schema, _) = build_test_schema(mock.clone());
 
     let res = schema
-        .execute(Request::new(
+        .execute(authed_request(
             r#"mutation { agents { updateIdentity(input: { user_location: { latitude: 37.7749, longitude: -122.4194 } }) { ok } } }"#,
         ))
         .await;
@@ -138,7 +138,7 @@ async fn agents_update_identity_accepts_json_string_payload() {
     let (schema, _) = build_test_schema(mock.clone());
 
     let res = schema
-        .execute(Request::new(
+        .execute(authed_request(
             "mutation { agents { updateIdentity(input: \"{\\\"user_location\\\":{\\\"latitude\\\":37.0,\\\"longitude\\\":-122.0}}\") { ok } } }",
         ))
         .await;
@@ -163,7 +163,7 @@ async fn providers_oauth_start_mutation_returns_typed_shape() {
     let (schema, _) = build_test_schema(mock);
 
     let res = schema
-        .execute(Request::new(
+        .execute(authed_request(
             r#"mutation { providers { oauthStart(provider: "openai") { authUrl deviceFlow } } }"#,
         ))
         .await;
@@ -192,7 +192,7 @@ async fn cron_add_mutation() {
     let (schema, _) = build_test_schema(mock.clone());
 
     let res = schema
-        .execute(Request::new(
+        .execute(authed_request(
             r#"mutation { cron { add(input: { name: "backup" }) { ok } } }"#,
         ))
         .await;
@@ -221,7 +221,7 @@ async fn cron_run_reports_recorded_failure() {
     let (schema, _) = build_test_schema(mock);
 
     let response = schema
-        .execute(Request::new(
+        .execute(authed_request(
             r#"mutation { cron { run(id: "job-1") { ok } } }"#,
         ))
         .await;

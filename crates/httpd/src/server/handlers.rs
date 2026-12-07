@@ -132,7 +132,7 @@ pub(super) async fn ws_upgrade_handler(
     .into_response()
 }
 
-pub(super) fn websocket_origin_host(
+pub(crate) fn websocket_origin_host(
     headers: &axum::http::HeaderMap,
     behind_proxy: bool,
 ) -> Option<String> {

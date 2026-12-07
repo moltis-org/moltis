@@ -1,6 +1,6 @@
-use {async_graphql::Request, serde_json::json};
+use serde_json::json;
 
-use crate::common::{MockDispatch, build_test_schema};
+use crate::common::{MockDispatch, authed_request, build_test_schema};
 
 #[tokio::test]
 async fn introspection_returns_types() {
@@ -8,7 +8,7 @@ async fn introspection_returns_types() {
     let (schema, _) = build_test_schema(mock);
 
     let res = schema
-        .execute(Request::new(
+        .execute(authed_request(
             r#"{ __schema { queryType { name } mutationType { name } subscriptionType { name } } }"#,
         ))
         .await;
@@ -29,7 +29,7 @@ async fn introspection_lists_query_fields() {
     let (schema, _) = build_test_schema(mock);
 
     let res = schema
-        .execute(Request::new(
+        .execute(authed_request(
             r#"{ __type(name: "QueryRoot") { fields { name } } }"#,
         ))
         .await;
@@ -58,7 +58,7 @@ async fn service_error_becomes_graphql_error() {
     let mock = MockDispatch::new();
     let (schema, _) = build_test_schema(mock);
 
-    let res = schema.execute(Request::new("{ health { ok } }")).await;
+    let res = schema.execute(authed_request("{ health { ok } }")).await;
 
     assert!(!res.errors.is_empty(), "expected an error");
     assert!(
@@ -74,7 +74,7 @@ async fn subscription_types_exist_in_schema() {
     let (schema, _) = build_test_schema(mock);
 
     let res = schema
-        .execute(Request::new(
+        .execute(authed_request(
             r#"{ __type(name: "SubscriptionRoot") { fields { name } } }"#,
         ))
         .await;
@@ -111,7 +111,7 @@ async fn multiple_root_queries() {
     let (schema, _) = build_test_schema(mock);
 
     let res = schema
-        .execute(Request::new("{ health { ok } status { hostname } }"))
+        .execute(authed_request("{ health { ok } status { hostname } }"))
         .await;
 
     assert!(res.errors.is_empty(), "errors: {:?}", res.errors);
@@ -126,7 +126,7 @@ async fn parse_error_becomes_graphql_error() {
     mock.set_response("health", json!({"ok": "yes"}));
     let (schema, _) = build_test_schema(mock);
 
-    let res = schema.execute(Request::new("{ health { ok } }")).await;
+    let res = schema.execute(authed_request("{ health { ok } }")).await;
     assert!(!res.errors.is_empty(), "expected parse error");
     assert!(
         res.errors[0].message.contains("failed to parse response"),

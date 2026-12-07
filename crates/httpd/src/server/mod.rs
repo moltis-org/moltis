@@ -87,6 +87,7 @@ use ngrok::NgrokActiveTunnel;
 pub use ngrok::{NgrokController, NgrokRuntimeStatus};
 
 pub use handlers::is_same_origin;
+pub(crate) use handlers::websocket_origin_host;
 
 // Bring submodule internals into scope so that `handlers.rs` and `runtime.rs`
 // (which use `use super::*;`) can access peer-module items via glob import.
