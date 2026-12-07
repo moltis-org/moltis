@@ -24,7 +24,7 @@ async fn rewrite(
         return Ok(content);
     };
     match hooks
-        .dispatch(&HookPayload::MessageSending {
+        .dispatch_fail_closed(&HookPayload::MessageSending {
             session_key: session_key.into(),
             content: content.clone(),
         })
@@ -35,13 +35,13 @@ async fn rewrite(
             if let Some(text) = payload.get("content").and_then(serde_json::Value::as_str) {
                 return Ok(text.into());
             }
-            tracing::warn!("MessageSending modification ignored: expected content string");
-            Ok(content)
+            tracing::warn!("MessageSending modification rejected: expected string content field");
+            Err("invalid ModifyPayload: expected string `content` field".into())
         },
         Ok(HookAction::Continue) => Ok(content),
         Err(error) => {
-            tracing::warn!(%error, "MessageSending hook failed; proceeding fail-open");
-            Ok(content)
+            tracing::warn!(%error, "MessageSending hook failed; blocking response");
+            Err(error.to_string())
         },
     }
 }
@@ -188,33 +188,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn message_lifecycle_fail_open_and_empty_rewrite() {
+    async fn message_lifecycle_fail_closed_and_empty_rewrite() {
         assert!(!buffers_text(None));
         assert!(!buffers_text(Some(&HookRegistry::new())));
         assert_eq!(
             rewrite(None, "s", "original".into()).await.unwrap(),
             "original"
         );
-        for (action, fail, expected) in [
-            (HookAction::Continue, false, "original"),
-            (
-                HookAction::ModifyPayload(serde_json::json!({"content": 123})),
-                false,
-                "original",
-            ),
+        for (action, expected) in [
+            (HookAction::Continue, "original"),
             (
                 HookAction::ModifyPayload(serde_json::json!({"content": ""})),
-                false,
                 "",
             ),
-            (HookAction::Continue, true, "original"),
         ] {
-            let (hooks, _) = registry(action, fail);
+            let (hooks, _) = registry(action, false);
             assert_eq!(
                 rewrite(Some(&hooks), "s", "original".into()).await.unwrap(),
                 expected
             );
         }
+
+        // Malformed ModifyPayload fails closed rather than leaking unfiltered text.
+        let (malformed_hooks, _) = registry(
+            HookAction::ModifyPayload(serde_json::json!({"content": 123})),
+            false,
+        );
+        let malformed_err = rewrite(Some(&malformed_hooks), "s", "original".into())
+            .await
+            .unwrap_err();
+        assert!(malformed_err.contains("content"), "{malformed_err}");
+
+        // Failing handler and circuit-broken handler both fail closed.
+        let (failing_hooks, _) = registry(HookAction::Continue, true);
+        let failing_hooks =
+            failing_hooks.with_circuit_breaker(1, std::time::Duration::from_secs(60));
+        let first_err = rewrite(Some(&failing_hooks), "s", "original".into())
+            .await
+            .unwrap_err();
+        assert!(first_err.contains("hook failed"), "{first_err}");
+        let breaker_err = rewrite(Some(&failing_hooks), "s", "original".into())
+            .await
+            .unwrap_err();
+        assert!(breaker_err.contains("disabled"), "{breaker_err}");
     }
 
     #[tokio::test]
@@ -224,6 +240,15 @@ mod tests {
         assert!(buffers_text(Some(&hooks)));
         assert_eq!(
             rewrite(Some(&hooks), "s", "original".into()).await.unwrap(),
+            "original"
+        );
+
+        let (failing_hooks, _) = registry(HookAction::Continue, true);
+        let failing_hooks = failing_hooks.with_dry_run(true);
+        assert_eq!(
+            rewrite(Some(&failing_hooks), "s", "original".into())
+                .await
+                .unwrap(),
             "original"
         );
     }

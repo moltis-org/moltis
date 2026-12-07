@@ -400,7 +400,12 @@ pub(crate) async fn finish_agent_run(
         request_usage: usage_accumulator.request(),
         raw_llm_responses,
     };
-    if let Some(hooks) = hook_registry {
+    // Match chat's empty zero-token provider-failure check so failed turns
+    // never fire completion hooks.
+    let is_empty_zero_token_failure = result.text.trim().is_empty()
+        && result.usage.output_tokens == 0
+        && result.tool_calls_made == 0;
+    if !is_empty_zero_token_failure && let Some(hooks) = hook_registry {
         let payload = HookPayload::AgentEnd {
             session_key: session_key.to_string(),
             text: result.text.clone(),

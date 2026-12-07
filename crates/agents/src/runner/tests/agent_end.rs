@@ -240,3 +240,67 @@ async fn agent_end_non_streaming_error_does_not_dispatch() {
     check_agent_end(false, false, true).await;
     check_agent_end(false, true, true).await;
 }
+
+#[tokio::test]
+async fn agent_end_empty_zero_token_response_does_not_dispatch() {
+    for streaming in [true, false] {
+        let mut responses = VecDeque::new();
+        responses.push_back(Ok(CompletionResponse {
+            text: Some("   ".into()),
+            reasoning: None,
+            tool_calls: vec![],
+            usage: Usage::default(),
+        }));
+        let provider = Arc::new(ScriptedProvider {
+            responses: Mutex::new(responses),
+            streaming,
+        });
+        let tools = ToolRegistry::new();
+        let payloads = Arc::new(Mutex::new(Vec::new()));
+        let mut hooks = HookRegistry::new();
+        hooks.register(Arc::new(EndHook {
+            payloads: Arc::clone(&payloads),
+        }));
+        let hooks = Some(Arc::new(hooks));
+        let context = Some(serde_json::json!({"_session_key": "empty-session"}));
+        let user = UserContent::text("Hello?");
+
+        let result = if streaming {
+            run_agent_loop_streaming(
+                provider.clone(),
+                &tools,
+                "Test bot",
+                &user,
+                None,
+                None,
+                context,
+                hooks,
+                None,
+                None,
+            )
+            .await
+        } else {
+            run_agent_loop_with_context(
+                provider.clone(),
+                &tools,
+                "Test bot",
+                &user,
+                None,
+                None,
+                context,
+                hooks,
+                None,
+            )
+            .await
+        };
+
+        let result = result.unwrap();
+        assert!(result.text.is_empty());
+        assert_eq!(result.usage.output_tokens, 0);
+        assert_eq!(result.tool_calls_made, 0);
+        assert!(
+            payloads.lock().unwrap().is_empty(),
+            "empty zero-token response must not fire AgentEnd (streaming={streaming})"
+        );
+    }
+}

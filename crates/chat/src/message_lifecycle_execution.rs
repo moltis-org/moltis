@@ -613,3 +613,95 @@ async fn message_lifecycle_stream_without_subscribers_keeps_deltas() {
     );
     assert!(draft.to_string().contains("original"));
 }
+
+#[tokio::test]
+async fn message_lifecycle_tools_empty_zero_token_response_has_no_completion_hooks() {
+    let runtime = Arc::new(Runtime::default());
+    let state: Arc<dyn ChatRuntime> = runtime.clone();
+    let terminal = Arc::new(RwLock::new(HashSet::new()));
+    let drafts = Arc::new(RwLock::new(HashMap::from([(
+        "session".into(),
+        ActiveAssistantDraft::new("run", "test", "test", None),
+    )])));
+    let persona = PromptPersona {
+        config: Default::default(),
+        identity: Default::default(),
+        user: Default::default(),
+        soul_text: None,
+        boot_text: None,
+        agents_text: None,
+        tools_text: None,
+        guidelines_text: None,
+        memory_text: None,
+        memory_status: PromptMemoryStatus {
+            style: Default::default(),
+            mode: Default::default(),
+            write_mode: Default::default(),
+            snapshot_active: false,
+            present: false,
+            chars: 0,
+            path: None,
+            file_source: None,
+        },
+    };
+    let provider = Arc::new(Provider {
+        events: Mutex::new(vec![StreamEvent::Done(Usage::default())]),
+    });
+    let (hooks, seen) = registry(HookAction::Continue, false);
+    let output = crate::run_with_tools::run_with_tools(
+        persona,
+        &state,
+        &Arc::new(RwLock::new(Default::default())),
+        "run",
+        provider,
+        "test",
+        &Arc::new(RwLock::new(
+            moltis_agents::tool_registry::ToolRegistry::new(),
+        )),
+        &moltis_agents::UserContent::Text("hello".into()),
+        "test",
+        &[],
+        "session",
+        "main",
+        ReplyMedium::Text,
+        None,
+        None,
+        0,
+        &[],
+        Some(Arc::new(hooks)),
+        None,
+        None,
+        None,
+        false,
+        None,
+        None,
+        None,
+        Some(drafts),
+        &Arc::new(RwLock::new(HashMap::new())),
+        &terminal,
+        None,
+        None,
+        true,
+    )
+    .await;
+    assert!(output.is_none());
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "empty zero-token provider failure must not emit AgentEnd or MessageSending"
+    );
+}
+
+#[tokio::test]
+async fn message_lifecycle_failing_hook_blocks_unfiltered_reply() {
+    let (hooks, _) = registry(HookAction::Continue, true);
+    let (output, runtime, committed, draft) =
+        execute_mode(Some(hooks), tool_events(), Some(ReplyMedium::Voice)).await;
+    assert!(output.is_none());
+    assert!(committed);
+    assert!(runtime.tts.0.lock().unwrap().is_empty());
+    let texts = runtime.outbound.texts.lock().unwrap();
+    assert_eq!(texts.len(), 1);
+    assert!(!texts[0].contains("original"));
+    assert!(texts[0].contains("hook failed"));
+    assert!(!draft.to_string().contains("original"));
+}

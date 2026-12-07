@@ -75,8 +75,10 @@ For model-backed chat turns (with or without tools), `MessageSending` receives
 `session_key` and the final response `content`. `ModifyPayload` must return an
 object with a string `content` field. That text is used for the final web event,
 session history, channel replies, push notifications, and TTS. An empty rewrite
-is allowed and suppresses channel text and voice output. Malformed modifications
-and hook errors fail open, preserving the original text.
+is allowed and suppresses channel text and voice output. `MessageSending` fails
+closed: malformed modifications (missing a string `content` field), handler
+errors, and handlers disabled by the circuit breaker block publication rather
+than leaking unfiltered responses (dry-run mode still logs without blocking).
 
 When any `MessageSending` handler is registered, assistant text and reasoning
 previews are withheld, including reconnect drafts and channel text streaming.
