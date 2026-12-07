@@ -389,8 +389,22 @@ impl McpClient {
         match result {
             Err(Error::Transport(McpTransportError::SessionLost)) => {
                 self.recover_session(generation).await?;
-                let _state = self.session_recovery.read().await;
-                self.transport.request(method, params).await
+                let (retry_generation, retry_result) = {
+                    let state = self.session_recovery.read().await;
+                    let retry_generation = state.generation;
+                    let retry_result = self.transport.request(method, params).await;
+                    (retry_generation, retry_result)
+                };
+                if matches!(
+                    retry_result,
+                    Err(Error::Transport(McpTransportError::SessionLost))
+                ) {
+                    let mut state = self.session_recovery.write().await;
+                    if state.generation == retry_generation {
+                        state.failed_generation = Some(retry_generation);
+                    }
+                }
+                retry_result
             },
             result => result,
         }
@@ -1188,6 +1202,9 @@ mod tests {
         ));
         assert_eq!(transport.initialize_calls.load(Ordering::SeqCst), 1);
         assert_eq!(transport.tool_calls.load(Ordering::SeqCst), 2);
+        // Repeated SessionLost after recovery must mark the client unhealthy
+        // so the health monitor restarts the server instead of leaving it wedged.
+        assert!(!client.is_alive().await);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -165,7 +165,7 @@ pub enum ToolContent {
         mime_type: Option<String>,
     },
     /// Forward-compatible fallback for unrecognized content block types.
-    #[serde(other)]
+    #[serde(other, rename = "unknown")]
     Unknown,
 }
 
