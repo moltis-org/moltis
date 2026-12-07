@@ -22,23 +22,18 @@ const MAX_IDEMPOTENCY_BODY_BYTES: usize = 1024 * 1024;
 /// Maximum accepted deduplication key length.
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 256;
 
-#[derive(serde::Deserialize)]
-struct TeamsActivityId {
-    id: Option<String>,
-}
-
 fn extract_idempotency_key(body: &[u8]) -> Option<String> {
-    if body.len() > MAX_IDEMPOTENCY_BODY_BYTES {
-        return None;
-    }
-    serde_json::from_slice::<TeamsActivityId>(body)
-        .ok()
-        .and_then(|activity| activity.id)
-        .filter(|id| {
-            !id.is_empty()
-                && id.len() <= MAX_IDEMPOTENCY_KEY_LEN
-                && !id.bytes().any(|b| b.is_ascii_control())
-        })
+    moltis_channels::extract_top_level_json_string_field(
+        body,
+        "id",
+        MAX_IDEMPOTENCY_BODY_BYTES,
+        MAX_IDEMPOTENCY_KEY_LEN,
+    )
+    .filter(|id| {
+        !id.is_empty()
+            && id.len() <= MAX_IDEMPOTENCY_KEY_LEN
+            && !id.bytes().any(|b| b.is_ascii_control())
+    })
 }
 
 /// Teams webhook verifier using shared-secret comparison.

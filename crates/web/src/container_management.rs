@@ -45,6 +45,55 @@ pub(crate) fn managed_container_name(
         })
 }
 
+pub(crate) enum ManagedContainerError {
+    NotFound,
+    Runtime(String),
+}
+
+/// Resolve a caller-supplied container name against live managed containers
+/// reported by the local runtime so container CLI commands never receive
+/// raw HTTP path strings.
+async fn resolve_managed_container_name(
+    config: &moltis_config::MoltisConfig,
+    router: Option<&SandboxRouter>,
+    name: &str,
+) -> Result<Option<String>, ManagedContainerError> {
+    let prefixes = managed_container_prefixes(config, router);
+    let containers = moltis_tools::sandbox::list_running_containers_for_prefixes(&prefixes)
+        .await
+        .map_err(|e| ManagedContainerError::Runtime(e.to_string()))?;
+    Ok(containers
+        .into_iter()
+        .find(|container| container.name == name)
+        .map(|container| container.name))
+}
+
+pub(crate) async fn stop_managed_container(
+    config: &moltis_config::MoltisConfig,
+    router: Option<&SandboxRouter>,
+    name: &str,
+) -> Result<(), ManagedContainerError> {
+    let Some(resolved) = resolve_managed_container_name(config, router, name).await? else {
+        return Err(ManagedContainerError::NotFound);
+    };
+    moltis_tools::sandbox::stop_container(&resolved)
+        .await
+        .map_err(|e| ManagedContainerError::Runtime(e.to_string()))
+}
+
+pub(crate) async fn remove_managed_container(
+    config: &moltis_config::MoltisConfig,
+    router: Option<&SandboxRouter>,
+    name: &str,
+) -> Result<(), ManagedContainerError> {
+    let Some(resolved) = resolve_managed_container_name(config, router, name).await? else {
+        return Ok(());
+    };
+    moltis_tools::sandbox::remove_container(&resolved)
+        .await
+        .map_err(|e| ManagedContainerError::Runtime(e.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

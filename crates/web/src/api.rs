@@ -19,7 +19,10 @@ use {
 
 pub use crate::image_input::ImageRequest;
 use crate::{
-    container_management::{managed_container_name, managed_container_prefixes},
+    container_management::{
+        ManagedContainerError, managed_container_name, managed_container_prefixes,
+        remove_managed_container, stop_managed_container,
+    },
     image_input::{ImageInputError, package_check_args, parse_image_request},
     templates::{build_nav_counts, onboarding_completed},
 };
@@ -1314,12 +1317,23 @@ pub async fn api_stop_container_handler(
             "container name does not match expected prefix",
         );
     }
-    match moltis_tools::sandbox::stop_container(&name).await {
+    match stop_managed_container(
+        &state.gateway.config,
+        state.gateway.sandbox_router.as_deref(),
+        &name,
+    )
+    .await
+    {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(e) => api_error_response(
+        Err(ManagedContainerError::NotFound) => api_error_response(
+            StatusCode::NOT_FOUND,
+            SANDBOX_CONTAINER_STOP_FAILED,
+            "container not found",
+        ),
+        Err(ManagedContainerError::Runtime(e)) => api_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             SANDBOX_CONTAINER_STOP_FAILED,
-            e.to_string(),
+            e,
         ),
     }
 }
@@ -1339,13 +1353,22 @@ pub async fn api_remove_container_handler(
             "container name does not match expected prefix",
         );
     }
-    match moltis_tools::sandbox::remove_container(&name).await {
+    match remove_managed_container(
+        &state.gateway.config,
+        state.gateway.sandbox_router.as_deref(),
+        &name,
+    )
+    .await
+    {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(e) => api_error_response(
+        Err(ManagedContainerError::Runtime(e)) => api_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             SANDBOX_CONTAINER_REMOVE_FAILED,
-            e.to_string(),
+            e,
         ),
+        Err(ManagedContainerError::NotFound) => {
+            Json(serde_json::json!({ "ok": true })).into_response()
+        },
     }
 }
 

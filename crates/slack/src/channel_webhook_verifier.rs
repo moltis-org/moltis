@@ -61,16 +61,6 @@ const MAX_IDEMPOTENCY_BODY_BYTES: usize = 1024 * 1024;
 /// Maximum accepted deduplication key length.
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 256;
 
-#[derive(serde::Deserialize)]
-struct SlackEventEnvelope {
-    event_id: Option<String>,
-}
-
-#[derive(serde::Deserialize)]
-struct SlackInteractionPayload {
-    trigger_id: Option<String>,
-}
-
 fn is_valid_idempotency_key(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_IDEMPOTENCY_KEY_LEN
@@ -89,10 +79,13 @@ fn idempotency_key(body: &[u8]) -> Option<String> {
         return None;
     }
 
-    if let Some(event_id) = serde_json::from_slice::<SlackEventEnvelope>(body)
-        .ok()
-        .and_then(|envelope| envelope.event_id)
-        .filter(|value| is_valid_idempotency_key(value))
+    if let Some(event_id) = moltis_channels::extract_top_level_json_string_field(
+        body,
+        "event_id",
+        MAX_IDEMPOTENCY_BODY_BYTES,
+        MAX_IDEMPOTENCY_KEY_LEN,
+    )
+    .filter(|value| is_valid_idempotency_key(value))
     {
         return Some(event_id);
     }
@@ -104,9 +97,14 @@ fn idempotency_key(body: &[u8]) -> Option<String> {
     }
 
     form_value(body, "payload")
-        .filter(|payload| payload.len() <= MAX_IDEMPOTENCY_BODY_BYTES)
-        .and_then(|payload| serde_json::from_str::<SlackInteractionPayload>(&payload).ok())
-        .and_then(|payload| payload.trigger_id)
+        .and_then(|payload| {
+            moltis_channels::extract_top_level_json_string_field(
+                payload.as_bytes(),
+                "trigger_id",
+                MAX_IDEMPOTENCY_BODY_BYTES,
+                MAX_IDEMPOTENCY_KEY_LEN,
+            )
+        })
         .filter(|value| is_trigger_id(value) && is_valid_idempotency_key(value))
 }
 
