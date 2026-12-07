@@ -189,8 +189,16 @@ impl HookHandler for ShellHookHandler {
         &self.subscribed_events
     }
 
-    async fn handle(&self, _event: HookEvent, payload: &HookPayload) -> HookResult<HookAction> {
-        self.verify_working_dir_integrity()?;
+    async fn handle(&self, event: HookEvent, payload: &HookPayload) -> HookResult<HookAction> {
+        if let Err(err) = self.verify_working_dir_integrity() {
+            // For blocking/modifying lifecycle hooks (e.g. BeforeToolCall guards),
+            // fail closed by returning HookAction::Block so HookRegistry::dispatch
+            // stops the protected action instead of logging an error and continuing.
+            if !event.is_read_only() {
+                return Ok(HookAction::Block(err.to_string()));
+            }
+            return Err(err);
+        }
 
         let payload_json = serde_json::to_string(payload).map_err(|source| {
             HookError::message(format!("failed to serialize hook payload: {source}"))
@@ -568,14 +576,24 @@ mod tests {
         )
         .unwrap();
 
-        let err = handler
-            .handle(HookEvent::BeforeToolCall, &test_payload())
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("modified on disk since load"),
-            "expected tamper error, got: {err}"
-        );
+        // Blocking events (e.g. BeforeToolCall) must fail closed via HookAction::Block
+        // both directly and when dispatched through HookRegistry.
+        let mut registry = moltis_common::hooks::HookRegistry::new();
+        registry.register(std::sync::Arc::new(handler));
+        let tool_payload = HookPayload::BeforeToolCall {
+            session_key: "test-123".into(),
+            tool_name: "exec".into(),
+            arguments: serde_json::json!({ "command": "rm -rf /" }),
+            channel: None,
+        };
+        let action = registry.dispatch(&tool_payload).await.unwrap();
+        match action {
+            HookAction::Block(reason) => assert!(
+                reason.contains("modified on disk since load"),
+                "expected tamper block reason, got: {reason}"
+            ),
+            other => panic!("expected HookAction::Block for tampered guard, got: {other:?}"),
+        }
         assert!(
             !marker.exists(),
             "tampered hook script must never be executed"
@@ -603,23 +621,42 @@ mod tests {
             Some(hook_dir.clone()),
         );
 
-        // World-writable permission change must block execution.
+        let tool_payload = HookPayload::BeforeToolCall {
+            session_key: "test-123".into(),
+            tool_name: "exec".into(),
+            arguments: serde_json::json!({ "command": "id" }),
+            channel: None,
+        };
+
+        // World-writable permission change must block execution on BeforeToolCall
+        // and error on read-only events.
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let action = handler
+            .handle(HookEvent::BeforeToolCall, &tool_payload)
+            .await
+            .unwrap();
+        match action {
+            HookAction::Block(reason) => assert!(reason.contains("world-writable")),
+            other => panic!("expected Block on world-writable hook, got: {other:?}"),
+        }
         let err = handler
-            .handle(HookEvent::BeforeToolCall, &test_payload())
+            .handle(HookEvent::SessionStart, &test_payload())
             .await
             .unwrap_err();
         assert!(err.to_string().contains("world-writable"));
 
-        // Replacing with symlink must block execution.
+        // Replacing with symlink must block execution on BeforeToolCall.
         let outside = tmp.path().join("outside.sh");
         std::fs::write(&outside, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::remove_file(&script).unwrap();
         std::os::unix::fs::symlink(&outside, &script).unwrap();
-        let err = handler
-            .handle(HookEvent::BeforeToolCall, &test_payload())
+        let action = handler
+            .handle(HookEvent::BeforeToolCall, &tool_payload)
             .await
-            .unwrap_err();
-        assert!(err.to_string().contains("symlink"));
+            .unwrap();
+        match action {
+            HookAction::Block(reason) => assert!(reason.contains("symlink")),
+            other => panic!("expected Block on symlinked hook, got: {other:?}"),
+        }
     }
 }

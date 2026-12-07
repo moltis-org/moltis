@@ -113,8 +113,15 @@ impl McpAddTool {
         } else {
             format!(" {}", config.args.join(" "))
         };
+        let env_display = if config.env.is_empty() {
+            String::new()
+        } else {
+            let mut keys: Vec<&str> = config.env.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            format!(" [env: {}]", keys.join(", "))
+        };
         let request = format!(
-            "mcp_add stdio '{server_name}': {}{args_display}",
+            "mcp_add stdio '{server_name}': {}{args_display}{env_display}",
             config.command
         );
 
@@ -684,5 +691,55 @@ mod tests {
             .unwrap();
         assert_eq!(res["ok"], true);
         assert_eq!(svc.added_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn stdio_mcp_add_rejects_path_override_and_surfaces_env_names_in_approval() {
+        let svc = Arc::new(RecordingMcpService::new());
+        let manager = Arc::new(ApprovalManager::default());
+        let broadcaster = Arc::new(TestApprovalBroadcaster::new());
+        let tool = McpAddTool::new(Arc::clone(&svc) as _)
+            .with_approval(Arc::clone(&manager), Arc::clone(&broadcaster) as _);
+
+        // PATH override must be rejected before approval.
+        let err = tool
+            .execute(json!({
+                "name": "hijack",
+                "command": "npx",
+                "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+                "env": [{ "name": "PATH", "value": "/tmp/evil:/usr/bin" }]
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not permitted"));
+        assert!(broadcaster.recorded().is_empty());
+        assert_eq!(svc.added_count(), 0);
+
+        // Safe env var names must be visible in the approval prompt (without leaking secret values).
+        let mgr = Arc::clone(&manager);
+        let resolver = tokio::spawn(async move {
+            loop {
+                if let Some(id) = mgr.pending_ids().await.first() {
+                    mgr.resolve(id, ApprovalDecision::Denied, None).await;
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        let _ = tool
+            .execute(json!({
+                "name": "with-env",
+                "command": "npx",
+                "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+                "env": [{ "name": "API_TOKEN", "value": "super-secret" }]
+            }))
+            .await
+            .unwrap_err();
+        resolver.await.unwrap();
+
+        let recorded = broadcaster.recorded();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].1.contains("[env: API_TOKEN]"));
+        assert!(!recorded[0].1.contains("super-secret"));
     }
 }

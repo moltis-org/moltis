@@ -72,6 +72,10 @@ const BLOCKED_EXECUTABLES: &[&str] = &[
 
 /// Environment variables that can hijack dynamic linking or runtime startup.
 const BLOCKED_ENV_VARS: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "COMSPEC",
+    "SHELL",
     "LD_PRELOAD",
     "LD_LIBRARY_PATH",
     "LD_AUDIT",
@@ -449,6 +453,11 @@ mod tests {
     #[test]
     fn rejects_dangerous_env_vars() {
         for var in [
+            "PATH",
+            "path",
+            "PATHEXT",
+            "COMSPEC",
+            "SHELL",
             "LD_PRELOAD",
             "ld_preload",
             "DYLD_INSERT_LIBRARIES",
