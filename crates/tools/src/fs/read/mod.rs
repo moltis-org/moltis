@@ -11,6 +11,9 @@
 pub(crate) mod image;
 pub(crate) mod pdf;
 
+#[cfg(test)]
+mod sandbox_pdf_tests;
+
 mod tool;
 
 pub use tool::*;

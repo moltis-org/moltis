@@ -410,12 +410,22 @@ fn build_globset(patterns: &[String], field: &str) -> std::result::Result<GlobSe
 }
 
 /// Check path policy and return a typed error payload if the path is
-/// denied. Canonicalize before calling so symlinks can't bypass the
-/// allowlist.
+/// denied. Canonicalize host paths before calling so symlinks can't
+/// bypass the allowlist; lexical normalization also runs here so
+/// uncanonicalized sandbox paths containing `..` cannot traverse past
+/// allow/deny globs.
 #[must_use]
 pub fn enforce_path_policy(policy: &FsPathPolicy, path: &Path) -> Option<Value> {
-    let reason = policy.check(path)?;
-    Some(path_denied_payload(path, reason))
+    let normalized = crate::fs::protected_paths::normalize_lexical(path);
+    if let Some(reason) = policy.check(&normalized) {
+        return Some(path_denied_payload(path, reason));
+    }
+    if normalized != path
+        && let Some(reason) = policy.check_deny_only(path)
+    {
+        return Some(path_denied_payload(path, reason));
+    }
+    None
 }
 
 /// Variant of [`enforce_path_policy`] that only considers the deny list.
@@ -425,8 +435,16 @@ pub fn enforce_path_policy(policy: &FsPathPolicy, path: &Path) -> Option<Value> 
 /// file filtering still applies the full policy.
 #[must_use]
 pub fn enforce_path_policy_deny_only(policy: &FsPathPolicy, path: &Path) -> Option<Value> {
-    let reason = policy.check_deny_only(path)?;
-    Some(path_denied_payload(path, reason))
+    let normalized = crate::fs::protected_paths::normalize_lexical(path);
+    if let Some(reason) = policy.check_deny_only(&normalized) {
+        return Some(path_denied_payload(path, reason));
+    }
+    if normalized != path
+        && let Some(reason) = policy.check_deny_only(path)
+    {
+        return Some(path_denied_payload(path, reason));
+    }
+    None
 }
 
 fn path_denied_payload(path: &Path, reason: &str) -> Value {
