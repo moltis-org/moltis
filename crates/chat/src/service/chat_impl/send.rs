@@ -708,7 +708,15 @@ impl LiveChatService {
                     // attached a reply target (web-UI-on-bound-session or an
                     // inbound channel message), re-register it so
                     // `deliver_channel_error` has a destination to drain.
-                    if let Some(target) = deferred_channel_target.clone() {
+                    if let Some(target) = deferred_channel_target.clone()
+                        && (!channel_bound_web
+                            || channel_security::allow_channel_bound_delivery(
+                                &self.state,
+                                &session_key,
+                                &target,
+                            )
+                            .await)
+                    {
                         self.state.push_channel_reply(&session_key, target).await;
                         let error_obj = serde_json::json!({
                             "type": "message_rejected",
@@ -1121,7 +1129,15 @@ impl LiveChatService {
             }
             let permit = permit; // hold permit until agent run completes
             let ctx_ref = project_context.as_deref();
-            if let Some(target) = deferred_channel_target {
+            if let Some(target) = deferred_channel_target
+                && (!channel_bound_web
+                    || channel_security::allow_channel_bound_delivery(
+                        &state,
+                        &session_key_clone,
+                        &target,
+                    )
+                    .await)
+            {
                 // Register the channel reply target only after we own the
                 // session permit, so queued messages keep per-message routing.
                 state.push_channel_reply(&session_key_clone, target).await;

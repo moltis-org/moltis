@@ -29,7 +29,7 @@ export interface SessionMeta {
 	sandbox_backend?: string | null;
 	worktree_branch?: string;
 	channelBinding?: ChannelBinding | null;
-	activeChannel?: string;
+	activeChannel?: boolean | string;
 	parentSessionKey?: string | null;
 	forkPoint?: number | null;
 	mcpDisabled?: boolean;

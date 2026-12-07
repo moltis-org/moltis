@@ -234,6 +234,39 @@ fn discord_dm_forwarded_by_adapter_is_direct_and_guild_stays_shared() {
 }
 
 #[test]
+fn matrix_dm_forwarded_by_adapter_is_direct_and_room_stays_shared() {
+    let dm = ChannelReplyTarget {
+        direct_chat: true,
+        channel_type: ChannelType::Matrix,
+        account_id: "bot".into(),
+        chat_id: "!dm:example.org".into(),
+        message_id: None,
+        thread_id: None,
+        ack_message_id: None,
+    };
+    let room = ChannelReplyTarget {
+        direct_chat: false,
+        ..dm.clone()
+    };
+
+    assert!(!is_shared_channel_target(&dm));
+    assert!(is_shared_channel_target(&room));
+    assert!(is_trusted_channel_turn(ChannelSenderRole::Operator, &dm));
+    assert!(!is_trusted_channel_turn(ChannelSenderRole::Guest, &dm));
+    assert!(!is_trusted_channel_turn(ChannelSenderRole::Operator, &room));
+    assert!(is_channel_command_authorized(
+        moltis_channels::commands::CommandPrivilege::OperatorDirect,
+        ChannelSenderRole::Operator,
+        &dm
+    ));
+    assert!(!is_channel_command_authorized(
+        moltis_channels::commands::CommandPrivilege::OperatorDirect,
+        ChannelSenderRole::Operator,
+        &room
+    ));
+}
+
+#[test]
 fn direct_chat_hint_cannot_make_an_id_classified_group_direct() {
     let telegram_group = ChannelReplyTarget {
         direct_chat: true,

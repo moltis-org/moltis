@@ -51,22 +51,36 @@ function releaseControl(page) {
 
 // Mark the active session as attached to a Telegram chat whose own default
 // session key differs from this session's key — the shape `/attach` produces.
+// Keep the synthetic binding intact across background `fetchSessions()` or WS
+// `session` refreshes (for example, ACP auto-bind on hosts with local CLIs).
 async function markSessionAttached(page) {
+	const syntheticBinding = {
+		channel_type: "telegram",
+		account_id: "bot1",
+		chat_id: "123",
+	};
+
 	await expect
 		.poll(
 			() =>
-				page.evaluate(() => {
+				page.evaluate((binding) => {
 					const store = window.__moltis_stores?.sessionStore;
 					const session = store?.activeSession?.value;
 					if (!session) return false;
-					session.channelBinding = {
-						channel_type: "telegram",
-						account_id: "bot1",
-						chat_id: "123",
-					};
+					const targetKey = session.key;
+					if (!store.__syntheticReleaseWrapped) {
+						const patchEntry = (entry) =>
+							entry && entry.key === targetKey ? { ...entry, channelBinding: binding } : entry;
+						const origSetAll = store.setAll.bind(store);
+						store.setAll = (list) => origSetAll(Array.isArray(list) ? list.map(patchEntry) : list);
+						const origUpsert = store.upsert.bind(store);
+						store.upsert = (entry) => origUpsert(patchEntry(entry));
+						store.__syntheticReleaseWrapped = true;
+					}
+					session.channelBinding = binding;
 					session.dataVersion.value++;
 					return true;
-				}),
+				}, syntheticBinding),
 			{ timeout: 10_000 },
 		)
 		.toBe(true);

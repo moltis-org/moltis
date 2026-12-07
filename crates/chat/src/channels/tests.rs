@@ -213,3 +213,18 @@ async fn generated_image_payload_dispatches_to_matrix_as_media() {
     assert_eq!(media.mime_type, "image/webp");
     assert_eq!(media.url, "data:image/webp;base64,d2VicA==");
 }
+
+#[test]
+fn is_channel_session_key_matches_all_known_channel_prefixes() {
+    for ct in ChannelType::ALL {
+        let key = format!("{}:acct:chat", ct.as_str());
+        assert!(
+            is_channel_session_key(&key),
+            "expected {key} to be recognized as a channel session key"
+        );
+    }
+    assert!(!is_channel_session_key("main"));
+    assert!(!is_channel_session_key("session:abc"));
+    assert!(!is_channel_session_key("cron:nightly"));
+    assert!(!is_channel_session_key("telegram"));
+}
