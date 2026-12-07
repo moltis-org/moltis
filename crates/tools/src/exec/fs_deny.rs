@@ -129,13 +129,105 @@ impl ExecFsDenyPolicy {
         }
 
         for token in &tokens {
-            for candidate in extract_path_candidates(token, working_dir) {
-                if self.matches_path(&candidate) {
-                    return Err(Error::message(format!(
-                        "exec denied: path '{}' matches tools.exec.fs_deny_paths",
-                        candidate.display()
-                    )));
+            self.check_token(token, working_dir)?;
+        }
+
+        Ok(())
+    }
+
+    fn check_candidate(&self, candidate: &Path) -> Result<()> {
+        if self.matches_path(candidate) {
+            return Err(Error::message(format!(
+                "exec denied: path '{}' matches tools.exec.fs_deny_paths",
+                candidate.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Inspect a single tokenized shell word against `fs_deny_paths`, streaming
+    /// candidate paths one at a time without accumulating a growing `Vec`.
+    fn check_token(&self, token: &ShellToken, working_dir: Option<&Path>) -> Result<()> {
+        let val = token.value.as_str();
+        if val.is_empty() {
+            return Ok(());
+        }
+
+        // For `key=value` or `--flag=value` (e.g. `dd if=/etc/shadow`, `--file=/data/secrets/key`),
+        // inspect the value portion as a candidate path.
+        if let Some((_, rhs)) = val.split_once('=')
+            && !rhs.is_empty()
+            && let Some(p) = resolve_candidate_path(rhs, working_dir, true)
+        {
+            self.check_candidate(&p)?;
+        }
+
+        // Command names like `cat` or `git` without `/` are executables, not paths.
+        if token.is_command_pos && !looks_explicitly_path_like(val) {
+            return Ok(());
+        }
+
+        // Handle option tokens starting with `-` (unless this is a redirect target):
+        // short options can carry attached path values without whitespace or `=`
+        // (e.g. `grep -f/data/secrets/patterns`, `grep -nnnnnnnnf.env`,
+        // `grep -f../secrets/key`, `tar -C/data/secrets`).
+        if !token.is_redirect_target && val.starts_with('-') {
+            return self.check_attached_option_paths(val, working_dir);
+        }
+
+        if let Some(p) = resolve_candidate_path(val, working_dir, token.is_redirect_target) {
+            self.check_candidate(&p)?;
+        }
+
+        Ok(())
+    }
+
+    /// Stream-check path values attached directly to CLI options while keeping
+    /// peak memory O(PATH_MAX) and failing closed on oversized single-dash options
+    /// whose splits exceed `MAX_OPTION_PATH_BYTES`.
+    fn check_attached_option_paths(&self, val: &str, working_dir: Option<&Path>) -> Result<()> {
+        if val.starts_with('-') && !val.starts_with("--") {
+            if val.len() > MAX_OPTION_PATH_BYTES {
+                return Err(Error::message(
+                    "exec denied: single-dash option argument exceeds path-inspection length \
+                     limit while tools.exec.fs_deny_paths is configured",
+                ));
+            }
+            for (idx, ch) in val.char_indices().skip(1) {
+                if !ch.is_ascii_alphanumeric() {
+                    break;
                 }
+                let rest_start = idx + ch.len_utf8();
+                let rest = &val[rest_start..];
+                if rest.is_empty() {
+                    break;
+                }
+                if let Some(p) = resolve_candidate_path(rest, working_dir, true) {
+                    self.check_candidate(&p)?;
+                }
+            }
+        }
+
+        // Also inspect any `-...` token containing `/` starting from `/`, `./`,
+        // `../`, or `~/`.
+        if let Some(slash_idx) = val.find('/') {
+            let candidate_slice = if slash_idx >= 2 && val[..slash_idx].ends_with("..") {
+                &val[slash_idx - 2..]
+            } else if slash_idx >= 1
+                && (val[..slash_idx].ends_with('.') || val[..slash_idx].ends_with('~'))
+            {
+                &val[slash_idx - 1..]
+            } else {
+                &val[slash_idx..]
+            };
+            if candidate_slice.len() > MAX_OPTION_PATH_BYTES {
+                return Err(Error::message(
+                    "exec denied: option path argument exceeds path-inspection length limit \
+                     while tools.exec.fs_deny_paths is configured",
+                ));
+            }
+            if let Some(p) = resolve_candidate_path(candidate_slice, working_dir, true) {
+                self.check_candidate(&p)?;
             }
         }
 
@@ -494,98 +586,10 @@ fn opaque_command_reason(bin: &str) -> Option<&'static str> {
     None
 }
 
-fn extract_path_candidates(token: &ShellToken, working_dir: Option<&Path>) -> Vec<PathBuf> {
-    let mut raw_values = Vec::new();
-    let val = token.value.as_str();
-    if val.is_empty() {
-        return raw_values;
-    }
-
-    // For `key=value` or `--flag=value` (e.g. `dd if=/etc/shadow`, `--file=/data/secrets/key`),
-    // inspect the value portion as a candidate path.
-    if let Some((_, rhs)) = val.split_once('=')
-        && !rhs.is_empty()
-        && let Some(p) = resolve_candidate_path(rhs, working_dir, true)
-    {
-        raw_values.push(p);
-    }
-
-    // Command names like `cat` or `git` without `/` are executables, not paths.
-    if token.is_command_pos && !looks_explicitly_path_like(val) {
-        return raw_values;
-    }
-
-    // Handle option tokens starting with `-` (unless this is a redirect target):
-    // short options can carry attached path values without whitespace or `=`
-    // (e.g. `grep -f/data/secrets/patterns`, `grep -nf/data/secrets/patterns`,
-    // `grep -f../secrets/key`, `grep -f.env`, `tar -C/data/secrets`).
-    if !token.is_redirect_target && val.starts_with('-') {
-        extract_attached_option_paths(val, working_dir, &mut raw_values);
-        return raw_values;
-    }
-
-    if let Some(p) = resolve_candidate_path(val, working_dir, token.is_redirect_target) {
-        raw_values.push(p);
-    }
-
-    raw_values
-}
-
-/// Maximum number of leading short-option flag characters to split when
-/// extracting attached path arguments.
-const MAX_SHORT_OPTION_PREFIX_LEN: usize = 8;
-
-/// Maximum byte length for an attached option value to split as a candidate path
-/// (matches POSIX/Linux `PATH_MAX` = 4096, bounding worst-case memory to O(1)
-/// even on multi-megabyte generated arguments).
+/// Maximum byte length for a single-dash option or attached option path to
+/// inspect (matches POSIX/Linux `PATH_MAX` = 4096). Larger single-dash options
+/// fail closed instead of allocating unbounded memory or skipping suffix checks.
 const MAX_OPTION_PATH_BYTES: usize = 4096;
-
-/// Extract path values attached directly to CLI options (e.g. `-f/etc/shadow`,
-/// `-nf/data/secrets/key`, `-nfsecrets/key`, `-nf.env`, `-fsecret.key`,
-/// `-f../secrets/key`, `-f~/.ssh/id_rsa`).
-fn extract_attached_option_paths(val: &str, working_dir: Option<&Path>, out: &mut Vec<PathBuf>) {
-    // POSIX/GNU short options can bundle flags and attach a path value directly
-    // with no whitespace or `=`. Walk up to `MAX_SHORT_OPTION_PREFIX_LEN` split
-    // points across the leading alphanumeric flag prefix when the token is
-    // within path-length bounds.
-    if val.len() <= MAX_OPTION_PATH_BYTES && val.starts_with('-') && !val.starts_with("--") {
-        for (idx, ch) in val.char_indices().skip(1).take(MAX_SHORT_OPTION_PREFIX_LEN) {
-            if !ch.is_ascii_alphanumeric() {
-                break;
-            }
-            let rest_start = idx + ch.len_utf8();
-            let rest = &val[rest_start..];
-            if rest.is_empty() {
-                break;
-            }
-            if let Some(p) = resolve_candidate_path(rest, working_dir, true)
-                && !out.contains(&p)
-            {
-                out.push(p);
-            }
-        }
-    }
-
-    // Also inspect any `-...` token containing `/` starting from `/`, `./`,
-    // `../`, or `~/`, bounded by `MAX_OPTION_PATH_BYTES`.
-    if let Some(slash_idx) = val.find('/') {
-        let candidate_slice = if slash_idx >= 2 && val[..slash_idx].ends_with("..") {
-            &val[slash_idx - 2..]
-        } else if slash_idx >= 1
-            && (val[..slash_idx].ends_with('.') || val[..slash_idx].ends_with('~'))
-        {
-            &val[slash_idx - 1..]
-        } else {
-            &val[slash_idx..]
-        };
-        if candidate_slice.len() <= MAX_OPTION_PATH_BYTES
-            && let Some(p) = resolve_candidate_path(candidate_slice, working_dir, true)
-            && !out.contains(&p)
-        {
-            out.push(p);
-        }
-    }
-}
 
 fn looks_explicitly_path_like(s: &str) -> bool {
     s.starts_with('/')
@@ -877,6 +881,15 @@ mod tests {
             p.check("grep -nf.env input.txt", Some(Path::new("/tmp/project")))
                 .is_err()
         );
+        // Many repeated flags before an attached filename must still be caught.
+        assert!(
+            p.check(
+                "grep -nnnnnnnnf.env public.txt",
+                Some(Path::new("/tmp/project"))
+            )
+            .is_err(),
+            "long bundled short-option prefix must not bypass fs_deny_paths"
+        );
         assert!(
             p.check(
                 "grep -fsecret.key input.txt",
@@ -943,11 +956,15 @@ mod tests {
     }
 
     #[test]
-    fn huge_single_dash_argument_stays_bounded() {
+    fn huge_single_dash_argument_fails_closed_without_excessive_allocation() {
         let p = policy(&["/data/secrets/**"], ExecOpaquePolicy::Deny);
         let huge_arg = format!("-{}", "a".repeat(65_536));
         let cmd = format!("echo {huge_arg}");
-        assert!(p.check(&cmd, Some(Path::new("/tmp"))).is_ok());
+        let err = p.check(&cmd, Some(Path::new("/tmp"))).unwrap_err();
+        assert!(
+            err.to_string().contains("path-inspection length limit"),
+            "unexpected error: {err}"
+        );
     }
 
     #[tokio::test]
