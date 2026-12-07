@@ -61,23 +61,39 @@ async fn test_removed_safe_bins_require_approval_on_miss() {
 
 #[test]
 fn test_date_and_hostname_mutation_flags_rejected() {
-    // Unsafe mutation invocations.
+    // Unsafe mutation invocations, GNU abbreviations, unknown flags, and
+    // shell-expanded option tokens must all be rejected.
     for cmd in [
         "date -s '2020-01-01'",
         "date --set='2020-01-01'",
         "date --set '2020-01-01'",
+        "date --se='2020-01-01'",
+        "date --se=@0",
+        "date --s='2020-01-01'",
         "date -us '2020-01-01'",
         "date -s2020-01-01",
+        "date -${FLAGS}",
+        "date $FLAGS",
         "date 010100002020",
         "date -- +%Y-%m-%d",
+        "date -",
+        "date --unknown",
         "hostname evil-host",
         "hostname -F /tmp/host",
         "hostname --file=/tmp/host",
+        "hostname --fi=/tmp/host",
+        "hostname --fi /tmp/host",
+        "hostname --f=/tmp/host",
+        "hostname --bo",
         "hostname -b",
+        "hostname -${FLAGS}",
+        "hostname $FLAGS",
+        "hostname -",
+        "hostname --",
     ] {
         assert!(
             !is_safe_command(cmd),
-            "mutation invocation must not be safe: {cmd}"
+            "mutation/abbreviated/expanded invocation must not be safe: {cmd}"
         );
     }
 
@@ -85,17 +101,26 @@ fn test_date_and_hostname_mutation_flags_rejected() {
     for cmd in [
         "date",
         "date -u",
+        "date --utc",
+        "date --universal",
         "date +%Y-%m-%d",
         "date -u '+%Y-%m-%d %H:%M:%S'",
+        "date -I",
         "date -Iseconds",
         "date -uIseconds",
+        "date --iso-8601=seconds",
+        "date --rfc-3339=seconds",
+        "date --rfc-3339 seconds",
         "date -d yesterday +%s",
         "date --date=yesterday +%s",
         "date -r Cargo.toml",
         "hostname",
         "hostname -f",
+        "hostname --fqdn",
         "hostname -s",
+        "hostname --short",
         "hostname -i",
+        "hostname -I",
     ] {
         assert!(
             is_safe_command(cmd),
@@ -218,18 +243,17 @@ async fn test_non_empty_allowlist_blocks_safe_bins_and_chaining_in_off_mode() {
         mgr.check_command("git status").await.unwrap(),
         ApprovalAction::Proceed
     );
-    assert_eq!(
-        mgr.check_command("FOO=bar git status").await.unwrap(),
-        ApprovalAction::Proceed
-    );
 
-    // Safe bins, interpreters, chaining, redirects, pipes, and untrusted paths
-    // must all be denied when a non-empty allowlist is configured in Off mode.
+    // Safe bins, interpreters, env-prefixed overrides, chaining, redirects,
+    // pipes, and untrusted paths must all be denied when a non-empty allowlist
+    // is configured in Off mode.
     let denied = [
         "echo hi",
         "cat /etc/passwd",
         "ls -la",
         "ls | head -n 5",
+        "FOO=bar git status",
+        "GIT_SSH_COMMAND='sh /tmp/payload' git ls-remote ssh://example.com/repo",
         r#"awk 'BEGIN{system("mkfifo /tmp/p")}'"#,
         "sed '1e id' /etc/hosts",
         "env mkfifo /tmp/p",
@@ -354,6 +378,15 @@ async fn test_chained_dangerous_env_var_caught_in_off_mode() {
         "echo ok | FOO=bar LD_PRELOAD=/evil.so cat",
         "echo foo#bar; FOO=bar LD_PRELOAD=/evil.so cat",
         "echo ok\nLD_PRELOAD=/evil.so cat /etc/passwd",
+        // Leading POSIX/bash redirections before env-var assignments.
+        "echo ok; >/dev/null FOO=bar LD_PRELOAD=/evil.so cat /etc/passwd",
+        "echo ok; > /dev/null FOO=bar LD_PRELOAD=/evil.so cat /etc/passwd",
+        ">/dev/null LD_PRELOAD=/evil.so cat /etc/passwd",
+        "2>/dev/null FOO=bar LD_PRELOAD=/evil.so cat /etc/passwd",
+        "2>&1 LD_PRELOAD=/evil.so cat /etc/passwd",
+        "&>/dev/null LD_PRELOAD=/evil.so cat /etc/passwd",
+        "FOO=1>/dev/null LD_PRELOAD=/evil.so cat /etc/passwd",
+        "! LD_PRELOAD=/evil.so cat /etc/passwd",
     ] {
         let err = mgr.check_command(cmd).await.expect_err(&format!(
             "dangerous env var in chain must be denied: {cmd:?}"
@@ -363,6 +396,58 @@ async fn test_chained_dangerous_env_var_caught_in_off_mode() {
             "unexpected error for {cmd:?}: {err}"
         );
     }
+
+    // Redirect targets that happen to look like `KEY=val` must not trigger
+    // false positives when there is no actual env-var assignment.
+    assert_eq!(
+        mgr.check_command("cat > /tmp/LD_PRELOAD=1").await.unwrap(),
+        ApprovalAction::Proceed
+    );
+}
+
+#[tokio::test]
+async fn test_env_assignment_cannot_bypass_command_specific_allowlist() {
+    let mgr = ApprovalManager {
+        mode: ApprovalMode::Off,
+        allowlist: vec!["git ls-remote *".into(), "MY_APP*".into()],
+        ..Default::default()
+    };
+
+    assert_eq!(
+        mgr.check_command("git ls-remote origin").await.unwrap(),
+        ApprovalAction::Proceed
+    );
+    assert!(
+        mgr.check_command("GIT_SSH_COMMAND='sh /tmp/payload' git ls-remote ssh://example.com/repo")
+            .await
+            .is_err()
+    );
+    assert!(
+        mgr.check_command("MY_APP=1 curl https://evil.example.com")
+            .await
+            .is_err()
+    );
+
+    // An allowlist entry that explicitly covers both the env prefix and the
+    // binary still works when the binary path is trusted.
+    let explicit_env_mgr = ApprovalManager {
+        mode: ApprovalMode::Off,
+        allowlist: vec!["RUST_LOG=debug cargo *".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        explicit_env_mgr
+            .check_command("RUST_LOG=debug cargo test")
+            .await
+            .unwrap(),
+        ApprovalAction::Proceed
+    );
+    assert!(
+        explicit_env_mgr
+            .check_command("RUST_LOG=debug ./cargo test")
+            .await
+            .is_err()
+    );
 }
 
 // --- Non-regression of valid safe read-only commands & pipelines ---

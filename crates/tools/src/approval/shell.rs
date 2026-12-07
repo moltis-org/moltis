@@ -93,12 +93,23 @@ struct ShellToken<'a> {
     has_glob: bool,
 }
 
+/// A parsed command argument with expansion metadata.
+#[derive(Debug, Clone)]
+pub(crate) struct ShellArg {
+    pub value: String,
+    pub has_expansion: bool,
+}
+
 /// A parsed simple command inside a safe pipeline.
 #[derive(Debug, Clone)]
 pub(crate) struct SimpleCommand<'a> {
-    /// Trimmed slice starting at the binary token (excluding benign leading
-    /// `VAR=val` assignments).
-    pub command_slice: &'a str,
+    /// Full trimmed slice of the segment (including any leading `VAR=val`
+    /// assignments).
+    pub raw_segment: &'a str,
+    /// True when one or more leading `VAR=val` assignments precede the binary.
+    pub has_env_assignments: bool,
+    /// Byte offset of the binary token within `raw_segment`.
+    pub bin_offset_in_segment: usize,
     /// Raw binary token (guaranteed plain literal without quotes/escapes/globs).
     pub raw_bin: &'a str,
     /// Basename of the binary.
@@ -107,7 +118,7 @@ pub(crate) struct SimpleCommand<'a> {
     /// or directly inside one of [`TRUSTED_BIN_DIRS`].
     pub is_trusted_path: bool,
     /// Parsed argument values following the binary token.
-    pub args: Vec<String>,
+    pub args: Vec<ShellArg>,
 }
 
 /// Returns true if `name` is a valid POSIX shell variable identifier
@@ -414,6 +425,7 @@ pub(crate) fn parse_safe_pipeline<'a>(command: &'a str) -> Option<Vec<SimpleComm
 
     let mut commands = Vec::with_capacity(raw_segments.len());
     for seg in raw_segments {
+        let seg_start = seg.first()?.start;
         let seg_end = seg.last()?.end;
         let mut idx = 0;
 
@@ -451,11 +463,21 @@ pub(crate) fn parse_safe_pipeline<'a>(command: &'a str) -> Option<Vec<SimpleComm
             },
         };
 
-        let command_slice = trimmed[bin_tok.start..seg_end].trim_end();
-        let args = seg[idx + 1..].iter().map(|t| t.value.clone()).collect();
+        let raw_segment = trimmed[seg_start..seg_end].trim_end();
+        let has_env_assignments = idx > 0;
+        let bin_offset_in_segment = bin_tok.start - seg_start;
+        let args = seg[idx + 1..]
+            .iter()
+            .map(|t| ShellArg {
+                value: t.value.clone(),
+                has_expansion: t.has_expansion,
+            })
+            .collect();
 
         commands.push(SimpleCommand {
-            command_slice,
+            raw_segment,
+            has_env_assignments,
+            bin_offset_in_segment,
             raw_bin,
             bin_name,
             is_trusted_path,
@@ -466,57 +488,117 @@ pub(crate) fn parse_safe_pipeline<'a>(command: &'a str) -> Option<Vec<SimpleComm
     Some(commands)
 }
 
-/// Argument-level safety checks for binaries in [`SAFE_BINS`] that have
-/// privileged mutation flags (such as `date -s` or `hostname <newname>`).
-fn safe_bin_args_allowed(bin: &str, args: &[String]) -> bool {
+/// Returns true if `fmt` is a valid read-only `--iso-8601` / `-I` precision.
+fn is_valid_iso8601_fmt(fmt: &str) -> bool {
+    matches!(fmt, "" | "date" | "hours" | "minutes" | "seconds" | "ns")
+}
+
+/// Returns true if `fmt` is a valid read-only `--rfc-3339` precision.
+fn is_valid_rfc3339_fmt(fmt: &str) -> bool {
+    matches!(fmt, "date" | "seconds" | "ns")
+}
+
+/// Strict allowlist argument checks for binaries in [`SAFE_BINS`] that have
+/// privileged mutation flags (such as `date --set` or `hostname --file`).
+///
+/// Fails closed: unknown flags, GNU long-option abbreviations (e.g.
+/// `date --se=...` or `hostname --fi=...`), and arguments containing shell
+/// variable expansions (`$FLAGS`, `-${FLAGS}`) are rejected.
+fn safe_bin_args_allowed(bin: &str, args: &[ShellArg]) -> bool {
     match bin {
         "date" => {
             let mut expects_value = false;
+            let mut expects_rfc3339 = false;
             for arg in args {
+                // Reject any shell variable expansion in `date` arguments so
+                // inherited env vars cannot smuggle `--set` or a timestamp.
+                if arg.has_expansion {
+                    return false;
+                }
+                let val = arg.value.as_str();
+                if expects_rfc3339 {
+                    if !is_valid_rfc3339_fmt(val) {
+                        return false;
+                    }
+                    expects_rfc3339 = false;
+                    continue;
+                }
                 if expects_value {
                     expects_value = false;
                     continue;
                 }
-                if arg == "--" {
-                    // Anything after `--` is positional; only `+FORMAT` is read-only.
+                if val.starts_with("--") {
+                    if matches!(
+                        val,
+                        "--universal"
+                            | "--utc"
+                            | "--rfc-email"
+                            | "--rfc-2822"
+                            | "--rfc-822"
+                            | "--iso-8601"
+                            | "--version"
+                            | "--help"
+                    ) {
+                        continue;
+                    }
+                    if matches!(val, "--date" | "--file" | "--reference") {
+                        expects_value = true;
+                        continue;
+                    }
+                    if val == "--rfc-3339" {
+                        expects_rfc3339 = true;
+                        continue;
+                    }
+                    if val.starts_with("--date=")
+                        || val.starts_with("--file=")
+                        || val.starts_with("--reference=")
+                    {
+                        continue;
+                    }
+                    if let Some(fmt) = val.strip_prefix("--iso-8601=") {
+                        if !is_valid_iso8601_fmt(fmt) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    if let Some(fmt) = val.strip_prefix("--rfc-3339=") {
+                        if !is_valid_rfc3339_fmt(fmt) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    // Fail closed on any unrecognized long option or GNU
+                    // abbreviation (e.g. `--se=...`, `--s`, `--`).
                     return false;
                 }
-                if arg == "--set" || arg.starts_with("--set=") {
-                    return false;
-                }
-                if matches!(arg.as_str(), "--date" | "--file" | "--reference") {
-                    expects_value = true;
-                    continue;
-                }
-                if arg.starts_with("--") {
-                    continue;
-                }
-                if let Some(short) = arg.strip_prefix('-') {
-                    let mut chars = short.chars().peekable();
+                if let Some(short) = val.strip_prefix('-') {
+                    if short.is_empty() {
+                        return false;
+                    }
+                    let mut chars = short.chars();
                     while let Some(c) = chars.next() {
                         match c {
-                            's' => return false,
+                            'u' | 'R' => {},
                             'd' | 'f' | 'r' => {
-                                // Remaining chars are the option argument; if none,
-                                // the next argv token is the option argument.
-                                if chars.peek().is_none() {
+                                if chars.as_str().is_empty() {
                                     expects_value = true;
                                 }
                                 break;
                             },
                             'I' => {
-                                // `-I[FMT]` takes an optional attached argument
-                                // (e.g. `-Iseconds`), so stop scanning flags.
+                                if !is_valid_iso8601_fmt(chars.as_str()) {
+                                    return false;
+                                }
                                 break;
                             },
-                            _ => {},
+                            _ => return false,
                         }
                     }
                     continue;
                 }
                 // Bare positional arguments without `+` set the system clock on
                 // POSIX/BSD/GNU `date` (e.g. `date 010100002020`).
-                if !arg.starts_with('+') {
+                if !val.starts_with('+') {
                     return false;
                 }
             }
@@ -524,17 +606,42 @@ fn safe_bin_args_allowed(bin: &str, args: &[String]) -> bool {
         },
         "hostname" => {
             for arg in args {
-                if arg == "--file" || arg.starts_with("--file=") || arg == "--boot" {
+                if arg.has_expansion {
                     return false;
                 }
-                if arg.starts_with("--") {
-                    continue;
+                let val = arg.value.as_str();
+                if val.starts_with("--") {
+                    if matches!(
+                        val,
+                        "--all-fqdns"
+                            | "--all-ip-addresses"
+                            | "--alias"
+                            | "--domain"
+                            | "--fqdn"
+                            | "--long"
+                            | "--ip-address"
+                            | "--short"
+                            | "--nis"
+                            | "--yp"
+                            | "--version"
+                            | "--help"
+                    ) {
+                        continue;
+                    }
+                    // Fail closed on any unrecognized long option or GNU
+                    // abbreviation (e.g. `--fi=...`, `--file`, `--boot`, `--`).
+                    return false;
                 }
-                if let Some(short) = arg.strip_prefix('-') {
-                    if short.contains('F') || short.contains('b') {
+                if let Some(short) = val.strip_prefix('-') {
+                    if short.is_empty() {
                         return false;
                     }
-                    continue;
+                    if short.chars().all(|c| {
+                        matches!(c, 'A' | 'I' | 'a' | 'd' | 'f' | 'i' | 's' | 'y' | 'V' | 'h')
+                    }) {
+                        continue;
+                    }
+                    return false;
                 }
                 // Any non-flag positional argument attempts to set the hostname.
                 return false;
@@ -567,12 +674,106 @@ pub(super) fn extract_first_bin(command: &str) -> Option<&str> {
     None
 }
 
+/// Consume one shell word (respecting single/double quotes and backslash
+/// escapes) starting at `i`, stopping before unquoted whitespace or shell
+/// separators/redirections.
+fn consume_shell_word(bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    let mut w_single = false;
+    let mut w_double = false;
+    while i < len {
+        let wb = bytes[i];
+        if w_single {
+            if wb == b'\'' {
+                w_single = false;
+            }
+            i += 1;
+        } else if w_double {
+            if wb == b'\\' && i + 1 < len {
+                i += 2;
+            } else {
+                if wb == b'"' {
+                    w_double = false;
+                }
+                i += 1;
+            }
+        } else {
+            match wb {
+                b' ' | b'\t' | b';' | b'&' | b'|' | b'\n' | b'\r' | b'(' | b')' | b'{' | b'}'
+                | b'`' | b'>' | b'<' => break,
+                b'\'' => {
+                    w_single = true;
+                    i += 1;
+                },
+                b'"' => {
+                    w_double = true;
+                    i += 1;
+                },
+                b'\\' if i + 1 < len => {
+                    i += 2;
+                },
+                _ => {
+                    i += 1;
+                },
+            }
+        }
+    }
+    i
+}
+
+/// If `bytes[i..]` begins a POSIX/bash I/O redirection (`>`, `>>`, `>|`, `>&`,
+/// `<`, `<<`, `<<-`, `<<<`, `<&`, `<>`, `2>`, `&>`, `&>>`, etc.), consume the
+/// redirection operator and its target word and return `Some(next_i)`.
+fn try_consume_redirection(bytes: &[u8], i: usize) -> Option<usize> {
+    let len = bytes.len();
+    let mut p = i;
+
+    // Optional leading fd digits (e.g. `2>/dev/null`, `10>&1`) or bash `&>`.
+    if bytes.get(p) == Some(&b'&') && bytes.get(p + 1) == Some(&b'>') {
+        p += 1;
+    } else {
+        while p < len && bytes[p].is_ascii_digit() {
+            p += 1;
+        }
+    }
+
+    let op = *bytes.get(p)?;
+    if !matches!(op, b'>' | b'<') {
+        return None;
+    }
+    p += 1;
+
+    // Consume multi-character redirection operator suffix.
+    match (op, bytes.get(p)) {
+        (b'>', Some(b'>' | b'|' | b'&')) => p += 1,
+        (b'<', Some(b'<' | b'&' | b'>')) => {
+            let second = bytes[p];
+            p += 1;
+            if second == b'<' && matches!(bytes.get(p), Some(b'-' | b'<')) {
+                p += 1;
+            }
+        },
+        _ => {},
+    }
+
+    // Skip optional whitespace between operator and target (e.g. `> /dev/null`).
+    while p < len && matches!(bytes[p], b' ' | b'\t') {
+        p += 1;
+    }
+
+    // Consume target word if present (e.g. `/dev/null`, `1`, `EOF`).
+    let target_end = consume_shell_word(bytes, p);
+    Some(target_end)
+}
+
 /// Scan a shell command (including chained segments after `;`, `&&`, `||`, `|`,
 /// `&`, newlines, or subshells) for any dangerous environment variable prefix
 /// in command-start position.
 ///
 /// Strips heredoc bodies first so documentation text inside a heredoc does not
-/// trigger false positives.
+/// trigger false positives, and skips POSIX leading I/O redirections (such as
+/// `>/dev/null FOO=bar LD_PRELOAD=/evil.so cat`) before concluding that the
+/// command word has been reached.
 pub(crate) fn has_dangerous_env_var_prefix(command: &str) -> bool {
     let stripped = strip_heredoc_bodies(command);
     let src = stripped.as_ref();
@@ -580,8 +781,8 @@ pub(crate) fn has_dangerous_env_var_prefix(command: &str) -> bool {
     let len = bytes.len();
     let mut i = 0;
 
-    // True while scanning leading `VAR=val` assignments at the start of a
-    // command segment; cleared once the command word itself is encountered.
+    // True while scanning leading redirections and `VAR=val` assignments at the
+    // start of a command segment; cleared once the command word itself is reached.
     let mut at_segment_start = true;
     // True at a word boundary where unquoted `#` begins a shell comment.
     let mut at_word_start = true;
@@ -622,6 +823,18 @@ pub(crate) fn has_dangerous_env_var_prefix(command: &str) -> bool {
                     i += 1;
                 }
             },
+            // Bash `&>` / `&>>` redirection at segment start must NOT be split
+            // into a background `&` separator before `>`.
+            b'&' if at_segment_start && bytes.get(i + 1) == Some(&b'>') => {
+                if let Some(next_i) = try_consume_redirection(bytes, i) {
+                    i = next_i;
+                    at_word_start = true;
+                    continue;
+                }
+                at_segment_start = true;
+                at_word_start = true;
+                i += 1;
+            },
             // Command separators reset segment-start and word-start position.
             b';' | b'&' | b'|' | b'\n' | b'\r' | b'(' | b')' | b'{' | b'}' | b'`' => {
                 at_segment_start = true;
@@ -629,59 +842,41 @@ pub(crate) fn has_dangerous_env_var_prefix(command: &str) -> bool {
                 i += 1;
             },
             _ if at_segment_start => {
+                // Leading POSIX redirections (e.g. `>/dev/null`, `2>&1`,
+                // `> /dev/null`) may appear before or between `VAR=val`
+                // assignments in a simple command; skip them without leaving
+                // segment-start state.
+                if let Some(next_i) = try_consume_redirection(bytes, i) {
+                    i = next_i;
+                    at_word_start = true;
+                    continue;
+                }
+
                 // Consume one shell word (respecting quotes/escapes) to see if
-                // it is an unquoted `KEY=val` assignment.
+                // it is an unquoted `KEY=val` assignment or pipeline negation `!`.
                 let word_start = i;
-                let mut w_single = false;
-                let mut w_double = false;
-                while i < len {
-                    let wb = bytes[i];
-                    if w_single {
-                        if wb == b'\'' {
-                            w_single = false;
-                        }
-                        i += 1;
-                    } else if w_double {
-                        if wb == b'\\' && i + 1 < len {
-                            i += 2;
-                        } else {
-                            if wb == b'"' {
-                                w_double = false;
-                            }
-                            i += 1;
-                        }
-                    } else {
-                        match wb {
-                            b' ' | b'\t' | b';' | b'&' | b'|' | b'\n' | b'\r' | b'(' | b')'
-                            | b'{' | b'}' | b'`' => break,
-                            b'\'' => {
-                                w_single = true;
-                                i += 1;
-                            },
-                            b'"' => {
-                                w_double = true;
-                                i += 1;
-                            },
-                            b'\\' if i + 1 < len => {
-                                i += 2;
-                            },
-                            _ => {
-                                i += 1;
-                            },
-                        }
-                    }
+                i = consume_shell_word(bytes, i);
+                if i == word_start {
+                    i += 1;
+                    at_segment_start = false;
+                    at_word_start = false;
+                    continue;
                 }
                 let word = &src[word_start..i];
-                if let Some(key) = env_assignment_key(word) {
+                if word == "!" {
+                    // POSIX pipeline negation `!` precedes assignments/command.
+                    at_word_start = true;
+                } else if let Some(key) = env_assignment_key(word) {
                     if is_dangerous_env_var(key) {
                         return true;
                     }
                     // Stay at_segment_start to inspect chained assignments like
                     // `FOO=bar LD_PRELOAD=/evil.so cat`.
+                    at_word_start = false;
                 } else {
                     at_segment_start = false;
+                    at_word_start = false;
                 }
-                at_word_start = false;
             },
             b'\'' => {
                 in_single = true;
@@ -729,15 +924,31 @@ fn segment_matches_pattern(seg: &SimpleCommand<'_>, pattern: &str) -> bool {
 
     let pattern_has_path = pattern.contains('/');
 
+    // Leading env-var assignments (e.g. `GIT_SSH_COMMAND='sh /tmp/p' git ...`)
+    // can instruct an allowlisted binary to spawn arbitrary helper programs.
+    // Never strip assignments before matching: require the allowlist prefix to
+    // explicitly cover both the assignment(s) and at least the start of the
+    // binary name.
+    if seg.has_env_assignments {
+        if let Some(prefix) = pattern.strip_suffix('*') {
+            if prefix.len() <= seg.bin_offset_in_segment || !seg.raw_segment.starts_with(prefix) {
+                return false;
+            }
+            let bin_prefix_has_path = prefix[seg.bin_offset_in_segment..].contains('/');
+            return bin_prefix_has_path || seg.is_trusted_path;
+        }
+        return false;
+    }
+
     if let Some(prefix) = pattern.strip_suffix('*') {
         if prefix.is_empty() {
             return true;
         }
         if pattern_has_path {
-            return seg.raw_bin.starts_with(prefix) || seg.command_slice.starts_with(prefix);
+            return seg.raw_bin.starts_with(prefix) || seg.raw_segment.starts_with(prefix);
         }
         return seg.is_trusted_path
-            && (seg.bin_name.starts_with(prefix) || seg.command_slice.starts_with(prefix));
+            && (seg.bin_name.starts_with(prefix) || seg.raw_segment.starts_with(prefix));
     }
 
     if pattern_has_path {
