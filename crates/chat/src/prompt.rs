@@ -22,7 +22,8 @@ use crate::{
     types::{
         PromptMemoryStatus, PromptPersona, default_user_prompt_timezone, detect_host_sudo_access,
         detect_runtime_shell, memory_style_allows_prompt, normalized_iana_timezone,
-        prompt_sandbox_no_network_state, refresh_runtime_prompt_time, server_prompt_timezone,
+        prompt_now_for_timezone_at, prompt_sandbox_no_network_state, prompt_today_for_timezone_at,
+        refresh_runtime_prompt_time, server_prompt_timezone,
     },
 };
 
@@ -475,7 +476,8 @@ pub(crate) async fn build_prompt_runtime_context(
 
     let configured_timezone = state
         .sandbox_router()
-        .and_then(|r| r.config().timezone.clone());
+        .and_then(|r| r.config().timezone.clone())
+        .or_else(default_user_prompt_timezone);
     let timezone = Some(server_prompt_timezone(configured_timezone.as_deref()));
 
     let location = state
@@ -485,12 +487,14 @@ pub(crate) async fn build_prompt_runtime_context(
         .map(|loc| loc.to_string());
     let channel_context = resolve_channel_runtime_context(session_key, session_entry);
 
-    let mut host_ctx = PromptHostRuntimeContext {
+    let now = chrono::Utc::now();
+    let host_ctx = PromptHostRuntimeContext {
         host: Some(state.hostname().to_string()),
         os: Some(std::env::consts::OS.to_string()),
         arch: Some(std::env::consts::ARCH.to_string()),
         shell: detect_runtime_shell(),
-        time: None,
+        time: Some(prompt_now_for_timezone_at(now, timezone.as_deref())),
+        today: Some(prompt_today_for_timezone_at(now, timezone.as_deref())),
         provider: Some(provider.name().to_string()),
         model: Some(provider.id().to_string()),
         session_key: Some(session_key.to_string()),
@@ -516,7 +520,6 @@ pub(crate) async fn build_prompt_runtime_context(
         location,
         ..Default::default()
     };
-    refresh_runtime_prompt_time(&mut host_ctx);
 
     // Build nodes context from connected remote nodes.
     let connected = state.connected_nodes().await;
@@ -647,6 +650,7 @@ pub(crate) fn build_policy_context(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -799,5 +803,120 @@ mod tests {
         assert_eq!(context["_channel"]["account_id"], "main");
         assert_eq!(context["_channel"]["chat_id"], "-100123");
         assert_eq!(context["_channel"]["outbound_to"], "-100123:42");
+    }
+
+    #[test]
+    fn prompt_time_and_today_at_known_instant_respect_timezone_and_date_boundary() {
+        let fixed_utc = chrono::DateTime::parse_from_rfc3339("2026-06-15T23:30:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        // UTC stays on 2026-06-15.
+        assert_eq!(
+            prompt_now_for_timezone_at(fixed_utc, Some("UTC")),
+            "2026-06-15 23:30:00 UTC"
+        );
+        assert_eq!(
+            prompt_today_for_timezone_at(fixed_utc, Some("UTC")),
+            "2026-06-15"
+        );
+
+        // Australia/Sydney is UTC+10 in June, crossing midnight into 2026-06-16.
+        assert_eq!(
+            prompt_now_for_timezone_at(fixed_utc, Some("Australia/Sydney")),
+            "2026-06-16 09:30:00 AEST"
+        );
+        assert_eq!(
+            prompt_today_for_timezone_at(fixed_utc, Some("Australia/Sydney")),
+            "2026-06-16"
+        );
+
+        // Whitespace around IANA timezone names is trimmed.
+        assert_eq!(
+            prompt_now_for_timezone_at(fixed_utc, Some("  Australia/Sydney  ")),
+            "2026-06-16 09:30:00 AEST"
+        );
+
+        // America/New_York is UTC-4 (EDT) in June.
+        assert_eq!(
+            prompt_now_for_timezone_at(fixed_utc, Some("America/New_York")),
+            "2026-06-15 19:30:00 EDT"
+        );
+        assert_eq!(
+            prompt_today_for_timezone_at(fixed_utc, Some("America/New_York")),
+            "2026-06-15"
+        );
+
+        // Non-IANA / missing timezone falls back to server-local formatted clock (not unix=...).
+        let expected_local_time = fixed_utc
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S %Z")
+            .to_string();
+        let expected_local_today = fixed_utc
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d")
+            .to_string();
+        assert_eq!(
+            prompt_now_for_timezone_at(fixed_utc, Some("server-local")),
+            expected_local_time
+        );
+        assert_eq!(
+            prompt_today_for_timezone_at(fixed_utc, None),
+            expected_local_today
+        );
+    }
+
+    #[test]
+    fn refresh_runtime_prompt_time_sets_readable_datetime_for_injection() {
+        let mut host = PromptHostRuntimeContext {
+            timezone: Some("UTC".to_string()),
+            ..Default::default()
+        };
+        refresh_runtime_prompt_time(&mut host);
+
+        let time = host.time.clone().expect("time should be set");
+        let today = host.today.as_deref().expect("today should be set");
+        assert!(time.ends_with(" UTC"), "unexpected UTC time format: {time}");
+        assert!(
+            time.starts_with(today),
+            "time ({time}) should start with today ({today})"
+        );
+        assert!(!time.starts_with("unix="));
+
+        let runtime = PromptRuntimeContext {
+            host,
+            sandbox: None,
+            nodes: None,
+            mode: None,
+        };
+        let injected = moltis_agents::prompt::runtime_datetime_message(Some(&runtime))
+            .expect("runtime_datetime_message should return Some");
+        assert_eq!(injected, format!("The current user datetime is {time}."));
+    }
+
+    #[test]
+    fn apply_request_runtime_context_updates_timezone_and_refreshes_time() {
+        let params = serde_json::json!({
+            "_accept_language": "en-US,en;q=0.9",
+            "_remote_ip": "203.0.113.10",
+            "_timezone": "America/New_York",
+        });
+
+        let mut host = PromptHostRuntimeContext {
+            timezone: Some("server-local".to_string()),
+            ..Default::default()
+        };
+        apply_request_runtime_context(&mut host, &params);
+
+        assert_eq!(host.accept_language.as_deref(), Some("en-US,en;q=0.9"));
+        assert_eq!(host.remote_ip.as_deref(), Some("203.0.113.10"));
+        assert_eq!(host.timezone.as_deref(), Some("America/New_York"));
+        let time = host.time.as_deref().expect("time should be populated");
+        let today = host.today.as_deref().expect("today should be populated");
+        assert!(
+            time.ends_with(" EST") || time.ends_with(" EDT"),
+            "expected America/New_York timezone abbreviation, got: {time}"
+        );
+        assert!(time.starts_with(today));
     }
 }
