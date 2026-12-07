@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 /// Sensitive files inside `data_dir()` / `~/.moltis` that control host execution
 /// or authentication and must not be mutated by agent fs tools.
-const PROTECTED_DATA_FILES: &[&str] = &[
+pub(crate) const PROTECTED_DATA_FILES: &[&str] = &[
     "disabled_hooks.json",
     "moltis.toml",
     "mcp-servers.json",

@@ -825,9 +825,10 @@ pub(super) async fn complete_startup(
             tool_registry.register(Box::new(crate::mcp_agent_tools::McpStatusTool::new(
                 Arc::clone(&mcp),
             )));
-            tool_registry.register(Box::new(crate::mcp_agent_tools::McpRestartTool::new(
-                Arc::clone(&mcp),
-            )));
+            tool_registry.register(Box::new(
+                crate::mcp_agent_tools::McpRestartTool::new(Arc::clone(&mcp))
+                    .with_approval(Arc::clone(&approval_manager), Arc::clone(&broadcaster)),
+            ));
         }
         #[cfg(feature = "msteams")]
         {

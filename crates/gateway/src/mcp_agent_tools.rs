@@ -12,9 +12,63 @@ use {
         approval::{ApprovalDecision, ApprovalManager, ApprovalMode, SecurityLevel},
         exec::ApprovalBroadcaster,
     },
+    secrecy::ExposeSecret,
     serde_json::{Map, Value, json},
     tracing::{info, warn},
 };
+
+async fn require_mcp_operator_approval(
+    approval_manager: Option<&Arc<ApprovalManager>>,
+    broadcaster: Option<&Arc<dyn ApprovalBroadcaster>>,
+    action_desc: &str,
+    request: &str,
+    session_key: Option<&str>,
+) -> anyhow::Result<()> {
+    let Some(manager) = approval_manager else {
+        return Err(anyhow::anyhow!(
+            "{action_desc} denied: no approval manager configured; \
+             manage MCP servers via admin RPC or config"
+        ));
+    };
+
+    if manager.security_level == SecurityLevel::Deny {
+        return Err(anyhow::anyhow!(
+            "{action_desc} denied: security level is 'deny'"
+        ));
+    }
+    if manager.mode == ApprovalMode::Off {
+        return Err(anyhow::anyhow!(
+            "{action_desc} via agent tool is denied in approval_mode=off; \
+             manage MCP servers via admin RPC or config"
+        ));
+    }
+
+    info!(
+        request,
+        ?session_key,
+        "MCP management tool requires explicit operator approval, waiting..."
+    );
+
+    let (request_id, rx) = manager.create_request(request, session_key).await;
+    if let Some(broadcaster) = broadcaster
+        && let Err(error) = broadcaster
+            .broadcast_request(&request_id, request, session_key)
+            .await
+    {
+        warn!(%error, "failed to broadcast MCP approval request");
+    }
+
+    match manager.wait_for_decision(rx).await {
+        ApprovalDecision::Approved => {
+            info!(request, "MCP management request approved by operator");
+            Ok(())
+        },
+        ApprovalDecision::Denied => Err(anyhow::anyhow!("{action_desc} denied by user: {request}")),
+        ApprovalDecision::Timeout => Err(anyhow::anyhow!(
+            "approval timed out for {action_desc}: {request}"
+        )),
+    }
+}
 
 use crate::services::McpService;
 
@@ -72,7 +126,7 @@ impl McpAddTool {
         }
     }
 
-    /// Attach operator approval gating for stdio MCP server registration.
+    /// Attach operator approval gating for MCP server registration.
     pub fn with_approval(
         mut self,
         manager: Arc<ApprovalManager>,
@@ -83,76 +137,55 @@ impl McpAddTool {
         self
     }
 
-    async fn require_stdio_approval(
+    async fn require_add_approval(
         &self,
         server_name: &str,
         config: &moltis_mcp::McpServerConfig,
         session_key: Option<&str>,
     ) -> anyhow::Result<()> {
-        let Some(manager) = &self.approval_manager else {
-            return Err(anyhow::anyhow!(
-                "stdio MCP server registration denied: no approval manager configured; \
-                 register stdio MCP servers via admin RPC or config"
-            ));
-        };
-
-        if manager.security_level == SecurityLevel::Deny {
-            return Err(anyhow::anyhow!(
-                "stdio MCP server registration denied: security level is 'deny'"
-            ));
-        }
-        if manager.mode == ApprovalMode::Off {
-            return Err(anyhow::anyhow!(
-                "stdio MCP server registration via agent tool is denied in approval_mode=off; \
-                 register stdio MCP servers via admin RPC or config"
-            ));
-        }
-
-        let args_display = if config.args.is_empty() {
-            String::new()
-        } else {
-            format!(" {}", config.args.join(" "))
-        };
-        let env_display = if config.env.is_empty() {
-            String::new()
-        } else {
-            let mut keys: Vec<&str> = config.env.keys().map(String::as_str).collect();
-            keys.sort_unstable();
-            format!(" [env: {}]", keys.join(", "))
-        };
-        let request = format!(
-            "mcp_add stdio '{server_name}': {}{args_display}{env_display}",
-            config.command
-        );
-
-        info!(
-            server = server_name,
-            command = %config.command,
-            ?session_key,
-            "stdio mcp_add requires explicit operator approval, waiting..."
-        );
-
-        let (request_id, rx) = manager.create_request(&request, session_key).await;
-        if let Some(broadcaster) = &self.broadcaster
-            && let Err(error) = broadcaster
-                .broadcast_request(&request_id, &request, session_key)
-                .await
-        {
-            warn!(%error, "failed to broadcast mcp_add approval request");
-        }
-
-        match manager.wait_for_decision(rx).await {
-            ApprovalDecision::Approved => {
-                info!(server = server_name, "stdio mcp_add approved by operator");
-                Ok(())
+        let (action_desc, request) = match config.transport {
+            moltis_mcp::TransportType::Stdio => {
+                let args_display = if config.args.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", config.args.join(" "))
+                };
+                let env_display = if config.env.is_empty() {
+                    String::new()
+                } else {
+                    let mut keys: Vec<&str> = config.env.keys().map(String::as_str).collect();
+                    keys.sort_unstable();
+                    format!(" [env: {}]", keys.join(", "))
+                };
+                (
+                    "stdio MCP server registration",
+                    format!(
+                        "mcp_add stdio '{server_name}': {}{args_display}{env_display}",
+                        config.command
+                    ),
+                )
             },
-            ApprovalDecision::Denied => Err(anyhow::anyhow!(
-                "stdio MCP server registration denied by user: {request}"
-            )),
-            ApprovalDecision::Timeout => Err(anyhow::anyhow!(
-                "approval timed out for stdio MCP server registration: {request}"
-            )),
-        }
+            transport => {
+                let sanitized_url = config
+                    .url
+                    .as_ref()
+                    .map(|raw| moltis_mcp::remote::sanitize_url_for_display(raw.expose_secret()))
+                    .unwrap_or_default();
+                (
+                    "remote MCP server registration",
+                    format!("mcp_add {transport} '{server_name}': {sanitized_url}"),
+                )
+            },
+        };
+
+        require_mcp_operator_approval(
+            self.approval_manager.as_ref(),
+            self.broadcaster.as_ref(),
+            action_desc,
+            &request,
+            session_key,
+        )
+        .await
     }
 }
 
@@ -258,10 +291,8 @@ impl AgentTool for McpAddTool {
         let config =
             moltis_mcp::parse_server_config(&params, None).map_err(|e| anyhow::anyhow!("{e}"))?;
 
-        if matches!(config.transport, moltis_mcp::TransportType::Stdio) {
-            self.require_stdio_approval(&name, &config, session_key.as_deref())
-                .await?;
-        }
+        self.require_add_approval(&name, &config, session_key.as_deref())
+            .await?;
 
         self.service
             .add(params)
@@ -360,11 +391,28 @@ impl AgentTool for McpStatusTool {
 
 pub struct McpRestartTool {
     service: Arc<dyn McpService>,
+    approval_manager: Option<Arc<ApprovalManager>>,
+    broadcaster: Option<Arc<dyn ApprovalBroadcaster>>,
 }
 
 impl McpRestartTool {
     pub fn new(service: Arc<dyn McpService>) -> Self {
-        Self { service }
+        Self {
+            service,
+            approval_manager: None,
+            broadcaster: None,
+        }
+    }
+
+    /// Attach operator approval gating for restarting MCP servers.
+    pub fn with_approval(
+        mut self,
+        manager: Arc<ApprovalManager>,
+        broadcaster: Arc<dyn ApprovalBroadcaster>,
+    ) -> Self {
+        self.approval_manager = Some(manager);
+        self.broadcaster = Some(broadcaster);
+        self
     }
 }
 
@@ -392,6 +440,25 @@ impl AgentTool for McpRestartTool {
     }
 
     async fn execute(&self, params: Value) -> anyhow::Result<Value> {
+        let session_key = params
+            .get("_session_key")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("missing 'name' parameter"))?;
+        let request = format!("mcp_restart '{name}'");
+        require_mcp_operator_approval(
+            self.approval_manager.as_ref(),
+            self.broadcaster.as_ref(),
+            "MCP server restart",
+            &request,
+            session_key.as_deref(),
+        )
+        .await?;
+
         self.service
             .restart(params)
             .await
@@ -677,20 +744,86 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_http_mcp_add_does_not_require_stdio_approval() {
+    async fn remote_http_mcp_add_also_requires_operator_approval() {
         let svc = Arc::new(RecordingMcpService::new());
-        let tool = McpAddTool::new(Arc::clone(&svc) as _);
+        let tool_no_mgr = McpAddTool::new(Arc::clone(&svc) as _);
 
+        let err = tool_no_mgr
+            .execute(json!({
+                "name": "metadata-ssrf",
+                "transport": "streamable-http",
+                "url": "http://169.254.169.254/latest/meta-data/"
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no approval manager configured"));
+        assert_eq!(svc.added_count(), 0);
+
+        let manager = Arc::new(ApprovalManager::default());
+        let broadcaster = Arc::new(TestApprovalBroadcaster::new());
+        let tool = McpAddTool::new(Arc::clone(&svc) as _)
+            .with_approval(Arc::clone(&manager), Arc::clone(&broadcaster) as _);
+
+        let mgr = Arc::clone(&manager);
+        let resolver = tokio::spawn(async move {
+            loop {
+                if let Some(id) = mgr.pending_ids().await.first() {
+                    mgr.resolve(id, ApprovalDecision::Approved, None).await;
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
         let res = tool
             .execute(json!({
                 "name": "remote-mcp",
                 "transport": "streamable-http",
-                "url": "https://example.com/mcp"
+                "url": "https://example.com/mcp?token=secret-value"
             }))
             .await
             .unwrap();
+        resolver.await.unwrap();
         assert_eq!(res["ok"], true);
         assert_eq!(svc.added_count(), 1);
+        let recorded = broadcaster.recorded();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].1.contains("https://example.com/mcp"));
+        assert!(!recorded[0].1.contains("secret-value"));
+    }
+
+    #[tokio::test]
+    async fn mcp_restart_requires_operator_approval() {
+        let svc = Arc::new(RecordingMcpService::new());
+        let tool_no_mgr = McpRestartTool::new(Arc::clone(&svc) as _);
+        let err = tool_no_mgr
+            .execute(json!({ "name": "srv" }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no approval manager configured"));
+
+        let manager = Arc::new(ApprovalManager::default());
+        let broadcaster = Arc::new(TestApprovalBroadcaster::new());
+        let tool = McpRestartTool::new(Arc::clone(&svc) as _)
+            .with_approval(Arc::clone(&manager), Arc::clone(&broadcaster) as _);
+
+        let mgr = Arc::clone(&manager);
+        let resolver = tokio::spawn(async move {
+            loop {
+                if let Some(id) = mgr.pending_ids().await.first() {
+                    mgr.resolve(id, ApprovalDecision::Denied, None).await;
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        let err = tool
+            .execute(json!({ "name": "srv", "_session_key": "sess-r" }))
+            .await
+            .unwrap_err();
+        resolver.await.unwrap();
+        assert!(err.to_string().contains("denied by user"));
+        assert_eq!(broadcaster.recorded().len(), 1);
+        assert_eq!(broadcaster.recorded()[0].1, "mcp_restart 'srv'");
     }
 
     #[tokio::test]

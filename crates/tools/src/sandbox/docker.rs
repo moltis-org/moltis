@@ -24,9 +24,10 @@ use {
         host::provision_packages,
         paths::{
             ManagedFilesPath, check_sandbox_host_write_policy, ensure_managed_files_host_dir,
-            ensure_sandbox_home_persistence_host_dir, hook_dir_ro_mask_args, host_visible_data_dir,
-            host_visible_managed_files_dir, resolve_home_persistence_guest_path_on_host,
-            resolve_managed_files_guest_path_on_host, resolve_workspace_guest_path_on_host,
+            ensure_sandbox_home_persistence_host_dir, host_visible_data_dir,
+            host_visible_managed_files_dir, protected_workspace_ro_mask_args,
+            resolve_home_persistence_guest_path_on_host, resolve_managed_files_guest_path_on_host,
+            resolve_workspace_guest_path_on_host,
         },
         types::{
             BuildImageResult, DEFAULT_SANDBOX_IMAGE, ManagedFilesMount, NetworkPolicy,
@@ -579,7 +580,10 @@ impl DockerSandbox {
                     "-v".to_string(),
                     format!("{host_workspace_dir_str}:{guest_workspace_dir_str}:rw"),
                 ];
-                args.extend(hook_dir_ro_mask_args(&guest_workspace_dir));
+                args.extend(protected_workspace_ro_mask_args(
+                    &host_workspace_dir,
+                    &guest_workspace_dir,
+                ));
                 args
             },
             WorkspaceMount::None => Vec::new(),
