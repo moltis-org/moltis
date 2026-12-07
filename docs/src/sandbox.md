@@ -337,9 +337,11 @@ When `fs_allow_paths` is non-empty:
 
 Across Linux 5.13+ kernels, Landlock uses best-effort ABI compatibility so older
 Landlock ABIs work smoothly. If `fs_allow_paths` is non-empty on a host without
-Landlock LSM support (Linux < 5.13, Landlock disabled, or non-Linux OS),
-`restricted-host` fails closed and refuses `exec` rather than silently running
-unrestricted. Leave `fs_allow_paths` empty when Landlock is not available.
+Landlock LSM support (Linux < 5.13, Landlock disabled, or non-Linux OS) or on
+`backend = "cgroup"` (where `systemd-run` spawns commands via PID 1 outside the
+caller's Landlock domain), execution fails closed and refuses `exec` rather than
+silently running unrestricted. Leave `fs_allow_paths` empty when Landlock is not
+available, or use `backend = "restricted-host"` or a container backend.
 
 ### Limitations
 

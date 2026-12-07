@@ -513,6 +513,43 @@ fn detect_opaque_construct(command: &str, tokens: &[ShellToken]) -> Option<&'sta
         if !in_double && matches!(c, '<' | '>') && chars.get(i + 1) == Some(&'(') {
             return Some("process substitution");
         }
+        // Unquoted pathname globbing, brace expansion, and named-user tilde
+        // expansion (`~user`, `~+`, `~-`) are expanded by `sh -c` after this
+        // static check and can resolve to denied host paths (e.g.
+        // `cat /data/sec*/key`, `cat .e*`, `cat /data/{secrets}/key`,
+        // `cat ~root/.ssh/id_rsa`). Quoted literals (`"foo*"`, `'{a,b}'`) and
+        // plain current-user `~` / `~/...` (expanded statically) are allowed.
+        if !in_double {
+            match c {
+                '*' => return Some("shell glob expansion (*)"),
+                '?' => return Some("shell glob expansion (?)"),
+                '[' => {
+                    // Allow the standalone shell test builtin `[ expr ]`, where
+                    // `[` is bounded on both sides by whitespace/start.
+                    let prev_is_boundary = i == 0
+                        || chars[i - 1].is_whitespace()
+                        || matches!(chars[i - 1], ';' | '|' | '&' | '(' | '\n');
+                    let next_is_ws = chars.get(i + 1).is_some_and(|next| next.is_whitespace());
+                    if !(prev_is_boundary && next_is_ws) {
+                        return Some("shell glob expansion ([...])");
+                    }
+                },
+                '{' => return Some("shell brace expansion ({...})"),
+                '~' => {
+                    let is_plain_home = match chars.get(i + 1) {
+                        None | Some('/') => true,
+                        Some(next) => {
+                            next.is_whitespace()
+                                || matches!(next, ';' | '|' | '&' | '<' | '>' | ')')
+                        },
+                    };
+                    if !is_plain_home {
+                        return Some("tilde expansion (~user)");
+                    }
+                },
+                _ => {},
+            }
+        }
         i += 1;
     }
 
@@ -934,6 +971,14 @@ mod tests {
             "cat /tmp/list | xargs cat",
             "env cat /tmp/safe.txt",
             "find /tmp -exec cat {} +",
+            "cat /data/sec*/key",
+            "cat .e*",
+            "cat /data/secret?/key",
+            "cat /data/s[e]crets/key",
+            "cat /data/{secrets}/key",
+            "cat /data/{a,secrets}/key",
+            "cat ~root/.ssh/id_rsa",
+            "cat ~+/.env",
         ];
 
         for cmd in opaque_cmds {
@@ -950,8 +995,24 @@ mod tests {
         // Default ExecOpaquePolicy is Deny (fail-closed when fs_deny_paths is configured).
         assert_eq!(ExecOpaquePolicy::default(), ExecOpaquePolicy::Deny);
 
-        // Single-quoted literal `$HOME` is NOT expanded by the shell.
-        assert!(deny.check("echo '$HOME'", None).is_ok());
+        // Quoted literals and escaped metacharacters are NOT expanded by the shell
+        // and must not trigger false positives under on_opaque = deny.
+        for safe_cmd in [
+            "echo '$HOME'",
+            "grep \"foo*\" /tmp/file.txt",
+            "echo 'a?b'",
+            "echo \"[0-9]\"",
+            "echo \"{a,b}\"",
+            "echo \"~root/.ssh/id_rsa\"",
+            r"echo \*",
+            "cat ~/safe.txt",
+            "[ -f /tmp/safe.txt ]",
+        ] {
+            assert!(
+                deny.check(safe_cmd, Some(Path::new("/tmp"))).is_ok(),
+                "quoted/safe command '{safe_cmd}' must not be rejected as opaque"
+            );
+        }
         assert!(warn_p.check("echo $HOME", None).is_ok());
     }
 

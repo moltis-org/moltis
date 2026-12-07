@@ -342,21 +342,32 @@ pub(super) fn check_semantic_warnings(config: &MoltisConfig, diagnostics: &mut V
             });
         }
     }
-    if !config.tools.exec.sandbox.fs_allow_paths.is_empty()
-        && !matches!(
+    if !config.tools.exec.sandbox.fs_allow_paths.is_empty() {
+        if config.tools.exec.sandbox.backend == "cgroup" {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                category: "invalid-value",
+                path: "tools.exec.sandbox.fs_allow_paths".into(),
+                message: "fs_allow_paths cannot be enforced on backend = \"cgroup\" \
+                          (systemd-run spawns commands outside the caller's Landlock domain) \
+                          and will fail closed; use backend = \"restricted-host\" for Linux \
+                          Landlock VFS isolation or a container sandbox backend"
+                    .into(),
+            });
+        } else if !matches!(
             config.tools.exec.sandbox.backend.as_str(),
             "auto" | "restricted-host"
-        )
-    {
-        diagnostics.push(Diagnostic {
-            severity: Severity::Warning,
-            category: "invalid-value",
-            path: "tools.exec.sandbox.fs_allow_paths".into(),
-            message: format!(
-                "fs_allow_paths only applies to the 'restricted-host' backend (current backend is '{}')",
-                config.tools.exec.sandbox.backend
-            ),
-        });
+        ) {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Warning,
+                category: "invalid-value",
+                path: "tools.exec.sandbox.fs_allow_paths".into(),
+                message: format!(
+                    "fs_allow_paths only applies to the 'restricted-host' backend (current backend is '{}')",
+                    config.tools.exec.sandbox.backend
+                ),
+            });
+        }
     }
 
     // webhooks.allow_unauthenticated security warning

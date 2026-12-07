@@ -117,11 +117,13 @@ Moltis inspects `working_dir`, shell arguments (including attached short-option
 paths such as `grep -f/data/secrets/patterns`), and redirection targets (after
 `~` expansion, symlink-aware `..` resolution, and canonicalization) before
 spawning host commands. By default (`on_opaque = "deny"`), Moltis also rejects
-opaque constructs (`$(...)`, backticks, `<(...)`, `$VAR`, `${VAR}`, `base64 -d`)
-and delegated shells/interpreters (`sh`, `bash`, `python3`, `node`, `perl`,
-`ruby`, `xargs`, `env`, `eval`, `find -exec`) that static argv scanning cannot
-resolve. Set `on_opaque = "warn"` or `"allow"` only if you intentionally need
-those constructs alongside `fs_deny_paths`.
+opaque constructs (`$(...)`, backticks, `<(...)`, `$VAR`, `${VAR}`, `base64 -d`,
+unquoted shell globs `*`/`?`/`[...]`, brace expansions `{...}`, and named-user
+tilde expansions `~user`) and delegated shells/interpreters (`sh`, `bash`,
+`python3`, `node`, `perl`, `ruby`, `xargs`, `env`, `eval`, `find -exec`) that
+static argv scanning cannot resolve. Quoted literals (such as `grep "foo*" file`)
+remain allowed. Set `on_opaque = "warn"` or `"allow"` only if you intentionally
+need those constructs alongside `fs_deny_paths`.
 
 **Caveat:** Static argv scanning is defense-in-depth, not a kernel isolation
 boundary against adversarial obfuscation. On Linux without containers, pair it

@@ -547,3 +547,23 @@ fs_deny_paths = ["/data/secrets/**", "/bad/[unclosed"]
         result.diagnostics
     );
 }
+
+#[test]
+fn cgroup_backend_with_fs_allow_paths_is_error() {
+    let toml = r#"
+[tools.exec.sandbox]
+backend = "cgroup"
+fs_allow_paths = ["/tmp/work"]
+"#;
+    let result = validate_toml_str(toml);
+    let err = result.diagnostics.iter().find(|d| {
+        d.severity == Severity::Error
+            && d.path == "tools.exec.sandbox.fs_allow_paths"
+            && d.message.contains("cgroup")
+    });
+    assert!(
+        err.is_some(),
+        "expected Error diagnostic for backend=cgroup with fs_allow_paths, got: {:?}",
+        result.diagnostics
+    );
+}

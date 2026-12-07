@@ -429,3 +429,29 @@ async fn test_restricted_host_landlock_enforces_fs_allow_paths() {
         "native read_file must reject symlink escaping fs_allow_paths"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_cgroup_sandbox_exec_fails_closed_with_fs_allow_paths() {
+    use crate::sandbox::CgroupSandbox;
+
+    let cfg = SandboxConfig {
+        backend: "cgroup".into(),
+        fs_allow_paths: vec![PathBuf::from("/tmp")],
+        ..SandboxConfig::default()
+    };
+    let sandbox = CgroupSandbox::new(cfg);
+    let id = SandboxId {
+        scope: SandboxScope::Session,
+        key: "test-cgroup-landlock".into(),
+    };
+
+    let err = sandbox
+        .exec(&id, "echo should-not-run", &ExecOpts::default())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("fs_allow_paths"),
+        "expected fail-closed fs_allow_paths error on cgroup exec, got: {err}"
+    );
+}

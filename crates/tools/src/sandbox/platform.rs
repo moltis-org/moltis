@@ -84,6 +84,24 @@ impl Sandbox for CgroupSandbox {
     }
 
     async fn exec(&self, id: &SandboxId, command: &str, opts: &ExecOpts) -> Result<ExecResult> {
+        // `systemd-run --user --scope` spawns commands via the systemd user
+        // manager (PID 1 / user@UID) over D-Bus, so a `pre_exec` Landlock hook
+        // on the `systemd-run` client would not restrict the spawned process.
+        // Fail closed rather than running unrestricted when `fs_allow_paths` is
+        // explicitly configured.
+        if !self.config.fs_allow_paths.is_empty() {
+            tracing::error!(
+                "tools.exec.sandbox.fs_allow_paths cannot be enforced on backend = \"cgroup\"; \
+                 refusing to run systemd-run command without Landlock isolation"
+            );
+            return Err(Error::message(
+                "cgroup sandbox: tools.exec.sandbox.fs_allow_paths cannot be enforced via \
+                 systemd-run (commands are spawned outside the caller's Landlock domain); \
+                 use backend = \"restricted-host\" for Linux Landlock VFS isolation or a \
+                 container sandbox backend",
+            ));
+        }
+
         let scope = self.scope_name(id);
 
         let mut args = vec![
