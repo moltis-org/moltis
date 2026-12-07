@@ -633,32 +633,55 @@ pub async fn list_running_containers(container_prefix: &str) -> Result<Vec<Runni
     list_running_containers_for_prefixes(&[container_prefix.to_string()]).await
 }
 
+struct ContainerListOutcome {
+    containers: Vec<RunningContainer>,
+    queried_any: bool,
+    last_error: Option<String>,
+}
+
+fn resolve_managed_container_from_outcome(
+    outcome: ContainerListOutcome,
+    name: &str,
+) -> Result<Option<String>> {
+    if let Some(found) = outcome
+        .containers
+        .into_iter()
+        .find(|container| container.name == name)
+    {
+        return Ok(Some(found.name));
+    }
+    if let Some(err) = outcome.last_error {
+        return Err(Error::message(err));
+    }
+    if !outcome.queried_any {
+        return Err(Error::message(
+            "no container runtime available to list containers",
+        ));
+    }
+    Ok(None)
+}
+
 pub async fn list_running_containers_for_prefixes(
     prefixes: &[String],
 ) -> Result<Vec<RunningContainer>> {
-    list_running_containers_inner(prefixes, false).await
+    Ok(list_running_containers_inner(prefixes).await.containers)
 }
 
 /// Look up a managed container name across available container runtimes.
 ///
 /// Unlike [`list_running_containers_for_prefixes`], this returns an error when
-/// no container runtime could be queried successfully, so callers never mistake
-/// an unavailable daemon for a confirmed absence.
+/// the container is not found and any available container runtime failed to
+/// list (or no container runtime was available), so callers never mistake a
+/// daemon failure for a confirmed absence.
 pub async fn find_managed_container_name(
     prefixes: &[String],
     name: &str,
 ) -> Result<Option<String>> {
-    let containers = list_running_containers_inner(prefixes, true).await?;
-    Ok(containers
-        .into_iter()
-        .find(|container| container.name == name)
-        .map(|container| container.name))
+    let outcome = list_running_containers_inner(prefixes).await;
+    resolve_managed_container_from_outcome(outcome, name)
 }
 
-async fn list_running_containers_inner(
-    prefixes: &[String],
-    require_runtime: bool,
-) -> Result<Vec<RunningContainer>> {
+async fn list_running_containers_inner(prefixes: &[String]) -> ContainerListOutcome {
     let mut containers = Vec::new();
     let mut seen = HashSet::new();
     let mut queried_any = false;
@@ -825,14 +848,12 @@ async fn list_running_containers_inner(
         }
     }
 
-    if require_runtime && !queried_any {
-        return Err(Error::message(last_error.unwrap_or_else(|| {
-            "no container runtime available to list containers".to_string()
-        })));
-    }
-
     containers.retain(|c| !is_zombie(&c.name));
-    Ok(containers)
+    ContainerListOutcome {
+        containers,
+        queried_any,
+        last_error,
+    }
 }
 
 /// Disk usage summary from the container runtime.
@@ -1262,5 +1283,76 @@ mod validation_tests {
         assert!(remove_container("-f").await.is_err());
         assert!(remove_container("moltis-sandbox;id").await.is_err());
         assert!(!sandbox_image_exists("docker", "--help").await);
+    }
+
+    fn dummy_container(name: &str) -> RunningContainer {
+        RunningContainer {
+            name: name.to_string(),
+            image: "ubuntu:25.10".to_string(),
+            state: ContainerRunState::Running,
+            backend: ContainerBackend::Docker,
+            cpus: None,
+            memory_mb: None,
+            started: None,
+            addr: None,
+        }
+    }
+
+    #[test]
+    fn resolve_managed_container_errors_on_partial_or_total_runtime_failure() {
+        // Confirmed absent: at least one runtime succeeded and zero runtimes failed.
+        assert_eq!(
+            resolve_managed_container_from_outcome(
+                ContainerListOutcome {
+                    containers: vec![],
+                    queried_any: true,
+                    last_error: None,
+                },
+                "moltis-sandbox-1",
+            )
+            .unwrap(),
+            None
+        );
+
+        // Partial runtime failure (e.g. podman succeeded with empty list while docker failed):
+        // must NOT report confirmed absence.
+        let partial_err = resolve_managed_container_from_outcome(
+            ContainerListOutcome {
+                containers: vec![],
+                queried_any: true,
+                last_error: Some("docker ps failed: Cannot connect to the Docker daemon".into()),
+            },
+            "moltis-sandbox-1",
+        )
+        .unwrap_err();
+        assert!(partial_err.to_string().contains("docker ps failed"));
+
+        // No runtime available at all.
+        assert!(
+            resolve_managed_container_from_outcome(
+                ContainerListOutcome {
+                    containers: vec![],
+                    queried_any: false,
+                    last_error: None,
+                },
+                "moltis-sandbox-1",
+            )
+            .is_err()
+        );
+
+        // Container found on a healthy runtime succeeds even if another runtime errored.
+        assert_eq!(
+            resolve_managed_container_from_outcome(
+                ContainerListOutcome {
+                    containers: vec![dummy_container("moltis-sandbox-1")],
+                    queried_any: true,
+                    last_error: Some("podman ps failed: unavailable".into()),
+                },
+                "moltis-sandbox-1",
+            )
+            .unwrap()
+            .as_deref(),
+            Some("moltis-sandbox-1")
+        );
     }
 }
