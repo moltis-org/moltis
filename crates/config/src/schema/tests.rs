@@ -1398,3 +1398,26 @@ fn open_browser_parses_kebab_case_and_defaults_to_first_run() {
     }
     assert!(toml::from_str::<MoltisConfig>("[server]\nopen_browser = \"sometimes\"\n").is_err());
 }
+
+#[test]
+fn trusted_proxies_parses_from_toml_and_env() {
+    use std::net::IpAddr;
+
+    let config: MoltisConfig = toml::from_str(
+        "[server]\ntrusted_proxies = [\"127.0.0.1\", \"10.0.0.0/8\", \"invalid\", \"::1\"]\n",
+    )
+    .unwrap();
+    let from_cfg = ServerConfig::resolve_trusted_proxies(None, &config.server.trusted_proxies);
+    assert_eq!(from_cfg.len(), 3);
+    assert!(from_cfg[0].contains(&"127.0.0.1".parse::<IpAddr>().unwrap()));
+    assert!(from_cfg[1].contains(&"10.1.2.3".parse::<IpAddr>().unwrap()));
+    assert!(from_cfg[2].contains(&"::1".parse::<IpAddr>().unwrap()));
+
+    let from_env = ServerConfig::resolve_trusted_proxies(
+        Some("172.16.0.0/12, 127.0.0.1"),
+        &config.server.trusted_proxies,
+    );
+    assert_eq!(from_env.len(), 2);
+    assert!(from_env[0].contains(&"172.17.0.1".parse::<IpAddr>().unwrap()));
+    assert!(from_env[1].contains(&"127.0.0.1".parse::<IpAddr>().unwrap()));
+}

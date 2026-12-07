@@ -268,7 +268,12 @@ pub async fn throttle_gate(
         return next.run(request).await;
     }
 
-    let client_ip = resolve_client_ip(request.headers(), addr, state.gateway.behind_proxy);
+    let client_ip = resolve_client_ip_with_trusted_proxies(
+        request.headers(),
+        addr,
+        state.gateway.behind_proxy,
+        &state.gateway.trusted_proxies,
+    );
     match state.request_throttle.check(client_ip, scope) {
         ThrottleDecision::Allowed => next.run(request).await,
         ThrottleDecision::Denied { retry_after } => rate_limited_response(path, retry_after),
@@ -321,28 +326,141 @@ fn rate_limited_response(path: String, retry_after: Duration) -> Response {
     response
 }
 
-pub fn resolve_client_ip(headers: &HeaderMap, addr: SocketAddr, behind_proxy: bool) -> IpAddr {
-    if behind_proxy && let Some(ip) = extract_forwarded_ip(headers) {
-        return ip;
+/// Normalize IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to their native IPv4
+/// representation so CIDR comparisons and trusted-proxy checks work reliably on
+/// dual-stack sockets.
+#[must_use]
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
     }
-    addr.ip()
 }
 
-fn extract_forwarded_ip(headers: &HeaderMap) -> Option<IpAddr> {
-    let xff = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok());
-    if let Some(xff) = xff
-        && let Some(ip) = xff
-            .split(',')
-            .find_map(|candidate| parse_ip(candidate.trim()))
-    {
-        return Some(ip);
+/// Returns `true` when `ip` is a local/private reverse-proxy address (loopback,
+/// RFC 1918 private, link-local, CGNAT, or IPv6 ULA/link-local).
+///
+/// Used as the default proxy-peer guard when `MOLTIS_BEHIND_PROXY=true` and no
+/// explicit `trusted_proxies` list has been configured, preventing direct
+/// public-IP callers from spoofing `X-Forwarded-For` / `X-Real-IP`.
+fn is_default_trusted_proxy_ip(ip: IpAddr) -> bool {
+    match canonical_ip(ip) {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (a == 100 && (64..=127).contains(&b))
+        },
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            v6.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+        },
     }
+}
+
+fn is_ip_in_nets(ip: IpAddr, nets: &[ipnet::IpNet]) -> bool {
+    let canonical = canonical_ip(ip);
+    nets.iter().any(|net| net.contains(&canonical))
+}
+
+fn is_trusted_proxy_peer(peer_ip: IpAddr, trusted_proxies: &[ipnet::IpNet]) -> bool {
+    if trusted_proxies.is_empty() {
+        is_default_trusted_proxy_ip(peer_ip)
+    } else {
+        is_ip_in_nets(peer_ip, trusted_proxies)
+    }
+}
+
+/// Resolve the effective client IP for rate limiting and webhook CIDR checks
+/// using default trusted-proxy peer validation (loopback/private proxy peers,
+/// single rightmost `X-Forwarded-For` hop).
+pub fn resolve_client_ip(headers: &HeaderMap, addr: SocketAddr, behind_proxy: bool) -> IpAddr {
+    resolve_client_ip_with_trusted_proxies(headers, addr, behind_proxy, &[])
+}
+
+/// Resolve the effective client IP while preventing `X-Forwarded-For` spoofing:
+///
+/// - When `behind_proxy` is `false`, all forwarding headers are ignored and the
+///   TCP peer IP is returned.
+/// - When `behind_proxy` is `true`, forwarding headers are honored **only** if
+///   the TCP peer is a trusted proxy (in `trusted_proxies` when configured, or
+///   a local/private proxy address by default).
+/// - `X-Forwarded-For` (across all header instances) is parsed **right-to-left**:
+///   - When `trusted_proxies` is configured, trusted proxy hops are stripped
+///     from the right and the **rightmost untrusted IP** is returned.
+///   - When `trusted_proxies` is empty, only the single **rightmost** entry
+///     appended by the immediate reverse proxy is trusted.
+///   - If a malformed entry is encountered before finding an untrusted IP, we
+///     fail closed to the TCP peer IP (never walking into client-supplied
+///     leftmost entries).
+/// - `X-Real-IP` / `CF-Connecting-IP` are consulted only when the peer is a
+///   trusted proxy and no `X-Forwarded-For` entries are present.
+#[must_use]
+pub fn resolve_client_ip_with_trusted_proxies(
+    headers: &HeaderMap,
+    addr: SocketAddr,
+    behind_proxy: bool,
+    trusted_proxies: &[ipnet::IpNet],
+) -> IpAddr {
+    let peer_ip = canonical_ip(addr.ip());
+    if !behind_proxy {
+        return peer_ip;
+    }
+    if !is_trusted_proxy_peer(peer_ip, trusted_proxies) {
+        return peer_ip;
+    }
+    extract_forwarded_ip(headers, trusted_proxies).unwrap_or(peer_ip)
+}
+
+fn extract_forwarded_ip(headers: &HeaderMap, trusted_proxies: &[ipnet::IpNet]) -> Option<IpAddr> {
+    // Collect all X-Forwarded-For tokens across every header instance in wire
+    // order (an attacker may send one header while the proxy appends a second).
+    let mut xff_tokens: Vec<&str> = Vec::new();
+    let mut saw_xff_header = false;
+    for value in headers.get_all("x-forwarded-for") {
+        saw_xff_header = true;
+        let Ok(raw) = value.to_str() else {
+            // Non-ASCII / malformed XFF header: fail closed to peer IP.
+            return None;
+        };
+        for token in raw.split(',') {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() {
+                xff_tokens.push(trimmed);
+            }
+        }
+    }
+
+    if !xff_tokens.is_empty() {
+        let mut last_trusted: Option<IpAddr> = None;
+        for token in xff_tokens.iter().rev() {
+            // Fail closed on unparseable entries rather than continuing left
+            // into client-controlled values.
+            let ip = canonical_ip(parse_ip(token)?);
+            if trusted_proxies.is_empty() {
+                // Single-proxy default: trust only the rightmost entry appended
+                // by the immediate trusted proxy.
+                return Some(ip);
+            }
+            if is_ip_in_nets(ip, trusted_proxies) {
+                last_trusted = Some(ip);
+                continue;
+            }
+            return Some(ip);
+        }
+        return last_trusted;
+    }
+
+    // If X-Forwarded-For was present with only empty/invalid content, do not
+    // fall through to weaker single-value headers unless it was truly empty.
+    let _ = saw_xff_header;
 
     let xri = headers.get("x-real-ip").and_then(|v| v.to_str().ok());
     if let Some(xri) = xri
         && let Some(ip) = parse_ip(xri.trim())
     {
-        return Some(ip);
+        return Some(canonical_ip(ip));
     }
 
     let cf_ip = headers
@@ -351,7 +469,7 @@ fn extract_forwarded_ip(headers: &HeaderMap) -> Option<IpAddr> {
     if let Some(cf_ip) = cf_ip
         && let Some(ip) = parse_ip(cf_ip.trim())
     {
-        return Some(ip);
+        return Some(canonical_ip(ip));
     }
 
     None
@@ -370,6 +488,7 @@ fn parse_ip(value: &str) -> Option<IpAddr> {
     None
 }
 
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,15 +684,130 @@ mod tests {
     }
 
     #[test]
-    fn forwarded_ip_uses_first_xff_value() {
+    fn forwarded_ip_uses_rightmost_xff_value_ignoring_spoofed_leftmost() {
         let mut headers = HeaderMap::new();
         headers.insert(
             "x-forwarded-for",
-            axum::http::HeaderValue::from_static("203.0.113.1, 198.51.100.9"),
+            axum::http::HeaderValue::from_static("192.0.2.1, 203.0.113.50"),
+        );
+        let proxy_peer: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        assert_eq!(
+            resolve_client_ip(&headers, proxy_peer, true),
+            IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 50))
+        );
+    }
+
+    #[test]
+    fn forwarded_ip_ignores_headers_when_not_behind_proxy() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("192.0.2.1"),
+        );
+        let peer: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        assert_eq!(
+            resolve_client_ip(&headers, peer, false),
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        );
+    }
+
+    #[test]
+    fn forwarded_ip_ignores_headers_from_untrusted_public_peer() {
+        // Direct attacker connecting from a public IP with spoofed XFF / X-Real-IP
+        // cannot spoof their IP even when MOLTIS_BEHIND_PROXY=true.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("192.0.2.1"),
+        );
+        headers.insert(
+            "x-real-ip",
+            axum::http::HeaderValue::from_static("192.0.2.1"),
+        );
+        let direct_attacker: SocketAddr = "198.51.100.77:55555".parse().unwrap();
+        assert_eq!(
+            resolve_client_ip(&headers, direct_attacker, true),
+            IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 77))
+        );
+    }
+
+    #[test]
+    fn forwarded_ip_walks_rightmost_untrusted_with_explicit_trusted_proxies() {
+        let trusted: Vec<ipnet::IpNet> = vec![
+            "127.0.0.1/32".parse().unwrap(),
+            "10.0.0.0/8".parse().unwrap(),
+        ];
+        let proxy_peer: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+
+        // Attacker prepends 192.0.2.1, edge proxy at 10.0.0.5 appends real client
+        // 203.0.113.50, local proxy at 127.0.0.1 appends 10.0.0.5.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("192.0.2.1, 203.0.113.50, 10.0.0.5"),
         );
         assert_eq!(
-            extract_forwarded_ip(&headers),
-            Some(IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 1)))
+            resolve_client_ip_with_trusted_proxies(&headers, proxy_peer, true, &trusted),
+            IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 50))
+        );
+
+        // Connection from an unlisted private peer (e.g. Docker bridge 172.17.0.1)
+        // must NOT trust forwarding headers when explicit trusted_proxies is set.
+        let unlisted_peer: SocketAddr = "172.17.0.1:54321".parse().unwrap();
+        assert_eq!(
+            resolve_client_ip_with_trusted_proxies(&headers, unlisted_peer, true, &trusted),
+            IpAddr::V4(std::net::Ipv4Addr::new(172, 17, 0, 1))
+        );
+    }
+
+    #[test]
+    fn forwarded_ip_handles_multiple_xff_headers_right_to_left() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("192.0.2.1"),
+        );
+        headers.append(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("203.0.113.99"),
+        );
+        let proxy_peer: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        assert_eq!(
+            resolve_client_ip(&headers, proxy_peer, true),
+            IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 99))
+        );
+    }
+
+    #[test]
+    fn forwarded_ip_fails_closed_on_malformed_rightmost_xff_entry() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("192.0.2.1, not-an-ip"),
+        );
+        headers.insert(
+            "x-real-ip",
+            axum::http::HeaderValue::from_static("192.0.2.1"),
+        );
+        let proxy_peer: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        assert_eq!(
+            resolve_client_ip(&headers, proxy_peer, true),
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        );
+    }
+
+    #[test]
+    fn forwarded_ip_normalizes_ipv4_mapped_ipv6_peer_for_trusted_proxies() {
+        let trusted: Vec<ipnet::IpNet> = vec!["127.0.0.1/32".parse().unwrap()];
+        let mapped_peer: SocketAddr = "[::ffff:127.0.0.1]:41234".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("192.0.2.1, 203.0.113.50"),
+        );
+        assert_eq!(
+            resolve_client_ip_with_trusted_proxies(&headers, mapped_peer, true, &trusted),
+            IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 50))
         );
     }
 }

@@ -315,6 +315,21 @@ impl AgentTool for BrowserTool {
             Err(e) => return Err(e.into()),
         };
 
+        // Validate navigation URLs before initializing/warming up the browser
+        // manager so blocked SSRF / scheme attempts never spawn a browser.
+        if let moltis_browser::BrowserAction::Navigate { ref url } = request.action
+            && let Err(err) =
+                moltis_browser::manager::validate_navigation_url(url, &self.config.allowed_domains)
+                    .await
+        {
+            let response = moltis_browser::BrowserResponse::error(
+                request.session_id.unwrap_or_default(),
+                err.to_string(),
+                0,
+            );
+            return Ok(serde_json::to_value(&response)?);
+        }
+
         let manager = self.manager().await;
         let response = manager.handle_request(request).await;
 
@@ -527,5 +542,41 @@ mod tests {
             tool.get_saved_session("web:session:two").await,
             Some("browser-session-two".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn browser_tool_blocks_ssrf_and_dangerous_schemes_by_default() {
+        let config = moltis_config::schema::BrowserConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let tool = BrowserTool::from_config(&config).unwrap();
+
+        for blocked in [
+            "http://127.0.0.1:18080/probe",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]:18080/",
+            "http://[64:ff9b::a9fe:a9fe]/",
+            "http://localhost:8080/",
+            "file:///etc/passwd",
+            "chrome://settings",
+        ] {
+            let result = tool
+                .execute(serde_json::json!({
+                    "action": "navigate",
+                    "url": blocked,
+                }))
+                .await
+                .unwrap();
+            assert_eq!(
+                result["success"],
+                serde_json::Value::Bool(false),
+                "{blocked} should be rejected by BrowserTool"
+            );
+            assert!(
+                result["error"].as_str().is_some_and(|e| !e.is_empty()),
+                "expected error message for {blocked}, got: {result}"
+            );
+        }
     }
 }

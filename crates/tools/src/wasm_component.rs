@@ -2,6 +2,7 @@
 use std::{
     collections::{HashMap, HashSet},
     io::Read,
+    sync::Arc,
     thread,
     time::Duration,
 };
@@ -10,7 +11,7 @@ use std::{
 use anyhow::Context;
 
 #[cfg(feature = "wasm")]
-use crate::ssrf::ssrf_check_blocking;
+use crate::ssrf::{SsrfDnsResolver, ssrf_check_blocking};
 
 #[cfg(feature = "wasm")]
 pub mod pure_tool {
@@ -73,10 +74,14 @@ impl HttpHostImpl {
         domain_allowlist: Option<Vec<String>>,
         secret_headers: SecretHeaders,
     ) -> anyhow::Result<Self> {
-        fn build_blocking_client(timeout: Duration) -> anyhow::Result<reqwest::blocking::Client> {
+        fn build_blocking_client(
+            timeout: Duration,
+            ssrf_allowlist: Vec<ipnet::IpNet>,
+        ) -> anyhow::Result<reqwest::blocking::Client> {
             reqwest::blocking::Client::builder()
                 .timeout(timeout)
                 .redirect(reqwest::redirect::Policy::none())
+                .dns_resolver(Arc::new(SsrfDnsResolver::new(ssrf_allowlist)))
                 .build()
                 .context("failed to build blocking HTTP client for wasm host")
         }
@@ -90,15 +95,16 @@ impl HttpHostImpl {
                 .filter(|domain| !domain.is_empty())
                 .collect::<HashSet<_>>()
         });
+        let resolver_allowlist = ssrf_allowlist.clone();
         let client = if tokio::runtime::Handle::try_current().is_ok() {
             thread::Builder::new()
                 .name("moltis-wasm-http-client-init".to_string())
-                .spawn(move || build_blocking_client(timeout))
+                .spawn(move || build_blocking_client(timeout, resolver_allowlist))
                 .context("failed to spawn blocking HTTP client init thread")?
                 .join()
                 .map_err(|_| anyhow::anyhow!("blocking HTTP client init thread panicked"))??
         } else {
-            build_blocking_client(timeout)?
+            build_blocking_client(timeout, resolver_allowlist)?
         };
         Ok(Self {
             client,
@@ -391,9 +397,23 @@ mod tests {
             HashMap::new(),
         )
         .unwrap();
-        let request = request_for_url("http://127.0.0.1:80/secret".to_string());
-        let result = host.handle_request(request);
-        assert!(matches!(result, Err(HttpError::BlockedUrl(_))));
+        for url in [
+            "http://127.0.0.1:80/secret",
+            "http://[64:ff9b::a9fe:a9fe]/latest/meta-data/",
+            "http://[64:ff9b::7f00:1]/",
+            "http://[64:ff9b:1::1]/",
+            "http://[2002:a9fe:a9fe::]/",
+            "http://[2001:0000:4136:e378:8000:63bf:5601:5602]/",
+            "http://[::169.254.169.254]/",
+            "http://[::ffff:7f00:1]/",
+        ] {
+            let request = request_for_url(url.to_string());
+            let result = host.handle_request(request);
+            assert!(
+                matches!(result, Err(HttpError::BlockedUrl(_))),
+                "expected BlockedUrl for {url}, got: {result:?}"
+            );
+        }
     }
 
     #[test]

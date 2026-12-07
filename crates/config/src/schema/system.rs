@@ -61,6 +61,16 @@ pub struct ServerConfig {
     /// Only applies to interactive desktop sessions; SSH, containers, CI and
     /// service managers never open a browser.
     pub open_browser: OpenBrowser,
+    /// Trusted reverse-proxy IPs or CIDRs whose forwarding headers
+    /// (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`) are honored when
+    /// `MOLTIS_BEHIND_PROXY=true` (e.g. `["127.0.0.1/32", "10.0.0.0/8"]`).
+    ///
+    /// When empty and `MOLTIS_BEHIND_PROXY=true`, only connections arriving
+    /// from local/private proxy addresses are trusted for a single rightmost
+    /// hop. The `MOLTIS_TRUSTED_PROXIES` environment variable (comma-separated
+    /// IPs/CIDRs) takes precedence over this field.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
 }
 
 /// When the gateway opens the web UI in the local browser on startup.
@@ -107,6 +117,7 @@ impl Default for ServerConfig {
             terminal_enabled: default_terminal_enabled(),
             external_url: None,
             open_browser: OpenBrowser::default(),
+            trusted_proxies: Vec::new(),
         }
     }
 }
@@ -141,6 +152,50 @@ impl ServerConfig {
     pub fn resolve_external_url(env_val: Option<&str>, config_val: Option<&str>) -> Option<String> {
         let raw = env_val.or(config_val)?;
         Some(raw.trim_end_matches('/').to_string())
+    }
+
+    /// Returns the effective trusted reverse-proxy CIDRs, checking
+    /// `MOLTIS_TRUSTED_PROXIES` (comma-separated IPs or CIDRs) first and
+    /// falling back to `server.trusted_proxies`.
+    #[must_use]
+    pub fn effective_trusted_proxies(&self) -> Vec<ipnet::IpNet> {
+        let env_val = std::env::var("MOLTIS_TRUSTED_PROXIES")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        Self::resolve_trusted_proxies(env_val.as_deref(), &self.trusted_proxies)
+    }
+
+    /// Pure helper for [`effective_trusted_proxies`] — exposed for testing
+    /// without mutating process env vars.
+    #[must_use]
+    pub fn resolve_trusted_proxies(
+        env_val: Option<&str>,
+        config_vals: &[String],
+    ) -> Vec<ipnet::IpNet> {
+        let entries: Vec<&str> = match env_val {
+            Some(raw) => raw.split(',').collect(),
+            None => config_vals.iter().map(String::as_str).collect(),
+        };
+        entries
+            .into_iter()
+            .filter_map(|entry| {
+                let trimmed = entry.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                if let Ok(net) = trimmed.parse::<ipnet::IpNet>() {
+                    return Some(net);
+                }
+                if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+                    return Some(ipnet::IpNet::from(ip));
+                }
+                tracing::warn!(
+                    entry = trimmed,
+                    "ignoring invalid trusted_proxies entry (expected IP or CIDR)"
+                );
+                None
+            })
+            .collect()
     }
 }
 

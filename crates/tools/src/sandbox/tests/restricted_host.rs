@@ -297,3 +297,207 @@ fn test_parse_memory_limit() {
 fn test_wasm_sandbox_available() {
     assert!(is_wasm_sandbox_available());
 }
+
+// ── Credential leak regression tests ───────────────────────────────────────
+
+#[test]
+fn test_check_restricted_host_path_blocks_config_dir_credentials() {
+    if let Some(config_dir) = moltis_config::config_dir() {
+        for name in [
+            "provider_keys.json",
+            "credentials.json",
+            "oauth_tokens.json",
+            "mcp-servers.json",
+            "moltis.toml",
+            ".env",
+        ] {
+            let candidate = config_dir.join(name);
+            let res = check_restricted_host_path(&candidate.display().to_string());
+            assert!(
+                res.is_err(),
+                "must block config_dir credential file {}",
+                candidate.display()
+            );
+        }
+    }
+
+    if let Some(home) = moltis_config::home_dir() {
+        let legacy_cfg = home
+            .join(".config")
+            .join("moltis")
+            .join("provider_keys.json");
+        assert!(
+            check_restricted_host_path(&legacy_cfg.display().to_string()).is_err(),
+            "must block ~/.config/moltis/provider_keys.json"
+        );
+    }
+}
+
+#[test]
+fn test_check_restricted_host_path_blocks_data_dir_credentials() {
+    let data_dir = moltis_config::data_dir();
+    for rel in [
+        "credentials.json",
+        "provider_keys.json",
+        "oauth_tokens.json",
+        "mcp-servers.json",
+        "moltis.toml",
+        "moltis.db",
+        "moltis.db-wal",
+        "moltis.db-shm",
+        ".env",
+        ".env.local",
+        "nested/.env",
+        "certs/server.key",
+        "certs/ca.pem",
+        "browser/profile/Cookies",
+        "ssh/id_ed25519",
+        "secrets/token.txt",
+        "vault.db",
+    ] {
+        let candidate = data_dir.join(rel);
+        let res = check_restricted_host_path(&candidate.display().to_string());
+        assert!(
+            res.is_err(),
+            "must block data_dir credential path {}",
+            candidate.display()
+        );
+    }
+
+    // Non-sensitive workspace files in data_dir must still be allowed.
+    for rel in ["notes/todo.txt", "MEMORY.md", "workspace/app.rs"] {
+        let candidate = data_dir.join(rel);
+        check_restricted_host_path(&candidate.display().to_string())
+            .unwrap_or_else(|e| panic!("{} should be allowed: {e}", candidate.display()));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_restricted_host_blocks_symlink_to_config_or_etc() {
+    let tmp_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let link_path = tmp_dir.path().join("sneaky.txt");
+    std::os::unix::fs::symlink("/etc/passwd", &link_path).unwrap();
+
+    let sandbox = RestrictedHostSandbox::new(SandboxConfig::default());
+    let id = SandboxId {
+        scope: SandboxScope::Session,
+        key: "test-rh-symlink".into(),
+    };
+    let result = sandbox
+        .read_file(&id, &link_path.display().to_string(), 4096)
+        .await;
+    assert!(
+        result.is_err(),
+        "read_file must block symlink inside /tmp pointing to /etc/passwd"
+    );
+}
+
+#[test]
+fn test_check_restricted_host_path_with_dirs_blocks_config_and_shared_layout() {
+    let tmp_root = tempfile::tempdir_in("/tmp").unwrap();
+    let home = tmp_root.path().join("home");
+    let config_dir = home.join(".config").join("moltis");
+    let data_dir = home.join(".moltis");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(data_dir.join("notes")).unwrap();
+    std::fs::write(
+        config_dir.join("provider_keys.json"),
+        r#"{"openai":"sk-secret"}"#,
+    )
+    .unwrap();
+    std::fs::write(data_dir.join("credentials.json"), r#"{"password":"hash"}"#).unwrap();
+    std::fs::write(data_dir.join(".env"), "SECRET_KEY=topsecret\n").unwrap();
+    std::fs::write(data_dir.join("notes/ok.txt"), "hello world").unwrap();
+
+    // Even when config_dir lives under /tmp, it must be denied completely.
+    assert!(
+        check_restricted_host_path_with_dirs(
+            &config_dir.join("provider_keys.json").display().to_string(),
+            &data_dir,
+            std::slice::from_ref(&config_dir),
+            Some(&home),
+        )
+        .is_err(),
+        "must block provider_keys.json in config_dir"
+    );
+
+    // Symlink in /tmp pointing to config_dir/provider_keys.json must be blocked.
+    #[cfg(unix)]
+    {
+        let link = tmp_root.path().join("leak.json");
+        std::os::unix::fs::symlink(config_dir.join("provider_keys.json"), &link).unwrap();
+        assert!(
+            check_restricted_host_path_with_dirs(
+                &link.display().to_string(),
+                &data_dir,
+                std::slice::from_ref(&config_dir),
+                Some(&home),
+            )
+            .is_err(),
+            "must block symlink to provider_keys.json"
+        );
+    }
+
+    // Even when config_dir == data_dir, credential files must still be blocked
+    // while regular workspace files remain allowed.
+    assert!(
+        check_restricted_host_path_with_dirs(
+            &data_dir.join("credentials.json").display().to_string(),
+            &data_dir,
+            std::slice::from_ref(&data_dir),
+            Some(&home),
+        )
+        .is_err(),
+        "must block credentials.json when config_dir == data_dir"
+    );
+    assert!(
+        check_restricted_host_path_with_dirs(
+            &data_dir.join(".env").display().to_string(),
+            &data_dir,
+            std::slice::from_ref(&data_dir),
+            Some(&home),
+        )
+        .is_err(),
+        "must block .env when config_dir == data_dir"
+    );
+    check_restricted_host_path_with_dirs(
+        &data_dir.join("notes/ok.txt").display().to_string(),
+        &data_dir,
+        std::slice::from_ref(&data_dir),
+        Some(&home),
+    )
+    .unwrap();
+}
+
+#[test]
+fn test_filter_restricted_host_grep_result_strips_credential_matches() {
+    let data_dir = moltis_config::data_dir();
+    let secret_path = data_dir.join("credentials.json").display().to_string();
+    let ok_path = data_dir.join("notes/ok.txt").display().to_string();
+
+    let content = filter_restricted_host_grep_result(serde_json::json!({
+        "mode": "content",
+        "matches": [
+            {"path": secret_path, "line": 1, "match": "secret"},
+            {"path": ok_path, "line": 1, "match": "hello"}
+        ],
+        "truncated": false
+    }));
+    let matches = content["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0]["path"], ok_path);
+
+    let files_mode = filter_restricted_host_grep_result(serde_json::json!({
+        "mode": "files_with_matches",
+        "files": [
+            data_dir.join("provider_keys.json").display().to_string(),
+            data_dir.join(".env").display().to_string(),
+            ok_path
+        ],
+        "truncated": false
+    }));
+    let files = files_mode["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0], ok_path);
+}

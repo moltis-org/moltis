@@ -272,16 +272,9 @@ impl BrowserManager {
         sandbox: bool,
         browser: Option<BrowserPreference>,
     ) -> Result<(String, BrowserResponse), Error> {
-        // Validate URL before navigation
-        validate_url(url)?;
-
-        // Check if the domain is allowed
-        if !crate::types::is_domain_allowed(url, &self.config.allowed_domains) {
-            return Err(Error::NavigationFailed(format!(
-                "domain not in allowed list. Allowed domains: {:?}",
-                self.config.allowed_domains
-            )));
-        }
+        // Validate URL scheme, domain allowlist, and SSRF policy before launching
+        // or navigating the browser.
+        validate_navigation_url(url, &self.config.allowed_domains).await?;
 
         let sid = self
             .pool
@@ -311,6 +304,14 @@ impl BrowserManager {
                 // Continue with the new session
                 let _ = new_page.wait_for_navigation().await;
                 let current_url = new_page.url().await.ok().flatten().unwrap_or_default();
+                if !current_url.is_empty()
+                    && current_url != "about:blank"
+                    && let Err(err) =
+                        validate_navigation_url(&current_url, &self.config.allowed_domains).await
+                {
+                    let _ = new_page.goto("about:blank").await;
+                    return Err(err);
+                }
                 info!(
                     session_id = new_sid,
                     url = current_url,
@@ -334,6 +335,14 @@ impl BrowserManager {
         }
 
         let current_url = page.url().await.ok().flatten().unwrap_or_default();
+        if !current_url.is_empty()
+            && current_url != "about:blank"
+            && let Err(err) =
+                validate_navigation_url(&current_url, &self.config.allowed_domains).await
+        {
+            let _ = page.goto("about:blank").await;
+            return Err(err);
+        }
 
         info!(session_id = sid, url = current_url, "navigated to URL");
 
@@ -856,11 +865,47 @@ impl BrowserManager {
     }
 }
 
+/// Full navigation URL policy check: validates syntax/scheme, checks
+/// `allowed_domains`, and when no explicit allowlist overrides it, enforces
+/// SSRF protection (blocking private, loopback, link-local, cloud-metadata,
+/// and IPv6-transition addresses — including DNS resolution checks).
+pub async fn validate_navigation_url(url: &str, allowed_domains: &[String]) -> Result<(), Error> {
+    validate_url(url)?;
+
+    if !crate::types::is_domain_allowed(url, allowed_domains) {
+        if allowed_domains.is_empty() {
+            return Err(Error::NavigationFailed(format!(
+                "SSRF blocked: navigation to private, loopback, link-local, or metadata URL '{}' \
+                 is blocked by default (configure tools.browser.allowed_domains to allow it)",
+                truncate_url(url)
+            )));
+        }
+        return Err(Error::NavigationFailed(format!(
+            "domain not in allowed list. Allowed domains: {:?}",
+            allowed_domains
+        )));
+    }
+
+    // When no explicit domain allowlist overrides it, resolve DNS and block any
+    // host that resolves to a non-global/private/metadata IP address.
+    if allowed_domains.is_empty() {
+        let parsed = url::Url::parse(url).map_err(|e| {
+            Error::InvalidAction(format!("invalid URL '{}': {}", truncate_url(url), e))
+        })?;
+        moltis_common::ssrf::ssrf_check(&parsed, &[])
+            .await
+            .map_err(|e| Error::NavigationFailed(e.to_string()))?;
+    }
+
+    Ok(())
+}
+
 /// Validate a URL before attempting navigation.
 ///
 /// Checks for:
 /// - Valid URL structure (can be parsed)
 /// - Allowed schemes (http, https)
+/// - Host is present
 /// - Not obviously malformed (LLM garbage in path)
 fn validate_url(url: &str) -> Result<(), Error> {
     // Check if URL is empty
@@ -881,6 +926,13 @@ fn validate_url(url: &str) -> Result<(), Error> {
                 scheme
             )));
         },
+    }
+
+    if parsed.host().is_none() {
+        return Err(Error::InvalidAction(format!(
+            "URL '{}' has no host",
+            truncate_url(url)
+        )));
     }
 
     // Check for obviously malformed URLs (LLM garbage)
@@ -954,7 +1006,84 @@ mod tests {
     fn test_validate_url_invalid_scheme() {
         assert!(validate_url("ftp://example.com").is_err());
         assert!(validate_url("file:///etc/passwd").is_err());
+        assert!(validate_url("chrome://settings").is_err());
+        assert!(validate_url("chrome-extension://abc/page.html").is_err());
+        assert!(validate_url("devtools://devtools/bundled/inspector.html").is_err());
         assert!(validate_url("javascript:alert(1)").is_err());
+        assert!(validate_url("data:text/html,<h1>hi</h1>").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_validate_navigation_url_blocks_ssrf_by_default() {
+        for blocked in [
+            "http://127.0.0.1:18080/probe",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/admin",
+            "http://172.16.0.1/",
+            "http://192.168.1.1/",
+            "http://[::1]:18080/",
+            "http://[64:ff9b::a9fe:a9fe]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://localhost:8080/",
+            "http://metadata.google.internal/",
+            "file:///etc/passwd",
+            "chrome://settings",
+        ] {
+            let res = validate_navigation_url(blocked, &[]).await;
+            assert!(res.is_err(), "{blocked} should be blocked by default");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_validate_navigation_url_allows_explicit_allowlist_override() {
+        let allowed = vec!["127.0.0.1".to_string(), "localhost".to_string()];
+        assert!(
+            validate_navigation_url("http://127.0.0.1:18080/probe", &allowed)
+                .await
+                .is_ok()
+        );
+        assert!(
+            validate_navigation_url("http://localhost:8080/", &allowed)
+                .await
+                .is_ok()
+        );
+        assert!(
+            validate_navigation_url("http://169.254.169.254/", &allowed)
+                .await
+                .is_err()
+        );
+        assert!(
+            validate_navigation_url("file:///etc/passwd", &allowed)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_handle_request_blocks_ssrf_before_launching_browser() {
+        let manager = BrowserManager::new(BrowserConfig {
+            enabled: true,
+            ..BrowserConfig::default()
+        });
+        let resp = manager
+            .handle_request(BrowserRequest {
+                session_id: None,
+                action: BrowserAction::Navigate {
+                    url: "http://127.0.0.1:18080/probe".to_string(),
+                },
+                timeout_ms: 5_000,
+                sandbox: Some(false),
+                browser: None,
+            })
+            .await;
+        assert!(!resp.success, "loopback navigation must fail");
+        assert!(
+            resp.error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("SSRF")),
+            "expected SSRF error, got: {:?}",
+            resp.error
+        );
     }
 
     #[test]

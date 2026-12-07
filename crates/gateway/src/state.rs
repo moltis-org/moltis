@@ -441,6 +441,11 @@ pub struct GatewayState {
     /// Set via `MOLTIS_BEHIND_PROXY=true`.  When true, loopback source IPs are
     /// never treated as proof of a direct local connection.
     pub behind_proxy: bool,
+    /// Trusted reverse-proxy CIDRs parsed from `MOLTIS_TRUSTED_PROXIES` or
+    /// `server.trusted_proxies`. Used when `behind_proxy` is true to validate
+    /// proxy peers and extract the rightmost untrusted IP from
+    /// `X-Forwarded-For`.
+    pub trusted_proxies: Vec<ipnet::IpNet>,
     /// Whether a non-loopback TCP source that already passed every other
     /// locality check (no proxy headers, loopback `Host`) should still count
     /// as local. Set via `MOLTIS_TRUST_DOCKER_LOOPBACK=true` for Docker
@@ -596,6 +601,8 @@ impl GatewayState {
             .and_then(|h| h.into_string().ok())
             .unwrap_or_else(|| "unknown".into());
 
+        let trusted_proxies = config.server.effective_trusted_proxies();
+
         Arc::new(Self {
             version: moltis_config::VERSION.to_string(),
             hostname,
@@ -614,6 +621,7 @@ impl GatewayState {
             feedback: Arc::default(),
             localhost_only,
             behind_proxy,
+            trusted_proxies,
             trust_docker_loopback,
             tls_active,
             ws_request_logs,

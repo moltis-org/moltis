@@ -52,6 +52,8 @@ port = {port}                           # Port number (auto-generated for this i
                                                  # Env var MOLTIS_EXTERNAL_URL takes precedence.
 # open_browser = "first-run"             # Open the web UI on start: "first-run" | "always" | "never"
                                          # Interactive desktop sessions only (never over SSH/containers/CI).
+# trusted_proxies = []                   # Trusted reverse-proxy IPs/CIDRs honored when MOLTIS_BEHIND_PROXY=true.
+                                         # Env var MOLTIS_TRUSTED_PROXIES (comma-separated) takes precedence.
 
 # ══════════════════════════════════════════════════════════════════════════════
 # UPSTREAM PROXY

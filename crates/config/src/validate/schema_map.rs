@@ -385,6 +385,7 @@ pub(super) fn build_schema_map() -> KnownKeys {
                 ("terminal_enabled", Leaf),
                 ("external_url", Leaf),
                 ("open_browser", Leaf),
+                ("trusted_proxies", Array(Box::new(Leaf))),
             ])),
         ),
         ("providers", MapWithFields {
