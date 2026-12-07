@@ -15,11 +15,13 @@ use {
 };
 
 use {
-    super::pdf_guard::{
-        BoundedTextWriter, LoadBudgetGuard, MAX_PDF_EXTRACTED_PAGE_BYTES,
-        MAX_PDF_EXTRACTED_TOTAL_BYTES, PDF_EXTRACT_TIMEOUT, validate_loaded_document,
-        validate_objstm_during_load, validate_page_extraction_safety,
-        validate_xref_chain_before_load,
+    super::{
+        pdf_guard::{
+            LoadAbort, LoadBudgetGuard, MAX_PDF_EXTRACTED_PAGE_BYTES,
+            MAX_PDF_EXTRACTED_TOTAL_BYTES, PDF_EXTRACT_TIMEOUT, validate_loaded_document,
+            validate_object_during_load, validate_xref_chain_before_load,
+        },
+        pdf_page_guard::{BoundedTextWriter, validate_page_extraction_safety},
     },
     crate::{Result, error::Error},
 };
@@ -325,7 +327,7 @@ pub(crate) async fn extract_pdf_from_bytes_with_timeout(
             });
         }
 
-        let xref_budget_used = match validate_xref_chain_before_load(&bytes) {
+        let xref_budget_used = match validate_xref_chain_before_load(&bytes, deadline) {
             Ok(used) => used,
             Err(reason) => {
                 return Ok(PdfExtractOutcome::Error {
@@ -337,11 +339,11 @@ pub(crate) async fn extract_pdf_from_bytes_with_timeout(
             },
         };
 
-        let budget_guard = LoadBudgetGuard::enter(xref_budget_used);
+        let budget_guard = LoadBudgetGuard::enter(xref_budget_used, deadline);
         let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             pdf_extract::Document::load_mem_with_options(
                 &bytes,
-                pdf_extract::LoadOptions::with_filter(validate_objstm_during_load),
+                pdf_extract::LoadOptions::with_filter(validate_object_during_load),
             )
         }));
         let budget_after_load = budget_guard.total_used();
@@ -357,13 +359,16 @@ pub(crate) async fn extract_pdf_from_bytes_with_timeout(
                     ),
                 });
             },
-            Err(_) => {
-                return Ok(PdfExtractOutcome::Error {
-                    payload: pdf_error_payload(
-                        &file_path_owned,
+            Err(panic_payload) => {
+                let message =
+                    if let Some(LoadAbort(reason)) = panic_payload.downcast_ref::<LoadAbort>() {
+                        format!("failed to extract text from PDF: {reason}")
+                    } else {
                         "failed to extract text from PDF: parser panicked on malformed document"
-                            .to_string(),
-                    ),
+                            .to_string()
+                    };
+                return Ok(PdfExtractOutcome::Error {
+                    payload: pdf_error_payload(&file_path_owned, message),
                 });
             },
         };

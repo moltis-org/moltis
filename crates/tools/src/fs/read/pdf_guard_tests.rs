@@ -4,16 +4,26 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use {
-    super::pdf::{
-        MAX_PDF_DECOMPRESSED_STREAM_BYTES, PdfExtractOutcome, extract_pdf_from_bytes,
-        extract_pdf_from_bytes_with_timeout,
-        test_fixtures::{
-            assemble_pdf, build_single_stream_pdf, build_single_stream_pdf_with_eol,
-            minimal_valid_pdf_with_catalog_nesting,
+    super::{
+        pdf::{
+            MAX_PDF_DECOMPRESSED_STREAM_BYTES, PdfExtractOutcome, extract_pdf_from_bytes,
+            extract_pdf_from_bytes_with_timeout,
+            test_fixtures::{
+                assemble_pdf, build_single_stream_pdf, build_single_stream_pdf_with_eol,
+                minimal_valid_pdf_with_catalog_nesting,
+            },
         },
+        pdf_guard::{
+            LoadAbort, LoadBudgetGuard, MAX_PDF_OBJECTS, MAX_XREF_ENTRIES,
+            validate_object_during_load,
+        },
+        pdf_page_guard::{MAX_PDF_CONTENT_OPS, MAX_PDF_PAGE_EXPANDED_CONTENT_BYTES},
     },
     crate::fs::shared::MAX_READ_OUTPUT_BYTES,
-    std::{io::Write as _, time::Duration},
+    std::{
+        io::Write as _,
+        time::{Duration, Instant},
+    },
 };
 
 fn into_payload(outcome: PdfExtractOutcome) -> serde_json::Value {
@@ -961,4 +971,206 @@ async fn read_pdf_neutralizes_spoofed_image_xobject_cyclic_do() {
     let result = into_payload(outcome);
     assert_eq!(result["kind"], "pdf");
     assert_eq!(result["has_text"], false);
+}
+
+#[tokio::test]
+async fn read_pdf_rejects_xref_stream_excessive_entries_and_invalid_widths() {
+    let over_cap = MAX_XREF_ENTRIES + 1;
+
+    // 1. `/Size` exceeding MAX_XREF_ENTRIES without `/Index`
+    // 2. `/Index` count exceeding MAX_XREF_ENTRIES even with small `/Size`
+    // 3. `/W [0 0 0]` zero-byte synthetic-entry bomb
+    // 4. `/W [1000000000 0 0]` huge field-width allocation bomb
+    for (label, dict_entries, expected_substr) in [
+        (
+            "oversized /Size",
+            format!("/Type /XRef /Size {over_cap} /W [1 2 0] /Length 4"),
+            "maximum entry count",
+        ),
+        (
+            "oversized /Index",
+            format!("/Type /XRef /Size 10 /Index [0 {over_cap}] /W [1 2 0] /Length 4"),
+            "maximum entry count",
+        ),
+        (
+            "zero-sum /W",
+            "/Type /XRef /Size 10 /W [0 0 0] /Length 4".to_string(),
+            "must sum to at least 1",
+        ),
+        (
+            "huge /W field width",
+            "/Type /XRef /Size 10 /W [1000000000 0 0] /Length 4".to_string(),
+            "invalid /W field widths",
+        ),
+    ] {
+        let mut pdf = b"%PDF-1.5\n".to_vec();
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "1 0 obj\n<< {dict_entries} >>\nstream\n0000\nendstream\nendobj\nstartxref\n{xref_offset}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let outcome = extract_pdf_from_bytes(
+            "/tmp/bad-xref-stream.pdf",
+            pdf,
+            None,
+            1,
+            MAX_READ_OUTPUT_BYTES,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, PdfExtractOutcome::Error { .. }),
+            "expected {label} to be rejected"
+        );
+        let result = into_payload(outcome);
+        assert_eq!(result["kind"], "pdf_error");
+        let err = result["error"].as_str().unwrap();
+        assert!(
+            err.contains(expected_substr),
+            "expected '{expected_substr}' for {label}, got: {err}"
+        );
+    }
+
+    // 5. Compressed `/XRef` stream whose decompressed bytes encode > MAX_XREF_ENTRIES
+    //    records with `/W [1 2 0]` (3 bytes/record -> 300,003 bytes = 100,001 records)
+    //    even though compressed size is tiny (~1 KiB) and `/Size` is small.
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    let raw_records = vec![0u8; over_cap * 3];
+    enc.write_all(&raw_records).unwrap();
+    let compressed = enc.finish().unwrap();
+    assert!(compressed.len() < 4_096);
+
+    let mut pdf = b"%PDF-1.5\n".to_vec();
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(
+        format!(
+            "1 0 obj\n<< /Type /XRef /Size 2 /W [1 2 0] /Filter /FlateDecode /Length {} >>\nstream\n",
+            compressed.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&compressed);
+    pdf.extend_from_slice(
+        format!("\nendstream\nendobj\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes(),
+    );
+
+    let outcome = extract_pdf_from_bytes(
+        "/tmp/compressed-xref-records.pdf",
+        pdf,
+        None,
+        1,
+        MAX_READ_OUTPUT_BYTES,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(outcome, PdfExtractOutcome::Error { .. }));
+    let result = into_payload(outcome);
+    assert_eq!(result["kind"], "pdf_error");
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("decoded record count exceeds maximum"),
+        "expected decoded xref record cap error, got: {result}"
+    );
+}
+
+#[test]
+fn read_pdf_load_filter_aborts_immediately_on_deadline_and_object_cap() {
+    // 1. Expired deadline during `Document::load_mem_with_options` unwinds
+    //    immediately via `LoadAbort` instead of letting lopdf keep parsing.
+    let expired = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+    let guard = LoadBudgetGuard::enter(0, expired);
+    let mut obj = pdf_extract::Object::Integer(1);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        validate_object_during_load((1, 0), &mut obj)
+    }));
+    drop(guard);
+    let payload = res.expect_err("expired deadline must abort load immediately");
+    let abort = payload
+        .downcast_ref::<LoadAbort>()
+        .expect("must unwind with LoadAbort sentinel");
+    assert!(
+        abort.0.contains("timed out"),
+        "unexpected abort: {}",
+        abort.0
+    );
+
+    // 2. Exceeding `MAX_PDF_OBJECTS` across ordinary (non-ObjStm) objects
+    //    aborts immediately via `LoadAbort`.
+    let future = Instant::now() + Duration::from_secs(30);
+    let guard = LoadBudgetGuard::enter(0, future);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        for idx in 1..=(MAX_PDF_OBJECTS + 1) {
+            let mut plain = pdf_extract::Object::Null;
+            let _ = validate_object_during_load((u32::try_from(idx).unwrap(), 0), &mut plain);
+        }
+    }));
+    drop(guard);
+    let payload = res.expect_err("object count overflow must abort load immediately");
+    let abort = payload
+        .downcast_ref::<LoadAbort>()
+        .expect("must unwind with LoadAbort sentinel");
+    assert!(
+        abort.0.contains("maximum object count"),
+        "unexpected abort: {}",
+        abort.0
+    );
+}
+
+#[tokio::test]
+async fn read_pdf_rejects_tiny_operator_flood_and_oversized_page_content() {
+    // 1. 210,000 tiny `0 0 m\n` operators (~1.26 MiB < 2 MiB expanded cap,
+    //    compressed to a few KiB) must be rejected by the zero-allocation
+    //    lexical pre-scan BEFORE `Content::decode` allocates `Vec<Operation>`.
+    let op_flood = "0 0 m\n".repeat(MAX_PDF_CONTENT_OPS + 10_000);
+    assert!(op_flood.len() < MAX_PDF_PAGE_EXPANDED_CONTENT_BYTES);
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    enc.write_all(op_flood.as_bytes()).unwrap();
+    let compressed_ops = enc.finish().unwrap();
+
+    let pdf = build_single_stream_pdf(&compressed_ops, " /Filter /FlateDecode", 0);
+    let outcome = extract_pdf_from_bytes("/tmp/op-flood.pdf", pdf, None, 1, MAX_READ_OUTPUT_BYTES)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, PdfExtractOutcome::Error { .. }));
+    let result = into_payload(outcome);
+    assert_eq!(result["kind"], "pdf_error");
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("maximum operation count"),
+        "expected operation-count cap error, got: {result}"
+    );
+
+    // 2. Decoded page content exceeding MAX_PDF_PAGE_EXPANDED_CONTENT_BYTES (2 MiB)
+    //    is rejected before `Content::decode` runs.
+    let huge_comment = vec![b' '; MAX_PDF_PAGE_EXPANDED_CONTENT_BYTES + 4_096];
+    let mut enc2 = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    enc2.write_all(&huge_comment).unwrap();
+    let compressed_huge = enc2.finish().unwrap();
+
+    let pdf2 = build_single_stream_pdf(&compressed_huge, " /Filter /FlateDecode", 0);
+    let outcome2 = extract_pdf_from_bytes(
+        "/tmp/oversized-page-content.pdf",
+        pdf2,
+        None,
+        1,
+        MAX_READ_OUTPUT_BYTES,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(outcome2, PdfExtractOutcome::Error { .. }));
+    let result2 = into_payload(outcome2);
+    assert_eq!(result2["kind"], "pdf_error");
+    assert!(
+        result2["error"]
+            .as_str()
+            .unwrap()
+            .contains("maximum expanded size"),
+        "expected expanded content cap error, got: {result2}"
+    );
 }
