@@ -1455,6 +1455,17 @@ async fn heartbeat_update_clears_stale_pending_wake() {
 }
 
 #[tokio::test]
+async fn heartbeat_invalid_active_hours_falls_back_to_default_window() {
+    // Bad config-file values like end = "24:00:00" must fall back to the
+    // default 08:00-24:00 window instead of silently disabling the gate 24/7.
+    let svc = make_svc_with_active_hours("08:00", "24:00:00", "UTC");
+    let effective = svc.heartbeat_active_hours.read().await.clone().unwrap();
+    assert_eq!(effective.start, "08:00");
+    assert_eq!(effective.end, "24:00");
+    assert_eq!(effective.timezone, "local");
+}
+
+#[tokio::test]
 async fn heartbeat_without_configured_active_hours_runs_unrestricted() {
     let svc = CronService::new(
         Arc::new(InMemoryStore::new()),

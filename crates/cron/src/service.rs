@@ -261,7 +261,7 @@ impl CronService {
             rate_limiter: Mutex::new(RateLimiter::new(rate_limit_config)),
             events_queue,
             wake_cooldown_ms,
-            heartbeat_active_hours: RwLock::new(heartbeat_active_hours),
+            heartbeat_active_hours: RwLock::new(heartbeat_active_hours.map(sanitize_active_hours)),
             heartbeat_wake_pending: AtomicBool::new(false),
         })
     }
@@ -269,7 +269,7 @@ impl CronService {
     /// Update the active-hours window enforced on scheduled heartbeat runs.
     #[tracing::instrument(skip(self))]
     pub async fn set_heartbeat_active_hours(&self, active_hours: Option<ActiveHoursConfig>) {
-        *self.heartbeat_active_hours.write().await = active_hours;
+        *self.heartbeat_active_hours.write().await = active_hours.map(sanitize_active_hours);
         self.wake_notify.notify_one();
     }
 
@@ -855,6 +855,20 @@ impl CronService {
                 counter!(cron_metrics::STUCK_JOBS_CLEARED_TOTAL).increment(1);
             }
         }
+    }
+}
+
+fn sanitize_active_hours(hours: ActiveHoursConfig) -> ActiveHoursConfig {
+    match hours.validate() {
+        Ok(()) => hours,
+        Err((subpath, error)) => {
+            warn!(
+                field = %format!("heartbeat.active_hours{subpath}"),
+                error = %error,
+                "invalid [heartbeat.active_hours], falling back to default (08:00-24:00 local)"
+            );
+            ActiveHoursConfig::default()
+        },
     }
 }
 
