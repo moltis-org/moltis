@@ -89,6 +89,41 @@ When a non-empty `allowlist` is configured, it is authoritative in both
 explicit allowlist, and chained/redirected commands never match a single-command
 allowlist entry.
 
+#### Strict Allowlist Mode
+
+To disable the built-in safe-binary auto-approval even when `allowlist` is
+empty (for example, to steer agents toward native filesystem tools instead of
+`cat`/`grep`/`ls`, or to fail closed in headless `approval_mode = "never"`
+deployments), enable `strict_allowlist`:
+
+```toml
+[tools.exec]
+strict_allowlist = true
+allowlist = ["git", "cargo"]
+```
+
+#### Container-less Host Path Deny (`fs_deny_paths`)
+
+When running without a container runtime (`NoSandbox` or `restricted-host`),
+you can add pre-spawn argv path deny checks mirroring `[tools.fs].deny_paths`:
+
+```toml
+[tools.exec]
+fs_deny_paths = ["/data/secrets/**", "**/.env*", "**/.ssh/**", "/etc/shadow"]
+on_opaque = "deny" # "allow" (default) | "warn" | "deny"
+```
+
+Moltis inspects `working_dir`, shell arguments, and redirection targets (after
+`~` expansion, `..` normalization, and symlink canonicalization) before spawning
+host commands. Set `on_opaque = "deny"` to reject commands containing opaque
+shell constructs (`$(...)`, backticks, `<(...)`, `$VAR`, `${VAR}`, `eval`,
+`base64 -d`) that static argv scanning cannot resolve.
+
+**Caveat:** Static argv scanning is defense-in-depth, not a kernel isolation
+boundary against adversarial obfuscation. On Linux without containers, pair it
+with `[tools.exec.sandbox].fs_allow_paths` (Landlock VFS isolation) or run
+inside a container runtime.
+
 ### Built-in Dangerous Command Blocklist
 
 Even with `approval_mode = "never"` or `security_level = "full"`, Moltis

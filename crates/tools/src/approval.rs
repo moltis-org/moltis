@@ -372,6 +372,11 @@ pub struct ApprovalManager {
     pub mode: ApprovalMode,
     pub security_level: SecurityLevel,
     pub allowlist: Vec<String>,
+    /// Opt-in strict allowlist mode: disables the built-in `SAFE_BINS`
+    /// auto-approval bypass so only explicitly allowlisted commands auto-approve.
+    /// In `ApprovalMode::Off` with an empty allowlist, all host commands are
+    /// denied rather than allowed.
+    pub strict_allowlist: bool,
     pub timeout: Duration,
     pending: Arc<RwLock<std::collections::HashMap<String, PendingApproval>>>,
     approved_commands: Arc<RwLock<HashSet<String>>>,
@@ -383,6 +388,7 @@ impl Default for ApprovalManager {
             mode: ApprovalMode::OnMiss,
             security_level: SecurityLevel::Allowlist,
             allowlist: Vec::new(),
+            strict_allowlist: false,
             timeout: Duration::from_secs(120),
             pending: Arc::new(RwLock::new(std::collections::HashMap::new())),
             approved_commands: Arc::new(RwLock::new(HashSet::new())),
@@ -456,13 +462,19 @@ impl ApprovalManager {
 
         match self.mode {
             ApprovalMode::Off => {
-                // With an empty allowlist, Off mode is unrestricted (preserves
-                // historical behavior for deployments that never configured a list).
-                // With a non-empty allowlist, the list is authoritative: the user
-                // explicitly asked for enforcement, and there is no human to prompt
-                // in headless deployments — non-matches (including SAFE_BINS) must
-                // be denied, not silently bypassed.
+                // With an empty allowlist and strict_allowlist disabled, Off
+                // mode is unrestricted (preserves historical behavior for
+                // deployments that never configured a list).
+                // When strict_allowlist is enabled or allowlist is non-empty,
+                // the explicit allowlist is authoritative: non-matches
+                // (including SAFE_BINS) are denied.
                 if self.allowlist.is_empty() {
+                    if self.strict_allowlist {
+                        return Err(Error::message(format!(
+                            "exec denied: strict_allowlist enabled with empty allowlist \
+                             (approval_mode=off): {command}"
+                        )));
+                    }
                     return Ok(ApprovalAction::Proceed);
                 }
                 if matches_allowlist(command, &self.allowlist) {
@@ -474,10 +486,10 @@ impl ApprovalManager {
             },
             ApprovalMode::Always => Ok(ApprovalAction::NeedsApproval),
             ApprovalMode::OnMiss => {
-                // When an explicit allowlist is configured, it is authoritative:
-                // SAFE_BINS must not silently bypass the configured policy.
+                // When an explicit allowlist is configured, or strict_allowlist
+                // is enabled, SAFE_BINS must not silently bypass policy.
                 if self.allowlist.is_empty() {
-                    if is_safe_command(command) {
+                    if !self.strict_allowlist && is_safe_command(command) {
                         return Ok(ApprovalAction::Proceed);
                     }
                 } else if matches_allowlist(command, &self.allowlist) {
@@ -1051,6 +1063,71 @@ EOF\n";
                 .await
                 .unwrap(),
             ApprovalAction::NeedsApproval
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_allowlist_gates_safe_bins_in_on_miss_mode() {
+        let mut mgr = ApprovalManager {
+            mode: ApprovalMode::OnMiss,
+            security_level: SecurityLevel::Allowlist,
+            strict_allowlist: true,
+            ..Default::default()
+        };
+
+        // Empty allowlist + strict_allowlist: SAFE_BINS must NOT auto-approve.
+        for cmd in ["cat foo.txt", "echo hello", "ls -la", "grep foo bar"] {
+            assert_eq!(
+                mgr.check_command(cmd).await.unwrap(),
+                ApprovalAction::NeedsApproval,
+                "strict_allowlist must gate SAFE_BINS command '{cmd}'"
+            );
+        }
+
+        // Explicitly allowlisting git lets git auto-approve while cat still needs approval.
+        mgr.allowlist = vec!["git".into()];
+        assert_eq!(
+            mgr.check_command("git status").await.unwrap(),
+            ApprovalAction::Proceed
+        );
+        assert_eq!(
+            mgr.check_command("cat foo.txt").await.unwrap(),
+            ApprovalAction::NeedsApproval
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_allowlist_denies_empty_allowlist_in_off_mode() {
+        let mut mgr = ApprovalManager {
+            mode: ApprovalMode::Off,
+            security_level: SecurityLevel::Allowlist,
+            strict_allowlist: true,
+            ..Default::default()
+        };
+
+        // Empty allowlist + strict_allowlist + Off mode: fail closed (deny).
+        let err = mgr.check_command("echo hello").await.unwrap_err();
+        assert!(
+            err.to_string().contains("strict_allowlist"),
+            "unexpected error: {err}"
+        );
+
+        // With explicit allowlist, only allowlisted binaries proceed; SAFE_BINS denied.
+        mgr.allowlist = vec!["git".into()];
+        assert_eq!(
+            mgr.check_command("git status").await.unwrap(),
+            ApprovalAction::Proceed
+        );
+        assert!(mgr.check_command("cat /etc/hosts").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn default_strict_allowlist_false_preserves_safe_bins_back_compat() {
+        let mgr = ApprovalManager::default();
+        assert!(!mgr.strict_allowlist);
+        assert_eq!(
+            mgr.check_command("echo hello").await.unwrap(),
+            ApprovalAction::Proceed
         );
     }
 

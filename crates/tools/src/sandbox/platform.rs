@@ -143,7 +143,7 @@ impl Sandbox for CgroupSandbox {
         file_path: &str,
         max_bytes: u64,
     ) -> Result<SandboxReadResult> {
-        check_restricted_host_path(file_path)?;
+        check_restricted_host_path_with_extra(file_path, &self.config.fs_allow_paths)?;
         native_host_read_file(file_path, max_bytes).await
     }
 
@@ -153,17 +153,17 @@ impl Sandbox for CgroupSandbox {
         file_path: &str,
         content: &[u8],
     ) -> Result<Option<serde_json::Value>> {
-        check_restricted_host_write_path(file_path)?;
+        check_restricted_host_write_path_with_extra(file_path, &self.config.fs_allow_paths)?;
         native_host_write_file(file_path, content).await
     }
 
     async fn list_files(&self, _id: &SandboxId, root: &str) -> Result<SandboxListFilesResult> {
-        check_restricted_host_path(root)?;
+        check_restricted_host_path_with_extra(root, &self.config.fs_allow_paths)?;
         native_host_list_files(root).await
     }
 
     async fn grep(&self, id: &SandboxId, opts: SandboxGrepOptions) -> Result<serde_json::Value> {
-        check_restricted_host_path(&opts.path)?;
+        check_restricted_host_path_with_extra(&opts.path, &self.config.fs_allow_paths)?;
         command_grep(self, id, opts).await
     }
 
@@ -283,6 +283,8 @@ impl Sandbox for RestrictedHostSandbox {
             .stderr(std::process::Stdio::piped())
             .stdin(std::process::Stdio::null());
 
+        super::landlock::apply_landlock_if_configured(&mut cmd, &self.config.fs_allow_paths);
+
         let child = cmd.spawn()?;
         let result = tokio::time::timeout(opts.timeout, child.wait_with_output()).await;
 
@@ -320,7 +322,7 @@ impl Sandbox for RestrictedHostSandbox {
         file_path: &str,
         max_bytes: u64,
     ) -> Result<SandboxReadResult> {
-        check_restricted_host_path(file_path)?;
+        check_restricted_host_path_with_extra(file_path, &self.config.fs_allow_paths)?;
         native_host_read_file(file_path, max_bytes).await
     }
 
@@ -330,17 +332,17 @@ impl Sandbox for RestrictedHostSandbox {
         file_path: &str,
         content: &[u8],
     ) -> Result<Option<serde_json::Value>> {
-        check_restricted_host_write_path(file_path)?;
+        check_restricted_host_write_path_with_extra(file_path, &self.config.fs_allow_paths)?;
         native_host_write_file(file_path, content).await
     }
 
     async fn list_files(&self, _id: &SandboxId, root: &str) -> Result<SandboxListFilesResult> {
-        check_restricted_host_path(root)?;
+        check_restricted_host_path_with_extra(root, &self.config.fs_allow_paths)?;
         native_host_list_files(root).await
     }
 
     async fn grep(&self, id: &SandboxId, opts: SandboxGrepOptions) -> Result<serde_json::Value> {
-        check_restricted_host_path(&opts.path)?;
+        check_restricted_host_path_with_extra(&opts.path, &self.config.fs_allow_paths)?;
         command_grep(self, id, opts).await
     }
 
@@ -353,7 +355,10 @@ impl Sandbox for RestrictedHostSandbox {
 /// restricted-host / cgroup sandbox. In addition to the base directory
 /// allowlist, writes to Moltis hooks, configuration, and control-plane files
 /// are unconditionally blocked.
-pub(crate) fn check_restricted_host_write_path(path: &str) -> Result<()> {
+fn check_restricted_host_write_path_with_extra(
+    path: &str,
+    fs_allow_paths: &[std::path::PathBuf],
+) -> Result<()> {
     if let Some(reason) =
         crate::fs::protected_paths::protected_fs_mutation_reason(std::path::Path::new(path))
     {
@@ -361,14 +366,34 @@ pub(crate) fn check_restricted_host_write_path(path: &str) -> Result<()> {
             "restricted-host sandbox: {reason} ('{path}')"
         )));
     }
-    check_restricted_host_path(path)
+    check_restricted_host_path_with_extra(path, fs_allow_paths)
 }
 
 /// Validate that a file path is within the allowed set for the restricted-host
 /// sandbox. Without container-level filesystem isolation, we restrict access
 /// to the Moltis data directory and temp directories to prevent sandbox escapes.
+#[cfg(test)]
 pub(crate) fn check_restricted_host_path(path: &str) -> Result<()> {
+    check_restricted_host_path_with_extra(path, &[])
+}
+
+fn check_restricted_host_path_with_extra(
+    path: &str,
+    fs_allow_paths: &[std::path::PathBuf],
+) -> Result<()> {
     let target = normalize_path(std::path::Path::new(path));
+
+    if !fs_allow_paths.is_empty() {
+        let allowed = fs_allow_paths
+            .iter()
+            .any(|dir| target.starts_with(normalize_path(dir)));
+        if allowed {
+            return Ok(());
+        }
+        return Err(Error::message(format!(
+            "restricted-host sandbox: path '{path}' is outside tools.exec.sandbox.fs_allow_paths"
+        )));
+    }
 
     let data_dir = moltis_config::data_dir();
     if target.starts_with(&data_dir) {

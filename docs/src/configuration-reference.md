@@ -400,6 +400,9 @@ not create chat agents, change memory, or affect `spawn_agent` presets.
 | `approval_mode` | string | `"on-miss"` | When operator approval is required (`"always"`, `"on-miss"`, `"never"`). |
 | `security_level` | string | `"allowlist"` | Security enforcement level (`"allowlist"`, `"sandbox"`, etc.). |
 | `allowlist` | array | `[]` | List of command globs permitted without sandboxing. |
+| `strict_allowlist` | bool | `false` | Opt-in strict allowlist mode (alias: `disable_safe_bin_bypass`): disables the built-in `SAFE_BINS` auto-approval bypass and fails closed in `approval_mode = "off"` when `allowlist` is empty. |
+| `fs_deny_paths` | array | `[]` | Glob patterns for host paths denied to container-less `exec` commands (e.g. `["/data/secrets/**", "**/.env*"]`). Evaluated pre-spawn after path normalization and symlink canonicalization. |
+| `on_opaque` | enum: `"allow"`, `"warn"`, `"deny"` | `"allow"` | How to handle opaque shell constructs (`$(...)`, backticks, `<(...)`, `$VAR`, `${VAR}`, `eval`, `base64 -d`) when `fs_deny_paths` is non-empty. |
 | `host` | string | `"local"` | Where to run commands: `"local"`, `"node"`, or `"ssh"`. |
 | `node` | optional string | `null` | Default node id or display name for remote execution (when `host = "node"`). |
 | `ssh_target` | optional string | `null` | Default SSH target for remote execution (when `host = "ssh"`). |
@@ -428,6 +431,7 @@ not create chat agents, change memory, or affect `spawn_agent` presets.
 | `packages` | array | *(~130 packages)* | Packages to install via `apt-get` in the sandbox image. Empty list to skip. |
 | `wasm_fuel_limit` | optional integer | `null` | Fuel limit for WASM sandbox execution (instructions). |
 | `wasm_epoch_interval_ms` | optional integer | `null` | Epoch interruption interval in milliseconds for WASM sandbox. |
+| `fs_allow_paths` | array | `[]` | Linux-only Landlock VFS allowlist for the `restricted-host` sandbox backend. Empty disables Landlock; when non-empty, listed paths receive read/write/exec access while system runtime paths receive read/exec-only access and all other host paths are denied by the kernel. |
 
 
 ### `tools.exec.sandbox.resource_limits` — ResourceLimitsConfig
@@ -868,6 +872,7 @@ Each channel account (`channels.<channel_type>.<account_name>`) is an arbitrary 
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
+| `allow_unauthenticated` | bool | `false` | Explicitly opt in to allowing generic webhooks with `auth_mode = "none"` (unsigned requests). Disabled by default. |
 | `rate_limit` | map (see `webhooks.rate_limit`) | — | Per-account rate limiting settings. |
 
 

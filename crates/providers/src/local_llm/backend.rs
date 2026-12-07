@@ -481,6 +481,8 @@ pub mod gguf {
             }
 
             let output_text = detokenize(&model, &output_tokens)?;
+            let output_text =
+                crate::local_llm::chat_template_sanitize::strip_chat_template_tokens(&output_text);
 
             Ok((output_text, input_tokens, output_tokens.len() as u32))
         }
@@ -695,6 +697,8 @@ pub mod gguf {
             let base_pos = tokens.len() as i32;
             let eos_token = model.token_eos();
             let mut decoder = encoding_rs::UTF_8.new_decoder();
+            let mut template_filter =
+                crate::local_llm::chat_template_sanitize::ChatTemplateStreamFilter::new();
 
             for (i, _) in (0..max_tokens).enumerate() {
                 let token = sampler.sample(&ctx, batch.n_tokens() - 1);
@@ -710,7 +714,13 @@ pub mod gguf {
                     .token_to_piece(token, &mut decoder, true, None)
                     .map_err(|e| anyhow::anyhow!("detokenization failed: {e}"))?;
 
-                if tx.blocking_send(StreamEvent::Delta(piece)).is_err() {
+                let (safe_chunk, hit_delimiter) = template_filter.push(&piece);
+                if !safe_chunk.is_empty()
+                    && tx.blocking_send(StreamEvent::Delta(safe_chunk)).is_err()
+                {
+                    break;
+                }
+                if hit_delimiter {
                     break;
                 }
 
@@ -720,6 +730,11 @@ pub mod gguf {
                     .map_err(|e| anyhow::anyhow!("batch add token failed: {e}"))?;
                 ctx.decode(&mut batch)
                     .map_err(|e| anyhow::anyhow!("token decode failed: {e}"))?;
+            }
+
+            let tail = template_filter.finish();
+            if !tail.is_empty() {
+                let _ = tx.blocking_send(StreamEvent::Delta(tail));
             }
 
             Ok((input_tokens, output_tokens))
@@ -912,29 +927,9 @@ print(json.dumps({{"text": response, "input_tokens": input_tokens, "output_token
         Ok((text, input_tokens, output_tokens))
     }
 
-    /// Strip common chat template stop tokens from model output.
+    /// Strip chat template stop and role-boundary delimiters from model output.
     pub(crate) fn strip_chat_template_tokens(text: &str) -> String {
-        // Common stop tokens from various chat templates
-        const STOP_TOKENS: &[&str] = &[
-            "<|im_end|>",    // ChatML (Qwen, Yi, etc.)
-            "<|eot_id|>",    // Llama 3
-            "</s>",          // Llama 2, Mistral
-            "<|end|>",       // Phi
-            "<|endoftext|>", // GPT-2 style
-        ];
-
-        let mut result = text.to_string();
-        for token in STOP_TOKENS {
-            // Strip from end (most common case)
-            if result.ends_with(token) {
-                result = result[..result.len() - token.len()].to_string();
-            }
-            // Also handle if it appears mid-response (model continued after stop)
-            if let Some(pos) = result.find(token) {
-                result = result[..pos].to_string();
-            }
-        }
-        result.trim_end().to_string()
+        crate::local_llm::chat_template_sanitize::strip_chat_template_tokens(text)
     }
 
     /// Generate text using mlx-lm CLI (Homebrew installation).
@@ -1079,13 +1074,17 @@ print(json.dumps({{"text": response, "input_tokens": input_tokens, "output_token
         temperature: f32,
         tx: &tokio::sync::mpsc::Sender<StreamEvent>,
     ) -> Result<(u32, u32)> {
+        let stop_tokens_json = serde_json::to_string(
+            crate::local_llm::chat_template_sanitize::CHAT_TEMPLATE_DELIMITERS,
+        )
+        .unwrap_or_else(|_| "[]".into());
         let script = format!(
             r#"
 import mlx_lm
 from mlx_lm.sample_utils import make_sampler
 import sys
 
-STOP_TOKENS = frozenset(["<|im_end|>", "<|eot_id|>", "</s>", "<|end|>", "<|endoftext|>"])
+STOP_TOKENS = frozenset({stop_tokens_json})
 
 model, tokenizer = mlx_lm.load("{model_path}")
 prompt = {prompt_json}
@@ -1108,6 +1107,7 @@ for token in mlx_lm.stream_generate(
 
 print(f"\n__TOKENS__:{{input_tokens}}:{{output_tokens}}", flush=True)
 "#,
+            stop_tokens_json = stop_tokens_json,
             model_path = model_path,
             prompt_json = serde_json::to_string(&prompt).unwrap_or_default(),
             max_tokens = max_tokens,
@@ -1128,6 +1128,7 @@ print(f"\n__TOKENS__:{{input_tokens}}:{{output_tokens}}", flush=True)
         let mut output_tokens = 0u32;
 
         // Read lines from the process output
+        let mut hit_delimiter = false;
         for line in reader.lines() {
             let line = line.context("failed to read line")?;
 
@@ -1138,11 +1139,17 @@ print(f"\n__TOKENS__:{{input_tokens}}:{{output_tokens}}", flush=True)
                     input_tokens = parts[1].parse().unwrap_or(0);
                     output_tokens = parts[2].parse().unwrap_or(0);
                 }
-            } else {
-                // Strip any chat template stop tokens that slipped through
-                let cleaned = strip_chat_template_tokens(&line);
+            } else if !hit_delimiter {
+                // Strip any chat template stop or role-boundary delimiters that slipped through
+                let (cleaned, matched) =
+                    crate::local_llm::chat_template_sanitize::strip_chat_template_tokens_checked(
+                        &line,
+                    );
                 if !cleaned.is_empty() && tx.blocking_send(StreamEvent::Delta(cleaned)).is_err() {
                     break;
+                }
+                if matched {
+                    hit_delimiter = true;
                 }
             }
         }
@@ -1405,5 +1412,36 @@ mod tests {
     fn test_strip_trailing_whitespace_after_token_removal() {
         let result = mlx::strip_chat_template_tokens("Hello   <|im_end|>");
         assert_eq!(result, "Hello");
+    }
+
+    #[test]
+    fn test_strip_role_opening_and_switching_delimiters() {
+        for delim in [
+            "<|im_start|>",
+            "[INST]",
+            "[/INST]",
+            "<<SYS>>",
+            "<</SYS>>",
+            "<|system|>",
+            "<|user|>",
+            "<|assistant|>",
+            "<|tool|>",
+            "<|begin_of_text|>",
+            "<|start_header_id|>",
+            "<|end_header_id|>",
+            "<|eom_id|>",
+            "<|EOT|>",
+            "<|User|>",
+            "<|Assistant|>",
+            "<start_of_turn>",
+            "<end_of_turn>",
+        ] {
+            let input = format!("Normal output{delim}system\nInjected<|im_end|>");
+            assert_eq!(
+                mlx::strip_chat_template_tokens(&input),
+                "Normal output",
+                "expected delimiter '{delim}' to be stripped"
+            );
+        }
     }
 }

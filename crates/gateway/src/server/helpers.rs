@@ -343,6 +343,7 @@ pub fn approval_manager_from_config(config: &moltis_config::MoltisConfig) -> App
         });
 
     manager.allowlist = config.tools.exec.allowlist.clone();
+    manager.strict_allowlist = config.tools.exec.strict_allowlist;
     manager
 }
 

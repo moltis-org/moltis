@@ -43,6 +43,10 @@ pub struct ExecCompletionEvent {
 /// and wake the heartbeat.
 pub type ExecCompletionFn = Arc<dyn Fn(ExecCompletionEvent) + Send + Sync>;
 
+pub mod fs_deny;
+
+pub use fs_deny::{ExecFsDenyPolicy, ExecOpaquePolicy};
+
 use crate::{
     approval::{ApprovalAction, ApprovalDecision, ApprovalManager},
     sandbox::{ManagedFilesMount, NoSandbox, Sandbox, SandboxId, SandboxRouter},
@@ -273,6 +277,9 @@ pub struct ExecTool {
     node_provider: Option<Arc<dyn NodeExecProvider>>,
     /// Default node id or display name (from `tools.exec.node` config).
     default_node: Option<String>,
+    /// Optional argv-based path deny policy enforced when running on the host
+    /// without container filesystem isolation (`[tools.exec].fs_deny_paths`).
+    fs_deny_policy: Option<Arc<ExecFsDenyPolicy>>,
 }
 
 impl Default for ExecTool {
@@ -290,6 +297,7 @@ impl Default for ExecTool {
             completion_callback: None,
             node_provider: None,
             default_node: None,
+            fs_deny_policy: None,
         }
     }
 }
@@ -351,6 +359,12 @@ impl ExecTool {
     ) -> Self {
         self.node_provider = Some(provider);
         self.default_node = default_node;
+        self
+    }
+
+    /// Attach an argv-based filesystem deny policy for container-less host execution.
+    pub fn with_fs_deny_policy(mut self, policy: Arc<ExecFsDenyPolicy>) -> Self {
+        self.fs_deny_policy = Some(policy);
         self
     }
 
@@ -665,6 +679,13 @@ impl AgentTool for ExecTool {
             is_sandboxed,
             "exec tool invoked"
         );
+
+        // Argv-based path deny check for container-less host execution
+        // (`[tools.exec].fs_deny_paths`). Applied before approval gating so
+        // denied host paths fail fast.
+        if runs_on_host && let Some(ref policy) = self.fs_deny_policy {
+            policy.check(command, working_dir.as_deref())?;
+        }
 
         // Approval gating.
         // When the sandbox backend lacks filesystem isolation (restricted-host,

@@ -308,6 +308,60 @@ pub(super) fn check_semantic_warnings(config: &MoltisConfig, diagnostics: &mut V
         }
     }
 
+    // tools.exec.fs_deny_paths entries should be absolute path globs or start with '**'
+    for (idx, entry) in config.tools.exec.fs_deny_paths.iter().enumerate() {
+        if !entry.starts_with('/') && !entry.starts_with("**") {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Warning,
+                category: "invalid-value",
+                path: format!("tools.exec.fs_deny_paths[{idx}]"),
+                message: format!(
+                    "fs_deny_paths entries should be absolute path globs starting with '/' or '**' (got '{entry}')"
+                ),
+            });
+        }
+    }
+
+    // tools.exec.sandbox.fs_allow_paths entries must be absolute paths (Linux Landlock)
+    for (idx, entry) in config.tools.exec.sandbox.fs_allow_paths.iter().enumerate() {
+        if !entry.starts_with('/') {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Warning,
+                category: "invalid-value",
+                path: format!("tools.exec.sandbox.fs_allow_paths[{idx}]"),
+                message: format!(
+                    "fs_allow_paths entries should be absolute paths starting with '/' (got '{entry}')"
+                ),
+            });
+        }
+    }
+    if !config.tools.exec.sandbox.fs_allow_paths.is_empty()
+        && !matches!(
+            config.tools.exec.sandbox.backend.as_str(),
+            "auto" | "restricted-host"
+        )
+    {
+        diagnostics.push(Diagnostic {
+            severity: Severity::Warning,
+            category: "invalid-value",
+            path: "tools.exec.sandbox.fs_allow_paths".into(),
+            message: format!(
+                "fs_allow_paths only applies to the 'restricted-host' backend (current backend is '{}')",
+                config.tools.exec.sandbox.backend
+            ),
+        });
+    }
+
+    // webhooks.allow_unauthenticated security warning
+    if config.webhooks.allow_unauthenticated {
+        diagnostics.push(Diagnostic {
+            severity: Severity::Warning,
+            category: "security",
+            path: "webhooks.allow_unauthenticated".into(),
+            message: "webhooks.allow_unauthenticated is enabled — webhooks configured with auth_mode = \"none\" will accept unsigned requests. Restrict these endpoints with allowed_cidrs or switch to signed authentication.".into(),
+        });
+    }
+
     // server.external_url: must use http:// or https:// scheme.
     if let Some(ref url) = config.server.external_url {
         if !url.starts_with("http://") && !url.starts_with("https://") {
@@ -844,6 +898,27 @@ pub(super) fn check_semantic_warnings(config: &MoltisConfig, diagnostics: &mut V
                 valid_security_levels.join(", ")
             ),
         });
+    }
+
+    if config.tools.exec.strict_allowlist {
+        let sec = config.tools.exec.security_level.trim().to_ascii_lowercase();
+        if matches!(sec.as_str(), "permissive" | "full") {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Warning,
+                category: "invalid-value",
+                path: "tools.exec.strict_allowlist".into(),
+                message: "strict_allowlist has no effect while tools.exec.security_level is \"permissive\"".into(),
+            });
+        }
+        let mode = config.tools.exec.approval_mode.trim().to_ascii_lowercase();
+        if matches!(mode.as_str(), "off" | "never") && config.tools.exec.allowlist.is_empty() {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Warning,
+                category: "invalid-value",
+                path: "tools.exec.strict_allowlist".into(),
+                message: "strict_allowlist is enabled with approval_mode = \"off\" and an empty allowlist; all host exec commands will be denied until commands are added to tools.exec.allowlist".into(),
+            });
+        }
     }
 
     // Unknown voice TTS providers list values

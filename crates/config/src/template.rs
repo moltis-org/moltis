@@ -462,6 +462,9 @@ loopback_http = true                # Plain HTTP on loopback binds: http://local
 # approval_mode = "on-miss"         # "always" | "on-miss" | "never"
 # security_level = "allowlist"      # "permissive" | "allowlist" | "strict"
 # allowlist = []                    # Command patterns to allow. Example: ["git *", "npm *"]
+# strict_allowlist = false          # Disable built-in SAFE_BINS auto-approval bypass
+# fs_deny_paths = []                # Host path globs blocked for container-less exec (e.g. ["/data/secrets/**", "**/.env*"])
+# on_opaque = "allow"               # "allow" | "warn" | "deny" — handling of $(...), backticks, $VAR when fs_deny_paths is set
 # host = "local"                    # "local" | "node" | "ssh"
 # node = "mac-mini"                 # Default node when host = "node"
 # ssh_target = "deploy@box"         # SSH target when host = "ssh"
@@ -485,6 +488,7 @@ loopback_http = true                # Plain HTTP on loopback binds: http://local
 # allow_host_podman = false         # DANGEROUS, Linux only: host API removes sandbox boundary
 # allow_nested_podman = false       # DANGEROUS: privileged nested Podman sandbox
                                     # Both require backend = "podman" and are mutually exclusive
+# fs_allow_paths = []               # Linux Landlock VFS allowlist for restricted-host (empty = disabled)
 
 # [tools.exec.sandbox.resource_limits]
 # memory_limit = "512M"             # Memory limit (e.g., "512M", "1G")
@@ -973,6 +977,13 @@ loopback_http = true                # Plain HTTP on loopback binds: http://local
 
 # See docs or defaults.toml for full channel configuration examples
 # (WhatsApp, Telegram, Teams, Discord, Slack, Matrix, Nostr, Signal).
+
+# ══════════════════════════════════════════════════════════════════════════════
+# WEBHOOKS
+# ══════════════════════════════════════════════════════════════════════════════
+
+# [webhooks]
+# allow_unauthenticated = false     # Opt in to allow webhooks with auth_mode = "none" (unsigned requests)
 
 # ══════════════════════════════════════════════════════════════════════════════
 # HOOKS

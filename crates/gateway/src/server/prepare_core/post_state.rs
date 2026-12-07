@@ -665,6 +665,19 @@ pub(super) async fn complete_startup(
             .with_env_provider(Arc::clone(&env_provider))
             .with_completion_callback(exec_cb);
 
+        match moltis_tools::exec::ExecFsDenyPolicy::new(
+            &config.tools.exec.fs_deny_paths,
+            config.tools.exec.on_opaque,
+        ) {
+            Ok(Some(policy)) => {
+                exec_tool = exec_tool.with_fs_deny_policy(Arc::new(policy));
+            },
+            Ok(None) => {},
+            Err(e) => {
+                warn!(error = %e, "invalid tools.exec.fs_deny_paths — exec will run without argv path deny");
+            },
+        }
+
         {
             let provider = Arc::new(crate::node_exec::GatewayNodeExecProvider::new(
                 Arc::clone(&state),

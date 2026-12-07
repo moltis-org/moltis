@@ -13,6 +13,7 @@ pub(crate) mod file_system;
 pub(crate) mod firecracker;
 pub(crate) mod host;
 pub(crate) mod host_write;
+pub(crate) mod landlock;
 pub(crate) mod paths;
 pub(crate) mod platform;
 pub mod router;

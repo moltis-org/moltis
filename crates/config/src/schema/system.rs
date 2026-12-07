@@ -314,12 +314,17 @@ impl Default for CronConfig {
     }
 }
 
-/// Channel webhook middleware configuration.
+/// Channel and generic webhook middleware configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WebhooksConfig {
     /// Per-account rate limiting settings.
     pub rate_limit: WebhookRateLimitConfig,
+    /// Explicitly allow generic webhooks configured with `auth_mode = "none"`
+    /// (unauthenticated, unsigned ingest). Disabled by default so unsigned
+    /// webhook endpoints cannot be created or accept traffic unless explicitly
+    /// opted into.
+    pub allow_unauthenticated: bool,
 }
 
 /// Rate limiting configuration for channel webhooks.

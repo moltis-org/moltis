@@ -32,10 +32,14 @@ pub fn verify(
 }
 
 fn get_config_str<'a>(config: Option<&'a serde_json::Value>, key: &str) -> Result<&'a str> {
-    config
+    let val = config
         .and_then(|c| c.get(key))
         .and_then(|v| v.as_str())
-        .ok_or_else(|| Error::auth_failed(format!("missing auth config key: {key}")))
+        .ok_or_else(|| Error::auth_failed(format!("missing auth config key: {key}")))?;
+    if val.is_empty() {
+        return Err(Error::auth_failed(format!("empty auth config key: {key}")));
+    }
+    Ok(val)
 }
 
 fn get_header_str<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str> {
@@ -431,6 +435,134 @@ mod tests {
                 Some(&config),
                 &headers,
                 b"body"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_all_authenticated_modes_fail_closed_on_missing_or_empty_config() {
+        let authenticated_modes = [
+            (
+                AuthMode::StaticHeader,
+                serde_json::json!({ "header": "x-secret", "value": "" }),
+                make_headers(&[("x-secret", "")]),
+            ),
+            (
+                AuthMode::Bearer,
+                serde_json::json!({ "token": "" }),
+                make_headers(&[("authorization", "Bearer ")]),
+            ),
+            (
+                AuthMode::GithubHmacSha256,
+                serde_json::json!({ "secret": "" }),
+                HeaderMap::new(),
+            ),
+            (
+                AuthMode::GitlabToken,
+                serde_json::json!({ "token": "" }),
+                make_headers(&[("x-gitlab-token", "")]),
+            ),
+            (
+                AuthMode::StripeWebhookSignature,
+                serde_json::json!({ "secret": "" }),
+                HeaderMap::new(),
+            ),
+            (
+                AuthMode::LinearWebhookSignature,
+                serde_json::json!({ "secret": "" }),
+                HeaderMap::new(),
+            ),
+            (
+                AuthMode::PagerdutyV2Signature,
+                serde_json::json!({ "secret": "" }),
+                HeaderMap::new(),
+            ),
+            (
+                AuthMode::SentryWebhookSignature,
+                serde_json::json!({ "secret": "" }),
+                HeaderMap::new(),
+            ),
+        ];
+
+        let empty_headers = HeaderMap::new();
+        for (mode, empty_cfg, matching_empty_headers) in authenticated_modes {
+            assert!(
+                verify(&mode, None, &empty_headers, b"{}").is_err(),
+                "{mode:?} must fail closed when config is missing"
+            );
+            assert!(
+                verify(&mode, Some(&empty_cfg), &matching_empty_headers, b"{}").is_err(),
+                "{mode:?} must fail closed when secret/token is empty"
+            );
+        }
+    }
+
+    #[test]
+    fn test_linear_and_sentry_hmac_verify_and_reject() {
+        let secret = "shared_hmac_secret";
+        let body = b"{\"event\":\"test\"}";
+        let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(body);
+        let sig = hex::encode(mac.finalize().into_bytes());
+        let config = serde_json::json!({ "secret": secret });
+
+        let linear_ok = make_headers(&[("linear-signature", &format!("sha256={sig}"))]);
+        assert!(
+            verify(
+                &AuthMode::LinearWebhookSignature,
+                Some(&config),
+                &linear_ok,
+                body
+            )
+            .is_ok()
+        );
+        assert!(
+            verify(
+                &AuthMode::LinearWebhookSignature,
+                Some(&config),
+                &HeaderMap::new(),
+                body
+            )
+            .is_err()
+        );
+        let linear_bad = make_headers(&[("linear-signature", "sha256=deadbeef")]);
+        assert!(
+            verify(
+                &AuthMode::LinearWebhookSignature,
+                Some(&config),
+                &linear_bad,
+                body
+            )
+            .is_err()
+        );
+
+        let sentry_ok = make_headers(&[("sentry-hook-signature", &sig)]);
+        assert!(
+            verify(
+                &AuthMode::SentryWebhookSignature,
+                Some(&config),
+                &sentry_ok,
+                body
+            )
+            .is_ok()
+        );
+        assert!(
+            verify(
+                &AuthMode::SentryWebhookSignature,
+                Some(&config),
+                &HeaderMap::new(),
+                body
+            )
+            .is_err()
+        );
+        let sentry_bad = make_headers(&[("sentry-hook-signature", "deadbeef")]);
+        assert!(
+            verify(
+                &AuthMode::SentryWebhookSignature,
+                Some(&config),
+                &sentry_bad,
+                body
             )
             .is_err()
         );

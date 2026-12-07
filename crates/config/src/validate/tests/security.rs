@@ -446,3 +446,85 @@ enabled = false
         "expected security warning for TLS disabled + non-localhost"
     );
 }
+
+#[test]
+fn exec_and_sandbox_hardening_fields_recognized_without_unknown_warnings() {
+    let toml = r#"
+[tools.exec]
+strict_allowlist = true
+allowlist = ["git"]
+fs_deny_paths = ["/data/secrets/**", "**/.env*"]
+on_opaque = "deny"
+
+[tools.exec.sandbox]
+backend = "restricted-host"
+fs_allow_paths = ["/data/workspace"]
+"#;
+    let result = validate_toml_str(toml);
+    let tool_diags: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity != Severity::Info || d.path.starts_with("tools."))
+        .collect();
+    assert!(
+        tool_diags.is_empty(),
+        "expected valid hardening config to produce no warnings/errors, got: {tool_diags:?}"
+    );
+}
+
+#[test]
+fn webhooks_allow_unauthenticated_emits_security_warning() {
+    let toml = r#"
+[webhooks]
+allow_unauthenticated = true
+"#;
+    let result = validate_toml_str(toml);
+    let warning = result
+        .diagnostics
+        .iter()
+        .find(|d| d.category == "security" && d.path == "webhooks.allow_unauthenticated");
+    assert!(
+        warning.is_some(),
+        "expected security warning for webhooks.allow_unauthenticated, got: {:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn exec_fs_deny_and_landlock_relative_paths_warned() {
+    let toml = r#"
+[tools.exec]
+strict_allowlist = true
+approval_mode = "never"
+fs_deny_paths = ["relative/secret"]
+
+[tools.exec.sandbox]
+backend = "docker"
+fs_allow_paths = ["relative/work"]
+"#;
+    let result = validate_toml_str(toml);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.path == "tools.exec.fs_deny_paths[0]")
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.path == "tools.exec.sandbox.fs_allow_paths[0]")
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.path == "tools.exec.sandbox.fs_allow_paths")
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.path == "tools.exec.strict_allowlist")
+    );
+}

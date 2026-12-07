@@ -1,0 +1,722 @@
+//! Argv-based filesystem deny policy for container-less `exec` deployments.
+//!
+//! When Moltis runs without a container/VM/WASM filesystem namespace (e.g.
+//! `NoSandbox`, `RestrictedHostSandbox`, or `CgroupSandbox`), `[tools.exec].fs_deny_paths`
+//! provides a pre-spawn check mirroring `[tools.fs].deny_paths`:
+//!
+//! 1. Checks `working_dir` itself against the deny glob set.
+//! 2. Detects opaque shell constructs (`$(...)`, backticks, `<(...)`, `${VAR}`,
+//!    `$VAR`, `$'...'`, `eval`, `base64 -d`) outside single quotes and applies
+//!    `on_opaque` (`allow` | `warn` | `deny`).
+//! 3. Tokenizes the command with a shell-aware scanner that separates operators
+//!    (`;`, `&`, `|`, `<`, `>`, `(`, `)`, newlines) and `key=value` flags,
+//!    expands `~`, resolves relative paths against `working_dir`, normalizes
+//!    `..` and canonicalizes existing path prefixes to resolve symlinks.
+//! 4. Rejects execution if any candidate path matches `fs_deny_paths`.
+//!
+//! Note: Static argv inspection is defense-in-depth against unintended or naive
+//! host reads/writes, not a kernel isolation boundary. For kernel-enforced VFS
+//! isolation on Linux without containers, pair with `[tools.exec.sandbox].fs_allow_paths`
+//! (Landlock) or run inside a container runtime.
+
+use std::path::{Component, Path, PathBuf};
+
+use {
+    globset::{Glob, GlobSet, GlobSetBuilder},
+    tracing::warn,
+};
+
+pub use moltis_config::schema::ExecOpaquePolicy;
+
+use crate::{Result, error::Error};
+
+/// Compiled argv-based path deny policy for host `exec` commands.
+#[derive(Debug, Clone)]
+pub struct ExecFsDenyPolicy {
+    deny: GlobSet,
+    on_opaque: ExecOpaquePolicy,
+}
+
+impl ExecFsDenyPolicy {
+    /// Compile a new [`ExecFsDenyPolicy`] from glob patterns and opaque-construct policy.
+    ///
+    /// Returns `Ok(None)` when `patterns` is empty.
+    pub fn new(
+        patterns: &[String],
+        on_opaque: ExecOpaquePolicy,
+    ) -> std::result::Result<Option<Self>, String> {
+        if patterns.is_empty() {
+            return Ok(None);
+        }
+        let mut builder = GlobSetBuilder::new();
+        for pattern in patterns {
+            let glob = Glob::new(pattern).map_err(|e| {
+                format!("invalid glob in tools.exec.fs_deny_paths '{pattern}': {e}")
+            })?;
+            builder.add(glob);
+            // Also block the directory itself when a pattern uses a `/**` suffix
+            // (e.g. `/data/secrets/**` also denies `ls /data/secrets` or
+            // `working_dir = "/data/secrets"`).
+            if let Some(dir_pattern) = pattern.strip_suffix("/**")
+                && !dir_pattern.is_empty()
+                && let Ok(dir_glob) = Glob::new(dir_pattern)
+            {
+                builder.add(dir_glob);
+            }
+        }
+        let deny = builder
+            .build()
+            .map_err(|e| format!("failed to compile tools.exec.fs_deny_paths: {e}"))?;
+        Ok(Some(Self { deny, on_opaque }))
+    }
+
+    /// Evaluate `command` and optional `working_dir` against `fs_deny_paths`.
+    pub fn check(&self, command: &str, working_dir: Option<&Path>) -> Result<()> {
+        if let Some(dir) = working_dir
+            && self.matches_path(dir)
+        {
+            return Err(Error::message(format!(
+                "exec denied: working directory '{}' matches tools.exec.fs_deny_paths",
+                dir.display()
+            )));
+        }
+
+        let tokens = tokenize_shell_words(command);
+
+        if let Some(reason) = detect_opaque_construct(command, &tokens) {
+            match self.on_opaque {
+                ExecOpaquePolicy::Deny => {
+                    return Err(Error::message(format!(
+                        "exec denied: command contains opaque shell construct ({reason}) \
+                         while tools.exec.fs_deny_paths is configured (on_opaque=deny)"
+                    )));
+                },
+                ExecOpaquePolicy::Warn => {
+                    warn!(
+                        reason,
+                        "exec command contains opaque shell construct; static fs_deny_paths \
+                         check cannot resolve indirect paths"
+                    );
+                },
+                ExecOpaquePolicy::Allow => {},
+            }
+        }
+
+        for token in &tokens {
+            for candidate in extract_path_candidates(token, working_dir) {
+                if self.matches_path(&candidate) {
+                    return Err(Error::message(format!(
+                        "exec denied: path '{}' matches tools.exec.fs_deny_paths",
+                        candidate.display()
+                    )));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn matches_path(&self, raw: &Path) -> bool {
+        let lexical = normalize_lexical(raw);
+        if self.deny.is_match(&lexical) {
+            return true;
+        }
+        if let Some(canonical) = canonicalize_with_ancestor(&lexical)
+            && canonical != lexical
+            && self.deny.is_match(&canonical)
+        {
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ShellToken {
+    value: String,
+    is_command_pos: bool,
+    is_redirect_target: bool,
+}
+
+/// Shell-aware tokenizer that separates words on unquoted whitespace and shell
+/// control/redirection operators (`;`, `&`, `|`, `<`, `>`, `(`, `)`, `\n`) while
+/// respecting single quotes, double quotes, and backslash escapes.
+fn tokenize_shell_words(command: &str) -> Vec<ShellToken> {
+    let chars: Vec<char> = command.chars().collect();
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut has_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut at_command_start = true;
+    let mut next_is_redirect = false;
+    let mut i = 0;
+
+    let flush = |current: &mut String,
+                 has_token: &mut bool,
+                 at_command_start: &mut bool,
+                 next_is_redirect: &mut bool,
+                 tokens: &mut Vec<ShellToken>| {
+        if *has_token {
+            let value = std::mem::take(current);
+            let is_redirect = *next_is_redirect;
+            let is_cmd = *at_command_start && !is_redirect;
+            if !is_redirect {
+                // Env-var assignment prefix (`FOO=bar cmd`) leaves the next token
+                // in command position.
+                let is_env_assign = is_cmd && is_shell_assignment(&value);
+                if !is_env_assign {
+                    *at_command_start = false;
+                }
+            }
+            *next_is_redirect = false;
+            *has_token = false;
+            tokens.push(ShellToken {
+                value,
+                is_command_pos: is_cmd,
+                is_redirect_target: is_redirect,
+            });
+        }
+    };
+
+    while i < chars.len() {
+        let c = chars[i];
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                current.push(c);
+            }
+            has_token = true;
+            i += 1;
+            continue;
+        }
+
+        if in_double {
+            if c == '"' {
+                in_double = false;
+                i += 1;
+            } else if c == '\\' && i + 1 < chars.len() {
+                current.push(chars[i + 1]);
+                has_token = true;
+                i += 2;
+            } else {
+                current.push(c);
+                has_token = true;
+                i += 1;
+            }
+            continue;
+        }
+
+        match c {
+            '\'' => {
+                in_single = true;
+                has_token = true;
+                i += 1;
+            },
+            '"' => {
+                in_double = true;
+                has_token = true;
+                i += 1;
+            },
+            '\\' if i + 1 < chars.len() => {
+                current.push(chars[i + 1]);
+                has_token = true;
+                i += 2;
+            },
+            '\n' | ';' | '|' | '&' => {
+                // Handle `&>` and `&>>` redirections without resetting command start.
+                if c == '&' && chars.get(i + 1) == Some(&'>') {
+                    flush(
+                        &mut current,
+                        &mut has_token,
+                        &mut at_command_start,
+                        &mut next_is_redirect,
+                        &mut tokens,
+                    );
+                    i += if chars.get(i + 2) == Some(&'>') {
+                        3
+                    } else {
+                        2
+                    };
+                    next_is_redirect = true;
+                    continue;
+                }
+                flush(
+                    &mut current,
+                    &mut has_token,
+                    &mut at_command_start,
+                    &mut next_is_redirect,
+                    &mut tokens,
+                );
+                if matches!(c, '|' | '&') && chars.get(i + 1) == Some(&c) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                at_command_start = true;
+                next_is_redirect = false;
+            },
+            '<' | '>' => {
+                // Drop numeric fd prefix glued to redirect (e.g. `2>/etc/passwd`).
+                if has_token && current.chars().all(|ch| ch.is_ascii_digit()) {
+                    current.clear();
+                    has_token = false;
+                } else {
+                    flush(
+                        &mut current,
+                        &mut has_token,
+                        &mut at_command_start,
+                        &mut next_is_redirect,
+                        &mut tokens,
+                    );
+                }
+                // Consume `>>`, `<<`, `<<<`, `<>`, `>&`, `<&`.
+                if matches!(chars.get(i + 1), Some('<' | '>' | '&')) {
+                    i += 2;
+                    if c == '<' && chars.get(i) == Some(&'<') {
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+                next_is_redirect = true;
+            },
+            '(' | ')' => {
+                flush(
+                    &mut current,
+                    &mut has_token,
+                    &mut at_command_start,
+                    &mut next_is_redirect,
+                    &mut tokens,
+                );
+                i += 1;
+                if c == '(' {
+                    at_command_start = true;
+                }
+            },
+            w if w.is_whitespace() => {
+                flush(
+                    &mut current,
+                    &mut has_token,
+                    &mut at_command_start,
+                    &mut next_is_redirect,
+                    &mut tokens,
+                );
+                i += 1;
+            },
+            _ => {
+                current.push(c);
+                has_token = true;
+                i += 1;
+            },
+        }
+    }
+
+    flush(
+        &mut current,
+        &mut has_token,
+        &mut at_command_start,
+        &mut next_is_redirect,
+        &mut tokens,
+    );
+
+    tokens
+}
+
+fn is_shell_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Detect opaque shell constructs that static argv inspection cannot resolve.
+fn detect_opaque_construct(command: &str, tokens: &[ShellToken]) -> Option<&'static str> {
+    let chars: Vec<char> = command.chars().collect();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '\\' && i + 1 < chars.len() {
+            i += 2;
+            continue;
+        }
+        if c == '"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_double && c == '\'' {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+
+        if c == '`' {
+            return Some("backtick command substitution");
+        }
+        if c == '$' {
+            match chars.get(i + 1) {
+                Some('(') => return Some("command substitution $(...)"),
+                Some('{') => return Some("variable expansion ${...}"),
+                Some('\'') if !in_double => return Some("ANSI-C quoting $'...'"),
+                Some(next) if next.is_ascii_alphabetic() || *next == '_' => {
+                    return Some("variable expansion");
+                },
+                _ => {},
+            }
+        }
+        if !in_double && matches!(c, '<' | '>') && chars.get(i + 1) == Some(&'(') {
+            return Some("process substitution");
+        }
+        i += 1;
+    }
+
+    // Check for `eval` or `base64 -d` / `--decode` / `-D` obfuscation pipelines.
+    let mut in_base64_cmd = false;
+    for tok in tokens {
+        if tok.is_command_pos {
+            let bin = Path::new(&tok.value)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&tok.value);
+            if bin == "eval" {
+                return Some("eval execution");
+            }
+            in_base64_cmd = bin == "base64";
+        } else if in_base64_cmd && matches!(tok.value.as_str(), "-d" | "-D" | "--decode") {
+            return Some("base64 decoding");
+        }
+    }
+
+    None
+}
+
+fn extract_path_candidates(token: &ShellToken, working_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut raw_values = Vec::new();
+    let val = token.value.as_str();
+    if val.is_empty() {
+        return raw_values;
+    }
+
+    // For `key=value` or `--flag=value` (e.g. `dd if=/etc/shadow`, `--file=/data/secrets/key`),
+    // inspect the value portion as a candidate path.
+    if let Some((_, rhs)) = val.split_once('=')
+        && !rhs.is_empty()
+        && let Some(p) = resolve_candidate_path(rhs, working_dir, true)
+    {
+        raw_values.push(p);
+    }
+
+    // Command names like `cat` or `git` without `/` are executables, not paths.
+    if token.is_command_pos && !looks_explicitly_path_like(val) {
+        return raw_values;
+    }
+
+    // Skip pure flags (`-n`, `--color`) unless this is a redirect target.
+    if !token.is_redirect_target && val.starts_with('-') {
+        return raw_values;
+    }
+
+    if let Some(p) = resolve_candidate_path(val, working_dir, token.is_redirect_target) {
+        raw_values.push(p);
+    }
+
+    raw_values
+}
+
+fn looks_explicitly_path_like(s: &str) -> bool {
+    s.starts_with('/')
+        || s.starts_with("./")
+        || s.starts_with("../")
+        || s == "~"
+        || s.starts_with("~/")
+        || s.contains('/')
+}
+
+fn is_url_like(s: &str) -> bool {
+    s.starts_with("http://")
+        || s.starts_with("https://")
+        || s.starts_with("ssh://")
+        || s.starts_with("git://")
+        || s.starts_with("ftp://")
+}
+
+fn resolve_candidate_path(
+    raw: &str,
+    working_dir: Option<&Path>,
+    allow_bare_name: bool,
+) -> Option<PathBuf> {
+    if raw.is_empty() || is_url_like(raw) {
+        return None;
+    }
+
+    // Expand `~` and `~/...` against the configured home directory.
+    if raw == "~" || raw.starts_with("~/") {
+        let home = moltis_config::home_dir()?;
+        let rest = raw.strip_prefix("~/").unwrap_or("");
+        return Some(if rest.is_empty() {
+            home
+        } else {
+            home.join(rest)
+        });
+    }
+
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return Some(path.to_path_buf());
+    }
+
+    // Relative paths, dot-files (like `.env`), and redirect targets are resolved
+    // against `working_dir` when available.
+    if allow_bare_name
+        || looks_explicitly_path_like(raw)
+        || raw.starts_with('.')
+        || working_dir.is_some()
+    {
+        return Some(match working_dir {
+            Some(dir) => dir.join(path),
+            None => path.to_path_buf(),
+        });
+    }
+
+    None
+}
+
+/// Normalize `.` and `..` components without touching the filesystem.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {},
+            Component::ParentDir => {
+                // Only pop if we aren't at root and previous component is normal.
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !path.is_absolute() {
+                    out.push(component);
+                }
+            },
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Resolve symlinks on `path`, falling back to canonicalizing the nearest
+/// existing ancestor when the target path does not yet exist.
+fn canonicalize_with_ancestor(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path;
+    while let Some(name) = cursor.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(mut canon_parent) = std::fs::canonicalize(parent) {
+            for part in suffix.into_iter().rev() {
+                canon_parent.push(part);
+            }
+            return Some(canon_parent);
+        }
+        cursor = parent;
+    }
+
+    None
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn policy(patterns: &[&str], on_opaque: ExecOpaquePolicy) -> ExecFsDenyPolicy {
+        let owned: Vec<String> = patterns.iter().map(|s| (*s).to_string()).collect();
+        ExecFsDenyPolicy::new(&owned, on_opaque)
+            .unwrap()
+            .expect("non-empty policy")
+    }
+
+    #[test]
+    fn empty_patterns_returns_none() {
+        assert!(
+            ExecFsDenyPolicy::new(&[], ExecOpaquePolicy::Deny)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn blocks_direct_absolute_and_glued_redirect_paths() {
+        let p = policy(
+            &["/data/secrets/**", "/etc/shadow"],
+            ExecOpaquePolicy::Allow,
+        );
+
+        assert!(p.check("cat /data/secrets/api_key", None).is_err());
+        assert!(p.check("cat</etc/shadow", None).is_err());
+        assert!(p.check("echo leak>/data/secrets/out.txt", None).is_err());
+        assert!(p.check("echo ok; cat /etc/shadow", None).is_err());
+        assert!(p.check("dd if=/data/secrets/api_key", None).is_err());
+        assert!(p.check("cat --file=/data/secrets/api_key", None).is_err());
+        assert!(p.check("cat /tmp/../etc/shadow", None).is_err());
+        assert!(p.check("cat \"/data/secrets/my key\"", None).is_err());
+        assert!(p.check("touch /data/secrets/new_secret.txt", None).is_err());
+
+        // Benign commands pass.
+        assert!(p.check("git status", Some(Path::new("/tmp"))).is_ok());
+        assert!(p.check("ls -la /tmp", None).is_ok());
+        assert!(p.check("echo hello world", None).is_ok());
+    }
+
+    #[test]
+    fn blocks_relative_paths_and_dotenv_globs_and_working_dir() {
+        let p = policy(&["/data/secrets/**", "**/.env*"], ExecOpaquePolicy::Allow);
+
+        // Basename glob against working_dir.
+        assert!(
+            p.check("cat .env", Some(Path::new("/tmp/project")))
+                .is_err()
+        );
+        assert!(
+            p.check("head .env.production", Some(Path::new("/tmp/project")))
+                .is_err()
+        );
+        // Relative traversal into denied directory.
+        assert!(
+            p.check("cat ../secrets/key", Some(Path::new("/data/work")))
+                .is_err()
+        );
+        // Denied working_dir itself.
+        assert!(p.check("ls", Some(Path::new("/data/secrets"))).is_err());
+        assert!(
+            p.check("cat README.md", Some(Path::new("/tmp/project")))
+                .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_symlinks_to_denied_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = dir.path().join("secrets");
+        std::fs::create_dir(&secrets).unwrap();
+        let key = secrets.join("api_key");
+        std::fs::write(&key, "topsecret").unwrap();
+
+        let link = dir.path().join("innocent.txt");
+        std::os::unix::fs::symlink(&key, &link).unwrap();
+
+        let canon_secrets = std::fs::canonicalize(&secrets).unwrap();
+        let pattern = format!("{}/**", canon_secrets.display());
+        let p = policy(&[&pattern], ExecOpaquePolicy::Allow);
+
+        let cmd = format!("cat {}", link.display());
+        assert!(
+            p.check(&cmd, None).is_err(),
+            "symlink pointing into denied directory must be blocked"
+        );
+    }
+
+    #[test]
+    fn opaque_constructs_honor_on_opaque_policy() {
+        let deny = policy(&["/data/secrets/**"], ExecOpaquePolicy::Deny);
+        let allow = policy(&["/data/secrets/**"], ExecOpaquePolicy::Allow);
+        let warn_p = policy(&["/data/secrets/**"], ExecOpaquePolicy::Warn);
+
+        let opaque_cmds = [
+            "cat $(echo /data/secrets/key)",
+            "cat `echo /data/secrets/key`",
+            "cat $SECRET_PATH",
+            "cat ${SECRET_PATH}",
+            "cat <(echo hi)",
+            "echo L2V0Yy9zaGFkb3c= | base64 -d",
+            "eval 'cat /data/secrets/key'",
+        ];
+
+        for cmd in opaque_cmds {
+            assert!(
+                deny.check(cmd, None).is_err(),
+                "on_opaque=deny must reject '{cmd}'"
+            );
+            assert!(
+                allow.check(cmd, None).is_ok() || cmd.contains("/data/secrets/"),
+                "on_opaque=allow should not fail on opaque construct alone for '{cmd}'"
+            );
+        }
+
+        // Single-quoted literal `$HOME` is NOT expanded by the shell.
+        assert!(deny.check("echo '$HOME'", None).is_ok());
+        assert!(warn_p.check("echo $HOME", None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn exec_tool_enforces_fs_deny_policy_on_host() {
+        use {crate::exec::ExecTool, moltis_agents::tool_registry::AgentTool, std::sync::Arc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = dir.path().join("secrets");
+        std::fs::create_dir(&secrets).unwrap();
+        let secret_file = secrets.join("token.txt");
+        std::fs::write(&secret_file, "secret-value").unwrap();
+        let safe_file = dir.path().join("public.txt");
+        std::fs::write(&safe_file, "public-value").unwrap();
+
+        let canon_secrets = std::fs::canonicalize(&secrets).unwrap();
+        let pattern = format!("{}/**", canon_secrets.display());
+        let policy = Arc::new(policy(&[&pattern], ExecOpaquePolicy::Deny));
+        let tool = ExecTool::default().with_fs_deny_policy(policy);
+
+        // Denied host path fails before spawning.
+        let denied = tool
+            .execute(serde_json::json!({
+                "command": format!("cat '{}'", secret_file.display())
+            }))
+            .await;
+        assert!(denied.is_err(), "denied path must be rejected by ExecTool");
+        assert!(
+            denied.unwrap_err().to_string().contains("fs_deny_paths"),
+            "error should mention fs_deny_paths"
+        );
+
+        // Opaque construct rejected when on_opaque = deny.
+        let opaque = tool
+            .execute(serde_json::json!({
+                "command": "cat $(echo /tmp/x)"
+            }))
+            .await;
+        assert!(opaque.is_err());
+
+        // Non-denied path succeeds.
+        let ok = tool
+            .execute(serde_json::json!({
+                "command": format!("cat '{}'", safe_file.display())
+            }))
+            .await
+            .unwrap();
+        assert_eq!(ok["exit_code"], 0);
+        assert_eq!(ok["stdout"].as_str().unwrap().trim(), "public-value");
+    }
+}

@@ -199,7 +199,7 @@ Each webhook is configured with an auth mode that verifies inbound requests.
 
 | Mode | Header | Verification |
 |------|--------|-------------|
-| `none` | — | No verification (testing only) |
+| `none` | — | No verification — **disabled by default**; requires explicit `[webhooks] allow_unauthenticated = true` opt-in |
 | `static_header` | Configurable | Constant-time comparison of header value |
 | `bearer` | `Authorization` | `Bearer <token>` comparison |
 | `github_hmac_sha256` | `X-Hub-Signature-256` | HMAC-SHA256 of body against shared secret |
@@ -209,12 +209,23 @@ Each webhook is configured with an auth mode that verifies inbound requests.
 | `pagerduty_v2_signature` | `X-PagerDuty-Signature` | HMAC-SHA256 |
 | `sentry_webhook_signature` | `Sentry-Hook-Signature` | HMAC-SHA256 |
 
-```admonish warning title="Auth Mode: None"
-The `none` auth mode accepts all requests without verification. Use it only for
-local testing. The UI displays a warning when this mode is selected.
+```admonish warning title="Auth Mode: None (Opt-In Only)"
+The `none` auth mode accepts unsigned, unauthenticated requests and is
+**disabled by default** — both webhook creation/updates and inbound deliveries
+reject `auth_mode = "none"` unless you explicitly opt in via `moltis.toml`:
+
+```toml
+[webhooks]
+allow_unauthenticated = true
 ```
 
-All secret comparisons use constant-time operations to prevent timing attacks.
+Use `none` only for isolated local testing or behind a strict IP allowlist
+(`allowedCidrs`). Prefer HMAC signature verification or a secret header/bearer
+token for all production webhooks.
+```
+
+All secret comparisons use constant-time operations and fail closed when auth
+configuration keys are missing or empty.
 
 ## Event Filtering
 
@@ -379,7 +390,13 @@ deduplicated events do not count against rate limits.
 
 - **Public IDs are routing identifiers, not secrets.** Authentication is
   handled by the configured auth mode.
-- **Secrets use constant-time comparison** to prevent timing attacks.
+- **Unauthenticated webhooks (`auth_mode = "none"`) are disabled by default**
+  and require explicit opt-in via `[webhooks] allow_unauthenticated = true`.
+- **No permissive browser CORS.** Webhook ingest endpoints are server-to-server
+  `POST` endpoints and do not emit `Access-Control-Allow-Origin: *`, preventing
+  cross-origin browser requests from invoking or reading ingest responses.
+- **Secrets use constant-time comparison** and fail closed on missing or empty
+  auth secrets to prevent timing attacks and misconfiguration bypasses.
 - **Request body size is limited** (default: 1 MB, configurable per webhook).
 - **Auth headers are never logged.** Only safe headers (event type, delivery
   ID, content type) are persisted.

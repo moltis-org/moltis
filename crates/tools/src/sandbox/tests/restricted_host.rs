@@ -297,3 +297,110 @@ fn test_parse_memory_limit() {
 fn test_wasm_sandbox_available() {
     assert!(is_wasm_sandbox_available());
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_restricted_host_landlock_enforces_fs_allow_paths() {
+    if !landlock::is_landlock_supported() {
+        return;
+    }
+
+    let allowed_dir = tempfile::tempdir().unwrap();
+    let secret_dir = tempfile::tempdir().unwrap();
+    let allowed_file = allowed_dir.path().join("ok.txt");
+    let secret_file = secret_dir.path().join("api_key");
+    std::fs::write(&allowed_file, "visible-data").unwrap();
+    std::fs::write(&secret_file, "super-secret-token").unwrap();
+
+    let cfg = SandboxConfig {
+        fs_allow_paths: vec![allowed_dir.path().to_path_buf()],
+        ..SandboxConfig::default()
+    };
+    let sandbox = RestrictedHostSandbox::new(cfg);
+    let id = SandboxId {
+        scope: SandboxScope::Session,
+        key: "test-rh-landlock".into(),
+    };
+
+    // Reading inside fs_allow_paths succeeds.
+    let ok_res = sandbox
+        .exec(
+            &id,
+            &format!("cat '{}'", allowed_file.display()),
+            &ExecOpts::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_res.exit_code, 0, "stderr: {}", ok_res.stderr);
+    assert_eq!(ok_res.stdout.trim(), "visible-data");
+
+    // Writing inside fs_allow_paths succeeds.
+    let written_file = allowed_dir.path().join("created.txt");
+    let write_res = sandbox
+        .exec(
+            &id,
+            &format!("echo hi > '{}'", written_file.display()),
+            &ExecOpts::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(write_res.exit_code, 0, "stderr: {}", write_res.stderr);
+    assert_eq!(std::fs::read_to_string(&written_file).unwrap().trim(), "hi");
+
+    // Reading outside fs_allow_paths is blocked by the kernel VFS.
+    let blocked_res = sandbox
+        .exec(
+            &id,
+            &format!("cat '{}'", secret_file.display()),
+            &ExecOpts::default(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        blocked_res.exit_code, 0,
+        "Landlock must block reading files outside fs_allow_paths"
+    );
+    assert!(
+        !blocked_res.stdout.contains("super-secret-token"),
+        "secret contents must not leak"
+    );
+
+    // Even shell variable/command-substitution obfuscation cannot bypass Landlock.
+    let obfuscated_res = sandbox
+        .exec(
+            &id,
+            &format!("P='{}'; cat \"$P\"", secret_file.display()),
+            &ExecOpts::default(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(obfuscated_res.exit_code, 0);
+    assert!(!obfuscated_res.stdout.contains("super-secret-token"));
+
+    // Writing outside fs_allow_paths is also blocked.
+    let secret_write = secret_dir.path().join("pwned.txt");
+    let blocked_write = sandbox
+        .exec(
+            &id,
+            &format!("echo nope > '{}'", secret_write.display()),
+            &ExecOpts::default(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(blocked_write.exit_code, 0);
+    assert!(!secret_write.exists());
+
+    // Native read_file/write_file also honor fs_allow_paths.
+    assert!(
+        sandbox
+            .read_file(&id, &allowed_file.display().to_string(), 1024)
+            .await
+            .is_ok()
+    );
+    assert!(
+        sandbox
+            .read_file(&id, &secret_file.display().to_string(), 1024)
+            .await
+            .is_err()
+    );
+}

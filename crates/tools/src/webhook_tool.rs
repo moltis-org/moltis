@@ -163,7 +163,7 @@ impl AgentTool for WebhookTool {
                     "enum": ["none", "static_header", "bearer", "github_hmac_sha256", "gitlab_token",
                              "stripe_webhook_signature", "linear_webhook_signature",
                              "pagerduty_v2_signature", "sentry_webhook_signature"],
-                    "description": "Authentication mode (for create)."
+                    "description": "Authentication mode (for create). Default: static_header. 'none' requires [webhooks] allow_unauthenticated = true."
                 },
                 "events": {
                     "type": "array",
@@ -240,7 +240,7 @@ impl AgentTool for WebhookTool {
                 let mut create_params = json!({
                     "name": name,
                     "source_profile": params.get("source_profile").and_then(|v| v.as_str()).unwrap_or("generic"),
-                    "auth_mode": params.get("auth_mode").and_then(|v| v.as_str()).unwrap_or("none"),
+                    "auth_mode": params.get("auth_mode").and_then(|v| v.as_str()).unwrap_or("static_header"),
                     "session_mode": params.get("session_mode").and_then(|v| v.as_str()).unwrap_or("per_delivery"),
                 });
 
