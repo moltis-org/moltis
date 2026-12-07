@@ -8,9 +8,10 @@
 //! validated [`SocketAddr`].
 
 use std::{
+    collections::HashMap,
     fmt,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -34,9 +35,16 @@ const MAX_PROXY_HEADER_BYTES: usize = 64 * 1024;
 /// Maximum number of concurrent proxy client connections per listener to
 /// prevent file-descriptor or memory exhaustion from stalled peers.
 const MAX_CONCURRENT_PROXY_CONNECTIONS: usize = 256;
-/// Maximum duration a client has to send its HTTP/CONNECT request header block
-/// before the proxy closes the connection (mitigates Slowloris stalls).
+/// Maximum concurrent connections allowed from any single peer IP on a
+/// container-reachable listener so one unauthenticated neighbor cannot exhaust
+/// the shared connection pool and starve browser containers.
+const MAX_CONNECTIONS_PER_PEER: usize = 64;
+/// Maximum duration a localhost client has to send its HTTP/CONNECT request
+/// header block before the proxy closes the connection.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Tighter header-read deadline for authenticated container listeners so
+/// unauthenticated stalled peers cannot hold connection slots open.
+const PRE_AUTH_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// HTTP Basic auth realm advertised by authenticated container SSRF proxies.
 pub(crate) const PROXY_AUTH_REALM: &str = "moltis-ssrf-proxy";
 const PROXY_AUTH_USERNAME: &str = "moltis";
@@ -151,6 +159,7 @@ impl BrowserSsrfProxy {
 
         let auth_for_loop = credentials.clone();
         let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_CONNECTIONS));
+        let peer_counts = Arc::new(Mutex::new(HashMap::<IpAddr, usize>::new()));
         let task = tokio::spawn(async move {
             loop {
                 match listener.accept().await {
@@ -162,6 +171,23 @@ impl BrowserSsrfProxy {
                             );
                             continue;
                         }
+                        let peer_guard = if restrict_to_local_peers {
+                            let Some(guard) = try_acquire_peer_slot(
+                                &peer_counts,
+                                peer.ip(),
+                                MAX_CONNECTIONS_PER_PEER,
+                            ) else {
+                                warn!(
+                                    peer = %peer,
+                                    max_per_peer = MAX_CONNECTIONS_PER_PEER,
+                                    "browser SSRF proxy per-peer connection limit reached, dropping peer"
+                                );
+                                continue;
+                            };
+                            Some(guard)
+                        } else {
+                            None
+                        };
                         let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
                             warn!(
                                 peer = %peer,
@@ -174,6 +200,7 @@ impl BrowserSsrfProxy {
                         let auth = auth_for_loop.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
+                            let _peer_guard = peer_guard;
                             if let Err(e) =
                                 handle_proxy_client(stream, &domains, auth.as_ref()).await
                             {
@@ -220,6 +247,46 @@ impl BrowserSsrfProxy {
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
+}
+
+/// RAII guard that decrements the per-peer active connection counter on drop.
+struct PeerConnGuard {
+    peer_ip: IpAddr,
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+impl Drop for PeerConnGuard {
+    fn drop(&mut self) {
+        let mut counts = self
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(active) = counts.get_mut(&self.peer_ip) {
+            *active = active.saturating_sub(1);
+            if *active == 0 {
+                counts.remove(&self.peer_ip);
+            }
+        }
+    }
+}
+
+fn try_acquire_peer_slot(
+    counts: &Arc<Mutex<HashMap<IpAddr, usize>>>,
+    peer_ip: IpAddr,
+    max_per_peer: usize,
+) -> Option<PeerConnGuard> {
+    let mut map = counts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let active = map.entry(peer_ip).or_insert(0);
+    if *active >= max_per_peer {
+        return None;
+    }
+    *active += 1;
+    Some(PeerConnGuard {
+        peer_ip,
+        counts: Arc::clone(counts),
+    })
 }
 
 /// Return true when `ip` is loopback, private, link-local, CGNAT, or IPv6 ULA
@@ -446,7 +513,12 @@ async fn handle_proxy_client(
     allowed_domains: &[String],
     required_auth: Option<&ProxyCredentials>,
 ) -> Result<(), String> {
-    let (buf, header_end) = match read_proxy_headers_with_timeout(&mut client, HEADER_READ_TIMEOUT)
+    let header_timeout = if required_auth.is_some() {
+        PRE_AUTH_HEADER_READ_TIMEOUT
+    } else {
+        HEADER_READ_TIMEOUT
+    };
+    let (buf, header_end) = match read_proxy_headers_with_timeout(&mut client, header_timeout)
         .await?
     {
         HeaderReadOutcome::Complete(buf, header_end) => (buf, header_end),
@@ -1304,5 +1376,32 @@ mod tests {
         let prev_len = b"GET / HTTP/1.1\r\nHost: example.com\r\n".len();
         let search_from = prev_len.saturating_sub(3);
         assert_eq!(find_header_end_from(data, search_from), Some(prev_len - 2));
+    }
+
+    #[test]
+    fn per_peer_slot_caps_single_neighbor_without_starving_other_peers() {
+        let counts = Arc::new(Mutex::new(HashMap::new()));
+        let rogue: IpAddr = "172.17.0.99".parse().unwrap_or_else(|e| panic!("{e}"));
+        let browser: IpAddr = "172.17.0.2".parse().unwrap_or_else(|e| panic!("{e}"));
+
+        let g1 =
+            try_acquire_peer_slot(&counts, rogue, 2).unwrap_or_else(|| panic!("slot 1 for rogue"));
+        let g2 =
+            try_acquire_peer_slot(&counts, rogue, 2).unwrap_or_else(|| panic!("slot 2 for rogue"));
+        assert!(
+            try_acquire_peer_slot(&counts, rogue, 2).is_none(),
+            "third slot for same peer must be rejected"
+        );
+        // Browser container on a different peer IP is unaffected.
+        let b1 = try_acquire_peer_slot(&counts, browser, 2)
+            .unwrap_or_else(|| panic!("slot for browser container must still succeed"));
+
+        drop(g1);
+        assert!(
+            try_acquire_peer_slot(&counts, rogue, 2).is_some(),
+            "dropping a guard must release the peer slot"
+        );
+        drop(g2);
+        drop(b1);
     }
 }
