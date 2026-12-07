@@ -39,6 +39,33 @@ fn strip_nulls_recursive(map: &mut serde_json::Map<String, serde_json::Value>) {
     }
 }
 
+fn format_media_data_uri(mime_type: &str, data: &str) -> String {
+    if data.starts_with("data:") {
+        data.to_string()
+    } else {
+        format!("data:{mime_type};base64,{data}")
+    }
+}
+
+fn serialize_tool_content(content: &[ToolContent]) -> Vec<serde_json::Value> {
+    content
+        .iter()
+        .map(|block| match block {
+            ToolContent::Image { data, mime_type } => serde_json::json!({
+                "type": "image",
+                "mimeType": mime_type,
+                "data": format_media_data_uri(mime_type, data),
+            }),
+            ToolContent::Audio { data, mime_type } => serde_json::json!({
+                "type": "audio",
+                "mimeType": mime_type,
+                "data": format_media_data_uri(mime_type, data),
+            }),
+            other => serde_json::to_value(other).unwrap_or(serde_json::Value::Null),
+        })
+        .collect()
+}
+
 /// An `AgentTool` implementation that delegates to an MCP server via `McpClient`.
 pub struct McpToolBridge {
     /// Prefixed tool name: `mcp__<server>__<tool>`.
@@ -178,10 +205,46 @@ impl McpAgentTool for McpToolBridge {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            return Err(Error::message(format!("MCP tool error: {text}")));
+            let detail = if !text.is_empty() {
+                text
+            } else if let Some(structured) = result.structured_content {
+                structured.to_string()
+            } else {
+                serde_json::to_string(&serialize_tool_content(&result.content)).unwrap_or_default()
+            };
+            return Err(Error::message(format!("MCP tool error: {detail}")));
         }
 
-        // Flatten text content into a single JSON value.
+        if let Some(structured) = result.structured_content {
+            let mirrors_structured = result.content.is_empty()
+                || (result.content.len() == 1
+                    && matches!(
+                        &result.content[0],
+                        ToolContent::Text { text }
+                            if serde_json::from_str::<serde_json::Value>(text).ok().as_ref()
+                                == Some(&structured)
+                    ));
+            if mirrors_structured {
+                return Ok(structured);
+            }
+            return Ok(serde_json::json!({
+                "structuredContent": structured,
+                "content": serialize_tool_content(&result.content),
+            }));
+        }
+
+        let all_text = result
+            .content
+            .iter()
+            .all(|c| matches!(c, ToolContent::Text { .. }));
+
+        if !all_text {
+            return Ok(serde_json::json!({
+                "content": serialize_tool_content(&result.content),
+            }));
+        }
+
+        // Flatten text-only content into a single JSON value.
         let texts: Vec<&str> = result
             .content
             .iter()
@@ -249,6 +312,7 @@ mod tests {
                 content: vec![ToolContent::Text {
                     text: "ok".to_string(),
                 }],
+                structured_content: None,
                 is_error: false,
             })
         }
@@ -514,5 +578,145 @@ mod tests {
         assert!(error.to_string().contains("is not running"));
         assert!(old_received.lock().await.is_none());
         assert!(replacement_received.lock().await.is_none());
+    }
+
+    struct StaticResultClient {
+        result: ToolsCallResult,
+    }
+
+    #[async_trait]
+    impl McpClientTrait for StaticResultClient {
+        fn server_name(&self) -> &str {
+            "static"
+        }
+
+        fn state(&self) -> McpClientState {
+            McpClientState::Ready
+        }
+
+        fn tools(&self) -> &[McpToolDef] {
+            &[]
+        }
+
+        async fn list_tools(&mut self) -> Result<&[McpToolDef]> {
+            Ok(&[])
+        }
+
+        async fn call_tool(
+            &self,
+            _name: &str,
+            _arguments: serde_json::Value,
+        ) -> Result<ToolsCallResult> {
+            Ok(self.result.clone())
+        }
+
+        async fn is_alive(&self) -> bool {
+            true
+        }
+
+        async fn shutdown(&mut self) {}
+    }
+
+    #[tokio::test]
+    async fn test_execute_returns_structured_content_when_content_empty_or_json_mirror() {
+        let tool_def = McpToolDef {
+            name: "list".to_string(),
+            description: None,
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+
+        let structured = serde_json::json!({"ok": true, "items": [1, 2]});
+
+        let empty_client: Arc<RwLock<dyn McpClientTrait>> =
+            Arc::new(RwLock::new(StaticResultClient {
+                result: ToolsCallResult {
+                    content: Vec::new(),
+                    structured_content: Some(structured.clone()),
+                    is_error: false,
+                },
+            }));
+        let bridge = McpToolBridge::new("svc", &tool_def, empty_client);
+        assert_eq!(
+            bridge.execute(serde_json::json!({})).await.unwrap(),
+            structured
+        );
+
+        let mirror_client: Arc<RwLock<dyn McpClientTrait>> =
+            Arc::new(RwLock::new(StaticResultClient {
+                result: ToolsCallResult {
+                    content: vec![ToolContent::Text {
+                        text: structured.to_string(),
+                    }],
+                    structured_content: Some(structured.clone()),
+                    is_error: false,
+                },
+            }));
+        let bridge = McpToolBridge::new("svc", &tool_def, mirror_client);
+        assert_eq!(
+            bridge.execute(serde_json::json!({})).await.unwrap(),
+            structured
+        );
+    }
+
+    #[tokio::test]
+    async fn test_execute_preserves_structured_content_alongside_text_summary() {
+        let tool_def = McpToolDef {
+            name: "search".to_string(),
+            description: None,
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+        let structured = serde_json::json!({"count": 2, "ids": ["a", "b"]});
+        let client: Arc<RwLock<dyn McpClientTrait>> = Arc::new(RwLock::new(StaticResultClient {
+            result: ToolsCallResult {
+                content: vec![ToolContent::Text {
+                    text: "Found 2 matching records".to_string(),
+                }],
+                structured_content: Some(structured.clone()),
+                is_error: false,
+            },
+        }));
+
+        let bridge = McpToolBridge::new("svc", &tool_def, client);
+        let output = bridge.execute(serde_json::json!({})).await.unwrap();
+        assert_eq!(output["structuredContent"], structured);
+        assert_eq!(output["content"][0]["type"], "text");
+        assert_eq!(output["content"][0]["text"], "Found 2 matching records");
+    }
+
+    #[tokio::test]
+    async fn test_execute_preserves_non_text_content_blocks() {
+        let tool_def = McpToolDef {
+            name: "fetch".to_string(),
+            description: None,
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+        let client: Arc<RwLock<dyn McpClientTrait>> = Arc::new(RwLock::new(StaticResultClient {
+            result: ToolsCallResult {
+                content: vec![
+                    ToolContent::Audio {
+                        data: "AAEC".to_string(),
+                        mime_type: "audio/wav".to_string(),
+                    },
+                    ToolContent::ResourceLink {
+                        uri: "file:///tmp/item.txt".to_string(),
+                        name: Some("item.txt".to_string()),
+                        description: Some("Result artifact".to_string()),
+                        mime_type: Some("text/plain".to_string()),
+                    },
+                ],
+                structured_content: None,
+                is_error: false,
+            },
+        }));
+
+        let bridge = McpToolBridge::new("svc", &tool_def, client);
+        let output = bridge.execute(serde_json::json!({})).await.unwrap();
+        let blocks = output["content"].as_array().expect("content array");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "audio");
+        assert_eq!(blocks[0]["mimeType"], "audio/wav");
+        assert_eq!(blocks[0]["data"], "data:audio/wav;base64,AAEC");
+        assert_eq!(blocks[1]["type"], "resource_link");
+        assert_eq!(blocks[1]["uri"], "file:///tmp/item.txt");
     }
 }

@@ -146,21 +146,47 @@ pub enum ToolContent {
         #[serde(rename = "mimeType")]
         mime_type: String,
     },
+    #[serde(rename = "audio")]
+    Audio {
+        data: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
     #[serde(rename = "resource")]
     Resource { resource: serde_json::Value },
+    #[serde(rename = "resource_link")]
+    ResourceLink {
+        uri: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, rename = "mimeType", skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+    },
+    /// Forward-compatible fallback for unrecognized content block types.
+    #[serde(other, rename = "unknown")]
+    Unknown,
 }
 
 /// Result from `tools/call`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolsCallResult {
+    #[serde(default)]
     pub content: Vec<ToolContent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_content: Option<serde_json::Value>,
     #[serde(default)]
     pub is_error: bool,
 }
 
-/// MCP protocol version we implement.
-pub const PROTOCOL_VERSION: &str = "2024-11-05";
+/// Latest MCP protocol version advertised by this client during `initialize`.
+pub const PROTOCOL_VERSION: &str = "2025-11-25";
+
+/// MCP protocol versions supported by this client, ordered newest to oldest.
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
+    &[PROTOCOL_VERSION, "2025-06-18", "2025-03-26", "2024-11-05"];
 
 // ── Transport Errors ──────────────────────────────────────────────────
 
@@ -182,12 +208,17 @@ pub enum McpManagerError {
     /// Server was not found in the MCP registry.
     #[error("MCP server '{server}' not found in registry")]
     ServerNotFound { server: String },
+    /// OAuth token exchange succeeded, but connecting/initializing the server failed.
+    #[error(
+        "OAuth completed for MCP server '{server}', but connecting to the server failed: {reason}"
+    )]
+    PostOAuthConnectFailed { server: String, reason: String },
 }
 
-/// Typed transport errors for MCP SSE connections.
+/// Typed transport errors for MCP connections.
 ///
-/// Used by `SseTransport` to distinguish recoverable auth errors (401)
-/// from other HTTP failures, enabling the auth retry flow.
+/// Used by transports to distinguish recoverable auth (401), session-loss (404),
+/// HTTP status, and JSON-RPC protocol errors from generic failures.
 #[derive(Debug, thiserror::Error)]
 pub enum McpTransportError {
     /// MCP server returned HTTP 401 Unauthorized.
@@ -196,9 +227,19 @@ pub enum McpTransportError {
         /// The `WWW-Authenticate` header value, if present.
         www_authenticate: Option<String>,
     },
+    /// MCP server rejected the current streamable HTTP session with HTTP 404.
+    #[error("MCP server session is no longer valid")]
+    SessionLost,
     /// MCP server returned a non-success HTTP status.
     #[error("MCP server returned HTTP {status}: {body}")]
     HttpError { status: u16, body: String },
+    /// MCP server returned a JSON-RPC error object.
+    #[error("MCP error on '{method}': code={code} message={message}")]
+    JsonRpcError {
+        method: String,
+        code: i64,
+        message: String,
+    },
     /// Any other transport error.
     #[error(transparent)]
     Other {
@@ -270,5 +311,40 @@ mod tests {
         let json = serde_json::to_value(&params).unwrap();
         assert_eq!(json["protocolVersion"], PROTOCOL_VERSION);
         assert_eq!(json["clientInfo"]["name"], "moltis");
+    }
+
+    #[test]
+    fn test_supported_protocol_versions_order() {
+        assert_eq!(PROTOCOL_VERSION, "2025-11-25");
+        assert_eq!(SUPPORTED_PROTOCOL_VERSIONS[0], PROTOCOL_VERSION);
+        assert!(SUPPORTED_PROTOCOL_VERSIONS.contains(&"2025-06-18"));
+        assert!(SUPPORTED_PROTOCOL_VERSIONS.contains(&"2025-03-26"));
+        assert!(SUPPORTED_PROTOCOL_VERSIONS.contains(&"2024-11-05"));
+    }
+
+    #[test]
+    fn test_tools_call_result_modern_content_and_structured_output() {
+        let json = r#"{
+            "content": [
+                {"type": "text", "text": "summary"},
+                {"type": "audio", "data": "AAEC", "mimeType": "audio/wav"},
+                {"type": "resource_link", "uri": "file:///tmp/demo.txt", "name": "demo"},
+                {"type": "future_block", "foo": "bar"}
+            ],
+            "structuredContent": {"count": 2},
+            "isError": false
+        }"#;
+        let result: ToolsCallResult = serde_json::from_str(json).unwrap();
+        assert_eq!(result.content.len(), 4);
+        assert!(matches!(result.content[1], ToolContent::Audio { .. }));
+        assert!(matches!(
+            result.content[2],
+            ToolContent::ResourceLink { .. }
+        ));
+        assert!(matches!(result.content[3], ToolContent::Unknown));
+        assert_eq!(
+            result.structured_content,
+            Some(serde_json::json!({"count": 2}))
+        );
     }
 }

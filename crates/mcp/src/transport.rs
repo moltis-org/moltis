@@ -43,7 +43,7 @@ use {
     crate::{
         error::{Context, Error, Result},
         traits::McpTransport,
-        types::{JsonRpcNotification, JsonRpcRequest, JsonRpcResponse},
+        types::{JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpTransportError},
     },
     moltis_common::process_tree::OwnedProcessTree,
 };
@@ -328,10 +328,12 @@ impl McpTransport for StdioTransport {
         pending_guard.disarm();
 
         if let Some(ref err) = resp.error {
-            return Err(Error::message(format!(
-                "MCP error on '{method}': code={} message={}",
-                err.code, err.message
-            )));
+            return Err(McpTransportError::JsonRpcError {
+                method: method.to_string(),
+                code: err.code,
+                message: err.message.clone(),
+            }
+            .into());
         }
 
         Ok(resp)

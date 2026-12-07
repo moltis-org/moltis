@@ -363,9 +363,11 @@ impl McpTransport for LegacySseTransport {
         if !http_resp.status().is_success() {
             let status = http_resp.status();
             let body = http_resp.text().await.unwrap_or_default();
-            return Err(Error::message(format!(
-                "MCP legacy SSE server returned HTTP {status} for '{method}': {body}"
-            )));
+            return Err(McpTransportError::HttpError {
+                status: status.as_u16(),
+                body,
+            }
+            .into());
         }
 
         let resp: JsonRpcResponse = http_resp
@@ -374,10 +376,12 @@ impl McpTransport for LegacySseTransport {
             .with_context(|| format!("failed to parse JSON-RPC response for '{method}'"))?;
 
         if let Some(ref err) = resp.error {
-            return Err(Error::message(format!(
-                "MCP legacy SSE error on '{method}': code={} message={}",
-                err.code, err.message
-            )));
+            return Err(McpTransportError::JsonRpcError {
+                method: method.to_string(),
+                code: err.code,
+                message: err.message.clone(),
+            }
+            .into());
         }
 
         Ok(resp)

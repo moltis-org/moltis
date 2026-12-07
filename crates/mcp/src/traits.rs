@@ -28,6 +28,13 @@ pub trait McpTransport: Send + Sync {
 
     /// Kill/close the underlying connection/process.
     async fn kill(&self);
+
+    /// Store or clear the negotiated MCP protocol version for subsequent requests.
+    ///
+    /// Transports that carry the negotiated protocol version out-of-band
+    /// (such as Streamable HTTP's `MCP-Protocol-Version` header) override this;
+    /// stdio and legacy SSE transports ignore it.
+    async fn set_protocol_version(&self, _version: Option<String>) {}
 }
 
 /// Client-level abstraction for an MCP server connection.
