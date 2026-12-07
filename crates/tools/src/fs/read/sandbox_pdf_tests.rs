@@ -639,3 +639,101 @@ async fn sandbox_read_pdf_records_fs_state_without_false_loop_warning_on_paging(
         std::path::Path::new("/home/sandbox/book.pdf")
     ));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_read_pdf_rejects_symlink_dot_dot_policy_bypass_and_restricted_host_escape() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = tokio::fs::canonicalize(dir.path()).await.unwrap();
+    let uploads = base.join("uploads");
+    let staging = base.join("staging");
+    let private_ab = base.join("private/a/b");
+    let private_uploads = base.join("private/uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::create_dir_all(&private_ab).unwrap();
+    std::fs::create_dir_all(&private_uploads).unwrap();
+
+    // Place a secret PDF in private/uploads/doc.pdf and symlink staging/link -> private/a/b.
+    // Lexically, `<base>/staging/link/../../uploads/doc.pdf` collapses to `<base>/uploads/doc.pdf`,
+    // whereas the OS kernel resolves it to `<base>/private/uploads/doc.pdf`.
+    std::fs::write(
+        private_uploads.join("doc.pdf"),
+        minimal_valid_pdf_with_catalog_nesting(Some("PRIVATE OUTSIDE UPLOADS"), 0, false),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&private_ab, staging.join("link")).unwrap();
+
+    let allow_glob = format!("{}/**", uploads.display());
+    let policy = FsPathPolicy::new(&[allow_glob], &[]).unwrap();
+    let backend: Arc<dyn Sandbox> = Arc::new(RestrictedHostSandbox::new(SandboxConfig::default()));
+    let router = sandboxed_router(backend.clone(), "bypass-test").await;
+    let tool = ReadTool::new()
+        .with_path_policy(policy)
+        .with_sandbox_router(router);
+
+    let tricky_path = format!("{}/link/../../uploads/doc.pdf", staging.display());
+    let denied = tool
+        .execute(json!({
+            "file_path": tricky_path,
+            "_session_key": "bypass-test",
+        }))
+        .await
+        .unwrap();
+    assert_eq!(denied["kind"], "path_denied");
+    assert!(!denied.to_string().contains("PRIVATE OUTSIDE UPLOADS"));
+
+    // Without FsPathPolicy, RestrictedHostSandbox must still block symlinks
+    // inside /tmp pointing outside allowed roots (e.g. /etc/passwd).
+    let etc_link = base.join("escape.pdf");
+    std::os::unix::fs::symlink("/etc/passwd", &etc_link).unwrap();
+    let router_no_policy = sandboxed_router(backend, "rh-symlink").await;
+    let tool_no_policy = ReadTool::new().with_sandbox_router(router_no_policy);
+    let err = tool_no_policy
+        .execute(json!({
+            "file_path": etc_link.to_str().unwrap(),
+            "_session_key": "rh-symlink",
+        }))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("outside the allowed directories"),
+        "expected restricted-host symlink rejection, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn sandbox_read_pdf_rejects_decompression_bomb() {
+    use {
+        super::pdf::{MAX_PDF_DECOMPRESSED_STREAM_BYTES, test_fixtures::build_single_stream_pdf},
+        std::io::Write as _,
+    };
+
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    let chunk = vec![b'A'; 64 * 1024];
+    let mut written = 0usize;
+    while written <= MAX_PDF_DECOMPRESSED_STREAM_BYTES + 256 * 1024 {
+        encoder.write_all(&chunk).unwrap();
+        written += chunk.len();
+    }
+    let bomb = build_single_stream_pdf(&encoder.finish().unwrap(), " /Filter /FlateDecode", 0);
+
+    let mock = MockSandbox::new(vec![ok_exec_with_bytes(&bomb)]);
+    let router = sandboxed_router(mock, "bomb-session").await;
+    let tool = ReadTool::new().with_sandbox_router(router);
+
+    let value = tool
+        .execute(json!({
+            "file_path": "/home/sandbox/media/bomb.pdf",
+            "_session_key": "bomb-session",
+        }))
+        .await
+        .unwrap();
+    assert_eq!(value["kind"], "pdf_error");
+    assert!(
+        value["error"]
+            .as_str()
+            .unwrap()
+            .contains("maximum decompressed size")
+    );
+}

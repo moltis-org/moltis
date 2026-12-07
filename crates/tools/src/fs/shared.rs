@@ -409,23 +409,30 @@ fn build_globset(patterns: &[String], field: &str) -> std::result::Result<GlobSe
         .map_err(|e| format!("failed to compile {field}: {e}"))
 }
 
+fn contains_parent_dir(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+}
+
 /// Check path policy and return a typed error payload if the path is
 /// denied. Canonicalize host paths before calling so symlinks can't
-/// bypass the allowlist; lexical normalization also runs here so
-/// uncanonicalized sandbox paths containing `..` cannot traverse past
-/// allow/deny globs.
+/// bypass the allowlist. Any uncanonicalized path containing `..` is
+/// rejected when a policy is active because a preceding symlink could
+/// make lexical normalization disagree with kernel path resolution.
 #[must_use]
 pub fn enforce_path_policy(policy: &FsPathPolicy, path: &Path) -> Option<Value> {
+    if policy.is_empty() {
+        return None;
+    }
+    if contains_parent_dir(path) {
+        return Some(path_denied_payload(
+            path,
+            "path traversal ('..') is not permitted under tools.fs path policy",
+        ));
+    }
     let normalized = crate::fs::protected_paths::normalize_lexical(path);
-    if let Some(reason) = policy.check(&normalized) {
-        return Some(path_denied_payload(path, reason));
-    }
-    if normalized != path
-        && let Some(reason) = policy.check_deny_only(path)
-    {
-        return Some(path_denied_payload(path, reason));
-    }
-    None
+    let reason = policy.check(&normalized)?;
+    Some(path_denied_payload(path, reason))
 }
 
 /// Variant of [`enforce_path_policy`] that only considers the deny list.
@@ -435,16 +442,18 @@ pub fn enforce_path_policy(policy: &FsPathPolicy, path: &Path) -> Option<Value> 
 /// file filtering still applies the full policy.
 #[must_use]
 pub fn enforce_path_policy_deny_only(policy: &FsPathPolicy, path: &Path) -> Option<Value> {
+    if policy.is_empty() {
+        return None;
+    }
+    if contains_parent_dir(path) {
+        return Some(path_denied_payload(
+            path,
+            "path traversal ('..') is not permitted under tools.fs path policy",
+        ));
+    }
     let normalized = crate::fs::protected_paths::normalize_lexical(path);
-    if let Some(reason) = policy.check_deny_only(&normalized) {
-        return Some(path_denied_payload(path, reason));
-    }
-    if normalized != path
-        && let Some(reason) = policy.check_deny_only(path)
-    {
-        return Some(path_denied_payload(path, reason));
-    }
-    None
+    let reason = policy.check_deny_only(&normalized)?;
+    Some(path_denied_payload(path, reason))
 }
 
 fn path_denied_payload(path: &Path, reason: &str) -> Value {

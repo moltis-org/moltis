@@ -31,7 +31,7 @@ use crate::{
 use super::{
     image,
     image::is_image_extension,
-    pdf::{extract_pdf_from_bytes, parse_page_range},
+    pdf::{PdfExtractOutcome, extract_pdf_from_bytes, parse_page_range},
 };
 
 const MAX_AUTO_PAGED_READS: usize = 8;
@@ -411,18 +411,31 @@ impl ReadTool {
                 } => (bytes, from_sandbox, mtime),
             };
 
-        let payload =
-            extract_pdf_from_bytes(file_path, bytes, pages, self.effective_render_byte_cap())
-                .await?;
+        let outcome = extract_pdf_from_bytes(
+            file_path,
+            bytes,
+            pages,
+            offset,
+            self.effective_render_byte_cap(),
+        )
+        .await?;
 
-        let tracked_offset = payload
-            .get("start_page")
-            .and_then(Value::as_u64)
-            .map_or(offset, |v| v as usize);
-        let tracked_limit = payload
-            .get("end_page")
-            .and_then(Value::as_u64)
-            .map_or(limit, |v| v as usize);
+        let (payload, tracked_offset, tracked_limit, metric_outcome) = match outcome {
+            PdfExtractOutcome::Extracted {
+                payload,
+                start_page,
+                end_page,
+            } => {
+                let tracked_offset = if offset > 1 {
+                    offset
+                } else {
+                    start_page
+                };
+                (payload, tracked_offset, end_page, "true")
+            },
+            PdfExtractOutcome::Error { payload } => (payload, offset, limit, "pdf_error"),
+        };
+
         self.record_read_in_state(
             file_path,
             tracked_offset,
@@ -433,19 +446,14 @@ impl ReadTool {
         );
 
         #[cfg(feature = "metrics")]
-        {
-            let outcome = if payload.get("kind").and_then(Value::as_str) == Some("pdf") {
-                "true"
-            } else {
-                "pdf_error"
-            };
-            counter!(
-                tools_metrics::EXECUTIONS_TOTAL,
-                labels::TOOL => "Read".to_string(),
-                labels::SUCCESS => outcome.to_string()
-            )
-            .increment(1);
-        }
+        counter!(
+            tools_metrics::EXECUTIONS_TOTAL,
+            labels::TOOL => "Read".to_string(),
+            labels::SUCCESS => metric_outcome.to_string()
+        )
+        .increment(1);
+        #[cfg(not(feature = "metrics"))]
+        let _ = metric_outcome;
 
         Ok(payload)
     }
