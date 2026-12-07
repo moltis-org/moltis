@@ -284,7 +284,8 @@ jobs:
   e2e:
     name: E2E Tests
     needs: [fmt, biome]
-    runs-on: ubuntu-latest
+    # Playwright 1.50.x does not support ubuntu-26.04 (ubuntu-latest).
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
