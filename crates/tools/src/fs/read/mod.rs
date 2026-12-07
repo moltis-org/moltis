@@ -13,6 +13,8 @@ pub(crate) mod pdf;
 pub(crate) mod pdf_guard;
 
 #[cfg(test)]
+mod pdf_guard_tests;
+#[cfg(test)]
 mod sandbox_pdf_tests;
 
 mod tool;
