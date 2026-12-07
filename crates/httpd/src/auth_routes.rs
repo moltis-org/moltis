@@ -1,6 +1,6 @@
 use std::{net::SocketAddr, sync::Arc};
 
-use secrecy::ExposeSecret;
+use {secrecy::ExposeSecret, subtle::ConstantTimeEq};
 
 use {
     axum::{
@@ -16,7 +16,9 @@ use {
 use {
     moltis_auth::locality::is_local_connection,
     moltis_gateway::{
-        auth::CredentialStore, auth_webauthn::SharedWebAuthnRegistry, state::GatewayState,
+        auth::{CredentialStore, SETUP_CODE_TTL, clear_setup_code, set_setup_code},
+        auth_webauthn::SharedWebAuthnRegistry,
+        state::GatewayState,
     },
 };
 
@@ -137,6 +139,90 @@ fn blocked_response(reason: crate::login_guard::BlockReason) -> axum::response::
     resp
 }
 
+const SETUP_ACCOUNT: &str = "__setup__";
+
+enum SetupCodeRejection {
+    Blocked(crate::login_guard::BlockReason),
+    Expired,
+    InvalidOrMissing,
+    RemoteNoActiveCode,
+}
+
+impl IntoResponse for SetupCodeRejection {
+    fn into_response(self) -> axum::response::Response {
+        match self {
+            Self::Blocked(reason) => blocked_response(reason),
+            Self::Expired => (
+                StatusCode::GONE,
+                "setup code has expired — restart the server to generate a new one",
+            )
+                .into_response(),
+            Self::InvalidOrMissing => {
+                (StatusCode::FORBIDDEN, "invalid or missing setup code").into_response()
+            },
+            Self::RemoteNoActiveCode => (
+                StatusCode::FORBIDDEN,
+                "remote setup requires an active setup code — restart the server to generate one",
+            )
+                .into_response(),
+        }
+    }
+}
+
+fn setup_code_matches(provided: Option<&str>, expected: &str) -> bool {
+    let Some(provided) = provided else {
+        return false;
+    };
+    bool::from(provided.as_bytes().ct_eq(expected.as_bytes()))
+}
+
+/// Validate setup-code requirements for unauthenticated setup endpoints
+/// (`/api/auth/setup` and `/api/auth/setup/passkey/register/{begin,finish}`).
+///
+/// Security invariant (fail-closed):
+/// - When an active setup code exists, it must be unexpired and match the
+///   caller-supplied code in constant time.
+/// - When NO setup code is active (`inner.setup_code` is `None`), remote
+///   connections (`!is_local`) are ALWAYS refused so setup never falls back to
+///   unauthenticated remote credential creation (e.g. after auth reset + restart
+///   or last-credential removal).
+async fn validate_setup_code_for_request(
+    state: &AuthState,
+    headers: &axum::http::HeaderMap,
+    addr: SocketAddr,
+    provided_code: Option<&str>,
+    is_local: bool,
+) -> Result<std::net::IpAddr, SetupCodeRejection> {
+    let client_ip =
+        crate::request_throttle::resolve_client_ip(headers, addr, state.gateway_state.behind_proxy);
+
+    if let Some(block) = state.login_guard.check(client_ip, SETUP_ACCOUNT) {
+        return Err(SetupCodeRejection::Blocked(block));
+    }
+
+    let inner = state.gateway_state.inner.read().await;
+    match inner.setup_code.as_ref() {
+        Some(expected) => {
+            if let Some(created_at) = inner.setup_code_created_at
+                && created_at.elapsed() > SETUP_CODE_TTL
+            {
+                return Err(SetupCodeRejection::Expired);
+            }
+            if !setup_code_matches(provided_code, expected.expose_secret().as_str()) {
+                state.login_guard.record_failure(client_ip, SETUP_ACCOUNT);
+                return Err(SetupCodeRejection::InvalidOrMissing);
+            }
+            Ok(client_ip)
+        },
+        None => {
+            if !is_local {
+                return Err(SetupCodeRejection::RemoteNoActiveCode);
+            }
+            Ok(client_ip)
+        },
+    }
+}
+
 // ── Status ───────────────────────────────────────────────────────────────────
 
 async fn status_handler(
@@ -159,7 +245,12 @@ async fn status_handler(
     let authenticated = matches!(auth_result, AuthResult::Allowed(_));
     let setup_required = matches!(auth_result, AuthResult::SetupRequired);
 
-    let setup_code_required = state.gateway_state.inner.read().await.setup_code.is_some();
+    let setup_complete = state.credential_store.is_setup_complete();
+    let has_setup_code = state.gateway_state.inner.read().await.setup_code.is_some();
+    // Remote connections must always present a setup code while setup is
+    // incomplete — never advertise unauthenticated remote setup even if no
+    // setup code is currently loaded in memory.
+    let setup_code_required = !setup_complete && (has_setup_code || !is_local);
 
     let webauthn_available = state.webauthn_registry.is_some();
 
@@ -181,8 +272,6 @@ async fn status_handler(
         Vec::new()
     };
     let passkey_host_update_required = !passkey_host_update_hosts.is_empty();
-
-    let setup_complete = state.credential_store.is_setup_complete();
 
     Json(serde_json::json!({
         "setup_required": setup_required,
@@ -218,48 +307,30 @@ async fn setup_handler(
         return (StatusCode::FORBIDDEN, "setup already completed").into_response();
     }
 
-    let client_ip = crate::request_throttle::resolve_client_ip(
-        &headers,
-        addr,
-        state.gateway_state.behind_proxy,
-    );
-    const SETUP_ACCOUNT: &str = "__setup__";
-
-    if let Some(block) = state.login_guard.check(client_ip, SETUP_ACCOUNT) {
-        return blocked_response(block);
-    }
-
-    // Validate setup code if one was generated at startup.
-    {
-        let inner = state.gateway_state.inner.read().await;
-        if let Some(ref expected) = inner.setup_code {
-            // Expire setup code after 30 minutes.
-            if let Some(created_at) = inner.setup_code_created_at
-                && created_at.elapsed() > std::time::Duration::from_secs(30 * 60)
-            {
-                return (
-                    StatusCode::GONE,
-                    "setup code has expired — restart the server to generate a new one",
-                )
-                    .into_response();
-            }
-            if body.setup_code.as_deref() != Some(expected.expose_secret().as_str()) {
-                state.login_guard.record_failure(client_ip, SETUP_ACCOUNT);
-                return (StatusCode::FORBIDDEN, "invalid or missing setup code").into_response();
-            }
-        }
-    }
-
-    let password = body.password.unwrap_or_default();
-    #[cfg(feature = "vault")]
-    let mut vault_recovery_key = None;
-
     let is_local = is_local_connection(
         &headers,
         addr,
         state.gateway_state.behind_proxy,
         state.gateway_state.trust_docker_loopback,
     );
+
+    let client_ip = match validate_setup_code_for_request(
+        &state,
+        &headers,
+        addr,
+        body.setup_code.as_deref(),
+        is_local,
+    )
+    .await
+    {
+        Ok(ip) => ip,
+        Err(rejection) => return rejection.into_response(),
+    };
+
+    let password = body.password.unwrap_or_default();
+    #[cfg(feature = "vault")]
+    let mut vault_recovery_key = None;
+
     if password.is_empty() && is_local {
         // Local connection with no password: skip setup without setting one.
         if let Err(e) = state.credential_store.clear_auth_disabled().await {
@@ -329,11 +400,12 @@ async fn setup_handler(
     }
 
     // Disconnect pre-setup WebSocket clients and clear setup code.
+    state.login_guard.record_success(client_ip);
     state
         .gateway_state
         .disconnect_all_clients("setup_complete")
         .await;
-    state.gateway_state.inner.write().await.setup_code = None;
+    clear_setup_code(&state.gateway_state).await;
     match state.credential_store.create_session().await {
         Ok(token) => {
             let bp = state.gateway_state.behind_proxy;
@@ -473,11 +545,7 @@ async fn reset_auth_handler(
                 .await;
             let code = moltis_gateway::auth::generate_setup_code();
             tracing::info!("setup code: {code} (enter this in the browser to set your password)");
-            {
-                let mut inner = state.gateway_state.inner.write().await;
-                inner.setup_code = Some(secrecy::Secret::new(code));
-                inner.setup_code_created_at = Some(std::time::Instant::now());
-            }
+            set_setup_code(&state.gateway_state, code).await;
             let bp = state.gateway_state.behind_proxy;
             let secure = should_secure_cookie(state.gateway_state.tls_active, bp, &headers);
             clear_session_response(&headers, bp, secure)
@@ -520,6 +588,7 @@ async fn change_password_handler(
                 .await
             {
                 Ok(recovery_key) => {
+                    clear_setup_code(&state.gateway_state).await;
                     run_vault_env_migration(&state).await;
                     start_stored_channels_on_vault_unseal(&state).await;
                     state
@@ -561,6 +630,7 @@ async fn change_password_handler(
             .await
         {
             Ok(()) => {
+                clear_setup_code(&state.gateway_state).await;
                 state
                     .gateway_state
                     .disconnect_all_clients("password_changed")
@@ -747,12 +817,18 @@ async fn remove_passkey_handler(
     match state.credential_store.remove_passkey(id).await {
         Ok(()) => {
             // If removing the last credential flipped setup_complete from true→false,
-            // disconnect all clients so they are forced through re-setup.
+            // disconnect all clients and mint a fresh setup code so remote re-setup
+            // requires a newly issued code.
             if was_setup_complete && !state.credential_store.is_setup_complete() {
                 state
                     .gateway_state
                     .disconnect_all_clients("last_credential_removed")
                     .await;
+                let code = moltis_gateway::auth::generate_setup_code();
+                tracing::info!(
+                    "setup code: {code} (enter this in the browser to set your password)"
+                );
+                set_setup_code(&state.gateway_state, code).await;
             }
             Json(serde_json::json!({ "ok": true })).into_response()
         },
@@ -983,6 +1059,7 @@ async fn passkey_register_finish_handler(
         .await
     {
         Ok(id) => {
+            clear_setup_code(&state.gateway_state).await;
             state
                 .gateway_state
                 .clear_passkey_host_update_pending(&host)
@@ -1089,21 +1166,31 @@ struct SetupPasskeyBeginRequest {
 
 async fn setup_passkey_register_begin_handler(
     State(state): State<AuthState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Host(host): Host,
+    headers: axum::http::HeaderMap,
     Json(body): Json<SetupPasskeyBeginRequest>,
 ) -> impl IntoResponse {
     if state.credential_store.is_setup_complete() {
         return (StatusCode::FORBIDDEN, "setup already completed").into_response();
     }
 
-    // Validate setup code if one was generated at startup.
+    let is_local = is_local_connection(
+        &headers,
+        addr,
+        state.gateway_state.behind_proxy,
+        state.gateway_state.trust_docker_loopback,
+    );
+    if let Err(rejection) = validate_setup_code_for_request(
+        &state,
+        &headers,
+        addr,
+        body.setup_code.as_deref(),
+        is_local,
+    )
+    .await
     {
-        let inner = state.gateway_state.inner.read().await;
-        if let Some(ref expected) = inner.setup_code
-            && body.setup_code.as_deref() != Some(expected.expose_secret().as_str())
-        {
-            return (StatusCode::FORBIDDEN, "invalid or missing setup code").into_response();
-        }
+        return rejection.into_response();
     }
 
     let Some(ref registry) = state.webauthn_registry else {
@@ -1141,6 +1228,7 @@ struct SetupPasskeyFinishRequest {
 
 async fn setup_passkey_register_finish_handler(
     State(state): State<AuthState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Host(host): Host,
     headers: axum::http::HeaderMap,
     Json(body): Json<SetupPasskeyFinishRequest>,
@@ -1149,15 +1237,24 @@ async fn setup_passkey_register_finish_handler(
         return (StatusCode::FORBIDDEN, "setup already completed").into_response();
     }
 
-    // Validate setup code if one was generated at startup.
+    let is_local = is_local_connection(
+        &headers,
+        addr,
+        state.gateway_state.behind_proxy,
+        state.gateway_state.trust_docker_loopback,
+    );
+    let client_ip = match validate_setup_code_for_request(
+        &state,
+        &headers,
+        addr,
+        body.setup_code.as_deref(),
+        is_local,
+    )
+    .await
     {
-        let inner = state.gateway_state.inner.read().await;
-        if let Some(ref expected) = inner.setup_code
-            && body.setup_code.as_deref() != Some(expected.expose_secret().as_str())
-        {
-            return (StatusCode::FORBIDDEN, "invalid or missing setup code").into_response();
-        }
-    }
+        Ok(ip) => ip,
+        Err(rejection) => return rejection.into_response(),
+    };
 
     let Some(ref registry) = state.webauthn_registry else {
         return (StatusCode::NOT_IMPLEMENTED, "passkeys not configured").into_response();
@@ -1209,11 +1306,12 @@ async fn setup_passkey_register_finish_handler(
     }
 
     // Disconnect pre-setup WebSocket clients and clear setup code.
+    state.login_guard.record_success(client_ip);
     state
         .gateway_state
         .disconnect_all_clients("setup_complete")
         .await;
-    state.gateway_state.inner.write().await.setup_code = None;
+    clear_setup_code(&state.gateway_state).await;
     match state.credential_store.create_session().await {
         Ok(token) => {
             let bp = state.gateway_state.behind_proxy;
