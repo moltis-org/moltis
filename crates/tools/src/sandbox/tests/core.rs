@@ -1426,3 +1426,70 @@ async fn test_restricted_host_write_blocks_hooks_and_config_dir() {
         assert!(err.to_string().contains("prohibited"));
     }
 }
+
+#[test]
+fn test_home_persistence_resolver_blocks_parent_dir_traversal_and_symlinks() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let host_data_dir = temp_dir.path().join("moltis-data");
+    let outside_dir = temp_dir.path().join("outside");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let config = SandboxConfig {
+        home_persistence: HomePersistence::Shared,
+        host_data_dir: Some(host_data_dir.clone()),
+        ..Default::default()
+    };
+    let id = SandboxId {
+        scope: SandboxScope::Session,
+        key: "escape-test".into(),
+    };
+
+    // Parent traversal escaping /home/sandbox must return None (never map onto host).
+    assert!(
+        resolve_home_persistence_guest_path_on_host(
+            &config,
+            Some("docker"),
+            &id,
+            std::path::Path::new("/home/sandbox/../../../../../../.bashrc"),
+        )
+        .is_none()
+    );
+    assert!(
+        resolve_home_persistence_guest_path_on_host(
+            &config,
+            Some("docker"),
+            &id,
+            std::path::Path::new("/home/sandbox/sub/../../outside.txt"),
+        )
+        .is_none()
+    );
+
+    // Normalized in-home paths remain allowed.
+    let in_home = resolve_home_persistence_guest_path_on_host(
+        &config,
+        Some("docker"),
+        &id,
+        std::path::Path::new("/home/sandbox/sub/../history.txt"),
+    )
+    .unwrap();
+    assert_eq!(
+        in_home,
+        host_data_dir.join("sandbox/home/shared/history.txt")
+    );
+
+    // Symlink inside the persisted home pointing outside must also be rejected.
+    #[cfg(unix)]
+    {
+        let host_home = host_data_dir.join("sandbox/home/shared");
+        std::fs::create_dir_all(&host_home).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, host_home.join("escape-link")).unwrap();
+        assert!(
+            resolve_home_persistence_guest_path_on_host(
+                &config,
+                Some("docker"),
+                &id,
+                std::path::Path::new("/home/sandbox/escape-link/pwned.txt"),
+            )
+            .is_none()
+        );
+    }
+}

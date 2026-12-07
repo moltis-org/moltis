@@ -199,6 +199,45 @@ pub(crate) fn resolve_managed_files_guest_path_on_host(
     }
 }
 
+fn relative_is_strictly_normal(path: &FsPath) -> bool {
+    use std::path::Component;
+    path.components()
+        .all(|component| matches!(component, Component::Normal(_)))
+}
+
+/// Verify that `candidate` does not escape `root` via symlinks on the host.
+///
+/// When `root` does not exist on disk (e.g. a translated Docker-in-Docker host
+/// path), there are no local symlinks to follow so lexical containment suffices.
+/// When `root` exists, the deepest existing ancestor of `candidate` must
+/// canonicalize inside `canonicalize(root)`, and no intermediate component may
+/// resolve outside `root`.
+fn host_path_stays_within_root(root: &FsPath, candidate: &FsPath) -> bool {
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
+        return candidate.starts_with(root);
+    };
+
+    let mut cur = candidate;
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut resolved = canon;
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved.starts_with(&canon_root);
+        }
+        let Some(name) = cur.file_name() else {
+            return false;
+        };
+        tail.push(name);
+        let Some(parent) = cur.parent() else {
+            return false;
+        };
+        cur = parent;
+    }
+}
+
 pub(crate) fn resolve_workspace_guest_path_policy(
     config: &SandboxConfig,
     cli: Option<&str>,
@@ -208,16 +247,22 @@ pub(crate) fn resolve_workspace_guest_path_policy(
         return WorkspaceHostPath::Unmounted;
     }
     let normalized = normalize_guest_path(guest_path);
-    let guest_workspace_dir = moltis_config::data_dir();
+    let guest_workspace_dir = normalize_guest_path(&moltis_config::data_dir());
     let Ok(relative_path) = normalized.strip_prefix(&guest_workspace_dir) else {
         return WorkspaceHostPath::Unmounted;
     };
+    if !relative_is_strictly_normal(relative_path) {
+        return WorkspaceHostPath::Unmounted;
+    }
     let host_workspace_dir = host_visible_data_dir(config, cli);
     let host_path = if relative_path.as_os_str().is_empty() {
-        host_workspace_dir
+        host_workspace_dir.clone()
     } else {
         host_workspace_dir.join(relative_path)
     };
+    if !host_path_stays_within_root(&host_workspace_dir, &host_path) {
+        return WorkspaceHostPath::Unmounted;
+    }
     match config.workspace_mount {
         WorkspaceMount::None => WorkspaceHostPath::Unmounted,
         WorkspaceMount::Ro => WorkspaceHostPath::ReadOnly(host_path),
@@ -335,14 +380,22 @@ pub(crate) fn resolve_home_persistence_guest_path_on_host(
     id: &SandboxId,
     guest_path: &FsPath,
 ) -> Option<PathBuf> {
+    let normalized = normalize_guest_path(guest_path);
     let guest_home_dir = FsPath::new(SANDBOX_HOME_DIR);
-    let relative_path = guest_path.strip_prefix(guest_home_dir).ok()?;
+    let relative_path = normalized.strip_prefix(guest_home_dir).ok()?;
+    if !relative_is_strictly_normal(relative_path) {
+        return None;
+    }
     let host_home_dir = sandbox_home_persistence_host_dir(config, cli, id)?;
-    Some(if relative_path.as_os_str().is_empty() {
-        host_home_dir
+    let host_path = if relative_path.as_os_str().is_empty() {
+        host_home_dir.clone()
     } else {
         host_home_dir.join(relative_path)
-    })
+    };
+    if !host_path_stays_within_root(&host_home_dir, &host_path) {
+        return None;
+    }
+    Some(host_path)
 }
 
 pub(crate) fn guest_visible_sandbox_home_persistence_host_dir(
