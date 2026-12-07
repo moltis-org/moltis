@@ -667,42 +667,65 @@ async fn handle_http_forward(
     };
 
     // Relay the bounded single request body AND upstream response concurrently
-    // so `Expect: 100-continue` and early error responses never stall, while
-    // immediately half-closing upstream writes after the single request body
-    // so pipelined follow-up requests can never reach an upstream proxy.
+    // so `Expect: 100-continue` and early error responses (e.g. 401/413/417)
+    // never stall, while immediately half-closing upstream writes after the
+    // single request body so pipelined follow-up requests never reach upstream.
     let leftover = reader.buffer().to_vec();
     let mut client_stream = reader.into_inner();
     let (mut client_read, mut client_write) = client_stream.split();
     let (mut upstream_read, mut upstream_write) = upstream.into_split();
 
-    let c2u = async move {
-        let mut client_body = std::io::Cursor::new(leftover).chain(&mut client_read);
-        let result: Result<u64> = match body_framing {
-            RequestBodyFraming::Empty => Ok(0),
-            RequestBodyFraming::ContentLength(len) => {
-                let mut limited = (&mut client_body).take(len);
-                tokio::io::copy(&mut limited, &mut upstream_write)
-                    .await
-                    .map_err(Into::into)
-            },
-            RequestBodyFraming::Chunked => {
-                copy_single_chunked_body(&mut client_body, &mut upstream_write).await
-            },
+    let (bytes_sent, client_body_err, bytes_received, u2c_err) = {
+        let c2u = async {
+            let mut client_body = std::io::Cursor::new(leftover).chain(&mut client_read);
+            let result: Result<u64> = match body_framing {
+                RequestBodyFraming::Empty => Ok(0),
+                RequestBodyFraming::ContentLength(len) => {
+                    let mut limited = (&mut client_body).take(len);
+                    tokio::io::copy(&mut limited, &mut upstream_write)
+                        .await
+                        .map_err(Into::into)
+                },
+                RequestBodyFraming::Chunked => {
+                    copy_single_chunked_body(&mut client_body, &mut upstream_write).await
+                },
+            };
+            let _ = upstream_write.shutdown().await;
+            result
         };
-        let _ = upstream_write.shutdown().await;
-        result
-    };
-    let u2c = tokio::io::copy(&mut upstream_read, &mut client_write);
+        let u2c = async {
+            let res = tokio::io::copy(&mut upstream_read, &mut client_write).await;
+            let _ = client_write.shutdown().await;
+            res
+        };
 
-    let (c2u_result, u2c_result) = tokio::join!(c2u, u2c);
+        tokio::pin!(c2u);
+        tokio::pin!(u2c);
 
-    let (bytes_sent, client_body_err) = match c2u_result {
-        Ok(n) => (n, None),
-        Err(e) => (0, Some(e.to_string())),
-    };
-    let (bytes_received, u2c_err) = match u2c_result {
-        Ok(n) => (n, None),
-        Err(e) => (0, Some(e.to_string())),
+        tokio::select! {
+            biased;
+            c2u_result = &mut c2u => {
+                let (sent, c_err) = match c2u_result {
+                    Ok(n) => (n, None),
+                    Err(e) => (0, Some(e.to_string())),
+                };
+                let (recv, u_err) = match u2c.await {
+                    Ok(n) => (n, None),
+                    Err(e) => (0, Some(e.to_string())),
+                };
+                (sent, c_err, recv, u_err)
+            },
+            u2c_result = &mut u2c => {
+                // Upstream finished and closed its response early (e.g. 401/413/417
+                // before the client finished uploading). Drop the unfinished body
+                // relay immediately so the handler and client never deadlock.
+                let (recv, u_err) = match u2c_result {
+                    Ok(n) => (n, None),
+                    Err(e) => (0, Some(e.to_string())),
+                };
+                (0, None, recv, u_err)
+            },
+        }
     };
     let error = client_body_err.or(u2c_err);
 
@@ -1047,6 +1070,92 @@ mod tests {
         let mut chunk_resp = String::new();
         chunk_client.read_to_string(&mut chunk_resp).await.unwrap();
         assert!(chunk_resp.ends_with("chunked"));
+
+        upstream_task.await.unwrap();
+        let _ = tx.send(true);
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_http_forward_early_error_response_does_not_stall_upload() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+
+        let upstream_task = tokio::spawn(async move {
+            let (mut sock, _) = upstream_listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                sock.read_exact(&mut b).await.unwrap();
+                head.push(b[0]);
+            }
+            // Reject immediately without reading the declared 1 MiB body and close.
+            sock.write_all(
+                b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\nContent-Length: 9\r\n\r\ntoo large",
+            )
+            .await
+            .unwrap();
+            let _ = sock.shutdown().await;
+        });
+
+        let filter = Arc::new(DomainApprovalManager::new(
+            &["allowed.example".to_string()],
+            std::time::Duration::from_secs(5),
+        ));
+        let (audit_tx, mut audit_rx) = tokio::sync::mpsc::channel(8);
+        let env =
+            std::collections::HashMap::from([("HTTP_PROXY", format!("http://{upstream_addr}"))]);
+        let upstream_cfg = UpstreamProxyConfig::from_lookup(|k| env.get(k).cloned());
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let server = NetworkProxyServer::with_upstream_proxy(
+            proxy_addr,
+            filter,
+            Some(audit_tx),
+            upstream_cfg,
+        );
+        drop(proxy_listener);
+
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let server_task = tokio::spawn(async move {
+            let _ = server.run(rx).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        // Client declares a large upload body and keeps its write half open
+        // without sending the body (e.g. Expect: 100-continue or stalled upload).
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        client
+            .write_all(
+                b"POST http://allowed.example/huge HTTP/1.1\r\nHost: allowed.example\r\nExpect: 100-continue\r\nContent-Length: 1048576\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+        let mut resp = String::new();
+        let read_res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.read_to_string(&mut resp),
+        )
+        .await;
+        assert!(
+            read_res.is_ok(),
+            "early 413 response must not stall waiting for unfinished upload"
+        );
+        read_res.unwrap().unwrap();
+        assert!(resp.starts_with("HTTP/1.1 413 Payload Too Large"));
+        assert!(resp.ends_with("too large"));
+
+        let audit_res =
+            tokio::time::timeout(std::time::Duration::from_secs(2), audit_rx.recv()).await;
+        assert!(
+            audit_res.is_ok(),
+            "proxy handler must finish and emit audit entry promptly"
+        );
+        let entry = audit_res.unwrap().unwrap();
+        assert_eq!(entry.domain, "allowed.example");
+        assert!(entry.bytes_received > 0);
 
         upstream_task.await.unwrap();
         let _ = tx.send(true);

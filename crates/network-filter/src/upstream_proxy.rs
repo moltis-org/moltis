@@ -511,6 +511,7 @@ where
     }
 }
 
+#[tracing::instrument(skip(reader))]
 async fn read_crlf_line<R: AsyncRead + Unpin>(reader: &mut R, max_bytes: usize) -> Result<String> {
     let mut buf = Vec::with_capacity(64);
     let mut byte = [0u8; 1];
