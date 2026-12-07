@@ -828,6 +828,9 @@ pub async fn native_host_read_file(file_path: &str, max_bytes: u64) -> Result<Sa
 /// are just host paths.
 pub async fn native_host_write_file(file_path: &str, content: &[u8]) -> Result<Option<Value>> {
     let path = PathBuf::from(file_path);
+    if let Some(reason) = crate::fs::protected_paths::protected_fs_mutation_reason(&path) {
+        return Ok(Some(path_denied_payload(file_path, reason)));
+    }
     let parent = path.parent().ok_or_else(|| {
         Error::message(format!(
             "cannot resolve parent of '{file_path}': directory does not exist on host"

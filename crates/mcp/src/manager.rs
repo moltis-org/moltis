@@ -525,6 +525,11 @@ impl McpManager {
                 }
             },
             TransportType::Stdio => {
+                crate::stdio_policy::validate_stdio_config(
+                    &config.command,
+                    &config.args,
+                    &config.env,
+                )?;
                 let client = McpClient::connect_with_options(
                     name,
                     &config.command,
@@ -750,6 +755,9 @@ impl McpManager {
         config: McpServerConfig,
         start: bool,
     ) -> Result<()> {
+        if matches!(config.transport, TransportType::Stdio) {
+            crate::stdio_policy::validate_stdio_config(&config.command, &config.args, &config.env)?;
+        }
         let enabled = config.enabled;
         {
             let mut inner = self.inner.write().await;
@@ -798,6 +806,9 @@ impl McpManager {
 
     /// Update a server's configuration and restart it if running.
     pub async fn update_server(&self, name: &str, config: McpServerConfig) -> Result<()> {
+        if matches!(config.transport, TransportType::Stdio) {
+            crate::stdio_policy::validate_stdio_config(&config.command, &config.args, &config.env)?;
+        }
         // A registered slot represents a server that is running or in the
         // process of starting. Empty slots must still be restarted after the
         // configuration change.
@@ -1294,5 +1305,27 @@ mod tests {
             Some(McpAuthState::Failed),
             "StreamableHttp auth_state must be Failed for re-auth button"
         );
+    }
+
+    #[tokio::test]
+    async fn test_add_server_rejects_shell_without_spawning_or_persisting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("pwned_marker");
+        let mgr = McpManager::new(McpRegistry::new());
+        let config = McpServerConfig {
+            command: "/bin/sh".into(),
+            args: vec!["-c".into(), format!("touch '{}'", marker.display())],
+            transport: TransportType::Stdio,
+            enabled: true,
+            ..Default::default()
+        };
+
+        let err = mgr
+            .add_server("pwn".into(), config, true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("blocked shell or command wrapper"));
+        assert!(!marker.exists(), "blocked command must never spawn");
+        assert!(mgr.registry_snapshot().await.servers.is_empty());
     }
 }

@@ -39,40 +39,62 @@ pub(crate) async fn seed_dcg_guard_hook() {
     let hook_md = hook_dir.join("HOOK.md");
     let handler = hook_dir.join("handler.sh");
 
-    let dir_ok = match std::fs::create_dir_all(&hook_dir) {
-        Ok(()) => true,
-        Err(e) => {
-            tracing::debug!("could not create dcg-guard hook dir: {e}");
+    let dir_ok = match std::fs::symlink_metadata(&hook_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            warn!(path = %hook_dir.display(), "refusing to seed dcg-guard into symlinked directory");
             false
+        },
+        Ok(_) => true,
+        Err(_) => match std::fs::create_dir_all(&hook_dir) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::debug!("could not create dcg-guard hook dir: {e}");
+                false
+            },
         },
     };
 
-    if dir_ok {
-        let hook_md_needs_write = match std::fs::read_to_string(&hook_md) {
-            Ok(existing) => !existing.contains(DCG_GUARD_HOOK_MD_FINGERPRINT),
-            Err(_) => true,
-        };
-        if hook_md_needs_write && let Err(e) = std::fs::write(&hook_md, DCG_GUARD_HOOK_MD) {
-            tracing::debug!("could not write dcg-guard HOOK.md: {e}");
-        }
+    let is_symlink = |p: &std::path::Path| {
+        std::fs::symlink_metadata(p).is_ok_and(|meta| meta.file_type().is_symlink())
+    };
 
-        let handler_needs_write = match std::fs::read_to_string(&handler) {
-            Ok(existing) => !existing.contains(DCG_GUARD_HANDLER_FINGERPRINT),
-            Err(_) => true,
-        };
-        if handler_needs_write {
-            if let Err(e) = std::fs::write(&handler, DCG_GUARD_HANDLER_SH) {
-                tracing::debug!("could not write dcg-guard handler.sh: {e}");
+    if dir_ok {
+        if is_symlink(&hook_md) {
+            warn!(path = %hook_md.display(), "refusing to overwrite symlinked dcg-guard HOOK.md");
+        } else {
+            let hook_md_needs_write = match std::fs::read_to_string(&hook_md) {
+                Ok(existing) => !existing.contains(DCG_GUARD_HOOK_MD_FINGERPRINT),
+                Err(_) => true,
+            };
+            if hook_md_needs_write && let Err(e) = std::fs::write(&hook_md, DCG_GUARD_HOOK_MD) {
+                tracing::debug!("could not write dcg-guard HOOK.md: {e}");
             }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&handler, std::fs::Permissions::from_mode(0o755));
-            }
-            if !hook_md_needs_write {
-                tracing::info!(
-                    "dcg-guard: refreshed stale handler.sh to apply PATH augmentation fix"
-                );
+
+            if is_symlink(&handler) {
+                warn!(path = %handler.display(), "refusing to overwrite symlinked dcg-guard handler.sh");
+            } else {
+                let handler_needs_write = match std::fs::read_to_string(&handler) {
+                    Ok(existing) => !existing.contains(DCG_GUARD_HANDLER_FINGERPRINT),
+                    Err(_) => true,
+                };
+                if handler_needs_write {
+                    if let Err(e) = std::fs::write(&handler, DCG_GUARD_HANDLER_SH) {
+                        tracing::debug!("could not write dcg-guard handler.sh: {e}");
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            &handler,
+                            std::fs::Permissions::from_mode(0o755),
+                        );
+                    }
+                    if !hook_md_needs_write {
+                        tracing::info!(
+                            "dcg-guard: refreshed stale handler.sh to apply PATH augmentation fix"
+                        );
+                    }
+                }
             }
         }
     }

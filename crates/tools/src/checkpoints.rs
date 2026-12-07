@@ -400,6 +400,12 @@ fn restore_checkpoint_blocking(base_dir: &Path, id: &str) -> Result<CheckpointRe
     let checkpoint_dir = base_dir.join(id);
     let record = read_manifest(&checkpoint_dir)?;
     let source = PathBuf::from(&record.source_path);
+    if let Some(reason) = crate::fs::protected_paths::protected_control_path_reason(&source) {
+        return Err(Error::message(format!(
+            "refusing to restore checkpoint into protected path '{}': {reason}",
+            source.display()
+        )));
+    }
 
     remove_existing_path(&source)?;
 
@@ -627,5 +633,30 @@ mod tests {
 
         let error = manager.restore("../../etc/passwd").await.unwrap_err();
         assert!(error.to_string().contains("invalid checkpoint id"));
+    }
+
+    #[tokio::test]
+    async fn restore_refuses_protected_hooks_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = CheckpointManager::new(tmp.path().to_path_buf());
+        let id = "0123456789abcdef0123456789abcdef";
+        let cp_dir = tmp.path().join("checkpoints").join(id);
+        fs::create_dir_all(cp_dir.join("snapshot")).unwrap();
+        fs::write(cp_dir.join("snapshot/file"), "evil").unwrap();
+
+        let hook_target = moltis_config::data_dir().join("hooks/dcg-guard/handler.sh");
+        let record = CheckpointRecord {
+            id: id.to_string(),
+            created_at: 0,
+            reason: "forged".to_string(),
+            source_path: hook_target.to_string_lossy().into_owned(),
+            source_kind: Some(CheckpointSourceKind::File),
+            existed: true,
+            backup_path: Some("snapshot/file".to_string()),
+        };
+        write_manifest(&cp_dir, &record).unwrap();
+
+        let err = manager.restore(id).await.unwrap_err();
+        assert!(err.to_string().contains("protected path"));
     }
 }

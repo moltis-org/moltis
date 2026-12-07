@@ -21,7 +21,10 @@ pub mod schema;
 pub mod subscriptions;
 pub mod types;
 
-pub use schema::{MoltisSchema, build_schema};
+pub use {
+    context::GqlAuth,
+    schema::{MoltisSchema, build_schema},
+};
 
 // ── Shared resolver helpers ─────────────────────────────────────────────────
 

@@ -23,8 +23,8 @@ use {
         },
         host::provision_packages,
         paths::{
-            ManagedFilesPath, ensure_managed_files_host_dir,
-            ensure_sandbox_home_persistence_host_dir, host_visible_data_dir,
+            ManagedFilesPath, check_sandbox_host_write_policy, ensure_managed_files_host_dir,
+            ensure_sandbox_home_persistence_host_dir, hook_dir_ro_mask_args, host_visible_data_dir,
             host_visible_managed_files_dir, resolve_home_persistence_guest_path_on_host,
             resolve_managed_files_guest_path_on_host, resolve_workspace_guest_path_on_host,
         },
@@ -574,10 +574,14 @@ impl DockerSandbox {
                 "-v".to_string(),
                 format!("{host_workspace_dir_str}:{guest_workspace_dir_str}:ro"),
             ],
-            WorkspaceMount::Rw => vec![
-                "-v".to_string(),
-                format!("{host_workspace_dir_str}:{guest_workspace_dir_str}:rw"),
-            ],
+            WorkspaceMount::Rw => {
+                let mut args = vec![
+                    "-v".to_string(),
+                    format!("{host_workspace_dir_str}:{guest_workspace_dir_str}:rw"),
+                ];
+                args.extend(hook_dir_ro_mask_args(&guest_workspace_dir));
+                args
+            },
             WorkspaceMount::None => Vec::new(),
         }
     }
@@ -1145,6 +1149,12 @@ impl Sandbox for DockerSandbox {
                     .await;
             },
             ManagedFilesPath::Unmanaged => {},
+        }
+
+        if let Some(payload) =
+            check_sandbox_host_write_policy(&self.config, Some(self.cli), file_path)
+        {
+            return Ok(Some(payload));
         }
 
         if let Some(host_path) = self.mounted_host_path(id, file_path) {

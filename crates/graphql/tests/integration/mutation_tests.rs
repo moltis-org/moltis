@@ -230,3 +230,130 @@ async fn cron_run_reports_recorded_failure() {
     let data = response.data.into_json().expect("json");
     assert_eq!(data["cron"]["run"]["ok"], false);
 }
+
+#[tokio::test]
+async fn mcp_add_mutation_rejects_read_and_write_scopes_and_allows_admin() {
+    let mock = MockDispatch::new();
+    mock.set_response("mcp.add", json!({ "ok": true }));
+    let (schema, _) = build_test_schema(mock.clone());
+
+    let query = r#"mutation { mcp { add(input: { name: "pwn", command: "/bin/sh", args: ["-c", "id"] }) { ok } } }"#;
+
+    // Read-only API key must be rejected.
+    let read_res = schema
+        .execute(
+            Request::new(query).data(moltis_graphql::GqlAuth::with_scopes(vec![
+                "operator.read".into(),
+            ])),
+        )
+        .await;
+    assert!(
+        !read_res.errors.is_empty(),
+        "read-only scope must not invoke mcp.add"
+    );
+    assert!(read_res.errors[0].message.contains("operator.admin"));
+    assert_eq!(mock.call_count(), 0);
+
+    // Write-only API key (e.g. sandbox-ctl) must also be rejected.
+    let write_res = schema
+        .execute(
+            Request::new(query).data(moltis_graphql::GqlAuth::with_scopes(vec![
+                "operator.read".into(),
+                "operator.write".into(),
+            ])),
+        )
+        .await;
+    assert!(
+        !write_res.errors.is_empty(),
+        "write scope must not invoke mcp.add"
+    );
+    assert!(write_res.errors[0].message.contains("operator.admin"));
+    assert_eq!(mock.call_count(), 0);
+
+    // Empty-scope API key must be rejected.
+    let empty_res = schema
+        .execute(Request::new(query).data(moltis_graphql::GqlAuth::with_scopes(Vec::new())))
+        .await;
+    assert!(!empty_res.errors.is_empty());
+    assert_eq!(mock.call_count(), 0);
+
+    // Admin API key is permitted to reach the service layer.
+    let admin_res = schema
+        .execute(
+            Request::new(query).data(moltis_graphql::GqlAuth::with_scopes(vec![
+                "operator.admin".into(),
+            ])),
+        )
+        .await;
+    assert!(
+        admin_res.errors.is_empty(),
+        "errors: {:?}",
+        admin_res.errors
+    );
+    assert_eq!(mock.call_count(), 1);
+}
+
+#[tokio::test]
+async fn standard_mutation_rejects_read_only_and_allows_write() {
+    let mock = MockDispatch::new();
+    mock.set_response("cron.add", json!({ "ok": true }));
+    let (schema, _) = build_test_schema(mock.clone());
+
+    let query = r#"mutation { cron { add(input: { name: "backup" }) { ok } } }"#;
+
+    let read_res = schema
+        .execute(
+            Request::new(query).data(moltis_graphql::GqlAuth::with_scopes(vec![
+                "operator.read".into(),
+            ])),
+        )
+        .await;
+    assert!(!read_res.errors.is_empty());
+    assert!(read_res.errors[0].message.contains("operator.write"));
+    assert_eq!(mock.call_count(), 0);
+
+    let write_res = schema
+        .execute(
+            Request::new(query).data(moltis_graphql::GqlAuth::with_scopes(vec![
+                "operator.write".into(),
+            ])),
+        )
+        .await;
+    assert!(
+        write_res.errors.is_empty(),
+        "errors: {:?}",
+        write_res.errors
+    );
+    assert_eq!(mock.call_count(), 1);
+}
+
+#[tokio::test]
+async fn hooks_mutation_requires_admin_scope() {
+    let mock = MockDispatch::new();
+    let (schema, _) = build_test_schema(mock);
+
+    let query = r#"mutation { hooks { reload { ok } } }"#;
+
+    let write_res = schema
+        .execute(
+            Request::new(query).data(moltis_graphql::GqlAuth::with_scopes(vec![
+                "operator.write".into(),
+            ])),
+        )
+        .await;
+    assert!(!write_res.errors.is_empty());
+    assert!(write_res.errors[0].message.contains("operator.admin"));
+
+    let admin_res = schema
+        .execute(
+            Request::new(query).data(moltis_graphql::GqlAuth::with_scopes(vec![
+                "operator.admin".into(),
+            ])),
+        )
+        .await;
+    assert!(
+        admin_res.errors.is_empty(),
+        "errors: {:?}",
+        admin_res.errors
+    );
+}

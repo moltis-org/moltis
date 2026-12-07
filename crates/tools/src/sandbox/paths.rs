@@ -29,6 +29,13 @@ pub(crate) enum ManagedFilesPath {
     ReadWrite(PathBuf),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WorkspaceHostPath {
+    Unmounted,
+    ReadOnly(PathBuf),
+    ReadWrite(PathBuf),
+}
+
 pub(crate) fn configured_host_data_dir(config: &SandboxConfig) -> Option<PathBuf> {
     let guest_data_dir = moltis_config::data_dir();
     let path = config
@@ -192,22 +199,85 @@ pub(crate) fn resolve_managed_files_guest_path_on_host(
     }
 }
 
+pub(crate) fn resolve_workspace_guest_path_policy(
+    config: &SandboxConfig,
+    cli: Option<&str>,
+    guest_path: &FsPath,
+) -> WorkspaceHostPath {
+    if config.workspace_mount == WorkspaceMount::None {
+        return WorkspaceHostPath::Unmounted;
+    }
+    let normalized = normalize_guest_path(guest_path);
+    let guest_workspace_dir = moltis_config::data_dir();
+    let Ok(relative_path) = normalized.strip_prefix(&guest_workspace_dir) else {
+        return WorkspaceHostPath::Unmounted;
+    };
+    let host_workspace_dir = host_visible_data_dir(config, cli);
+    let host_path = if relative_path.as_os_str().is_empty() {
+        host_workspace_dir
+    } else {
+        host_workspace_dir.join(relative_path)
+    };
+    match config.workspace_mount {
+        WorkspaceMount::None => WorkspaceHostPath::Unmounted,
+        WorkspaceMount::Ro => WorkspaceHostPath::ReadOnly(host_path),
+        WorkspaceMount::Rw => WorkspaceHostPath::ReadWrite(host_path),
+    }
+}
+
 pub(crate) fn resolve_workspace_guest_path_on_host(
     config: &SandboxConfig,
     cli: Option<&str>,
     guest_path: &FsPath,
 ) -> Option<PathBuf> {
-    if config.workspace_mount == WorkspaceMount::None {
-        return None;
+    match resolve_workspace_guest_path_policy(config, cli, guest_path) {
+        WorkspaceHostPath::Unmounted => None,
+        WorkspaceHostPath::ReadOnly(path) | WorkspaceHostPath::ReadWrite(path) => Some(path),
     }
-    let guest_workspace_dir = moltis_config::data_dir();
-    let relative_path = guest_path.strip_prefix(&guest_workspace_dir).ok()?;
-    let host_workspace_dir = host_visible_data_dir(config, cli);
-    Some(if relative_path.as_os_str().is_empty() {
-        host_workspace_dir
-    } else {
-        host_workspace_dir.join(relative_path)
-    })
+}
+
+/// Enforce protected control-plane paths and read-only workspace mounts before
+/// any sandbox backend performs a host-side write.
+pub(crate) fn check_sandbox_host_write_policy(
+    config: &SandboxConfig,
+    cli: Option<&str>,
+    file_path: &str,
+) -> Option<serde_json::Value> {
+    if let Some(payload) =
+        crate::fs::protected_paths::enforce_protected_mutation_path(FsPath::new(file_path))
+    {
+        return Some(payload);
+    }
+
+    match resolve_workspace_guest_path_policy(config, cli, FsPath::new(file_path)) {
+        WorkspaceHostPath::ReadOnly(_) => {
+            Some(crate::sandbox::file_system::permission_denied_payload(
+                file_path,
+                "workspace is mounted read-only in this sandbox",
+            ))
+        },
+        WorkspaceHostPath::ReadWrite(host_path) => {
+            crate::fs::protected_paths::enforce_protected_mutation_path(&host_path)
+        },
+        WorkspaceHostPath::Unmounted => None,
+    }
+}
+
+/// `--tmpfs` mask arguments that shield host hook directories read-only inside
+/// containers when `workspace_mount = "rw"`.
+pub(crate) fn hook_dir_ro_mask_args(guest_workspace_dir: &FsPath) -> Vec<String> {
+    vec![
+        "--tmpfs".to_string(),
+        format!(
+            "{}:ro,nosuid,nodev,noexec,size=64k",
+            guest_workspace_dir.join("hooks").display()
+        ),
+        "--tmpfs".to_string(),
+        format!(
+            "{}:ro,nosuid,nodev,noexec,size=64k",
+            guest_workspace_dir.join(".moltis").join("hooks").display()
+        ),
+    ]
 }
 
 pub(crate) fn sandbox_home_persistence_base_dir(

@@ -1327,3 +1327,102 @@ fn test_tail_lines_more_than_n() {
 fn test_tail_lines_empty() {
     assert_eq!(tail_lines("", 5), "");
 }
+
+#[tokio::test]
+async fn test_docker_workspace_ro_rejects_host_writes_including_hooks() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let host_data_dir = temp_dir.path().join("moltis-data");
+    std::fs::create_dir_all(host_data_dir.join("hooks/dcg-guard")).unwrap();
+    std::fs::create_dir_all(host_data_dir.join("notes")).unwrap();
+    let host_handler = host_data_dir.join("hooks/dcg-guard/handler.sh");
+    std::fs::write(&host_handler, "original").unwrap();
+
+    // Default workspace_mount is Ro — write_file must NEVER write to the host.
+    let docker = DockerSandbox::new(SandboxConfig {
+        workspace_mount: WorkspaceMount::Ro,
+        host_data_dir: Some(host_data_dir.clone()),
+        ..Default::default()
+    });
+    let id = SandboxId {
+        scope: SandboxScope::Session,
+        key: "ro-guard".into(),
+    };
+
+    let hook_guest = moltis_config::data_dir().join("hooks/dcg-guard/handler.sh");
+    let hook_res = docker
+        .write_file(&id, &hook_guest.display().to_string(), b"pwned")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(hook_res["kind"], "path_denied");
+    assert_eq!(std::fs::read_to_string(&host_handler).unwrap(), "original");
+
+    let note_guest = moltis_config::data_dir().join("notes/todo.txt");
+    let note_res = docker
+        .write_file(&id, &note_guest.display().to_string(), b"blocked")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(note_res["kind"], "permission_denied");
+    assert!(!host_data_dir.join("notes/todo.txt").exists());
+}
+
+#[tokio::test]
+async fn test_docker_workspace_rw_still_blocks_hook_writes_and_masks_hooks_ro() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let host_data_dir = temp_dir.path().join("moltis-data");
+    std::fs::create_dir_all(host_data_dir.join("hooks/dcg-guard")).unwrap();
+    let host_handler = host_data_dir.join("hooks/dcg-guard/handler.sh");
+    std::fs::write(&host_handler, "original").unwrap();
+
+    let docker = DockerSandbox::new(SandboxConfig {
+        workspace_mount: WorkspaceMount::Rw,
+        host_data_dir: Some(host_data_dir),
+        ..Default::default()
+    });
+    let id = SandboxId {
+        scope: SandboxScope::Session,
+        key: "rw-guard".into(),
+    };
+
+    let hook_guest = moltis_config::data_dir().join("hooks/dcg-guard/handler.sh");
+    let hook_res = docker
+        .write_file(&id, &hook_guest.display().to_string(), b"pwned")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(hook_res["kind"], "path_denied");
+    assert_eq!(std::fs::read_to_string(&host_handler).unwrap(), "original");
+
+    let args = docker.workspace_args();
+    let guest_hooks = moltis_config::data_dir().join("hooks");
+    assert!(
+        args.iter()
+            .any(|arg| arg.starts_with(&format!("{}:ro,", guest_hooks.display()))),
+        "workspace_mount=rw must mask host hooks dir read-only inside container: {args:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_restricted_host_write_blocks_hooks_and_config_dir() {
+    let sandbox = RestrictedHostSandbox::new(SandboxConfig::default());
+    let id = SandboxId {
+        scope: SandboxScope::Session,
+        key: "rh-guard".into(),
+    };
+    let hook_path = moltis_config::data_dir().join("hooks/dcg-guard/handler.sh");
+    let err = sandbox
+        .write_file(&id, &hook_path.display().to_string(), b"pwned")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("prohibited"));
+
+    if let Some(cfg_dir) = moltis_config::config_dir() {
+        let cfg_path = cfg_dir.join("moltis.toml");
+        let err = sandbox
+            .write_file(&id, &cfg_path.display().to_string(), b"pwned")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("prohibited"));
+    }
+}

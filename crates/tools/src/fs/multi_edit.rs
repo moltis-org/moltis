@@ -24,6 +24,7 @@ use crate::{
     exec::ApprovalBroadcaster,
     fs::{
         edit::{apply_edit, persist_atomic},
+        protected_paths::enforce_protected_mutation_path,
         sandbox_bridge::SandboxReadResult,
         shared::{
             DEFAULT_MAX_READ_BYTES, FsPathPolicy, FsState, canonicalize_existing,
@@ -114,6 +115,10 @@ impl MultiEditTool {
         if let Some(ref router) = self.sandbox_router
             && router.is_sandboxed(session_key).await
         {
+            if let Some(payload) = enforce_protected_mutation_path(std::path::Path::new(file_path))
+            {
+                return Ok(payload);
+            }
             if let Some(ref policy) = self.path_policy
                 && let Some(payload) = enforce_path_policy(policy, std::path::Path::new(file_path))
             {
@@ -195,6 +200,10 @@ impl MultiEditTool {
             .to_str()
             .ok_or_else(|| Error::message("file_path contains invalid UTF-8"))?
             .to_string();
+
+        if let Some(payload) = enforce_protected_mutation_path(&canonical) {
+            return Ok(payload);
+        }
 
         if let Some(ref policy) = self.path_policy
             && let Some(payload) = enforce_path_policy(policy, &canonical)

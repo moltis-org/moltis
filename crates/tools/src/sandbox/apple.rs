@@ -28,9 +28,10 @@ use super::containers::{
 use super::host::provision_packages;
 #[cfg(target_os = "macos")]
 use super::paths::{
-    ManagedFilesPath, ensure_managed_files_host_dir, ensure_managed_files_none_mask_host_dir,
-    ensure_sandbox_home_persistence_host_dir, resolve_home_persistence_guest_path_on_host,
-    resolve_managed_files_guest_path_on_host, resolve_workspace_guest_path_on_host,
+    ManagedFilesPath, check_sandbox_host_write_policy, ensure_managed_files_host_dir,
+    ensure_managed_files_none_mask_host_dir, ensure_sandbox_home_persistence_host_dir,
+    resolve_home_persistence_guest_path_on_host, resolve_managed_files_guest_path_on_host,
+    resolve_workspace_guest_path_on_host,
 };
 #[cfg(target_os = "macos")]
 use super::types::{
@@ -1220,6 +1221,12 @@ impl Sandbox for AppleContainerSandbox {
                 return command_write_file(self, id, file_path, content).await;
             },
             ManagedFilesPath::Unmanaged => {},
+        }
+
+        if let Some(payload) =
+            check_sandbox_host_write_policy(&self.config, Some("container"), file_path)
+        {
+            return Ok(Some(payload));
         }
 
         if let Some(host_path) = self.mounted_host_path(id, file_path) {

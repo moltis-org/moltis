@@ -153,7 +153,7 @@ impl Sandbox for CgroupSandbox {
         file_path: &str,
         content: &[u8],
     ) -> Result<Option<serde_json::Value>> {
-        check_restricted_host_path(file_path)?;
+        check_restricted_host_write_path(file_path)?;
         native_host_write_file(file_path, content).await
     }
 
@@ -330,7 +330,7 @@ impl Sandbox for RestrictedHostSandbox {
         file_path: &str,
         content: &[u8],
     ) -> Result<Option<serde_json::Value>> {
-        check_restricted_host_path(file_path)?;
+        check_restricted_host_write_path(file_path)?;
         native_host_write_file(file_path, content).await
     }
 
@@ -347,6 +347,21 @@ impl Sandbox for RestrictedHostSandbox {
     async fn cleanup(&self, _id: &SandboxId) -> Result<()> {
         Ok(())
     }
+}
+
+/// Validate that a file path is permitted for host writes in the
+/// restricted-host / cgroup sandbox. In addition to the base directory
+/// allowlist, writes to Moltis hooks, configuration, and control-plane files
+/// are unconditionally blocked.
+pub(crate) fn check_restricted_host_write_path(path: &str) -> Result<()> {
+    if let Some(reason) =
+        crate::fs::protected_paths::protected_fs_mutation_reason(std::path::Path::new(path))
+    {
+        return Err(Error::message(format!(
+            "restricted-host sandbox: {reason} ('{path}')"
+        )));
+    }
+    check_restricted_host_path(path)
 }
 
 /// Validate that a file path is within the allowed set for the restricted-host
