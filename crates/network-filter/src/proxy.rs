@@ -21,7 +21,9 @@ use moltis_metrics::{counter, gauge, histogram};
 
 use crate::{
     ApprovalSource, AuditSender, DomainDecision, FilterAction, FilterOutcome, NetworkAuditEntry,
-    NetworkProtocol, Result, domain_approval::DomainApprovalManager,
+    NetworkProtocol, Result,
+    domain_approval::DomainApprovalManager,
+    upstream_proxy::{UpstreamProxyConfig, connect_and_write_http_request, connect_tunnel},
 };
 
 // Re-export for convenience; canonical definition is in `types.rs`.
@@ -40,6 +42,7 @@ pub struct NetworkProxyServer {
     listener_addr: SocketAddr,
     filter: Arc<DomainApprovalManager>,
     audit_tx: Option<AuditSender>,
+    upstream_proxy: Arc<UpstreamProxyConfig>,
 }
 
 impl NetworkProxyServer {
@@ -48,10 +51,25 @@ impl NetworkProxyServer {
         filter: Arc<DomainApprovalManager>,
         audit_tx: Option<AuditSender>,
     ) -> Self {
+        Self::with_upstream_proxy(
+            listener_addr,
+            filter,
+            audit_tx,
+            UpstreamProxyConfig::from_env(),
+        )
+    }
+
+    pub fn with_upstream_proxy(
+        listener_addr: SocketAddr,
+        filter: Arc<DomainApprovalManager>,
+        audit_tx: Option<AuditSender>,
+        upstream_proxy: UpstreamProxyConfig,
+    ) -> Self {
         Self {
             listener_addr,
             filter,
             audit_tx,
+            upstream_proxy: Arc::new(upstream_proxy),
         }
     }
 
@@ -72,8 +90,9 @@ impl NetworkProxyServer {
                             }
                             let filter = Arc::clone(&self.filter);
                             let audit_tx = self.audit_tx.clone();
+                            let upstream_proxy = Arc::clone(&self.upstream_proxy);
                             tokio::spawn(async move {
-                                if let Err(e) = handle_client(stream, peer, filter, audit_tx).await {
+                                if let Err(e) = handle_client(stream, peer, filter, audit_tx, upstream_proxy).await {
                                     debug!(peer = %peer, error = %e, "proxy client error");
                                 }
                             });
@@ -139,12 +158,13 @@ async fn shutdown_signal(rx: &tokio::sync::watch::Receiver<bool>) {
 /// Handle a single client connection.
 ///
 /// Reads the first line to determine if it's a CONNECT request or a plain HTTP request.
-#[instrument(skip(stream, filter, audit_tx), fields(peer = %peer))]
+#[instrument(skip(stream, filter, audit_tx, upstream_proxy), fields(peer = %peer))]
 async fn handle_client(
     stream: TcpStream,
     peer: SocketAddr,
     filter: Arc<DomainApprovalManager>,
     audit_tx: Option<AuditSender>,
+    upstream_proxy: Arc<UpstreamProxyConfig>,
 ) -> Result<()> {
     #[cfg(feature = "metrics")]
     {
@@ -152,7 +172,7 @@ async fn handle_client(
         gauge!("proxy_connections_active").increment(1.0);
     }
 
-    let result = handle_client_inner(stream, peer, filter, audit_tx).await;
+    let result = handle_client_inner(stream, peer, filter, audit_tx, upstream_proxy).await;
 
     #[cfg(feature = "metrics")]
     gauge!("proxy_connections_active").decrement(1.0);
@@ -165,6 +185,7 @@ async fn handle_client_inner(
     peer: SocketAddr,
     filter: Arc<DomainApprovalManager>,
     audit_tx: Option<AuditSender>,
+    upstream_proxy: Arc<UpstreamProxyConfig>,
 ) -> Result<()> {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
@@ -186,9 +207,18 @@ async fn handle_client_inner(
     let target = parts[1];
 
     if method.eq_ignore_ascii_case("CONNECT") {
-        handle_connect(reader, peer, target, filter, audit_tx).await
+        handle_connect(reader, peer, target, filter, audit_tx, upstream_proxy).await
     } else {
-        handle_http_forward(reader, peer, method, target, filter, audit_tx).await
+        handle_http_forward(
+            reader,
+            peer,
+            method,
+            target,
+            filter,
+            audit_tx,
+            upstream_proxy,
+        )
+        .await
     }
 }
 
@@ -200,13 +230,14 @@ fn emit_audit(tx: &Option<AuditSender>, entry: NetworkAuditEntry) {
 }
 
 /// Handle an HTTP CONNECT tunnel request.
-#[instrument(skip(reader, filter, audit_tx), fields(peer = %peer, target = %target))]
+#[instrument(skip(reader, filter, audit_tx, upstream_proxy), fields(peer = %peer, target = %target))]
 async fn handle_connect(
     mut reader: BufReader<TcpStream>,
     peer: SocketAddr,
     target: &str,
     filter: Arc<DomainApprovalManager>,
     audit_tx: Option<AuditSender>,
+    upstream_proxy: Arc<UpstreamProxyConfig>,
 ) -> Result<()> {
     let start = std::time::Instant::now();
 
@@ -326,9 +357,8 @@ async fn handle_connect(
         approval_source
     };
 
-    // Connect to upstream.
-    let upstream_addr = format!("{domain}:{port}");
-    let upstream = match TcpStream::connect(&upstream_addr).await {
+    // Connect to upstream (chaining through corporate HTTP/HTTPS proxy if configured on host).
+    let upstream = match connect_tunnel(&domain, port, &upstream_proxy).await {
         Ok(s) => s,
         Err(e) => {
             #[cfg(feature = "metrics")]
@@ -421,7 +451,7 @@ async fn handle_connect(
 /// Handle a plain HTTP forward request (non-CONNECT).
 ///
 /// Used when `HTTP_PROXY` is set and the client sends a full URL request.
-#[instrument(skip(reader, filter, audit_tx), fields(peer = %peer, method = %method, target = %target))]
+#[instrument(skip(reader, filter, audit_tx, upstream_proxy), fields(peer = %peer, method = %method, target = %target))]
 async fn handle_http_forward(
     mut reader: BufReader<TcpStream>,
     peer: SocketAddr,
@@ -429,6 +459,7 @@ async fn handle_http_forward(
     target: &str,
     filter: Arc<DomainApprovalManager>,
     audit_tx: Option<AuditSender>,
+    upstream_proxy: Arc<UpstreamProxyConfig>,
 ) -> Result<()> {
     let start = std::time::Instant::now();
 
@@ -548,9 +579,19 @@ async fn handle_http_forward(
         headers.push_str(&line);
     }
 
-    // Connect to upstream and forward the request.
-    let upstream_addr = format!("{domain}:{port}");
-    let mut upstream = match TcpStream::connect(&upstream_addr).await {
+    // Connect to upstream (chaining through corporate proxy when configured) and forward the request.
+    let path = url_to_path(target);
+    let upstream = match connect_and_write_http_request(
+        &domain,
+        port,
+        method,
+        target,
+        &path,
+        &headers,
+        &upstream_proxy,
+    )
+    .await
+    {
         Ok(s) => s,
         Err(e) => {
             #[cfg(feature = "metrics")]
@@ -581,13 +622,6 @@ async fn handle_http_forward(
             return Ok(());
         },
     };
-
-    // Convert absolute URL to relative path for upstream.
-    let path = url_to_path(target);
-    let request_line = format!("{method} {path} HTTP/1.1\r\n");
-    upstream.write_all(request_line.as_bytes()).await?;
-    upstream.write_all(headers.as_bytes()).await?;
-    upstream.write_all(b"\r\n").await?;
 
     // Bidirectional copy for the rest.
     let mut client_stream = reader.into_inner();

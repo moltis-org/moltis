@@ -602,17 +602,52 @@ async fn seed_dcg_guard_hook_refreshes_hook_md_missing_os_requirement() {
     let hook_dir = tmp.path().join("hooks/dcg-guard");
     std::fs::create_dir_all(&hook_dir).expect("create hook dir");
 
-    // Pre-fix HOOK.md has the uv install instructions but no `[requires] os = [...]`.
-    let legacy_hook_md = "+++\nname = \"dcg-guard\"\nevents = [\"BeforeToolCall\"]\ncommand = \"./handler.sh\"\n+++\n\n\
-         uv tool install destructive-command-guard\n";
+    // Customized HOOK.md with custom timeout/env and no `[requires] os = [...]`.
+    let custom_hook_md = "+++\nname = \"dcg-guard\"\nevents = [\"BeforeToolCall\"]\n\
+         command = \"./custom-handler.sh\"\ntimeout = 30\n\n[env]\nCUSTOM_FLAG = \"1\"\n+++\n\n\
+         uv tool install destructive-command-guard\nCustom user notes.\n";
     let hook_md_path = hook_dir.join("HOOK.md");
-    std::fs::write(&hook_md_path, legacy_hook_md).expect("seed legacy HOOK.md");
+    std::fs::write(&hook_md_path, custom_hook_md).expect("seed custom HOOK.md");
 
     seed_dcg_guard_hook().await;
 
     let refreshed = std::fs::read_to_string(&hook_md_path).expect("read refreshed HOOK.md");
-    assert!(
-        refreshed.contains(r#"os = ["macos", "linux"]"#),
-        "expected refreshed HOOK.md to declare Unix OS requirement, got:\n{refreshed}"
+    let parsed = moltis_plugins::hook_metadata::parse_hook_md(&refreshed, &hook_dir)
+        .expect("patched HOOK.md should parse cleanly");
+    assert_eq!(
+        parsed.metadata.command.as_deref(),
+        Some("./custom-handler.sh")
     );
+    assert_eq!(parsed.metadata.timeout, 30);
+    assert_eq!(
+        parsed.metadata.env.get("CUSTOM_FLAG").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(parsed.metadata.requires.os, vec![
+        "macos".to_string(),
+        "linux".to_string()
+    ]);
+    assert!(refreshed.contains("Custom user notes."));
+}
+
+#[test]
+fn ensure_dcg_guard_os_requirement_preserves_existing_os_and_requires_fields() {
+    // Equivalent OS order is left untouched.
+    let reordered = "+++\nname = \"dcg-guard\"\nevents = [\"BeforeToolCall\"]\n\
+         [requires]\nos = [\"linux\", \"macos\"]\n+++\nBody\n";
+    assert!(crate::server::hooks::ensure_dcg_guard_os_requirement(reordered).is_none());
+
+    // Existing [requires] section without os gets os inserted without losing bins.
+    let with_bins = "+++\nname = \"dcg-guard\"\nevents = [\"BeforeToolCall\"]\n\
+         [requires]\nbins = [\"dcg\"]\n+++\nBody\n";
+    let patched = crate::server::hooks::ensure_dcg_guard_os_requirement(with_bins)
+        .expect("should patch missing os");
+    let parsed =
+        moltis_plugins::hook_metadata::parse_hook_md(&patched, std::path::Path::new("HOOK.md"))
+            .expect("patched TOML should parse");
+    assert_eq!(parsed.metadata.requires.bins, vec!["dcg".to_string()]);
+    assert_eq!(parsed.metadata.requires.os, vec![
+        "macos".to_string(),
+        "linux".to_string()
+    ]);
 }

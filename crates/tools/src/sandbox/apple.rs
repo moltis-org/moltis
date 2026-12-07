@@ -481,10 +481,15 @@ impl AppleContainerSandbox {
         resource_limits: &ResourceLimits,
         network: NetworkPolicy,
     ) -> std::result::Result<(), CreateError> {
-        let (proxy_env, dns_servers) = if network == NetworkPolicy::Blocked {
-            (Vec::new(), Vec::new())
-        } else {
-            (collect_host_proxy_env(), collect_sandbox_dns_servers())
+        // In Blocked mode, inject no network env or DNS.
+        // In Trusted mode, traffic routes through Moltis's host filtering proxy
+        // (which itself chains through any host corporate proxy on the host side),
+        // so host corporate proxy env vars are never placed inside the container.
+        // In Bypass mode, forward sanitized (credential-free) host proxy env vars.
+        let (proxy_env, dns_servers) = match network {
+            NetworkPolicy::Blocked => (Vec::new(), Vec::new()),
+            NetworkPolicy::Trusted => (Vec::new(), collect_sandbox_dns_servers()),
+            NetworkPolicy::Bypass => (collect_host_proxy_env(), collect_sandbox_dns_servers()),
         };
         let args = apple_container_run_args_with_network(
             name,

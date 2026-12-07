@@ -32,8 +32,76 @@ pub(crate) const DCG_GUARD_HANDLER_FINGERPRINT: &str = "export PATH=";
 /// Marker string that must be present in an up-to-date seeded `HOOK.md`.
 pub(crate) const DCG_GUARD_HOOK_MD_FINGERPRINT: &str = "uv tool install destructive-command-guard";
 
-/// Marker string ensuring seeded `dcg-guard/HOOK.md` restricts the bash handler to Unix OSes.
-pub(crate) const DCG_GUARD_HOOK_MD_OS_FINGERPRINT: &str = r#"os = ["macos", "linux"]"#;
+/// Ensure an existing `dcg-guard/HOOK.md` declares a `[requires].os` constraint
+/// without overwriting any user-customized fields (`timeout`, `command`, `env`,
+/// body, etc.). Returns `Some(updated)` only when `requires.os` was absent.
+pub(crate) fn ensure_dcg_guard_os_requirement(existing: &str) -> Option<String> {
+    if let Ok(parsed) =
+        moltis_plugins::hook_metadata::parse_hook_md(existing, std::path::Path::new("HOOK.md"))
+        && !parsed.metadata.requires.os.is_empty()
+    {
+        return None;
+    }
+
+    let trimmed = existing.trim_start();
+    let after_open = trimmed.strip_prefix("+++")?;
+    let after_open_nl = after_open
+        .strip_prefix("\r\n")
+        .or_else(|| after_open.strip_prefix('\n'))?;
+    let close_offset = find_frontmatter_close(after_open_nl)?;
+    let frontmatter = &after_open_nl[..close_offset];
+    let rest = &after_open_nl[close_offset..];
+    let leading_ws = &existing[..existing.len() - trimmed.len()];
+    let open_line = &trimmed[..trimmed.len() - after_open_nl.len()];
+
+    let updated_frontmatter = if let Some(req_pos) = find_requires_section_end(frontmatter) {
+        let mut out = String::with_capacity(frontmatter.len() + 32);
+        out.push_str(&frontmatter[..req_pos]);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("os = [\"macos\", \"linux\"]\n");
+        out.push_str(&frontmatter[req_pos..]);
+        out
+    } else {
+        let mut out = String::with_capacity(frontmatter.len() + 48);
+        out.push_str(frontmatter);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str("[requires]\nos = [\"macos\", \"linux\"]\n");
+        out
+    };
+
+    Some(format!(
+        "{leading_ws}{open_line}{updated_frontmatter}{rest}"
+    ))
+}
+
+fn find_frontmatter_close(body: &str) -> Option<usize> {
+    let mut offset = 0;
+    for line in body.split_inclusive('\n') {
+        if line.trim() == "+++" {
+            return Some(offset);
+        }
+        offset += line.len();
+    }
+    None
+}
+
+fn find_requires_section_end(frontmatter: &str) -> Option<usize> {
+    let mut offset = 0;
+    for line in frontmatter.split_inclusive('\n') {
+        offset += line.len();
+        if line.trim() == "[requires]" {
+            return Some(offset);
+        }
+    }
+    None
+}
 
 /// Seed the `dcg-guard` hook into `~/.moltis/hooks/dcg-guard/` on first run,
 /// and refresh on-disk files that predate the PATH-fix in #626.
@@ -65,15 +133,27 @@ pub(crate) async fn seed_dcg_guard_hook() {
         if is_symlink(&hook_md) {
             warn!(path = %hook_md.display(), "refusing to overwrite symlinked dcg-guard HOOK.md");
         } else {
-            let hook_md_needs_write = match std::fs::read_to_string(&hook_md) {
-                Ok(existing) => {
-                    !existing.contains(DCG_GUARD_HOOK_MD_FINGERPRINT)
-                        || !existing.contains(DCG_GUARD_HOOK_MD_OS_FINGERPRINT)
+            let mut hook_md_needs_write = false;
+            match std::fs::read_to_string(&hook_md) {
+                Ok(existing) if !existing.contains(DCG_GUARD_HOOK_MD_FINGERPRINT) => {
+                    hook_md_needs_write = true;
+                    if let Err(e) = std::fs::write(&hook_md, DCG_GUARD_HOOK_MD) {
+                        tracing::debug!("could not write dcg-guard HOOK.md: {e}");
+                    }
                 },
-                Err(_) => true,
-            };
-            if hook_md_needs_write && let Err(e) = std::fs::write(&hook_md, DCG_GUARD_HOOK_MD) {
-                tracing::debug!("could not write dcg-guard HOOK.md: {e}");
+                Ok(existing) => {
+                    if let Some(patched) = ensure_dcg_guard_os_requirement(&existing)
+                        && let Err(e) = std::fs::write(&hook_md, patched)
+                    {
+                        tracing::debug!("could not patch dcg-guard HOOK.md OS requirement: {e}");
+                    }
+                },
+                Err(_) => {
+                    hook_md_needs_write = true;
+                    if let Err(e) = std::fs::write(&hook_md, DCG_GUARD_HOOK_MD) {
+                        tracing::debug!("could not write dcg-guard HOOK.md: {e}");
+                    }
+                },
             }
 
             if is_symlink(&handler) {

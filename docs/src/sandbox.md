@@ -73,11 +73,17 @@ Apple Container runs each sandbox inside a lightweight VM connected over a
 `vmnet` bridge. Behind corporate HTTPS proxies or VPN DNS interceptors (such as
 Zscaler), default VM DNS forwarding can fail with `Temporary failure resolving`.
 
-Moltis automatically forwards host proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`,
-`NO_PROXY`, and their lowercase variants) into container builds and
-non-blocked Apple Container runs. To override container DNS servers explicitly,
-set `MOLTIS_SANDBOX_DNS` to a comma-separated list of non-loopback DNS IP
-addresses before starting Moltis:
+Moltis supports corporate proxy environments safely:
+
+- In `trusted` network mode (the default), Moltis's host-side filtering proxy
+  enforces your domain allowlist first and then transparently chains allowed
+  connections through the host's `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY`
+  settings (keeping any proxy credentials strictly on the host).
+- For container image builds and `bypass`-mode Apple Container runs, Moltis
+  forwards host proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, and
+  lowercase variants) after stripping any embedded `user:pass@` credentials.
+- To override container DNS servers explicitly, set `MOLTIS_SANDBOX_DNS` to a
+  comma-separated list of non-loopback DNS IP addresses before starting Moltis:
 
 ```bash
 export HTTP_PROXY="http://proxy.corp.example:8080"

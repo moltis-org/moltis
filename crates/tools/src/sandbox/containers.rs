@@ -112,19 +112,80 @@ pub(crate) const PROXY_ENV_KEYS: &[&str] = &[
 /// for Apple Container builds and runs (e.g. `MOLTIS_SANDBOX_DNS=1.1.1.1,8.8.8.8`).
 pub(crate) const SANDBOX_DNS_ENV: &str = "MOLTIS_SANDBOX_DNS";
 
-/// Collect non-empty proxy environment variables using the given lookup function.
+/// Sanitize a proxy environment variable before forwarding it into container
+/// builds or sandboxes so embedded host credentials (`user:pass@`) are never
+/// leaked into container environment variables or image build history.
+pub(crate) fn sanitize_proxy_env_value(key: &str, value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if key.eq_ignore_ascii_case("no_proxy") {
+        return Some(trimmed.to_string());
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        warn!(
+            key,
+            "refusing to forward malformed proxy URL containing whitespace"
+        );
+        return None;
+    }
+
+    let had_scheme = trimmed.contains("://");
+    let had_trailing_slash = trimmed.ends_with('/');
+    let parse_input = if had_scheme {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+
+    match url::Url::parse(&parse_input) {
+        Ok(mut parsed) => {
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                warn!(
+                    key,
+                    "stripping embedded credentials from proxy URL before forwarding to container"
+                );
+                let _ = parsed.set_username("");
+                let _ = parsed.set_password(None);
+                let mut rendered = parsed.to_string();
+                if !had_trailing_slash && rendered.ends_with('/') {
+                    rendered.pop();
+                }
+                if !had_scheme {
+                    rendered = rendered
+                        .strip_prefix("http://")
+                        .unwrap_or(&rendered)
+                        .to_string();
+                }
+                return Some(rendered);
+            }
+            Some(trimmed.to_string())
+        },
+        Err(_) => {
+            if trimmed.contains('@') {
+                warn!(
+                    key,
+                    "refusing to forward unparseable proxy value containing '@' to container"
+                );
+                return None;
+            }
+            Some(trimmed.to_string())
+        },
+    }
+}
+
+/// Collect non-empty, credential-sanitized proxy environment variables using
+/// the given lookup function.
 pub(crate) fn collect_proxy_env_from(
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Vec<(String, String)> {
     PROXY_ENV_KEYS
         .iter()
         .filter_map(|key| {
-            let value = lookup(key)?;
-            let trimmed = value.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            Some(((*key).to_string(), trimmed.to_string()))
+            let raw = lookup(key)?;
+            let sanitized = sanitize_proxy_env_value(key, &raw)?;
+            Some(((*key).to_string(), sanitized))
         })
         .collect()
 }

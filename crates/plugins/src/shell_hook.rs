@@ -337,14 +337,54 @@ pub(crate) fn resolve_shell_invocation(
 }
 
 fn command_invokes_sh_script(command: &str) -> bool {
-    let first_token = command
+    let first_token = extract_first_command_token(command);
+    let lower = first_token.to_ascii_lowercase();
+    if lower.ends_with(".sh") {
+        return true;
+    }
+    let basename = lower.rsplit(['/', '\\']).next().unwrap_or_default();
+    matches!(basename, "sh" | "sh.exe" | "bash" | "bash.exe")
+}
+
+/// Extract the first command token, preserving spaces inside matching single
+/// or double quotes (e.g. `"/c/My Hooks/handler.sh" --flag`).
+fn extract_first_command_token(command: &str) -> String {
+    let trimmed = command.trim_start();
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    if first == '"' || first == '\'' {
+        let quote = first;
+        let mut token = String::new();
+        let mut escaped = false;
+        for ch in chars {
+            if quote == '"' && !escaped && ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if !escaped && ch == quote {
+                break;
+            }
+            if escaped {
+                // Only treat `\"` and `\\` as escapes; preserve Windows drive/path backslashes.
+                if ch != '"' && ch != '\\' {
+                    token.push('\\');
+                }
+                escaped = false;
+            }
+            token.push(ch);
+        }
+        if escaped {
+            token.push('\\');
+        }
+        return token;
+    }
+    trimmed
         .split_whitespace()
         .next()
         .unwrap_or_default()
-        .trim_matches(['"', '\'']);
-    first_token.ends_with(".sh")
-        || first_token.eq_ignore_ascii_case("sh")
-        || first_token.eq_ignore_ascii_case("bash")
+        .to_string()
 }
 
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -719,14 +759,39 @@ mod tests {
             ("cmd", "/C")
         );
 
-        // Windows with POSIX sh on PATH uses sh -c for .sh scripts and cmd /C for native commands
+        // Windows with POSIX sh on PATH uses sh -c for .sh scripts (including quoted paths with spaces)
+        // and cmd /C for native commands.
         assert_eq!(
             resolve_shell_invocation("./handler.sh", true, true),
             ("sh", "-c")
         );
         assert_eq!(
+            resolve_shell_invocation("\"/c/My Hooks/handler.sh\" --verbose", true, true),
+            ("sh", "-c")
+        );
+        assert_eq!(
+            resolve_shell_invocation("'/c/My Hooks/handler.sh'", true, true),
+            ("sh", "-c")
+        );
+        assert_eq!(
+            resolve_shell_invocation("\"C:\\My Hooks\\handler.sh\"", true, true),
+            ("sh", "-c")
+        );
+        assert_eq!(
             resolve_shell_invocation("bash ./handler.sh", true, true),
             ("sh", "-c")
+        );
+        assert_eq!(
+            resolve_shell_invocation(
+                "\"C:\\Program Files\\Git\\bin\\bash.exe\" ./handler.sh",
+                true,
+                true
+            ),
+            ("sh", "-c")
+        );
+        assert_eq!(
+            resolve_shell_invocation("\"C:\\My Tools\\hook.exe\" --flag", true, true),
+            ("cmd", "/C")
         );
         assert_eq!(
             resolve_shell_invocation("powershell -File ./handler.ps1", true, true),

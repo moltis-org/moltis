@@ -480,16 +480,14 @@ function applyUpdateBannerAction(update: Partial<UpdateAvailability>): void {
 	const isContainer = Boolean(update.in_container || gon.get("deploy_platform"));
 	const nowBtn = S.$<HTMLButtonElement>("updateNowBtn");
 	if (nowBtn) {
-		nowBtn.style.display = isContainer ? "none" : "";
+		nowBtn.classList.toggle("hidden", isContainer);
 	}
 	const dockerCmdEl = document.getElementById("updateDockerCmd");
 	if (!dockerCmdEl) return;
 	if (isContainer) {
 		dockerCmdEl.textContent = update.update_command || DEFAULT_DOCKER_UPDATE_CMD;
-		dockerCmdEl.style.display = "";
-	} else {
-		dockerCmdEl.style.display = "none";
 	}
+	dockerCmdEl.classList.toggle("hidden", !isContainer);
 }
 
 function showUpdateBanner(update: Partial<UpdateAvailability> | null): void {

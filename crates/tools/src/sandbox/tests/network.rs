@@ -199,6 +199,36 @@ fn test_collect_proxy_env_from_preserves_upper_and_lowercase_variants() {
 }
 
 #[test]
+fn test_collect_proxy_env_from_strips_embedded_credentials() {
+    let vars = std::collections::HashMap::from([
+        ("HTTP_PROXY", "http://alice:s3cr3t@corp-proxy:8080"),
+        ("HTTPS_PROXY", "https://bob:p%40ss@corp-proxy:8443"),
+        ("http_proxy", "charlie:topsecret@corp-proxy:3128"),
+        ("https_proxy", "not a valid url with user:pass@host"),
+        ("NO_PROXY", "localhost,127.0.0.1"),
+    ]);
+    let collected = collect_proxy_env_from(|key| vars.get(key).map(|v| (*v).to_string()));
+    assert_eq!(collected, vec![
+        (
+            "HTTP_PROXY".to_string(),
+            "http://corp-proxy:8080".to_string()
+        ),
+        (
+            "HTTPS_PROXY".to_string(),
+            "https://corp-proxy:8443".to_string()
+        ),
+        ("NO_PROXY".to_string(), "localhost,127.0.0.1".to_string()),
+        ("http_proxy".to_string(), "corp-proxy:3128".to_string()),
+    ]);
+    for (_, val) in &collected {
+        assert!(!val.contains("s3cr3t"));
+        assert!(!val.contains("topsecret"));
+        assert!(!val.contains("p%40ss"));
+        assert!(!val.contains('@'));
+    }
+}
+
+#[test]
 fn test_parse_sandbox_dns_servers_filters_invalid_and_loopback() {
     let parsed = parse_sandbox_dns_servers(
         "1.1.1.1, 8.8.8.8 127.0.0.1 ::1 0.0.0.0 --bad-flag 1.1.1.1 2606:4700:4700::1111",

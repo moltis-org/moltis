@@ -8329,7 +8329,9 @@ name = "moltis-network-filter"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "moltis-metrics",
+ "secrecy 0.8.0",
  "serde",
  "serde_json",
  "tempfile",
@@ -8337,6 +8339,7 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
+ "url",
  "uuid",
 ]
 
