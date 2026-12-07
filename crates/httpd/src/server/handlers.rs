@@ -58,7 +58,7 @@ pub(super) async fn rpc_handler(
     let scopes = resolved_identity
         .as_ref()
         .and_then(|auth| match auth.method {
-            auth::AuthMethod::ApiKey => Some(auth.scopes.clone()),
+            auth::AuthMethod::ApiKey if !auth.scopes.is_empty() => Some(auth.scopes.clone()),
             _ => None,
         })
         .unwrap_or_else(|| {
@@ -785,6 +785,7 @@ mod tests {
             .create_api_key("admin", Some(&["operator.admin".to_string()]))
             .await
             .unwrap();
+        let (_, legacy_unscoped_key) = store.create_api_key("legacy", None).await.unwrap();
 
         let gateway = GatewayState::with_options(
             auth::resolve_auth(None, None),
@@ -884,7 +885,7 @@ mod tests {
             format!("Bearer {admin_key}").parse().unwrap(),
         );
         let admin_resp = rpc_handler(
-            State(app_state),
+            State(app_state.clone()),
             admin_headers,
             remote,
             None,
@@ -902,5 +903,31 @@ mod tests {
             .unwrap();
         let admin_json: serde_json::Value = serde_json::from_slice(&admin_body).unwrap();
         assert_eq!(admin_json["ok"], true);
+
+        // Legacy unscoped API key preserves full operator RPC access.
+        let mut legacy_headers = axum::http::HeaderMap::new();
+        legacy_headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {legacy_unscoped_key}").parse().unwrap(),
+        );
+        let legacy_resp = rpc_handler(
+            State(app_state),
+            legacy_headers,
+            remote,
+            None,
+            Json(RpcHttpRequest {
+                method: "config.set".to_string(),
+                params: serde_json::json!({}),
+                id: Some("4".to_string()),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(legacy_resp.status(), StatusCode::OK);
+        let legacy_body = axum::body::to_bytes(legacy_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let legacy_json: serde_json::Value = serde_json::from_slice(&legacy_body).unwrap();
+        assert_eq!(legacy_json["ok"], true);
     }
 }
