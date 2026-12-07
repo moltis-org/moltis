@@ -310,22 +310,30 @@ fn dict_end_before_stream(bytes: &[u8], stream_pos: usize) -> DictBeforeStream {
     }
 }
 
-/// Find the exact `<< ... >>` stream dictionary ending at `dict_end`.
-/// Scans candidate `<<` positions left-to-right (outermost-first) within
-/// `MAX_STREAM_DICT_BYTES` using forward balanced scanning (rejecting
-/// unmatched `)`), so string literals containing `(<< hello)`, `( obj )`, or
-/// `( >> )` can neither hide nor split the enclosing dictionary.
-fn find_balanced_dict_ending_at(bytes: &[u8], dict_end: usize) -> Option<&[u8]> {
+/// Collect every `<< ... >>` slice ending at `dict_end` within
+/// `MAX_STREAM_DICT_BYTES` that balances cleanly under
+/// [`scan_balanced_dict_end`].
+///
+/// Checking *all* balanced candidates (rather than picking only the leftmost or
+/// rightmost one) closes both attack directions: a string literal containing
+/// `(<< hello)` fails `scan_balanced_dict_end` on its unmatched `)`, while a
+/// forged comment opening like `% << /Note (\n1 0 obj\n<< /Filter /FlateDecode % )\n>>`
+/// cannot shadow the real inner stream dictionary because both balanced
+/// candidates are validated and enforced.
+fn collect_balanced_dicts_ending_at(bytes: &[u8], dict_end: usize) -> Vec<&[u8]> {
     let floor = dict_end.saturating_sub(MAX_STREAM_DICT_BYTES);
-    let last_start = dict_end.checked_sub(2)?;
+    let Some(last_start) = dict_end.checked_sub(2) else {
+        return Vec::new();
+    };
+    let mut matches = Vec::new();
     for idx in floor..=last_start {
         if bytes.get(idx..idx + 2) == Some(b"<<")
             && scan_balanced_dict_end(bytes, idx, dict_end) == Some(dict_end)
         {
-            return Some(&bytes[idx..dict_end]);
+            matches.push(&bytes[idx..dict_end]);
         }
     }
-    None
+    matches
 }
 
 /// Skip a single PDF value inside a dictionary (nested `<<...>>`, `[...]`,
@@ -737,16 +745,28 @@ pub(crate) fn validate_raw_pdf_streams(bytes: &[u8]) -> Result<(), String> {
             ));
         }
 
-        // Fail closed if `>>` precedes `stream` but no balanced `<< ... >>`
-        // dictionary can be resolved within `MAX_STREAM_DICT_BYTES`.
-        let dict = find_balanced_dict_ending_at(bytes, dict_end)
-            .ok_or_else(|| "PDF stream dictionary could not be validated safely".to_string())?;
-        let filter = parse_stream_dict_filter(dict)?;
+        // Validate EVERY balanced `<< ... >>` candidate ending at `dict_end`
+        // (fail closed if none exist or if any candidate declares a disallowed
+        // filter) so a forged opening inside an earlier comment can never hide
+        // the real stream dictionary's `/Filter`.
+        let dicts = collect_balanced_dicts_ending_at(bytes, dict_end);
+        if dicts.is_empty() {
+            return Err("PDF stream dictionary could not be validated safely".to_string());
+        }
+        let mut distinct_filters: Vec<AllowedStreamFilter> = Vec::with_capacity(dicts.len());
+        for dict in dicts {
+            let filter = parse_stream_dict_filter(dict)?;
+            if !distinct_filters.contains(&filter) {
+                distinct_filters.push(filter);
+            }
+        }
 
         // Measure against the full remaining tail (not bounded by a literal
         // `endstream` search) because zlib/deflate and ASCII85 are
         // self-delimiting and `lopdf` resolves stream extent from `/Length`.
-        measure_allowed_filter(filter, &bytes[data_start..], &mut total_budget_used)?;
+        for filter in distinct_filters {
+            measure_allowed_filter(filter, &bytes[data_start..], &mut total_budget_used)?;
+        }
 
         cursor = data_start;
     }

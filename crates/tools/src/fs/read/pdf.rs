@@ -1221,6 +1221,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_pdf_rejects_comment_spoofed_dict_hiding_flate_bomb() {
+        // Regression for `% << /Note (\n1 0 obj\n<< /Type /XRef /Length N /Filter /FlateDecode % )\n>>\nstream\n`:
+        // a fake `<<` inside an earlier `%` comment must not hide the real
+        // stream dictionary's `/Filter /FlateDecode` bomb.
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        let zeros = vec![b'0'; 64 * 1024];
+        let mut written = 0usize;
+        while written <= MAX_PDF_DECOMPRESSED_STREAM_BYTES + 256 * 1024 {
+            encoder.write_all(&zeros).unwrap();
+            written += zeros.len();
+        }
+        let bomb_stream = encoder.finish().unwrap();
+
+        let mut pdf = format!(
+            "%PDF-1.5\n% << /Note (\n1 0 obj\n<< /Type /XRef /Length {} /Filter /FlateDecode % )\n>>\nstream\n",
+            bomb_stream.len()
+        )
+        .into_bytes();
+        pdf.extend_from_slice(&bomb_stream);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+        let outcome = extract_pdf_from_bytes(
+            "/tmp/comment-spoof-bomb.pdf",
+            pdf,
+            None,
+            1,
+            MAX_READ_OUTPUT_BYTES,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, PdfExtractOutcome::Error { .. }));
+        let result = into_payload(outcome);
+        assert_eq!(result["kind"], "pdf_error");
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap()
+                .contains("maximum decompressed size"),
+            "expected comment-spoofed bomb to be rejected, got: {result}"
+        );
+    }
+
+    #[tokio::test]
     async fn read_pdf_rejects_chained_flate_filters() {
         let mut inner = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         inner.write_all(b"BT /F1 12 Tf (nested) Tj ET").unwrap();
