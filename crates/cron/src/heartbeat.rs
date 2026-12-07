@@ -363,12 +363,13 @@ fn find_dst_gap_end<Tz: TimeZone>(
     tz: &Tz,
     target_naive: NaiveDateTime,
     now: &DateTime<Utc>,
+    max_days: i64,
 ) -> Option<DateTime<Utc>> {
     // DST transitions occur on whole-second boundaries, so binary search whole
     // seconds using `TimeDelta` to land on the exact transition instant.
     let base = now.with_nanosecond(0)?;
     let mut lo = 0i64;
-    let mut hi = TimeDelta::days(1).num_seconds();
+    let mut hi = TimeDelta::days(max_days).num_seconds();
     if (base + TimeDelta::seconds(hi))
         .with_timezone(tz)
         .naive_local()
@@ -402,6 +403,7 @@ fn next_occurrence_ms<Tz: TimeZone>(
     now: &DateTime<Utc>,
 ) -> Option<u64> {
     let local_now = now.with_timezone(tz);
+    let local_now_naive = local_now.naive_local();
     let today = local_now.date_naive();
 
     for offset_days in 0..=2u64 {
@@ -425,11 +427,12 @@ fn next_occurrence_ms<Tz: TimeZone>(
             },
             LocalResult::None => {
                 // `start_time` fell inside a spring-forward gap on `date`.
-                // Locate the exact first real instant after the gap; use it if
+                // Whenever that gap is still ahead of `now` (today or tomorrow),
+                // locate the exact first real instant after the gap; use it if
                 // it still lands inside `[start, end)`, otherwise the entire
-                // window was skipped today and we advance to the next day.
-                if offset_days == 0 && local_now.time() < start_time {
-                    find_dst_gap_end(tz, naive, now).filter(|utc| {
+                // window was skipped on `date` and we advance to the next day.
+                if naive > local_now_naive {
+                    find_dst_gap_end(tz, naive, now, offset_days as i64 + 2).filter(|utc| {
                         let local = utc.with_timezone(tz);
                         let minute = local.hour() * 60 + local.minute();
                         is_minute_in_window(minute, start_minutes, end_minutes)
@@ -819,6 +822,15 @@ mod tests {
             "Europe/Berlin",
             &after_gap
         ));
+
+        // The night before spring-forward (2026-03-28 23:30 CET = 22:30 UTC),
+        // tomorrow's 02:30–03:15 window still opens at 2026-03-29 03:00 CEST
+        // (01:00 UTC = 2.5h away) rather than skipping to 2026-03-30.
+        let night_before_spring = Utc.with_ymd_and_hms(2026, 3, 28, 22, 30, 0).unwrap();
+        assert_eq!(
+            ms_until_active_hours_at("02:30", "03:15", "Europe/Berlin", &night_before_spring),
+            Some(2 * 3_600_000 + 30 * 60_000)
+        );
 
         // If the entire window (02:30–02:50) is swallowed by the spring-forward gap,
         // defer to tomorrow's opening at 2026-03-30 02:30 CEST (00:30 UTC = 24h away).
