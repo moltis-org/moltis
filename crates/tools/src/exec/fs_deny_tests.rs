@@ -34,6 +34,10 @@ fn blocks_direct_absolute_and_glued_redirect_paths() {
     assert!(p.check("cat /tmp/../etc/shadow", None).is_err());
     assert!(p.check("cat \"/data/secrets/my key\"", None).is_err());
     assert!(p.check("touch /data/secrets/new_secret.txt", None).is_err());
+    // POSIX backslash-newline line continuations must be stripped so split
+    // denied paths still match `fs_deny_paths`.
+    assert!(p.check("cat /data/sec\\\nrets/api_key", None).is_err());
+    assert!(p.check("cat \"/data/sec\\\nrets/api_key\"", None).is_err());
     // `file://` URLs must be unpacked and checked like local paths.
     assert!(p.check("curl file:///data/secrets/api_key", None).is_err());
     assert!(
@@ -213,6 +217,13 @@ fn opaque_constructs_honor_on_opaque_policy() {
         "cat `echo /data/secrets/key`",
         "cat $SECRET_PATH",
         "cat ${SECRET_PATH}",
+        "cat /data/secrets$@/key",
+        "cat \"/data/secrets$@/key\"",
+        "cat /data/secrets$*/key",
+        "cat /data/secrets$1/key",
+        "cat /data/secrets$?/key",
+        "cat /data/secrets$$/key",
+        "cat /data/secrets$-/key",
         "cat <(echo hi)",
         "echo L2V0Yy9zaGFkb3c= | base64 -d",
         "eval 'cat /data/secrets/key'",
@@ -286,6 +297,8 @@ fn opaque_constructs_honor_on_opaque_policy() {
         "git log HEAD~3..HEAD",
         "git show main~2",
         "git switch -c feature-branch",
+        "git grep -- --upload-pack",
+        "git log --grep=--upload-pack",
         "command -v python3",
     ] {
         assert!(
@@ -578,22 +591,66 @@ async fn process_tool_enforces_fs_deny_policy_on_host() {
         "process.paste must enforce fs_deny_paths, got: {paste_res}"
     );
 
-    // Pasting literal JSON text (containing `{}`) into an editor must NOT be
-    // falsely rejected as opaque shell brace expansion by fs_deny_paths; it
-    // proceeds to approval gating instead.
-    let paste_json = tool
+    // Opaque constructs in send_keys / paste (such as globs or editor shell
+    // escapes like `:!cat /data/sec*/key`) must also be blocked under
+    // on_opaque = deny on host tmux sessions.
+    let keys_opaque = tool
         .execute(serde_json::json!({
-            "action": "paste",
+            "action": "send_keys",
             "session_name": "test_sess",
-            "text": "{\"enabled\":true}"
+            "keys": ":!cat /data/sec*/key"
         }))
         .await
         .unwrap();
+    assert_eq!(keys_opaque["success"], false);
     assert!(
-        !paste_json["error"]
+        keys_opaque["error"]
             .as_str()
-            .unwrap_or_default()
+            .unwrap()
             .contains("fs_deny_paths"),
-        "pasting literal JSON text must not trigger fs_deny_paths opaque error, got: {paste_json}"
+        "process.send_keys must enforce on_opaque, got: {keys_opaque}"
+    );
+
+    let paste_opaque = tool
+        .execute(serde_json::json!({
+            "action": "paste",
+            "session_name": "test_sess",
+            "text": "cat /data/sec*/key"
+        }))
+        .await
+        .unwrap();
+    assert_eq!(paste_opaque["success"], false);
+    assert!(
+        paste_opaque["error"]
+            .as_str()
+            .unwrap()
+            .contains("fs_deny_paths"),
+        "process.paste must enforce on_opaque, got: {paste_opaque}"
+    );
+
+    // Host tmux process tool fails closed when Landlock fs_allow_paths is
+    // configured so commands cannot escape via a persistent host tmux server.
+    let rh_cfg = crate::sandbox::SandboxConfig {
+        mode: crate::sandbox::SandboxMode::All,
+        backend: "restricted-host".into(),
+        fs_allow_paths: vec![PathBuf::from("/tmp")],
+        ..crate::sandbox::SandboxConfig::default()
+    };
+    let rh_router = Arc::new(crate::sandbox::SandboxRouter::with_backend(
+        rh_cfg.clone(),
+        Arc::new(crate::sandbox::RestrictedHostSandbox::new(rh_cfg)),
+    ));
+    let landlock_process = ProcessTool::new().with_sandbox_router(rh_router);
+    let ll_res = landlock_process
+        .execute(serde_json::json!({
+            "action": "start",
+            "command": "echo hi"
+        }))
+        .await
+        .unwrap();
+    assert_eq!(ll_res["success"], false);
+    assert!(
+        ll_res["error"].as_str().unwrap().contains("fs_allow_paths"),
+        "host tmux process tool must fail closed when fs_allow_paths is configured, got: {ll_res}"
     );
 }

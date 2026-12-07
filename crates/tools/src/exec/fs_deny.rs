@@ -110,30 +110,6 @@ impl ExecFsDenyPolicy {
         working_dir: Option<&Path>,
         home_dir: Option<&Path>,
     ) -> Result<()> {
-        self.check_internal(command, working_dir, home_dir, true)
-    }
-
-    /// Evaluate literal terminal input (such as tmux `send_keys` / `paste`
-    /// text) against `fs_deny_paths` without applying shell `on_opaque` syntax
-    /// rejection (so pasting JSON like `{"enabled":true}` into an interactive
-    /// editor is not falsely rejected as shell brace expansion while explicit
-    /// denied host paths remain blocked).
-    pub fn check_paths_only_with_home(
-        &self,
-        text: &str,
-        working_dir: Option<&Path>,
-        home_dir: Option<&Path>,
-    ) -> Result<()> {
-        self.check_internal(text, working_dir, home_dir, false)
-    }
-
-    fn check_internal(
-        &self,
-        command: &str,
-        working_dir: Option<&Path>,
-        home_dir: Option<&Path>,
-        check_opaque: bool,
-    ) -> Result<()> {
         if let Some(ref reason) = self.fail_closed_reason {
             return Err(Error::message(format!(
                 "exec denied: invalid tools.exec.fs_deny_paths configuration ({reason})"
@@ -151,7 +127,7 @@ impl ExecFsDenyPolicy {
 
         let tokens = tokenize_shell_words(command);
 
-        if check_opaque && let Some(reason) = detect_opaque_construct(command, &tokens) {
+        if let Some(reason) = detect_opaque_construct(command, &tokens) {
             match self.on_opaque {
                 ExecOpaquePolicy::Deny => {
                     return Err(Error::message(format!(
@@ -534,9 +510,17 @@ fn tokenize_shell_words(command: &str) -> Vec<ShellToken> {
                 in_double = false;
                 i += 1;
             } else if c == '\\' && i + 1 < chars.len() {
-                current.push(chars[i + 1]);
-                has_token = true;
-                i += 2;
+                // POSIX shell treats backslash-newline as a line continuation
+                // (drops both characters) rather than an embedded newline.
+                if chars[i + 1] == '\n' {
+                    i += 2;
+                } else if chars[i + 1] == '\r' && chars.get(i + 2) == Some(&'\n') {
+                    i += 3;
+                } else {
+                    current.push(chars[i + 1]);
+                    has_token = true;
+                    i += 2;
+                }
             } else {
                 current.push(c);
                 has_token = true;
@@ -557,9 +541,17 @@ fn tokenize_shell_words(command: &str) -> Vec<ShellToken> {
                 i += 1;
             },
             '\\' if i + 1 < chars.len() => {
-                current.push(chars[i + 1]);
-                has_token = true;
-                i += 2;
+                // Drop POSIX shell line continuations (`\` + newline) so
+                // `/data/sec\<LF>rets/key` tokenizes as `/data/secrets/key`.
+                if chars[i + 1] == '\n' {
+                    i += 2;
+                } else if chars[i + 1] == '\r' && chars.get(i + 2) == Some(&'\n') {
+                    i += 3;
+                } else {
+                    current.push(chars[i + 1]);
+                    has_token = true;
+                    i += 2;
+                }
             },
             '\n' | ';' | '|' | '&' => {
                 // Handle `&>` and `&>>` redirections without resetting command start.
@@ -854,7 +846,10 @@ fn detect_opaque_construct(command: &str, tokens: &[ShellToken]) -> Option<&'sta
                 Some('(') => return Some("command substitution $(...)"),
                 Some('{') => return Some("variable expansion ${...}"),
                 Some('\'') if !in_double => return Some("ANSI-C quoting $'...'"),
-                Some(next) if next.is_ascii_alphabetic() || *next == '_' => {
+                Some(next)
+                    if next.is_ascii_alphanumeric()
+                        || matches!(*next, '_' | '@' | '*' | '#' | '?' | '-' | '$' | '!' | '"') =>
+                {
                     return Some("variable expansion");
                 },
                 _ => {},
@@ -957,11 +952,13 @@ fn detect_opaque_construct(command: &str, tokens: &[ShellToken]) -> Option<&'sta
 
 /// Detect `git` invocations that override config or external execution hooks
 /// (`git -c alias.x='!...'`, `git --config-env=...`, `git --exec-path=...`,
-/// `--upload-pack`, `--receive-pack`). Global `-c` is checked strictly before
-/// the subcommand so benign subcommand flags such as `git switch -c branch`
-/// remain allowed.
+/// and transport subcommand `--upload-pack` / `--receive-pack` options before
+/// `--`). Global `-c` is checked strictly before the subcommand so benign
+/// subcommand flags like `git switch -c branch` and searches like
+/// `git grep -- --upload-pack` remain allowed.
 fn has_opaque_git_override(args: &[ShellToken]) -> bool {
-    let mut before_subcommand = true;
+    let mut subcommand: Option<&str> = None;
+    let mut after_subcommand_double_dash = false;
     let mut skip_next = false;
 
     for tok in args {
@@ -969,13 +966,33 @@ fn has_opaque_git_override(args: &[ShellToken]) -> bool {
             continue;
         }
         let val = tok.value.as_str();
-        if matches!(val, "--upload-pack" | "--receive-pack")
-            || val.starts_with("--upload-pack=")
-            || val.starts_with("--receive-pack=")
-        {
-            return true;
-        }
-        if !before_subcommand {
+        if let Some(sub) = subcommand {
+            if after_subcommand_double_dash {
+                continue;
+            }
+            if val == "--" {
+                after_subcommand_double_dash = true;
+                continue;
+            }
+            let is_transport_subcmd = matches!(
+                sub,
+                "clone"
+                    | "fetch"
+                    | "pull"
+                    | "push"
+                    | "ls-remote"
+                    | "archive"
+                    | "send-pack"
+                    | "fetch-pack"
+                    | "submodule"
+            );
+            if is_transport_subcmd
+                && (matches!(val, "--upload-pack" | "--receive-pack")
+                    || val.starts_with("--upload-pack=")
+                    || val.starts_with("--receive-pack="))
+            {
+                return true;
+            }
             continue;
         }
         if skip_next {
@@ -983,7 +1000,8 @@ fn has_opaque_git_override(args: &[ShellToken]) -> bool {
             continue;
         }
         if val == "--" {
-            before_subcommand = false;
+            subcommand = Some("");
+            after_subcommand_double_dash = true;
             continue;
         }
         if val == "-c"
@@ -1003,7 +1021,7 @@ fn has_opaque_git_override(args: &[ShellToken]) -> bool {
             continue;
         }
         if !val.starts_with('-') {
-            before_subcommand = false;
+            subcommand = Some(val);
         }
     }
     false
