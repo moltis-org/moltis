@@ -665,8 +665,9 @@ pub(super) async fn complete_startup(
             .with_env_provider(Arc::clone(&env_provider))
             .with_completion_callback(exec_cb);
 
-        if let Some(policy) = super::super::helpers::exec_fs_deny_policy_from_config(&config) {
-            exec_tool = exec_tool.with_fs_deny_policy(policy);
+        let fs_deny_policy = super::super::helpers::exec_fs_deny_policy_from_config(&config);
+        if let Some(ref policy) = fs_deny_policy {
+            exec_tool = exec_tool.with_fs_deny_policy(Arc::clone(policy));
         }
 
         {
@@ -688,9 +689,12 @@ pub(super) async fn complete_startup(
         let cron_tool = moltis_tools::cron_tool::CronTool::new(Arc::clone(&cron_service));
 
         let mut tool_registry = moltis_agents::tool_registry::ToolRegistry::new();
-        let process_tool = moltis_tools::process::ProcessTool::new()
+        let mut process_tool = moltis_tools::process::ProcessTool::new()
             .with_sandbox_router(Arc::clone(&sandbox_router))
             .with_approval(Arc::clone(&approval_manager), Arc::clone(&broadcaster));
+        if let Some(policy) = fs_deny_policy {
+            process_tool = process_tool.with_fs_deny_policy(policy);
+        }
 
         let sandbox_packages_tool = moltis_tools::sandbox_packages::SandboxPackagesTool::new()
             .with_sandbox_router(Arc::clone(&sandbox_router));

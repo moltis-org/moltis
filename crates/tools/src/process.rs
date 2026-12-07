@@ -124,6 +124,7 @@ pub struct ProcessTool {
     sandbox_router: Option<Arc<SandboxRouter>>,
     approval_manager: Option<Arc<ApprovalManager>>,
     broadcaster: Option<Arc<dyn ApprovalBroadcaster>>,
+    fs_deny_policy: Option<Arc<crate::exec::ExecFsDenyPolicy>>,
 }
 
 impl ProcessTool {
@@ -146,6 +147,33 @@ impl ProcessTool {
         self.approval_manager = Some(manager);
         self.broadcaster = Some(broadcaster);
         self
+    }
+
+    /// Attach an argv-based path deny policy (`[tools.exec].fs_deny_paths`) for
+    /// container-less host tmux execution.
+    pub fn with_fs_deny_policy(mut self, policy: Arc<crate::exec::ExecFsDenyPolicy>) -> Self {
+        self.fs_deny_policy = Some(policy);
+        self
+    }
+
+    fn check_host_fs_deny(
+        &self,
+        target: &ExecutionTarget,
+        inner_command: &str,
+    ) -> anyhow::Result<()> {
+        let Some(ref policy) = self.fs_deny_policy else {
+            return Ok(());
+        };
+        let child_home = match target {
+            ExecutionTarget::HostViaBackend { backend, .. }
+                if backend.backend_name() == "restricted-host" =>
+            {
+                Some(std::path::PathBuf::from("/tmp"))
+            },
+            _ => moltis_config::home_dir(),
+        };
+        policy.check_with_home(inner_command, None, child_home.as_deref())?;
+        Ok(())
     }
 
     async fn resolve_target(&self, session_key: &str) -> ExecutionTarget {
@@ -296,6 +324,9 @@ impl ProcessTool {
 
         let target = self.resolve_target(session_key).await;
         if target.runs_on_host() {
+            if let Err(e) = self.check_host_fs_deny(&target, command) {
+                return ProcessResult::err(format!("failed to start tmux session: {e}"));
+            }
             let approval_cmd = format!("tmux {tmux_cmd}");
             if let Err(e) = self
                 .require_host_approval(&approval_cmd, Some(command), session_key)
@@ -376,6 +407,9 @@ impl ProcessTool {
         let tmux_cmd = format!("send-keys -t '{session_name}' '{escaped_keys}'");
         let target = self.resolve_target(session_key).await;
         if target.runs_on_host() {
+            if let Err(e) = self.check_host_fs_deny(&target, keys) {
+                return ProcessResult::err(format!("failed to send keys: {e}"));
+            }
             let approval_cmd = format!("tmux {tmux_cmd}");
             if let Err(e) = self
                 .require_host_approval(&approval_cmd, Some(keys), session_key)
@@ -421,6 +455,9 @@ impl ProcessTool {
 
         let target = self.resolve_target(session_key).await;
         if target.runs_on_host() {
+            if let Err(e) = self.check_host_fs_deny(&target, text) {
+                return ProcessResult::err(format!("failed to paste: {e}"));
+            }
             let approval_cmd = format!("tmux {set_cmd} && tmux {paste_cmd}");
             if let Err(e) = self
                 .require_host_approval(&approval_cmd, Some(text), session_key)

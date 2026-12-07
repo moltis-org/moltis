@@ -175,7 +175,7 @@ impl ExecFsDenyPolicy {
         candidate_dirs: &[Option<PathBuf>],
         candidate_homes: &mut Vec<Option<PathBuf>>,
     ) -> Result<()> {
-        let mut new_homes: Vec<PathBuf> = Vec::new();
+        let mut new_homes: Vec<Option<PathBuf>> = Vec::new();
         for tok in segment {
             if !tok.is_command_pos {
                 break;
@@ -191,30 +191,26 @@ impl ExecFsDenyPolicy {
                     if let Some(resolved) =
                         resolve_candidate_path(rhs, dir.as_deref(), home.as_deref(), true)?
                     {
-                        let real = resolve_real_path_components(&resolved);
-                        let lexical = normalize_lexical(&resolved);
-                        if !new_homes.contains(&real) {
-                            new_homes.push(real);
-                        }
-                        if !new_homes.contains(&lexical) {
-                            new_homes.push(lexical);
+                        for candidate in [
+                            resolve_real_path_components(&resolved),
+                            normalize_lexical(&resolved),
+                        ] {
+                            let entry = Some(candidate);
+                            if !candidate_homes.contains(&entry) && !new_homes.contains(&entry) {
+                                if candidate_homes.len() + new_homes.len() >= MAX_TRACKED_DIRS {
+                                    return Err(Error::message(
+                                        "exec denied: command exceeds tracked HOME limit while \
+                                         tools.exec.fs_deny_paths is configured",
+                                    ));
+                                }
+                                new_homes.push(entry);
+                            }
                         }
                     }
                 }
             }
         }
-        for home in new_homes {
-            let entry = Some(home);
-            if !candidate_homes.contains(&entry) {
-                if candidate_homes.len() >= MAX_TRACKED_DIRS {
-                    return Err(Error::message(
-                        "exec denied: command exceeds tracked HOME limit while \
-                         tools.exec.fs_deny_paths is configured",
-                    ));
-                }
-                candidate_homes.push(entry);
-            }
-        }
+        candidate_homes.extend(new_homes);
         Ok(())
     }
 
@@ -260,13 +256,19 @@ impl ExecFsDenyPolicy {
                             home.as_deref(),
                             true,
                         )? {
-                            let real = resolve_real_path_components(&resolved);
-                            let lexical = normalize_lexical(&resolved);
-                            if !new_dirs.contains(&real) {
-                                new_dirs.push(real);
-                            }
-                            if !new_dirs.contains(&lexical) {
-                                new_dirs.push(lexical);
+                            for candidate in [
+                                resolve_real_path_components(&resolved),
+                                normalize_lexical(&resolved),
+                            ] {
+                                if !new_dirs.contains(&candidate) {
+                                    if candidate_dirs.len() + new_dirs.len() >= MAX_TRACKED_DIRS {
+                                        return Err(Error::message(
+                                            "exec denied: command exceeds tracked working-directory \
+                                             limit while tools.exec.fs_deny_paths is configured",
+                                        ));
+                                    }
+                                    new_dirs.push(candidate);
+                                }
                             }
                         }
                     }

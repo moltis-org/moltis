@@ -488,3 +488,76 @@ async fn exec_tool_enforces_fs_deny_policy_on_host() {
         "RestrictedHostSandbox ExecTool must expand '~' against child HOME=/tmp"
     );
 }
+
+#[test]
+fn many_leading_home_assignments_fail_fast_at_limit() {
+    let p = policy(&["/data/secrets/**"], ExecOpaquePolicy::Deny);
+    let mut cmd = String::new();
+    for i in 0..2_000 {
+        cmd.push_str(&format!("HOME=/tmp/h{i} "));
+    }
+    cmd.push_str("echo hi");
+    let err = p.check(&cmd, Some(Path::new("/tmp"))).unwrap_err();
+    assert!(
+        err.to_string().contains("tracked HOME limit"),
+        "expected tracked HOME limit error, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn process_tool_enforces_fs_deny_policy_on_host() {
+    use {crate::process::ProcessTool, moltis_agents::tool_registry::AgentTool, std::sync::Arc};
+
+    let deny = Arc::new(policy(&["/data/secrets/**"], ExecOpaquePolicy::Deny));
+    let tool = ProcessTool::new().with_fs_deny_policy(deny);
+
+    let start_res = tool
+        .execute(serde_json::json!({
+            "action": "start",
+            "command": "cat /data/secrets/key"
+        }))
+        .await
+        .unwrap();
+    assert_eq!(start_res["success"], false);
+    assert!(
+        start_res["error"]
+            .as_str()
+            .unwrap()
+            .contains("fs_deny_paths"),
+        "process.start must enforce fs_deny_paths, got: {start_res}"
+    );
+
+    let keys_res = tool
+        .execute(serde_json::json!({
+            "action": "send_keys",
+            "session_name": "test_sess",
+            "keys": "cat /data/secrets/key"
+        }))
+        .await
+        .unwrap();
+    assert_eq!(keys_res["success"], false);
+    assert!(
+        keys_res["error"]
+            .as_str()
+            .unwrap()
+            .contains("fs_deny_paths"),
+        "process.send_keys must enforce fs_deny_paths, got: {keys_res}"
+    );
+
+    let paste_res = tool
+        .execute(serde_json::json!({
+            "action": "paste",
+            "session_name": "test_sess",
+            "text": "cat /data/secrets/key"
+        }))
+        .await
+        .unwrap();
+    assert_eq!(paste_res["success"], false);
+    assert!(
+        paste_res["error"]
+            .as_str()
+            .unwrap()
+            .contains("fs_deny_paths"),
+        "process.paste must enforce fs_deny_paths, got: {paste_res}"
+    );
+}
