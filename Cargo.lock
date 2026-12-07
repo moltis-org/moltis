@@ -8048,6 +8048,7 @@ dependencies = [
  "serde_json",
  "serial_test",
  "sqlx",
+ "subtle",
  "sysinfo",
  "tempfile",
  "thiserror 2.0.18",

@@ -49,6 +49,7 @@ rustls                = { optional = true, workspace = true }
 secrecy               = { workspace = true }
 serde                 = { workspace = true }
 serde_json            = { workspace = true }
+subtle                = { workspace = true }
 sysinfo               = { workspace = true }
 tempfile              = { workspace = true }
 thiserror             = { workspace = true }
