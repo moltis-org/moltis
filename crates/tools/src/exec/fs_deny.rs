@@ -128,8 +128,77 @@ impl ExecFsDenyPolicy {
             }
         }
 
-        for token in &tokens {
-            self.check_token(token, working_dir)?;
+        let mut candidate_dirs: Vec<Option<PathBuf>> = vec![working_dir.map(Path::to_path_buf)];
+
+        for segment in split_command_segments(&tokens) {
+            for token in segment {
+                for dir in &candidate_dirs {
+                    self.check_token(token, dir.as_deref())?;
+                }
+            }
+            self.record_dir_change(segment, &mut candidate_dirs)?;
+        }
+
+        Ok(())
+    }
+
+    /// Track working-directory changes from `cd` / `pushd` segments so
+    /// subsequent relative paths in the same compound command (e.g.
+    /// `cd /data; cat secrets/key`) are resolved against every reachable
+    /// working directory.
+    fn record_dir_change(
+        &self,
+        segment: &[ShellToken],
+        candidate_dirs: &mut Vec<Option<PathBuf>>,
+    ) -> Result<()> {
+        let Some((bin, args)) = resolve_effective_command(segment) else {
+            return Ok(());
+        };
+        if !matches!(bin, "cd" | "pushd") {
+            return Ok(());
+        }
+
+        let mut new_dirs: Vec<PathBuf> = Vec::new();
+        match extract_cd_target(bin, args) {
+            CdTarget::Home => {
+                if let Some(home) = moltis_config::home_dir() {
+                    new_dirs.push(home);
+                }
+            },
+            CdTarget::Path(raw_target) => {
+                for dir in candidate_dirs.iter() {
+                    if let Some(resolved) = resolve_candidate_path(raw_target, dir.as_deref(), true)
+                    {
+                        let real = resolve_real_path_components(&resolved);
+                        let lexical = normalize_lexical(&resolved);
+                        if !new_dirs.contains(&real) {
+                            new_dirs.push(real);
+                        }
+                        if !new_dirs.contains(&lexical) {
+                            new_dirs.push(lexical);
+                        }
+                    }
+                }
+            },
+            CdTarget::Opaque => {
+                // Opaque navigation (`cd -`, `pushd +N`, bare `pushd`) is
+                // already caught by `detect_opaque_construct` under
+                // `on_opaque = deny`. Retain existing candidate_dirs.
+            },
+        }
+
+        for dir in new_dirs {
+            self.check_candidate(&dir)?;
+            let entry = Some(dir);
+            if !candidate_dirs.contains(&entry) {
+                if candidate_dirs.len() >= MAX_TRACKED_DIRS {
+                    return Err(Error::message(
+                        "exec denied: command exceeds tracked working-directory limit while \
+                         tools.exec.fs_deny_paths is configured",
+                    ));
+                }
+                candidate_dirs.push(entry);
+            }
         }
 
         Ok(())
@@ -265,6 +334,7 @@ struct ShellToken {
     value: String,
     is_command_pos: bool,
     is_redirect_target: bool,
+    segment_id: usize,
 }
 
 /// Shell-aware tokenizer that separates words on unquoted whitespace and shell
@@ -279,22 +349,31 @@ fn tokenize_shell_words(command: &str) -> Vec<ShellToken> {
     let mut in_double = false;
     let mut at_command_start = true;
     let mut next_is_redirect = false;
+    let mut segment_id: usize = 0;
     let mut i = 0;
 
     let flush = |current: &mut String,
                  has_token: &mut bool,
                  at_command_start: &mut bool,
                  next_is_redirect: &mut bool,
+                 segment_id: &mut usize,
                  tokens: &mut Vec<ShellToken>| {
         if *has_token {
             let value = std::mem::take(current);
             let is_redirect = *next_is_redirect;
             let is_cmd = *at_command_start && !is_redirect;
+            let tok_segment_id = *segment_id;
             if !is_redirect {
-                // Env-var assignment prefix (`FOO=bar cmd`) leaves the next token
-                // in command position.
-                let is_env_assign = is_cmd && is_shell_assignment(&value);
-                if !is_env_assign {
+                let is_compound_keyword = is_cmd
+                    && matches!(
+                        value.as_str(),
+                        "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "time"
+                    );
+                // Env-var assignment prefix (`FOO=bar cmd`) and compound shell
+                // keywords leave the next token in command position.
+                if is_compound_keyword {
+                    *segment_id += 1;
+                } else if !(is_cmd && is_shell_assignment(&value)) {
                     *at_command_start = false;
                 }
             }
@@ -304,6 +383,7 @@ fn tokenize_shell_words(command: &str) -> Vec<ShellToken> {
                 value,
                 is_command_pos: is_cmd,
                 is_redirect_target: is_redirect,
+                segment_id: tok_segment_id,
             });
         }
     };
@@ -361,6 +441,7 @@ fn tokenize_shell_words(command: &str) -> Vec<ShellToken> {
                         &mut has_token,
                         &mut at_command_start,
                         &mut next_is_redirect,
+                        &mut segment_id,
                         &mut tokens,
                     );
                     i += if chars.get(i + 2) == Some(&'>') {
@@ -376,6 +457,7 @@ fn tokenize_shell_words(command: &str) -> Vec<ShellToken> {
                     &mut has_token,
                     &mut at_command_start,
                     &mut next_is_redirect,
+                    &mut segment_id,
                     &mut tokens,
                 );
                 if matches!(c, '|' | '&') && chars.get(i + 1) == Some(&c) {
@@ -385,6 +467,7 @@ fn tokenize_shell_words(command: &str) -> Vec<ShellToken> {
                 }
                 at_command_start = true;
                 next_is_redirect = false;
+                segment_id += 1;
             },
             '<' | '>' => {
                 // Drop numeric fd prefix glued to redirect (e.g. `2>/etc/passwd`).
@@ -397,6 +480,7 @@ fn tokenize_shell_words(command: &str) -> Vec<ShellToken> {
                         &mut has_token,
                         &mut at_command_start,
                         &mut next_is_redirect,
+                        &mut segment_id,
                         &mut tokens,
                     );
                 }
@@ -417,12 +501,14 @@ fn tokenize_shell_words(command: &str) -> Vec<ShellToken> {
                     &mut has_token,
                     &mut at_command_start,
                     &mut next_is_redirect,
+                    &mut segment_id,
                     &mut tokens,
                 );
                 i += 1;
                 if c == '(' {
                     at_command_start = true;
                 }
+                segment_id += 1;
             },
             w if w.is_whitespace() => {
                 flush(
@@ -430,6 +516,7 @@ fn tokenize_shell_words(command: &str) -> Vec<ShellToken> {
                     &mut has_token,
                     &mut at_command_start,
                     &mut next_is_redirect,
+                    &mut segment_id,
                     &mut tokens,
                 );
                 i += 1;
@@ -447,10 +534,145 @@ fn tokenize_shell_words(command: &str) -> Vec<ShellToken> {
         &mut has_token,
         &mut at_command_start,
         &mut next_is_redirect,
+        &mut segment_id,
         &mut tokens,
     );
 
     tokens
+}
+
+fn split_command_segments(tokens: &[ShellToken]) -> Vec<&[ShellToken]> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    while start < tokens.len() {
+        let seg_id = tokens[start].segment_id;
+        let mut end = start + 1;
+        while end < tokens.len() && tokens[end].segment_id == seg_id {
+            end += 1;
+        }
+        segments.push(&tokens[start..end]);
+        start = end;
+    }
+    segments
+}
+
+/// Extract the effective executable basename and its remaining segment tokens,
+/// skipping leading env assignments (`FOO=bar`), `builtin`, and `command [-p] [--]`.
+/// Returns `None` for `command -v`/`-V` queries or segments with no command word.
+fn resolve_effective_command(segment: &[ShellToken]) -> Option<(&str, &[ShellToken])> {
+    let mut idx = 0;
+    while idx < segment.len() {
+        let tok = &segment[idx];
+        if tok.is_redirect_target {
+            idx += 1;
+            continue;
+        }
+        if tok.is_command_pos && is_shell_assignment(&tok.value) {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+
+    let mut cmd_idx = idx;
+    loop {
+        let tok = segment.get(cmd_idx)?;
+        if tok.is_redirect_target {
+            cmd_idx += 1;
+            continue;
+        }
+        let bin = Path::new(&tok.value)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&tok.value);
+        if bin == "builtin" {
+            cmd_idx += 1;
+            while let Some(arg) = segment.get(cmd_idx) {
+                if arg.is_redirect_target {
+                    cmd_idx += 1;
+                    continue;
+                }
+                if arg.value == "--" {
+                    cmd_idx += 1;
+                }
+                break;
+            }
+            continue;
+        }
+        if bin == "command" {
+            cmd_idx += 1;
+            while let Some(arg) = segment.get(cmd_idx) {
+                if arg.is_redirect_target {
+                    cmd_idx += 1;
+                    continue;
+                }
+                if arg.value == "--" {
+                    cmd_idx += 1;
+                    break;
+                }
+                if arg.value.starts_with('-') && arg.value.len() > 1 {
+                    if arg.value.contains('v') || arg.value.contains('V') {
+                        return None;
+                    }
+                    cmd_idx += 1;
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        return Some((bin, &segment[cmd_idx + 1..]));
+    }
+}
+
+enum CdTarget<'a> {
+    Home,
+    Path(&'a str),
+    Opaque,
+}
+
+fn extract_cd_target<'a>(bin: &str, args: &'a [ShellToken]) -> CdTarget<'a> {
+    let mut end_of_opts = false;
+    for tok in args {
+        if tok.is_redirect_target {
+            continue;
+        }
+        let val = tok.value.as_str();
+        if !end_of_opts {
+            if val == "--" {
+                end_of_opts = true;
+                continue;
+            }
+            if val == "-" {
+                return CdTarget::Opaque;
+            }
+            if bin == "cd"
+                && val.starts_with('-')
+                && val.len() > 1
+                && val[1..].chars().all(|c| matches!(c, 'L' | 'P' | 'e' | '@'))
+            {
+                continue;
+            }
+            if bin == "pushd" {
+                if val == "-n" {
+                    continue;
+                }
+                if (val.starts_with('+') || val.starts_with('-'))
+                    && val.len() > 1
+                    && val[1..].chars().all(|c| c.is_ascii_digit())
+                {
+                    return CdTarget::Opaque;
+                }
+            }
+        }
+        return CdTarget::Path(val);
+    }
+
+    if bin == "cd" {
+        CdTarget::Home
+    } else {
+        CdTarget::Opaque
+    }
 }
 
 fn is_shell_assignment(word: &str) -> bool {
@@ -536,15 +758,27 @@ fn detect_opaque_construct(command: &str, tokens: &[ShellToken]) -> Option<&'sta
                 },
                 '{' => return Some("shell brace expansion ({...})"),
                 '~' => {
-                    let is_plain_home = match chars.get(i + 1) {
-                        None | Some('/') => true,
-                        Some(next) => {
-                            next.is_whitespace()
-                                || matches!(next, ';' | '|' | '&' | '<' | '>' | ')')
-                        },
-                    };
-                    if !is_plain_home {
-                        return Some("tilde expansion (~user)");
+                    // POSIX shells only perform tilde expansion at the start of
+                    // a word or immediately after `=` / `:` (variable
+                    // assignments and option values). Ignore mid-word tildes
+                    // such as Git revisions (`HEAD~1`, `main~2`).
+                    let starts_tilde_prefix = i == 0
+                        || chars[i - 1].is_whitespace()
+                        || matches!(
+                            chars[i - 1],
+                            ';' | '|' | '&' | '(' | '<' | '>' | '\n' | '=' | ':'
+                        );
+                    if starts_tilde_prefix {
+                        let is_plain_home = match chars.get(i + 1) {
+                            None | Some('/') => true,
+                            Some(next) => {
+                                next.is_whitespace()
+                                    || matches!(next, ';' | '|' | '&' | '<' | '>' | ')' | ':')
+                            },
+                        };
+                        if !is_plain_home {
+                            return Some("tilde expansion (~user)");
+                        }
                     }
                 },
                 _ => {},
@@ -554,25 +788,34 @@ fn detect_opaque_construct(command: &str, tokens: &[ShellToken]) -> Option<&'sta
     }
 
     // Check for indirect/delegated execution (`eval`, shells, script interpreters,
-    // `env`, `xargs`, `base64 -d` / `--decode` / `-D`, `find -exec`) that can
-    // read or write arbitrary paths inside quoted payloads or stdin.
-    let mut active_bin: Option<&str> = None;
-    for tok in tokens {
-        if tok.is_command_pos {
-            let bin = Path::new(&tok.value)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&tok.value);
-            if let Some(reason) = opaque_command_reason(bin) {
-                return Some(reason);
-            }
-            active_bin = Some(bin);
-        } else if active_bin == Some("base64")
-            && matches!(tok.value.as_str(), "-d" | "-D" | "--decode")
+    // `env`, `xargs`, `base64 -d` / `--decode` / `-D`, `find -exec`) and opaque
+    // directory-stack navigation (`popd`, `cd -`, `pushd +N`) that can read or
+    // write arbitrary paths invisible to static argv inspection.
+    for segment in split_command_segments(tokens) {
+        let Some((bin, args)) = resolve_effective_command(segment) else {
+            continue;
+        };
+        if let Some(reason) = opaque_command_reason(bin) {
+            return Some(reason);
+        }
+        if bin == "popd" {
+            return Some("directory stack navigation (popd)");
+        }
+        if matches!(bin, "cd" | "pushd") && matches!(extract_cd_target(bin, args), CdTarget::Opaque)
+        {
+            return Some("opaque directory navigation (cd - / pushd)");
+        }
+        if bin == "base64"
+            && args
+                .iter()
+                .any(|tok| matches!(tok.value.as_str(), "-d" | "-D" | "--decode"))
         {
             return Some("base64 decoding");
-        } else if active_bin == Some("find")
-            && matches!(tok.value.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
+        }
+        if bin == "find"
+            && args
+                .iter()
+                .any(|tok| matches!(tok.value.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))
         {
             return Some("find -exec delegation");
         }
@@ -627,6 +870,10 @@ fn opaque_command_reason(bin: &str) -> Option<&'static str> {
 /// inspect (matches POSIX/Linux `PATH_MAX` = 4096). Larger single-dash options
 /// fail closed instead of allocating unbounded memory or skipping suffix checks.
 const MAX_OPTION_PATH_BYTES: usize = 4096;
+
+/// Maximum number of distinct reachable working directories tracked across
+/// `cd` / `pushd` segments within a single command.
+const MAX_TRACKED_DIRS: usize = 32;
 
 fn looks_explicitly_path_like(s: &str) -> bool {
     s.starts_with('/')
@@ -979,6 +1226,13 @@ mod tests {
             "cat /data/{a,secrets}/key",
             "cat ~root/.ssh/id_rsa",
             "cat ~+/.env",
+            "cat<~root/.ssh/id_rsa",
+            "dd if=~root/.ssh/id_rsa",
+            "PATH=/bin:~root/bin ls",
+            "cd - && cat key",
+            "popd && cat key",
+            "pushd +1 && cat key",
+            "command sh -c 'cat /tmp/a'",
         ];
 
         for cmd in opaque_cmds {
@@ -995,8 +1249,9 @@ mod tests {
         // Default ExecOpaquePolicy is Deny (fail-closed when fs_deny_paths is configured).
         assert_eq!(ExecOpaquePolicy::default(), ExecOpaquePolicy::Deny);
 
-        // Quoted literals and escaped metacharacters are NOT expanded by the shell
-        // and must not trigger false positives under on_opaque = deny.
+        // Quoted literals, escaped metacharacters, and mid-word tildes (such as
+        // Git revisions) are NOT expanded by the shell and must not trigger
+        // false positives under on_opaque = deny.
         for safe_cmd in [
             "echo '$HOME'",
             "grep \"foo*\" /tmp/file.txt",
@@ -1007,6 +1262,10 @@ mod tests {
             r"echo \*",
             "cat ~/safe.txt",
             "[ -f /tmp/safe.txt ]",
+            "git diff HEAD~1 HEAD",
+            "git log HEAD~3..HEAD",
+            "git show main~2",
+            "command -v python3",
         ] {
             assert!(
                 deny.check(safe_cmd, Some(Path::new("/tmp"))).is_ok(),
@@ -1014,6 +1273,62 @@ mod tests {
             );
         }
         assert!(warn_p.check("echo $HOME", None).is_ok());
+    }
+
+    #[test]
+    fn tracks_cd_and_pushd_working_directory_changes() {
+        let deny = policy(&["/data/secrets/**"], ExecOpaquePolicy::Deny);
+        let allow = policy(&["/data/secrets/**"], ExecOpaquePolicy::Allow);
+
+        let bypass_cmds = [
+            "cd /data; cat secrets/key",
+            "cd /data && cat secrets/key",
+            "cd -P /data && cat secrets/key",
+            "cd -- /data && cat secrets/key",
+            "cd /data 2>/dev/null; cat secrets/key",
+            "pushd /data && cat secrets/key",
+            "pushd -n /data && cat secrets/key",
+            "cd /data/secrets && ls",
+            "cd /data/sub && cd .. && cat secrets/key",
+            "command cd /data; cat secrets/key",
+            "builtin cd /data; cat secrets/key",
+            "if true; then cd /data; fi; cat secrets/key",
+        ];
+
+        for cmd in bypass_cmds {
+            assert!(
+                deny.check(cmd, Some(Path::new("/tmp"))).is_err(),
+                "on_opaque=deny must block cd/pushd bypass '{cmd}'"
+            );
+            assert!(
+                allow.check(cmd, Some(Path::new("/tmp"))).is_err(),
+                "on_opaque=allow must still block cd/pushd path bypass '{cmd}'"
+            );
+        }
+
+        // Conditional or subshell `cd` away from `/data` must not drop `/data`
+        // from the tracked candidate directories for subsequent segments.
+        assert!(
+            deny.check(
+                "false && cd /tmp; cat secrets/key",
+                Some(Path::new("/data"))
+            )
+            .is_err()
+        );
+        assert!(
+            deny.check(
+                "(cd /tmp; echo ok); cat secrets/key",
+                Some(Path::new("/data"))
+            )
+            .is_err()
+        );
+
+        // Benign `cd` commands outside denied paths still pass.
+        assert!(deny.check("cd /tmp && ls", Some(Path::new("/tmp"))).is_ok());
+        assert!(
+            deny.check("cd /tmp && cat README.md", Some(Path::new("/tmp")))
+                .is_ok()
+        );
     }
 
     #[test]

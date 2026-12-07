@@ -455,3 +455,155 @@ async fn test_cgroup_sandbox_exec_fails_closed_with_fs_allow_paths() {
         "expected fail-closed fs_allow_paths error on cgroup exec, got: {err}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_fs_allow_paths_native_ops_are_rooted_and_reject_symlinks() {
+    let allowed_dir = tempfile::tempdir().unwrap();
+    let secret_dir = tempfile::tempdir().unwrap();
+
+    let nested_dir = allowed_dir.path().join("nested");
+    std::fs::create_dir(&nested_dir).unwrap();
+    let ok_file = nested_dir.join("ok.txt");
+    std::fs::write(&ok_file, "safe-content").unwrap();
+
+    let secret_file = secret_dir.path().join("secret.txt");
+    std::fs::write(&secret_file, "top-secret").unwrap();
+
+    // Symlink to an outside file and symlink to an outside directory inside allowed_dir.
+    let file_escape = allowed_dir.path().join("file_escape.txt");
+    std::os::unix::fs::symlink(&secret_file, &file_escape).unwrap();
+    let dir_escape = allowed_dir.path().join("dir_escape");
+    std::os::unix::fs::symlink(secret_dir.path(), &dir_escape).unwrap();
+
+    let cfg = SandboxConfig {
+        fs_allow_paths: vec![allowed_dir.path().to_path_buf()],
+        ..SandboxConfig::default()
+    };
+    let sandbox = RestrictedHostSandbox::new(cfg);
+    let id = SandboxId {
+        scope: SandboxScope::Session,
+        key: "test-rh-rooted".into(),
+    };
+
+    // Reading a normal nested file within fs_allow_paths succeeds.
+    match sandbox
+        .read_file(&id, &ok_file.display().to_string(), 1024)
+        .await
+        .unwrap()
+    {
+        SandboxReadResult::Ok(bytes) => assert_eq!(bytes, b"safe-content"),
+        other => panic!("expected Ok, got {other:?}"),
+    }
+
+    // Writing a normal nested file within fs_allow_paths succeeds.
+    let new_file = nested_dir.join("written.txt");
+    assert!(
+        sandbox
+            .write_file(&id, &new_file.display().to_string(), b"written-data")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(std::fs::read_to_string(&new_file).unwrap(), "written-data");
+
+    // Listing allowed_dir returns only regular files inside it and skips symlinks.
+    let listed = sandbox
+        .list_files(&id, &allowed_dir.path().display().to_string())
+        .await
+        .unwrap();
+    assert_eq!(listed.files, vec![
+        ok_file.display().to_string(),
+        new_file.display().to_string(),
+    ]);
+
+    // Symlink escapes via read_file, write_file, and list_files are rejected.
+    assert!(
+        sandbox
+            .read_file(&id, &file_escape.display().to_string(), 1024)
+            .await
+            .is_err()
+    );
+    assert!(
+        sandbox
+            .read_file(
+                &id,
+                &dir_escape.join("secret.txt").display().to_string(),
+                1024
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        sandbox
+            .write_file(&id, &file_escape.display().to_string(), b"overwrite")
+            .await
+            .is_err()
+    );
+    assert!(
+        sandbox
+            .write_file(
+                &id,
+                &dir_escape.join("pwned.txt").display().to_string(),
+                b"overwrite"
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        sandbox
+            .list_files(&id, &dir_escape.display().to_string())
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(&secret_file).unwrap(), "top-secret");
+
+    // Direct openat-rooted helpers reject symlinks even without the upfront
+    // canonicalize check (closing the TOCTOU symlink-swap window).
+    let canon_allowed = std::fs::canonicalize(allowed_dir.path()).unwrap();
+    assert!(
+        host_read::native_host_read_file_within_root(
+            &canon_allowed,
+            std::path::Path::new("file_escape.txt"),
+            &file_escape.display().to_string(),
+            1024,
+        )
+        .await
+        .is_err(),
+        "rooted read must fail closed with O_NOFOLLOW on symlink target"
+    );
+    assert!(
+        host_read::native_host_read_file_within_root(
+            &canon_allowed,
+            std::path::Path::new("dir_escape/secret.txt"),
+            &dir_escape.join("secret.txt").display().to_string(),
+            1024,
+        )
+        .await
+        .is_err(),
+        "rooted read must fail closed with O_DIRECTORY|O_NOFOLLOW on symlink parent"
+    );
+    assert!(
+        host_read::native_host_list_files_within_root(
+            &canon_allowed,
+            std::path::Path::new("dir_escape"),
+            &dir_escape.display().to_string(),
+        )
+        .await
+        .is_err(),
+        "rooted list_files must fail closed on symlink target directory"
+    );
+    let write_denied = host_write::native_host_write_file_within_root(
+        &canon_allowed,
+        std::path::Path::new("dir_escape/pwned.txt"),
+        &dir_escape.join("pwned.txt").display().to_string(),
+        b"overwrite",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        write_denied.expect("expected path_denied payload")["kind"],
+        "path_denied"
+    );
+    assert!(!secret_dir.path().join("pwned.txt").exists());
+}
