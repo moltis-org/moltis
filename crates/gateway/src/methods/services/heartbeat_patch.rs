@@ -96,4 +96,42 @@ mod tests {
         assert!(saved.model.is_none());
         Ok(())
     }
+
+    #[test]
+    fn update_preserves_and_patches_tool_controls() -> anyhow::Result<()> {
+        let current = HeartbeatConfig {
+            tool_controls: moltis_config::schema::AgentToolControls {
+                active_tools: Some(vec!["check_notifications".into()]),
+                tool_choice: Some(moltis_config::schema::ToolChoice::Auto),
+                session_key: None,
+            },
+            ..Default::default()
+        };
+
+        // Omitting tool_controls leaves it intact.
+        let preserved = apply_heartbeat_patch(&current, &serde_json::json!({"every": "15m"}))?;
+        assert_eq!(preserved.tool_controls, current.tool_controls);
+
+        // Providing tool_controls updates it.
+        let updated = apply_heartbeat_patch(
+            &current,
+            &serde_json::json!({
+                "tool_controls": {
+                    "active_tools": ["send_message"],
+                    "tool_choice": {"type": "tool", "name": "send_message"}
+                }
+            }),
+        )?;
+        assert_eq!(
+            updated.tool_controls.active_tools.as_deref(),
+            Some(&["send_message".to_string()][..])
+        );
+        assert_eq!(
+            updated.tool_controls.tool_choice,
+            Some(moltis_config::schema::ToolChoice::Tool {
+                name: "send_message".into()
+            })
+        );
+        Ok(())
+    }
 }

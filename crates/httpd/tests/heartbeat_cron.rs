@@ -29,13 +29,19 @@ use moltis_cron::types::{CronJob, CronJobCreate, CronJobPatch};
 /// A mock cron service that stores jobs in memory for testing.
 struct MockCronService {
     jobs: Arc<Mutex<HashMap<String, CronJob>>>,
+    active_hours: Arc<Mutex<Option<Value>>>,
 }
 
 impl MockCronService {
     fn new() -> Self {
         Self {
             jobs: Arc::new(Mutex::new(HashMap::new())),
+            active_hours: Arc::new(Mutex::new(None)),
         }
+    }
+
+    fn get_active_hours(&self) -> Option<Value> {
+        self.active_hours.lock().unwrap().clone()
     }
 
     fn get_job(&self, name: &str) -> Option<CronJob> {
@@ -162,6 +168,11 @@ impl CronService for MockCronService {
             .ok_or_else(|| "missing 'id'".to_string())?;
         let _limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
         Ok(serde_json::json!([]))
+    }
+
+    async fn set_heartbeat_active_hours(&self, active_hours: Option<Value>) -> ServiceResult {
+        *self.active_hours.lock().unwrap() = active_hours;
+        Ok(serde_json::json!({ "updated": true }))
     }
 }
 
@@ -577,6 +588,133 @@ async fn heartbeat_update_disabled_with_prompt_does_not_create_job() {
         mock_cron.get_job("__heartbeat__").is_none(),
         "heartbeat cron job should NOT be created when disabled"
     );
+
+    ws.close(None).await.ok();
+}
+
+#[tokio::test]
+async fn heartbeat_update_propagates_tool_controls_and_active_hours() {
+    let (addr, mock_cron) = start_test_server_with_mock_cron().await;
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/chat"))
+        .await
+        .expect("ws connect failed");
+
+    let connect_frame = serde_json::json!({
+        "type": "req",
+        "id": "test-connect",
+        "method": "connect",
+        "params": {
+            "minProtocol": 3,
+            "maxProtocol": 4,
+            "client": {
+                "id": "test-client",
+                "version": "0.0.1",
+                "platform": "test",
+                "mode": "operator"
+            }
+        }
+    });
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        connect_frame.to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let _ = ws.next().await.unwrap().unwrap();
+
+    // Create heartbeat job with explicit tool_controls and active_hours.
+    let create_req = serde_json::json!({
+        "type": "req",
+        "id": "hb-tc-create",
+        "method": "heartbeat.update",
+        "params": {
+            "enabled": true,
+            "every": "30m",
+            "prompt": "Check notifications",
+            "active_hours": {
+                "start": "07:00",
+                "end": "23:00",
+                "timezone": "Europe/Berlin"
+            },
+            "tool_controls": {
+                "active_tools": ["check_notifications", "send_message"],
+                "tool_choice": { "type": "tool", "name": "check_notifications" }
+            }
+        }
+    });
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        create_req.to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let msg = ws.next().await.unwrap().unwrap();
+    let frame: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+    assert_eq!(frame["ok"], true, "heartbeat.update failed: {frame:?}");
+
+    let created = mock_cron.get_job("__heartbeat__").unwrap();
+    match &created.payload {
+        moltis_cron::types::CronPayload::AgentTurn { tool_controls, .. } => {
+            assert_eq!(
+                tool_controls.active_tools.as_deref(),
+                Some(
+                    &[
+                        "check_notifications".to_string(),
+                        "send_message".to_string()
+                    ][..]
+                )
+            );
+            assert_eq!(
+                tool_controls.tool_choice,
+                Some(moltis_config::schema::ToolChoice::Tool {
+                    name: "check_notifications".into()
+                })
+            );
+        },
+        other => panic!("expected AgentTurn payload, got {other:?}"),
+    }
+    let synced_hours = mock_cron
+        .get_active_hours()
+        .expect("active_hours should be synced to cron service");
+    assert_eq!(synced_hours["start"], "07:00");
+    assert_eq!(synced_hours["end"], "23:00");
+    assert_eq!(synced_hours["timezone"], "Europe/Berlin");
+
+    // Subsequent update omitting tool_controls preserves it on the job payload.
+    let update_req = serde_json::json!({
+        "type": "req",
+        "id": "hb-tc-update",
+        "method": "heartbeat.update",
+        "params": {
+            "every": "15m"
+        }
+    });
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        update_req.to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let msg = ws.next().await.unwrap().unwrap();
+    let frame: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+    assert_eq!(
+        frame["ok"], true,
+        "second heartbeat.update failed: {frame:?}"
+    );
+
+    let updated = mock_cron.get_job("__heartbeat__").unwrap();
+    match &updated.payload {
+        moltis_cron::types::CronPayload::AgentTurn { tool_controls, .. } => {
+            assert_eq!(
+                tool_controls.active_tools.as_deref(),
+                Some(
+                    &[
+                        "check_notifications".to_string(),
+                        "send_message".to_string()
+                    ][..]
+                )
+            );
+        },
+        other => panic!("expected AgentTurn payload, got {other:?}"),
+    }
 
     ws.close(None).await.ok();
 }

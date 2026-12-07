@@ -240,6 +240,9 @@ pub struct HeartbeatConfig {
     /// Prevents exec-completion callbacks from re-waking the heartbeat in a tight loop.
     /// Defaults to "5m". Set to "0" to disable.
     pub wake_cooldown: String,
+    /// Per-turn tool visibility and provider tool-choice controls for heartbeat turns.
+    #[serde(default, skip_serializing_if = "AgentToolControls::is_empty")]
+    pub tool_controls: AgentToolControls,
 }
 
 impl Default for HeartbeatConfig {
@@ -258,6 +261,7 @@ impl Default for HeartbeatConfig {
             sandbox_enabled: true,
             sandbox_image: None,
             wake_cooldown: "5m".into(),
+            tool_controls: AgentToolControls::default(),
         }
     }
 }

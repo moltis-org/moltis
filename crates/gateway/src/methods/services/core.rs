@@ -434,22 +434,27 @@ pub(super) fn register(reg: &mut MethodRegistry) {
                         != moltis_cron::heartbeat::HeartbeatPromptSource::Default;
                     let effective_enabled = patch.enabled && has_prompt;
 
+                    // Propagate updated active hours to the live cron scheduler.
+                    if let Ok(hours_val) = serde_json::to_value(&patch.active_hours)
+                        && let Err(e) = ctx
+                            .state
+                            .services
+                            .cron
+                            .set_heartbeat_active_hours(Some(hours_val))
+                            .await
+                    {
+                        tracing::warn!(error = %e, "failed to update live heartbeat active_hours");
+                    }
+
                     if let Some(hb_job) = jobs.iter().find(|j| j.id == "__heartbeat__") {
                         let job_patch = moltis_cron::types::CronJobPatch {
                             schedule: Some(moltis_cron::types::CronSchedule::Every {
                                 every_ms: interval_ms,
                                 anchor_ms: None,
                             }),
-                            payload: Some(moltis_cron::types::CronPayload::AgentTurn {
-                                message: prompt,
-                                model: patch.model.clone(),
-                                agent_id: patch.agent_id.clone(),
-                                timeout_secs: None,
-                                tool_controls: Default::default(),
-                                deliver: patch.deliver,
-                                channel: patch.channel.clone(),
-                                to: patch.to.clone(),
-                            }),
+                            payload: Some(moltis_cron::heartbeat::build_heartbeat_payload(
+                                &patch, prompt,
+                            )),
                             enabled: Some(effective_enabled),
                             sandbox: Some(moltis_cron::types::CronSandboxConfig {
                                 enabled: patch.sandbox_enabled,
@@ -476,16 +481,9 @@ pub(super) fn register(reg: &mut MethodRegistry) {
                                 every_ms: interval_ms,
                                 anchor_ms: None,
                             },
-                            payload: moltis_cron::types::CronPayload::AgentTurn {
-                                message: prompt,
-                                model: patch.model.clone(),
-                                agent_id: patch.agent_id.clone(),
-                                timeout_secs: None,
-                                tool_controls: Default::default(),
-                                deliver: patch.deliver,
-                                channel: patch.channel.clone(),
-                                to: patch.to.clone(),
-                            },
+                            payload: moltis_cron::heartbeat::build_heartbeat_payload(
+                                &patch, prompt,
+                            ),
                             session_target: moltis_cron::types::SessionTarget::Named("heartbeat".into()),
                             delete_after_run: false,
                             enabled: effective_enabled,

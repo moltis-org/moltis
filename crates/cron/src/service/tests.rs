@@ -1170,3 +1170,274 @@ async fn test_zero_wake_cooldown_disables_guard() {
         "wake should proceed when cooldown is zero (disabled)"
     );
 }
+
+// ── heartbeat active hours ───────────────────────────────────────────────
+
+fn utc_ms(year: i32, month: u32, day: u32, hour: u32, min: u32) -> u64 {
+    use chrono::TimeZone;
+    Utc.with_ymd_and_hms(year, month, day, hour, min, 0)
+        .unwrap()
+        .timestamp_millis() as u64
+}
+
+fn make_svc_with_active_hours(start: &str, end: &str, timezone: &str) -> Arc<CronService> {
+    CronService::with_events_queue(
+        Arc::new(InMemoryStore::new()),
+        noop_system_event(),
+        noop_agent_turn(),
+        None,
+        RateLimitConfig::default(),
+        DEFAULT_WAKE_COOLDOWN_MS,
+        SystemEventsQueue::new(),
+        Some(ActiveHoursConfig {
+            start: start.into(),
+            end: end.into(),
+            timezone: timezone.into(),
+        }),
+    )
+}
+
+async fn add_heartbeat_due_at(svc: &Arc<CronService>, every_ms: u64, due_at_ms: u64) {
+    svc.add(CronJobCreate {
+        id: Some("__heartbeat__".into()),
+        name: "__heartbeat__".into(),
+        schedule: CronSchedule::Every {
+            every_ms,
+            anchor_ms: None,
+        },
+        payload: CronPayload::AgentTurn {
+            message: "tick".into(),
+            model: None,
+            agent_id: None,
+            timeout_secs: None,
+            tool_controls: Default::default(),
+            deliver: false,
+            channel: None,
+            to: None,
+        },
+        session_target: SessionTarget::Named("heartbeat".into()),
+        delete_after_run: false,
+        enabled: true,
+        system: true,
+        sandbox: CronSandboxConfig::default(),
+        wake_mode: CronWakeMode::default(),
+    })
+    .await
+    .unwrap();
+
+    svc.update_job_state("__heartbeat__", |state| {
+        state.next_run_at_ms = Some(due_at_ms);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn heartbeat_default_window_skips_before_0800_and_runs_inside() {
+    let svc = make_svc_with_active_hours("08:00", "24:00", "UTC");
+    let at_0300 = utc_ms(2026, 1, 15, 3, 0);
+    let at_0800 = utc_ms(2026, 1, 15, 8, 0);
+    add_heartbeat_due_at(&svc, 30 * 60_000, at_0300).await;
+
+    // 03:00 UTC is outside [08:00, 24:00) → skipped and deferred to 08:00 UTC.
+    svc.process_due_jobs_at(at_0300).await;
+    {
+        let jobs = svc.jobs.read().await;
+        assert!(jobs[0].state.running_at_ms.is_none());
+        assert_eq!(jobs[0].state.next_run_at_ms, Some(at_0800));
+    }
+
+    // At 08:00 UTC the window is open → heartbeat runs.
+    svc.process_due_jobs_at(at_0800).await;
+    {
+        let jobs = svc.jobs.read().await;
+        assert_eq!(jobs[0].state.running_at_ms, Some(at_0800));
+    }
+}
+
+#[tokio::test]
+async fn heartbeat_enforces_configured_timezone_window() {
+    // Issue #1205 repro: 07:00–23:00 Europe/Berlin (CET = UTC+1 in Jan).
+    let svc = make_svc_with_active_hours("07:00", "23:00", "Europe/Berlin");
+    let berlin_2330 = utc_ms(2026, 1, 15, 22, 30);
+    let berlin_0700_next = utc_ms(2026, 1, 16, 6, 0);
+    add_heartbeat_due_at(&svc, 30 * 60_000, berlin_2330).await;
+
+    svc.process_due_jobs_at(berlin_2330).await;
+    {
+        let jobs = svc.jobs.read().await;
+        assert!(jobs[0].state.running_at_ms.is_none());
+        assert_eq!(jobs[0].state.next_run_at_ms, Some(berlin_0700_next));
+    }
+
+    svc.process_due_jobs_at(berlin_0700_next).await;
+    {
+        let jobs = svc.jobs.read().await;
+        assert_eq!(jobs[0].state.running_at_ms, Some(berlin_0700_next));
+    }
+}
+
+#[tokio::test]
+async fn heartbeat_overnight_window_allows_night_and_skips_day() {
+    let svc = make_svc_with_active_hours("22:00", "06:00", "UTC");
+    let at_1200 = utc_ms(2026, 1, 15, 12, 0);
+    let at_2200 = utc_ms(2026, 1, 15, 22, 0);
+    let at_0200 = utc_ms(2026, 1, 16, 2, 0);
+    add_heartbeat_due_at(&svc, 30 * 60_000, at_1200).await;
+
+    // Midday is outside 22:00–06:00 → deferred to 22:00.
+    svc.process_due_jobs_at(at_1200).await;
+    {
+        let jobs = svc.jobs.read().await;
+        assert!(jobs[0].state.running_at_ms.is_none());
+        assert_eq!(jobs[0].state.next_run_at_ms, Some(at_2200));
+    }
+
+    // 22:00 is inside → runs.
+    svc.process_due_jobs_at(at_2200).await;
+    {
+        let jobs = svc.jobs.read().await;
+        assert_eq!(jobs[0].state.running_at_ms, Some(at_2200));
+    }
+
+    // 02:00 is inside → runs.
+    svc.update_job_state("__heartbeat__", |s| {
+        s.running_at_ms = None;
+        s.next_run_at_ms = Some(at_0200);
+    })
+    .await;
+    svc.process_due_jobs_at(at_0200).await;
+    {
+        let jobs = svc.jobs.read().await;
+        assert_eq!(jobs[0].state.running_at_ms, Some(at_0200));
+    }
+}
+
+#[tokio::test]
+async fn heartbeat_daily_interval_with_end_2400_defers_to_opening_not_full_day() {
+    const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
+    let svc = make_svc_with_active_hours("08:00", "24:00", "UTC");
+    let at_0200 = utc_ms(2026, 1, 15, 2, 0);
+    let at_0800 = utc_ms(2026, 1, 15, 8, 0);
+    add_heartbeat_due_at(&svc, DAY_MS, at_0200).await;
+
+    svc.process_due_jobs_at(at_0200).await;
+    let jobs = svc.jobs.read().await;
+    assert!(jobs[0].state.running_at_ms.is_none());
+    assert_eq!(jobs[0].state.next_run_at_ms, Some(at_0800));
+}
+
+#[tokio::test]
+async fn heartbeat_empty_window_skips_and_rolls_forward() {
+    let svc = make_svc_with_active_hours("12:00", "12:00", "UTC");
+    let at_1200 = utc_ms(2026, 1, 15, 12, 0);
+    add_heartbeat_due_at(&svc, 30_000, at_1200).await;
+
+    svc.process_due_jobs_at(at_1200).await;
+    let jobs = svc.jobs.read().await;
+    assert!(jobs[0].state.running_at_ms.is_none());
+    assert!(jobs[0].state.next_run_at_ms.is_some_and(|t| t > at_1200));
+}
+
+#[tokio::test]
+async fn heartbeat_explicit_wake_bypasses_active_hours_once() {
+    let svc = make_svc_with_active_hours("12:00", "12:00", "UTC");
+    add_heartbeat_due_at(&svc, 30_000, now_ms()).await;
+
+    svc.wake(WAKE_REASON_CRON_EVENT).await;
+    svc.process_due_jobs().await;
+    {
+        let jobs = svc.jobs.read().await;
+        assert!(
+            jobs[0].state.running_at_ms.is_some(),
+            "explicit wake must not be suppressed by active_hours"
+        );
+    }
+
+    // Next scheduled firing is gated again once the wake is spent.
+    let at_0300 = utc_ms(2026, 1, 15, 3, 0);
+    svc.update_job_state("__heartbeat__", |s| {
+        s.running_at_ms = None;
+        s.next_run_at_ms = Some(at_0300);
+    })
+    .await;
+    svc.process_due_jobs_at(at_0300).await;
+    {
+        let jobs = svc.jobs.read().await;
+        assert!(
+            jobs[0].state.running_at_ms.is_none(),
+            "spent wake must not let subsequent scheduled runs bypass active_hours"
+        );
+    }
+}
+
+#[tokio::test]
+async fn heartbeat_active_hours_live_update_and_non_heartbeat_unaffected() {
+    let svc = make_svc_with_active_hours("08:00", "24:00", "UTC");
+    let at_0300 = utc_ms(2026, 1, 15, 3, 0);
+    add_heartbeat_due_at(&svc, 30 * 60_000, at_0300).await;
+
+    // Add a regular user cron job due at the same excluded time.
+    let user_job = svc
+        .add(CronJobCreate {
+            id: None,
+            name: "nightly-report".into(),
+            schedule: CronSchedule::Every {
+                every_ms: 60_000,
+                anchor_ms: None,
+            },
+            payload: CronPayload::SystemEvent {
+                text: "nightly".into(),
+            },
+            session_target: SessionTarget::Main,
+            delete_after_run: false,
+            enabled: true,
+            system: false,
+            sandbox: CronSandboxConfig::default(),
+            wake_mode: CronWakeMode::default(),
+        })
+        .await
+        .unwrap();
+    svc.update_job_state(&user_job.id, |s| s.next_run_at_ms = Some(at_0300))
+        .await;
+
+    // At 03:00 UTC, user job runs while heartbeat is deferred.
+    svc.process_due_jobs_at(at_0300).await;
+    {
+        let jobs = svc.jobs.read().await;
+        let hb = jobs.iter().find(|j| j.id == "__heartbeat__").unwrap();
+        let u = jobs.iter().find(|j| j.id == user_job.id).unwrap();
+        assert!(hb.state.running_at_ms.is_none());
+        assert_eq!(u.state.running_at_ms, Some(at_0300));
+    }
+
+    // Live-update active_hours to 00:00–24:00; heartbeat now runs at 03:00 UTC.
+    svc.set_heartbeat_active_hours(Some(ActiveHoursConfig {
+        start: "00:00".into(),
+        end: "24:00".into(),
+        timezone: "UTC".into(),
+    }))
+    .await;
+    svc.update_job_state("__heartbeat__", |s| s.next_run_at_ms = Some(at_0300))
+        .await;
+    svc.process_due_jobs_at(at_0300).await;
+    {
+        let jobs = svc.jobs.read().await;
+        let hb = jobs.iter().find(|j| j.id == "__heartbeat__").unwrap();
+        assert_eq!(hb.state.running_at_ms, Some(at_0300));
+    }
+}
+
+#[tokio::test]
+async fn heartbeat_without_configured_active_hours_runs_unrestricted() {
+    let svc = CronService::new(
+        Arc::new(InMemoryStore::new()),
+        noop_system_event(),
+        noop_agent_turn(),
+    );
+    let at_0300 = utc_ms(2026, 1, 15, 3, 0);
+    add_heartbeat_due_at(&svc, 30 * 60_000, at_0300).await;
+
+    svc.process_due_jobs_at(at_0300).await;
+    let jobs = svc.jobs.read().await;
+    assert_eq!(jobs[0].state.running_at_ms, Some(at_0300));
+}

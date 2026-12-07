@@ -299,3 +299,84 @@ external_url = "https://moltis.example.com"
         "external_url should be a known field, got: {unknown:?}"
     );
 }
+
+#[test]
+fn heartbeat_tool_controls_is_known_and_validated() {
+    let valid = r#"
+[heartbeat]
+enabled = true
+every = "30m"
+
+[heartbeat.tool_controls]
+active_tools = ["check_notifications", "send_message"]
+
+[heartbeat.tool_controls.tool_choice]
+type = "tool"
+name = "check_notifications"
+"#;
+    let result = validate_toml_str(valid);
+    let errors: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error || d.category == "unknown-field")
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "expected no errors for valid heartbeat.tool_controls, got: {errors:?}"
+    );
+
+    let cfg: MoltisConfig = toml::from_str(valid).unwrap();
+    assert_eq!(
+        cfg.heartbeat.tool_controls.active_tools.as_deref(),
+        Some(
+            &[
+                "check_notifications".to_string(),
+                "send_message".to_string()
+            ][..]
+        )
+    );
+    assert_eq!(
+        cfg.heartbeat.tool_controls.tool_choice,
+        Some(crate::schema::ToolChoice::Tool {
+            name: "check_notifications".into()
+        })
+    );
+
+    // Forced tool_choice missing from active_tools must produce an error.
+    let mismatch = r#"
+[heartbeat.tool_controls]
+active_tools = ["send_message"]
+
+[heartbeat.tool_controls.tool_choice]
+type = "tool"
+name = "check_notifications"
+"#;
+    let result = validate_toml_str(mismatch);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error
+                && d.path == "heartbeat.tool_controls"
+                && d.message.contains("must be included in active_tools")),
+        "expected error for mismatched heartbeat.tool_controls, got: {:?}",
+        result.diagnostics
+    );
+
+    // Empty forced tool_choice name must produce an error.
+    let empty_name = r#"
+[heartbeat.tool_controls.tool_choice]
+type = "tool"
+name = "   "
+"#;
+    let result = validate_toml_str(empty_name);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error
+                && d.path == "heartbeat.tool_controls.tool_choice.name"),
+        "expected error for empty heartbeat tool_choice name, got: {:?}",
+        result.diagnostics
+    );
+}
