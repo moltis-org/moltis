@@ -156,16 +156,14 @@ impl ProcessTool {
         self
     }
 
-    fn check_host_fs_policy(
-        &self,
-        target: &ExecutionTarget,
-        inner_command: Option<&str>,
-    ) -> anyhow::Result<()> {
-        if target.runs_on_host()
-            && self
-                .sandbox_router
-                .as_ref()
-                .is_some_and(|r| !r.config().fs_allow_paths.is_empty())
+    fn check_host_fs_policy(&self, target: &ExecutionTarget) -> anyhow::Result<()> {
+        if !target.runs_on_host() {
+            return Ok(());
+        }
+        if self
+            .sandbox_router
+            .as_ref()
+            .is_some_and(|r| !r.config().fs_allow_paths.is_empty())
         {
             return Err(anyhow::anyhow!(
                 "host tmux process tool is disabled when tools.exec.sandbox.fs_allow_paths is \
@@ -174,18 +172,13 @@ impl ProcessTool {
                  sandbox instead"
             ));
         }
-        let (Some(policy), Some(cmd)) = (&self.fs_deny_policy, inner_command) else {
-            return Ok(());
-        };
-        let child_home = match target {
-            ExecutionTarget::HostViaBackend { backend, .. }
-                if backend.backend_name() == "restricted-host" =>
-            {
-                Some(std::path::PathBuf::from("/tmp"))
-            },
-            _ => moltis_config::home_dir(),
-        };
-        policy.check_with_home(cmd, None, child_home.as_deref())?;
+        if self.fs_deny_policy.is_some() {
+            return Err(anyhow::anyhow!(
+                "host tmux process tool is disabled when tools.exec.fs_deny_paths is configured \
+                 because stateful tmux panes can assemble commands across separate keystrokes; \
+                 use the exec tool or a container sandbox instead"
+            ));
+        }
         Ok(())
     }
 
@@ -274,7 +267,7 @@ impl ProcessTool {
         tmux_args: &str,
         timeout_secs: u64,
     ) -> anyhow::Result<crate::exec::ExecResult> {
-        self.check_host_fs_policy(target, None)?;
+        self.check_host_fs_policy(target)?;
         let command = format!("tmux {tmux_args}");
         let working_dir = if target.runs_on_host() {
             let dir = moltis_config::home_dir().unwrap_or_else(moltis_config::data_dir);
@@ -338,7 +331,7 @@ impl ProcessTool {
 
         let target = self.resolve_target(session_key).await;
         if target.runs_on_host() {
-            if let Err(e) = self.check_host_fs_policy(&target, Some(command)) {
+            if let Err(e) = self.check_host_fs_policy(&target) {
                 return ProcessResult::err(format!("failed to start tmux session: {e}"));
             }
             let approval_cmd = format!("tmux {tmux_cmd}");
@@ -421,7 +414,7 @@ impl ProcessTool {
         let tmux_cmd = format!("send-keys -t '{session_name}' '{escaped_keys}'");
         let target = self.resolve_target(session_key).await;
         if target.runs_on_host() {
-            if let Err(e) = self.check_host_fs_policy(&target, Some(keys)) {
+            if let Err(e) = self.check_host_fs_policy(&target) {
                 return ProcessResult::err(format!("failed to send keys: {e}"));
             }
             let approval_cmd = format!("tmux {tmux_cmd}");
@@ -469,7 +462,7 @@ impl ProcessTool {
 
         let target = self.resolve_target(session_key).await;
         if target.runs_on_host() {
-            if let Err(e) = self.check_host_fs_policy(&target, Some(text)) {
+            if let Err(e) = self.check_host_fs_policy(&target) {
                 return ProcessResult::err(format!("failed to paste: {e}"));
             }
             let approval_cmd = format!("tmux {set_cmd} && tmux {paste_cmd}");

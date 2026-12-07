@@ -372,13 +372,13 @@ impl ExecFsDenyPolicy {
             return Ok(());
         }
 
-        // For `key=value` or `--flag=value` (e.g. `dd if=/etc/shadow`, `--file=/data/secrets/key`),
+        // For `key=value` or `--flag=value` (e.g. `dd if=/etc/shadow`,
+        // `--file=/data/secrets/key`, `-F upload=@/data/secrets/key`),
         // inspect the value portion as a candidate path.
         if let Some((_, rhs)) = val.split_once('=')
             && !rhs.is_empty()
-            && let Some(p) = resolve_candidate_path(rhs, working_dir, home_dir, true)?
         {
-            self.check_candidate(&p, is_recursive)?;
+            self.check_value_candidates(rhs, working_dir, home_dir, true, is_recursive)?;
         }
 
         // Command names like `cat` or `git` without `/` are executables, not paths.
@@ -389,17 +389,51 @@ impl ExecFsDenyPolicy {
         // Handle option tokens starting with `-` (unless this is a redirect target):
         // short options can carry attached path values without whitespace or `=`
         // (e.g. `grep -f/data/secrets/patterns`, `grep -nnnnnnnnf.env`,
-        // `grep -f../secrets/key`, `tar -C/data/secrets`).
+        // `grep -f../secrets/key`, `tar -C/data/secrets`, `curl -d@/data/secrets/key`).
         if !token.is_redirect_target && val.starts_with('-') {
             return self.check_attached_option_paths(val, working_dir, home_dir, is_recursive);
         }
 
-        if let Some(p) =
-            resolve_candidate_path(val, working_dir, home_dir, token.is_redirect_target)?
+        self.check_value_candidates(
+            val,
+            working_dir,
+            home_dir,
+            token.is_redirect_target,
+            is_recursive,
+        )
+    }
+
+    /// Check a candidate argument value, also inspecting `@<path>` / `<<path>`
+    /// file-read prefixes (used by `curl --data-binary @/path`, `curl -F k=@/path`,
+    /// `curl -F k=</path`, compiler `@argsfile`) and `:`-separated path specs
+    /// (such as bind mounts `/data/secrets:/x` or `scp /data/secrets/key host:/tmp`).
+    fn check_value_candidates(
+        &self,
+        val: &str,
+        working_dir: Option<&Path>,
+        home_dir: Option<&Path>,
+        allow_bare_name: bool,
+        is_recursive: bool,
+    ) -> Result<()> {
+        if let Some(p) = resolve_candidate_path(val, working_dir, home_dir, allow_bare_name)? {
+            self.check_candidate(&p, is_recursive)?;
+        }
+        if let Some(stripped) = val.strip_prefix('@').or_else(|| val.strip_prefix('<'))
+            && !stripped.is_empty()
+            && let Some(p) = resolve_candidate_path(stripped, working_dir, home_dir, true)?
         {
             self.check_candidate(&p, is_recursive)?;
         }
-
+        if !is_url_like(val) && strip_file_url_prefix(val).is_none() && val.contains(':') {
+            for part in val.split(':') {
+                let part = part.strip_prefix('@').unwrap_or(part);
+                if looks_explicitly_path_like(part)
+                    && let Some(p) = resolve_candidate_path(part, working_dir, home_dir, true)?
+                {
+                    self.check_candidate(&p, is_recursive)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -429,9 +463,7 @@ impl ExecFsDenyPolicy {
                 if rest.is_empty() {
                     break;
                 }
-                if let Some(p) = resolve_candidate_path(rest, working_dir, home_dir, true)? {
-                    self.check_candidate(&p, is_recursive)?;
-                }
+                self.check_value_candidates(rest, working_dir, home_dir, true, is_recursive)?;
             }
         }
 
@@ -603,29 +635,173 @@ fn segment_is_recursive_traversal(segment: &[ShellToken]) -> bool {
     }
 }
 
-/// Returns `true` for recursive commands that implicitly walk the current
-/// working directory when invoked without an explicit path argument (e.g.
-/// `rg secret`, `find`, `fd`, `tree`, `du`, `ls -R`, `grep -r pattern`).
+/// Returns `true` when a recursive command will implicitly walk the current
+/// working directory because no explicit target path was supplied (e.g.
+/// `rg secret`, `grep -r pattern`, `ls -R`, `find -name '*.rs'`, `tree`, `du`),
+/// while returning `false` when an explicit target path replaces CWD (e.g.
+/// `rg needle /tmp/project`, `ls -R /tmp/project`, `find /tmp/project -name '*.rs'`).
 fn segment_defaults_to_cwd(segment: &[ShellToken]) -> bool {
-    let Some((bin, _)) = resolve_effective_command(segment) else {
+    let Some((bin, args)) = resolve_effective_command(segment) else {
         return false;
     };
-    matches!(
-        bin,
-        "rg" | "ripgrep"
-            | "ag"
-            | "ack"
-            | "fd"
-            | "fdfind"
-            | "find"
-            | "tree"
-            | "du"
-            | "ls"
-            | "grep"
-            | "egrep"
-            | "fgrep"
-            | "zgrep"
-    )
+    match bin {
+        // Pattern-first recursive search tools: when `-e`/`-f`/`--regexp`/`--file`
+        // supplies the pattern, any positional arg is a path; otherwise the
+        // first positional arg is the pattern and a 2nd+ positional arg is a path.
+        "rg" | "ripgrep" | "ag" | "ack" | "grep" | "egrep" | "fgrep" | "zgrep" => {
+            let mut has_explicit_pattern_flag = false;
+            let mut positional_count: usize = 0;
+            let mut end_of_opts = false;
+            let mut skip_next = false;
+
+            for tok in args {
+                if tok.is_redirect_target {
+                    continue;
+                }
+                let val = tok.value.as_str();
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if !end_of_opts {
+                    if val == "--" {
+                        end_of_opts = true;
+                        continue;
+                    }
+                    if matches!(val, "-e" | "-f" | "--regexp" | "--file") {
+                        has_explicit_pattern_flag = true;
+                        skip_next = true;
+                        continue;
+                    }
+                    if val.starts_with("--regexp=")
+                        || val.starts_with("--file=")
+                        || (val.starts_with('-')
+                            && !val.starts_with("--")
+                            && (val[1..].contains('e') || val[1..].contains('f')))
+                    {
+                        has_explicit_pattern_flag = true;
+                        continue;
+                    }
+                    if matches!(
+                        val,
+                        "-A" | "-B"
+                            | "-C"
+                            | "-m"
+                            | "-g"
+                            | "-t"
+                            | "-T"
+                            | "-d"
+                            | "--glob"
+                            | "--type"
+                            | "--type-not"
+                            | "--max-depth"
+                            | "--max-count"
+                            | "--context"
+                            | "--after-context"
+                            | "--before-context"
+                            | "--include"
+                            | "--exclude"
+                            | "--exclude-dir"
+                    ) {
+                        skip_next = true;
+                        continue;
+                    }
+                    if val.starts_with('-') && val.len() > 1 {
+                        continue;
+                    }
+                }
+                positional_count += 1;
+            }
+            if has_explicit_pattern_flag {
+                positional_count == 0
+            } else {
+                positional_count < 2
+            }
+        },
+        // `find [path...] [expression]`: any non-option token before the first
+        // expression operator (`-name`, `!`, `(`, etc.) is a starting path.
+        "find" => {
+            let mut saw_path = false;
+            for tok in args {
+                if tok.is_redirect_target {
+                    continue;
+                }
+                let val = tok.value.as_str();
+                if matches!(val, "-H" | "-L" | "-P") && !saw_path {
+                    continue;
+                }
+                if val.starts_with('-') || matches!(val, "!" | "(") {
+                    break;
+                }
+                saw_path = true;
+            }
+            !saw_path
+        },
+        // `fd [flags] [pattern] [path...]`: 2nd+ positional arg is a path.
+        "fd" | "fdfind" => {
+            let mut positional_count: usize = 0;
+            let mut end_of_opts = false;
+            let mut skip_next = false;
+            for tok in args {
+                if tok.is_redirect_target {
+                    continue;
+                }
+                let val = tok.value.as_str();
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if !end_of_opts {
+                    if val == "--" {
+                        end_of_opts = true;
+                        continue;
+                    }
+                    if matches!(
+                        val,
+                        "-e" | "-E"
+                            | "-t"
+                            | "-d"
+                            | "--extension"
+                            | "--exclude"
+                            | "--type"
+                            | "--max-depth"
+                    ) {
+                        skip_next = true;
+                        continue;
+                    }
+                    if val.starts_with('-') && val.len() > 1 {
+                        continue;
+                    }
+                }
+                positional_count += 1;
+            }
+            positional_count < 2
+        },
+        // Path-only recursive tools: any positional arg replaces CWD.
+        "tree" | "du" | "ls" => {
+            let mut has_path = false;
+            let mut end_of_opts = false;
+            for tok in args {
+                if tok.is_redirect_target {
+                    continue;
+                }
+                let val = tok.value.as_str();
+                if !end_of_opts {
+                    if val == "--" {
+                        end_of_opts = true;
+                        continue;
+                    }
+                    if val.starts_with('-') && val.len() > 1 {
+                        continue;
+                    }
+                }
+                has_path = true;
+                break;
+            }
+            !has_path
+        },
+        _ => false,
+    }
 }
 
 fn strip_file_url_prefix(s: &str) -> Option<&str> {
