@@ -7,7 +7,7 @@ use std::{collections::HashMap, path::PathBuf};
 use {
     axum::{
         Json,
-        extract::{Path, Query, State},
+        extract::{Path, Query, State, rejection::JsonRejection},
         http::StatusCode,
         response::{IntoResponse, Response},
     },
@@ -17,9 +17,10 @@ use {
     tracing::warn,
 };
 
+pub use crate::image_input::ImageRequest;
 use crate::{
     container_management::{managed_container_name, managed_container_prefixes},
-    image_input::{ImageInputError, ValidatedImageRequest, package_check_args},
+    image_input::{ImageInputError, package_check_args, parse_image_request},
     templates::{build_nav_counts, onboarding_completed},
 };
 
@@ -843,9 +844,9 @@ pub async fn api_prune_cached_images_handler() -> impl IntoResponse {
 
 pub async fn api_check_packages_handler(
     _admin: RequireAdmin,
-    Json(body): Json<serde_json::Value>,
+    body: Result<Json<ImageRequest>, JsonRejection>,
 ) -> impl IntoResponse {
-    let request = match ValidatedImageRequest::try_from(body) {
+    let request = match parse_image_request(body) {
         Ok(request) => request,
         Err(ImageInputError::ImageNameInvalid) => {
             return api_error_response(
@@ -1171,9 +1172,9 @@ pub async fn api_set_remote_backend_handler(
 
 pub async fn api_build_image_handler(
     _admin: RequireAdmin,
-    Json(body): Json<serde_json::Value>,
+    body: Result<Json<ImageRequest>, JsonRejection>,
 ) -> impl IntoResponse {
-    let request = match ValidatedImageRequest::try_from(body) {
+    let request = match parse_image_request(body) {
         Ok(request) => request,
         Err(ImageInputError::ImageNameInvalid) => {
             return api_error_response(
