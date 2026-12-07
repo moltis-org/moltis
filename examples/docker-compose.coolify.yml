@@ -33,6 +33,7 @@ services:
       - MOLTIS_PASSWORD=${MOLTIS_PASSWORD:?}
       - MOLTIS_NO_TLS=true
       - MOLTIS_BEHIND_PROXY=true
+      - MOLTIS_TRUSTED_PROXIES=127.0.0.1/32,::1/128,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16
       - MOLTIS_DEPLOY_PLATFORM=coolify
       - MOLTIS_CONFIG_DIR=/data/config
       - MOLTIS_DATA_DIR=/data

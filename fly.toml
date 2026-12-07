@@ -7,6 +7,7 @@ MOLTIS_CONFIG_DIR      = '/data/config'
 MOLTIS_DATA_DIR        = '/data'
 MOLTIS_DEPLOY_PLATFORM = 'flyio'
 MOLTIS_NO_TLS          = 'true'
+MOLTIS_TRUSTED_PROXIES = '127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7,fe80::/10'
 
 [processes]
 app = '--bind 0.0.0.0 --port 8080 --no-tls'

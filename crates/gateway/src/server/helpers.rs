@@ -429,6 +429,47 @@ pub(crate) fn validate_proxy_tls_configuration(
     Ok(())
 }
 
+/// Refuse to start when `MOLTIS_BEHIND_PROXY=true` on a non-loopback bind
+/// without explicit `server.trusted_proxies` / `MOLTIS_TRUSTED_PROXIES`.
+///
+/// On a non-loopback bind (e.g. `0.0.0.0` in a container or LAN host), the
+/// reverse proxy connects from a non-loopback peer IP. If `trusted_proxies` is
+/// unset (`DefaultLoopback`) or contains no valid entries (`Explicit([])`),
+/// forwarding headers are ignored and every client shares one rate-limit bucket
+/// keyed to the proxy IP — allowing a single remote attacker to lock out
+/// `/api/auth/login` for all users and breaking webhook `allowed_cidrs`.
+pub(crate) fn validate_behind_proxy_trusted_proxies(
+    behind_proxy: bool,
+    bind: &str,
+    trusted_proxies: &moltis_config::schema::TrustedProxyPolicy,
+) -> anyhow::Result<()> {
+    if !behind_proxy || moltis_config::is_loopback_bind(bind) {
+        return Ok(());
+    }
+    match trusted_proxies {
+        moltis_config::schema::TrustedProxyPolicy::DefaultLoopback => {
+            anyhow::bail!(
+                "MOLTIS_BEHIND_PROXY=true on non-loopback bind '{bind}' requires \
+                 server.trusted_proxies (in moltis.toml) or MOLTIS_TRUSTED_PROXIES \
+                 to list your reverse proxy IP/CIDR (e.g. \
+                 MOLTIS_TRUSTED_PROXIES=\"172.16.0.0/12\" or \"127.0.0.1/32\"). \
+                 Without explicit trusted_proxies, forwarding headers from a \
+                 non-loopback proxy are ignored and all clients share a single \
+                 rate-limit bucket (enabling remote login lockout DoS)."
+            );
+        },
+        moltis_config::schema::TrustedProxyPolicy::Explicit(nets) if nets.is_empty() => {
+            anyhow::bail!(
+                "MOLTIS_BEHIND_PROXY=true on non-loopback bind '{bind}' has no valid \
+                 entries in server.trusted_proxies / MOLTIS_TRUSTED_PROXIES. \
+                 Configure valid reverse proxy IP/CIDR entries so forwarded client IPs \
+                 can be verified safely."
+            );
+        },
+        moltis_config::schema::TrustedProxyPolicy::Explicit(_) => Ok(()),
+    }
+}
+
 // ── Path / storage diagnostics ───────────────────────────────────────────────
 
 pub(crate) fn log_path_diagnostics(kind: &str, path: &FsPath) {

@@ -15,6 +15,8 @@ services:
         value: /tmp/moltis
       - key: MOLTIS_BEHIND_PROXY
         value: "true"
+      - key: MOLTIS_TRUSTED_PROXIES
+        value: "127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
       - key: MOLTIS_DEPLOY_PLATFORM
         value: render
     dockerCommand: moltis --bind 0.0.0.0 --port 10000 --no-tls

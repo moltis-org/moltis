@@ -4,7 +4,7 @@ use {
             CronDeliveryHistory, StartupMemProbe, approval_manager_from_config, env_flag_enabled,
             log_startup_config_storage_diagnostics, log_startup_model_inventory,
             maybe_deliver_cron_output, restore_saved_local_llm_models,
-            validate_proxy_tls_configuration,
+            validate_behind_proxy_trusted_proxies, validate_proxy_tls_configuration,
         },
         init_channels, init_code_index, init_memory,
         prepared::{CoreStartupProfile, PreparedGatewayCore},
@@ -156,6 +156,8 @@ pub async fn prepare_gateway_core_with_profile(
         tls_enabled_for_gateway,
         allow_tls_behind_proxy,
     )?;
+    let trusted_proxies = config.server.effective_trusted_proxies();
+    validate_behind_proxy_trusted_proxies(behind_proxy, bind, &trusted_proxies)?;
     if behind_proxy && tls_enabled_for_gateway && allow_tls_behind_proxy {
         warn!(
             "MOLTIS_ALLOW_TLS_BEHIND_PROXY=true is set; ensure your proxy uses HTTPS upstream or TLS passthrough to avoid redirect loops"

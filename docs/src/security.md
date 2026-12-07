@@ -516,12 +516,13 @@ TCP peer is a trusted proxy**:
 
 ```admonish warning title="Non-loopback proxies and pass-through header spoofing"
 - **Configure `server.trusted_proxies` / `MOLTIS_TRUSTED_PROXIES` for any non-loopback proxy**
-  (such as a reverse proxy in a separate Docker container or on another host). If
-  `MOLTIS_BEHIND_PROXY=true` is set without `trusted_proxies`, non-loopback proxy
-  peers are not trusted: forwarding headers are ignored and every client shares a
-  single rate-limit bucket keyed to the proxy IP (allowing a single remote caller to
-  exhaust `/api/auth/login` limits for all users), and webhook `allowed_cidrs` will
-  see only the proxy IP.
+  (such as a reverse proxy in a separate Docker container or on another host). Moltis
+  **refuses to start** when `MOLTIS_BEHIND_PROXY=true` on a non-loopback bind address
+  (`0.0.0.0`, `::`, or a LAN IP) without valid `server.trusted_proxies` /
+  `MOLTIS_TRUSTED_PROXIES` entries — because ignoring forwarding headers from a
+  non-loopback proxy places every client in a single rate-limit bucket keyed to the
+  proxy IP (allowing one remote attacker to exhaust `/api/auth/login` limits for all
+  users) and causes webhook `allowed_cidrs` to see only the proxy IP.
 - **Never run a pass-through proxy that leaves client forwarding headers intact.**
   With `MOLTIS_BEHIND_PROXY=true`, your reverse proxy must append the real client IP
   to `X-Forwarded-For` (e.g. `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`)
