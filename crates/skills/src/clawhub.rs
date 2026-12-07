@@ -1307,8 +1307,48 @@ mod tests {
         assert!(persisted.find_repo("clawhub:@ivangdavila/csv").is_some());
     }
 
+    #[test]
+    fn parse_scan_response_with_and_without_vt_scanner() {
+        let with_vt: ScanResponse = serde_json::from_str(
+            r#"{
+                "security": {
+                    "status": "clean",
+                    "hasWarnings": false,
+                    "scanners": {
+                        "vt": { "status": "clean", "verdict": "benign" },
+                        "llm": { "status": "clean", "summary": "safe" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let sec = with_vt.security.unwrap();
+        assert_eq!(sec.status.as_deref(), Some("clean"));
+        let scanners = sec.scanners.unwrap();
+        assert!(scanners.vt.is_some());
+        assert!(scanners.llm.is_some());
+
+        let without_vt: ScanResponse = serde_json::from_str(
+            r#"{
+                "security": {
+                    "status": "clean",
+                    "hasWarnings": false,
+                    "scanners": {
+                        "llm": { "status": "clean", "summary": "safe" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let sec = without_vt.security.unwrap();
+        let scanners = sec.scanners.unwrap();
+        assert!(scanners.vt.is_none());
+        assert!(scanners.llm.is_some());
+    }
+
     /// Integration test: hit the real ClawHub search API.
     #[tokio::test]
+    #[ignore = "hits live external ClawHub API"]
     async fn live_search_returns_results() {
         let client = ClawHubClient::new();
         let resp = client.search("csv").await;
@@ -1331,6 +1371,7 @@ mod tests {
 
     /// Integration test: hit the real ClawHub scan API.
     #[tokio::test]
+    #[ignore = "hits live external ClawHub API"]
     async fn live_scan_returns_security_data() {
         let client = ClawHubClient::new();
         let resp = client.scan("csv", Some("ivangdavila")).await;
@@ -1343,7 +1384,10 @@ mod tests {
                 );
                 assert!(sec.scanners.is_some(), "scan should have scanner results");
                 let scanners = sec.scanners.unwrap();
-                assert!(scanners.vt.is_some(), "should have VirusTotal results");
+                assert!(
+                    scanners.vt.is_some() || scanners.llm.is_some(),
+                    "should have at least one scanner result"
+                );
             },
             Err(e) => {
                 eprintln!("live scan test skipped (network error): {e}");
@@ -1353,6 +1397,7 @@ mod tests {
 
     /// Integration test: hit the real ClawHub skill info API.
     #[tokio::test]
+    #[ignore = "hits live external ClawHub API"]
     async fn live_skill_info_returns_metadata() {
         let client = ClawHubClient::new();
         let resp = client.skill_info("csv", Some("ivangdavila")).await;
