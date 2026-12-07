@@ -10,6 +10,7 @@
 
 pub(crate) mod image;
 pub(crate) mod pdf;
+pub(crate) mod pdf_guard;
 
 #[cfg(test)]
 mod sandbox_pdf_tests;

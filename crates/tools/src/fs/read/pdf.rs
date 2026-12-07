@@ -4,39 +4,26 @@
 //! text per-page using the pure-Rust `pdf-extract` crate on bounded
 //! in-memory bytes (supporting both host and sandboxed sessions).
 //!
-//! Defense-in-depth limits guard the gateway process against crafted PDF
-//! decompression bombs (unbounded FlateDecode/LZWDecode streams and Form
-//! XObject text amplification) before and during extraction.
+//! Decompression and text-amplification guards live in [`super::pdf_guard`].
 
 use {
-    flate2::read::{DeflateDecoder, ZlibDecoder},
     serde_json::{Map, Value, json},
     std::io,
 };
 
-use crate::{Result, error::Error};
+use {
+    super::pdf_guard::{
+        BoundedTextWriter, MAX_PDF_EXTRACTED_PAGE_BYTES, MAX_PDF_EXTRACTED_TOTAL_BYTES,
+        validate_loaded_document, validate_objstm_during_load, validate_raw_pdf_streams,
+    },
+    crate::{Result, error::Error},
+};
+
+#[cfg(test)]
+pub(crate) use super::pdf_guard::MAX_PDF_DECOMPRESSED_STREAM_BYTES;
 
 /// Maximum pages allowed in a single PDF Read call.
 pub(crate) const MAX_PDF_PAGES_PER_REQUEST: usize = 20;
-
-/// Maximum decompressed bytes permitted for any single PDF stream.
-pub(crate) const MAX_PDF_DECOMPRESSED_STREAM_BYTES: usize = 8 * 1024 * 1024;
-
-/// Maximum total decompressed bytes permitted across all streams in one PDF.
-const MAX_PDF_TOTAL_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
-
-/// Maximum number of stream objects permitted in one PDF.
-const MAX_PDF_STREAMS: usize = 4_096;
-
-/// Maximum nested decompression passes checked on a single stream payload.
-const MAX_PDF_NESTED_FLATE_LAYERS: usize = 4;
-
-/// Maximum extracted text bytes buffered for any single page (guards against
-/// Form XObject / text-amplification bombs even in uncompressed PDFs).
-const MAX_PDF_EXTRACTED_PAGE_BYTES: usize = 2 * 1024 * 1024;
-
-/// Maximum extracted text bytes buffered across all requested pages.
-const MAX_PDF_EXTRACTED_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum byte length of a single resumable chunk when paginating an
 /// oversized PDF page via `offset`.
@@ -112,442 +99,6 @@ fn pdf_error_payload(file_path: &str, error: String) -> Value {
     })
 }
 
-fn is_pdf_delimiter_or_whitespace(b: u8) -> bool {
-    matches!(
-        b,
-        0x00 | b'\t'
-            | b'\n'
-            | 0x0c
-            | b'\r'
-            | b' '
-            | b'('
-            | b')'
-            | b'<'
-            | b'>'
-            | b'['
-            | b']'
-            | b'{'
-            | b'}'
-            | b'/'
-            | b'%'
-    )
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// Scan raw PDF bytes for a PDF name token (decoding `#HH` hex escapes)
-/// matching `target`.
-fn contains_pdf_name(bytes: &[u8], target: &[u8]) -> bool {
-    let mut i = 0usize;
-    let mut decoded = Vec::with_capacity(32);
-    while i < bytes.len() {
-        if bytes[i] != b'/' {
-            i += 1;
-            continue;
-        }
-        i += 1;
-        decoded.clear();
-        while i < bytes.len() && !is_pdf_delimiter_or_whitespace(bytes[i]) {
-            if bytes[i] == b'#'
-                && i + 2 < bytes.len()
-                && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-            {
-                decoded.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-            decoded.push(bytes[i]);
-            i += 1;
-        }
-        if decoded == target {
-            return true;
-        }
-    }
-    false
-}
-
-fn looks_like_zlib_header(data: &[u8]) -> bool {
-    if data.len() < 2 {
-        return false;
-    }
-    let cmf = data[0];
-    let flg = data[1];
-    (cmf & 0x0f) == 8 && (cmf >> 4) <= 7 && (((u16::from(cmf) << 8) | u16::from(flg)) % 31 == 0)
-}
-
-/// Read from `reader` using a fixed 16 KiB scratch buffer, returning an error
-/// as soon as decompressed output exceeds `limit`. Only buffers bytes if the
-/// output starts with a zlib header (to detect nested FlateDecode chains).
-fn bounded_measure_stream<R: io::Read>(
-    mut reader: R,
-    limit: usize,
-    capture_nested_zlib: bool,
-) -> std::result::Result<(usize, Option<Vec<u8>>), ()> {
-    let mut scratch = [0u8; 16 * 1024];
-    let mut total = 0usize;
-    let mut captured: Option<Vec<u8>> = None;
-    let mut header_checked = false;
-
-    loop {
-        match reader.read(&mut scratch) {
-            Ok(0) => break,
-            Ok(n) => {
-                total = total.saturating_add(n);
-                if total > limit {
-                    return Err(());
-                }
-                if capture_nested_zlib && !header_checked {
-                    header_checked = true;
-                    if looks_like_zlib_header(&scratch[..n]) {
-                        let mut buf = Vec::with_capacity(n);
-                        buf.extend_from_slice(&scratch[..n]);
-                        captured = Some(buf);
-                    }
-                } else if let Some(ref mut buf) = captured {
-                    buf.extend_from_slice(&scratch[..n]);
-                }
-            },
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-
-    Ok((total, captured))
-}
-
-/// Bounded ASCII85 decoder matching `lopdf::Stream::decode_ascii85` with a
-/// hard output byte cap. Returns `Ok(None)` when the input is not ASCII85.
-fn decode_ascii85_bounded(input: &[u8], limit: usize) -> std::result::Result<Option<Vec<u8>>, ()> {
-    let trimmed = input.strip_suffix(b"~>").unwrap_or(input);
-    let mut output = Vec::new();
-    let mut buffer: u32 = 0;
-    let mut count = 0usize;
-    let mut saw_non_ws = false;
-
-    for &ch in trimmed {
-        if ch == b'z' {
-            if count != 0 {
-                return Ok(None);
-            }
-            if output.len().saturating_add(4) > limit {
-                return Err(());
-            }
-            output.extend_from_slice(&[0, 0, 0, 0]);
-            saw_non_ws = true;
-            continue;
-        }
-        if ch.is_ascii_whitespace() {
-            continue;
-        }
-        if !(b'!'..=b'u').contains(&ch) {
-            return Ok(None);
-        }
-        saw_non_ws = true;
-        let Some(mul) = buffer.checked_mul(85) else {
-            return Ok(None);
-        };
-        let Some(next) = mul.checked_add(u32::from(ch - b'!')) else {
-            return Ok(None);
-        };
-        buffer = next;
-        count += 1;
-        if count == 5 {
-            if output.len().saturating_add(4) > limit {
-                return Err(());
-            }
-            output.extend_from_slice(&buffer.to_be_bytes());
-            buffer = 0;
-            count = 0;
-        }
-    }
-
-    if !saw_non_ws {
-        return Ok(None);
-    }
-
-    if count > 0 {
-        for _ in count..5 {
-            let Some(mul) = buffer.checked_mul(85) else {
-                return Ok(None);
-            };
-            let Some(next) = mul.checked_add(84) else {
-                return Ok(None);
-            };
-            buffer = next;
-        }
-        let bytes = buffer.to_be_bytes();
-        let tail = count.saturating_sub(1);
-        if output.len().saturating_add(tail) > limit {
-            return Err(());
-        }
-        output.extend_from_slice(&bytes[..tail]);
-    }
-
-    Ok(Some(output))
-}
-
-/// Measure bounded FlateDecode decompression (including `lopdf`'s raw-deflate
-/// fallback and up to `MAX_PDF_NESTED_FLATE_LAYERS` nested zlib layers).
-fn check_flate_stream_bounded(
-    payload: &[u8],
-    stream_limit: usize,
-    total_decompressed: &mut usize,
-    total_limit: usize,
-) -> std::result::Result<(), String> {
-    if payload.is_empty() {
-        return Ok(());
-    }
-
-    let mut owned_layer: Option<Vec<u8>> = None;
-    for layer in 0..MAX_PDF_NESTED_FLATE_LAYERS {
-        let current = owned_layer.as_deref().unwrap_or(payload);
-        let capture_nested = layer + 1 < MAX_PDF_NESTED_FLATE_LAYERS;
-
-        let (mut decoded_len, mut nested) =
-            bounded_measure_stream(ZlibDecoder::new(current), stream_limit, capture_nested)
-                .map_err(|()| {
-                    format!("PDF stream exceeds maximum decompressed size ({stream_limit} bytes)")
-                })?;
-
-        // Mirror `lopdf::Stream::decompress_zlib`: when zlib fails with empty
-        // output (e.g. bad checksum), lopdf retries raw deflate at `&input[2..]`.
-        if decoded_len == 0 && current.len() > 2 {
-            let (raw_len, raw_nested) = bounded_measure_stream(
-                DeflateDecoder::new(&current[2..]),
-                stream_limit,
-                capture_nested,
-            )
-            .map_err(|()| {
-                format!("PDF stream exceeds maximum decompressed size ({stream_limit} bytes)")
-            })?;
-            decoded_len = raw_len;
-            nested = raw_nested;
-        }
-
-        if decoded_len == 0 {
-            break;
-        }
-
-        *total_decompressed = total_decompressed.saturating_add(decoded_len);
-        if *total_decompressed > total_limit {
-            return Err(format!(
-                "PDF total decompressed stream size exceeds maximum ({total_limit} bytes)"
-            ));
-        }
-
-        if let Some(next_bytes) = nested {
-            if layer + 1 == MAX_PDF_NESTED_FLATE_LAYERS {
-                return Err("PDF stream exceeds maximum nested compression depth".to_string());
-            }
-            owned_layer = Some(next_bytes);
-        } else {
-            break;
-        }
-    }
-
-    Ok(())
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if needle.is_empty() || from + needle.len() > haystack.len() {
-        return None;
-    }
-    haystack[from..]
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|pos| from + pos)
-}
-
-/// Pre-parse guard: scan raw PDF streams BEFORE `lopdf::Document::load_mem`
-/// can decompress `/ObjStm` or `/XRef` streams into unbounded memory.
-fn validate_raw_pdf_streams(bytes: &[u8]) -> std::result::Result<(), String> {
-    if contains_pdf_name(bytes, b"LZWDecode") {
-        return Err("PDF uses unsupported LZWDecode compression".to_string());
-    }
-
-    let mut total_decompressed = 0usize;
-    let mut stream_count = 0usize;
-    let mut cursor = 0usize;
-
-    while let Some(pos) = find_subslice(bytes, b"stream", cursor) {
-        let preceded_ok = pos == 0 || is_pdf_delimiter_or_whitespace(bytes[pos - 1]);
-        let after = pos + b"stream".len();
-        let data_start = if bytes.get(after..after + 2) == Some(b"\r\n") {
-            Some(after + 2)
-        } else if bytes.get(after) == Some(&b'\n') {
-            Some(after + 1)
-        } else {
-            None
-        };
-
-        let Some(data_start) = data_start.filter(|_| preceded_ok) else {
-            cursor = after;
-            continue;
-        };
-
-        stream_count += 1;
-        if stream_count > MAX_PDF_STREAMS {
-            return Err(format!(
-                "PDF exceeds maximum stream count ({MAX_PDF_STREAMS})"
-            ));
-        }
-
-        let end = find_subslice(bytes, b"endstream", data_start).unwrap_or(bytes.len());
-        let mut payload = &bytes[data_start..end];
-        if let Some(stripped) = payload.strip_suffix(b"\r\n") {
-            payload = stripped;
-        } else if let Some(stripped) = payload.strip_suffix(b"\n") {
-            payload = stripped;
-        } else if let Some(stripped) = payload.strip_suffix(b"\r") {
-            payload = stripped;
-        }
-
-        check_flate_stream_bounded(
-            payload,
-            MAX_PDF_DECOMPRESSED_STREAM_BYTES,
-            &mut total_decompressed,
-            MAX_PDF_TOTAL_DECOMPRESSED_BYTES,
-        )?;
-
-        // Also guard ASCII85-wrapped FlateDecode streams before load_mem.
-        if !payload.is_empty()
-            && payload.iter().take(32).all(|&b| {
-                b.is_ascii_whitespace() || b == b'z' || b == b'~' || (b'!'..=b'u').contains(&b)
-            })
-        {
-            let ascii85_decoded =
-                decode_ascii85_bounded(payload, MAX_PDF_DECOMPRESSED_STREAM_BYTES).map_err(
-                    |()| {
-                        format!(
-                            "PDF ASCII85 stream exceeds maximum decoded size ({MAX_PDF_DECOMPRESSED_STREAM_BYTES} bytes)"
-                        )
-                    },
-                )?;
-            if let Some(decoded) = ascii85_decoded
-                && looks_like_zlib_header(&decoded)
-            {
-                check_flate_stream_bounded(
-                    &decoded,
-                    MAX_PDF_DECOMPRESSED_STREAM_BYTES,
-                    &mut total_decompressed,
-                    MAX_PDF_TOTAL_DECOMPRESSED_BYTES,
-                )?;
-            }
-        }
-
-        cursor = end.saturating_add(b"endstream".len());
-    }
-
-    Ok(())
-}
-
-/// Post-load guard: inspect parsed `Object::Stream` filter arrays using
-/// `lopdf`'s own dictionary parser so indirect/hex-escaped filter tricks
-/// cannot trigger unbounded decompression during text extraction.
-fn validate_loaded_document(doc: &pdf_extract::Document) -> std::result::Result<(), String> {
-    let mut total_decompressed = 0usize;
-    let mut stream_count = 0usize;
-
-    for obj in doc.objects.values() {
-        let pdf_extract::Object::Stream(stream) = obj else {
-            continue;
-        };
-        stream_count += 1;
-        if stream_count > MAX_PDF_STREAMS {
-            return Err(format!(
-                "PDF exceeds maximum stream count ({MAX_PDF_STREAMS})"
-            ));
-        }
-
-        let Ok(filters) = stream.filters() else {
-            continue;
-        };
-
-        let mut decompressing_filters = 0usize;
-        for &filter in &filters {
-            if filter == b"LZWDecode" {
-                return Err("PDF uses unsupported LZWDecode compression".to_string());
-            }
-            if filter == b"FlateDecode" {
-                decompressing_filters += 1;
-            }
-        }
-        if filters.len() > 2 || decompressing_filters > 1 {
-            return Err("PDF stream uses unsupported chained compression filters".to_string());
-        }
-
-        if decompressing_filters == 1 {
-            let flate_input = if filters.first().copied() == Some(b"ASCII85Decode") {
-                decode_ascii85_bounded(&stream.content, MAX_PDF_DECOMPRESSED_STREAM_BYTES)
-                    .map_err(|()| {
-                        format!(
-                            "PDF ASCII85 stream exceeds maximum decoded size ({MAX_PDF_DECOMPRESSED_STREAM_BYTES} bytes)"
-                        )
-                    })?
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let slice = if filters.first().copied() == Some(b"ASCII85Decode") {
-                flate_input.as_slice()
-            } else {
-                stream.content.as_slice()
-            };
-            check_flate_stream_bounded(
-                slice,
-                MAX_PDF_DECOMPRESSED_STREAM_BYTES,
-                &mut total_decompressed,
-                MAX_PDF_TOTAL_DECOMPRESSED_BYTES,
-            )?;
-        }
-    }
-
-    Ok(())
-}
-
-/// Bounded `io::Write` sink used with `pdf_extract::PlainTextOutput` so text
-/// amplification (e.g. recursive Form XObjects) aborts immediately once the
-/// per-page budget is exceeded.
-struct BoundedTextWriter {
-    buf: Vec<u8>,
-    limit: usize,
-    exceeded: bool,
-}
-
-impl BoundedTextWriter {
-    fn new(limit: usize) -> Self {
-        Self {
-            buf: Vec::new(),
-            limit,
-            exceeded: false,
-        }
-    }
-}
-
-impl io::Write for BoundedTextWriter {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let remaining = self.limit.saturating_sub(self.buf.len());
-        if data.len() <= remaining {
-            self.buf.extend_from_slice(data);
-            return Ok(data.len());
-        }
-        self.buf.extend_from_slice(&data[..remaining]);
-        self.exceeded = true;
-        Err(io::Error::other("PDF extracted text exceeded safety limit"))
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 fn extract_page_text_bounded(
     doc: &pdf_extract::Document,
     page_num: u32,
@@ -588,7 +139,6 @@ fn split_page_chunks(text: &str, chunk_cap: usize) -> Vec<&str> {
         while !rest.is_empty() {
             let piece = truncate_utf8(rest, cap);
             if piece.is_empty() {
-                // `cap` is smaller than the next multi-byte UTF-8 scalar; take one char.
                 let Some(ch) = rest.chars().next() else {
                     break;
                 };
@@ -747,7 +297,10 @@ pub(crate) async fn extract_pdf_from_bytes(
         }
 
         let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            pdf_extract::Document::load_mem(&bytes)
+            pdf_extract::Document::load_mem_with_options(
+                &bytes,
+                pdf_extract::LoadOptions::with_filter(validate_objstm_during_load),
+            )
         }));
         let mut doc = match loaded {
             Ok(Ok(doc)) => doc,
@@ -1082,6 +635,17 @@ pub(crate) mod test_fixtures {
         filter_entry: &str,
         array_depth: usize,
     ) -> Vec<u8> {
+        build_single_stream_pdf_with_eol(stream_bytes, filter_entry, array_depth, "\n")
+    }
+
+    /// Build a single-page PDF with a customizable `stream` line ending (e.g.
+    /// `"   \r"` to test `space0 + CR` parser parity).
+    pub(crate) fn build_single_stream_pdf_with_eol(
+        stream_bytes: &[u8],
+        filter_entry: &str,
+        array_depth: usize,
+        stream_eol: &str,
+    ) -> Vec<u8> {
         let nested_entry = if array_depth == 0 {
             String::new()
         } else {
@@ -1093,7 +657,7 @@ pub(crate) mod test_fixtures {
         };
 
         let mut obj4 = format!(
-            "4 0 obj\n<< /Length {}{filter_entry} >>\nstream\n",
+            "4 0 obj\n<< /Length {}{filter_entry} >>\nstream{stream_eol}",
             stream_bytes.len()
         )
         .into_bytes();
@@ -1194,7 +758,8 @@ mod tests {
         super::{
             MAX_PDF_DECOMPRESSED_STREAM_BYTES, PdfExtractOutcome, extract_pdf_from_bytes,
             test_fixtures::{
-                build_single_stream_pdf, minimal_valid_pdf_with_catalog_nesting, multi_page_pdf,
+                build_single_stream_pdf, build_single_stream_pdf_with_eol,
+                minimal_valid_pdf_with_catalog_nesting, multi_page_pdf,
             },
         },
         crate::fs::shared::MAX_READ_OUTPUT_BYTES,
@@ -1252,6 +817,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_pdf_allows_ordinary_text_mentioning_lzw_decode() {
+        let bytes =
+            minimal_valid_pdf_with_catalog_nesting(Some("See /LZWDecode for details"), 0, false);
+        let outcome = extract_pdf_from_bytes(
+            "/tmp/mention-lzw.pdf",
+            bytes,
+            None,
+            1,
+            MAX_READ_OUTPUT_BYTES,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, PdfExtractOutcome::Extracted { .. }));
+        let result = into_payload(outcome);
+        assert_eq!(result["kind"], "pdf");
+        assert_eq!(result["has_text"], true);
+        assert!(
+            result["content"]
+                .as_str()
+                .unwrap()
+                .contains("See /LZWDecode for details")
+        );
+    }
+
+    #[tokio::test]
     async fn read_pdf_reports_scanned_pdf_without_text_layer() {
         let bytes = minimal_valid_pdf_with_catalog_nesting(None, 0, false);
         let result = into_payload(
@@ -1303,7 +893,6 @@ mod tests {
         let page2 = "SecondPageMarker";
         let bytes = multi_page_pdf(&[Some(&page1), Some(page2)]);
 
-        // Budget smaller than page 1 forces partial-page pagination.
         let first = into_payload(
             extract_pdf_from_bytes("/tmp/huge-page.pdf", bytes.clone(), None, 1, 160)
                 .await
@@ -1323,8 +912,6 @@ mod tests {
             "continuation hint must resume page 1 before moving to page 2: {hint}"
         );
 
-        // Resuming page 1 with `offset` recovers the remaining text of page 1
-        // and then advertises page 2.
         let second = into_payload(
             extract_pdf_from_bytes("/tmp/huge-page.pdf", bytes, Some("1"), next_offset, 160)
                 .await
@@ -1344,7 +931,6 @@ mod tests {
 
     #[tokio::test]
     async fn read_pdf_rejects_flate_decompression_bomb() {
-        // Compress 9 MiB of zeros (> 8 MiB per-stream limit) into ~10 KB raw PDF.
         let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
         let zeros = vec![b'0'; 64 * 1024];
         let mut written = 0usize;
@@ -1372,6 +958,62 @@ mod tests {
                 .unwrap()
                 .contains("maximum decompressed size"),
             "unexpected bomb error: {result}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_pdf_rejects_flate_bomb_with_embedded_fake_endstream_and_lone_cr() {
+        // Construct a valid zlib stream whose first deflate block is a
+        // non-final stored block holding the literal 9 bytes `endstream`,
+        // followed immediately by a compressed 9 MiB bomb, preceded by
+        // `stream   \r` (trailing spaces + lone CR). A naive `endstream`
+        // scanner would stop after 9 bytes and miss the bomb.
+        let mut raw_deflate_bomb =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+        let zeros = vec![b'0'; 64 * 1024];
+        let mut written = 0usize;
+        while written <= MAX_PDF_DECOMPRESSED_STREAM_BYTES + 256 * 1024 {
+            raw_deflate_bomb.write_all(&zeros).unwrap();
+            written += zeros.len();
+        }
+        let bomb_block = raw_deflate_bomb.finish().unwrap();
+
+        let mut crafted_zlib = vec![
+            0x78, 0x9c, // zlib header
+            0x00, // BFINAL=0, BTYPE=00 (non-final stored block)
+            0x09, 0x00, // LEN = 9
+            0xf6, 0xff, // NLEN = !9
+        ];
+        crafted_zlib.extend_from_slice(b"endstream");
+        crafted_zlib.extend_from_slice(&bomb_block);
+
+        assert!(
+            crafted_zlib
+                .windows(b"endstream".len())
+                .any(|w| w == b"endstream"),
+            "crafted stream must contain literal 'endstream' bytes"
+        );
+
+        let pdf_bytes =
+            build_single_stream_pdf_with_eol(&crafted_zlib, " /Filter /FlateDecode", 0, "   \r");
+        let outcome = extract_pdf_from_bytes(
+            "/tmp/fake-endstream-bomb.pdf",
+            pdf_bytes,
+            None,
+            1,
+            MAX_READ_OUTPUT_BYTES,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, PdfExtractOutcome::Error { .. }));
+        let result = into_payload(outcome);
+        assert_eq!(result["kind"], "pdf_error");
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap()
+                .contains("maximum decompressed size"),
+            "unexpected fake-endstream bomb error: {result}"
         );
     }
 
