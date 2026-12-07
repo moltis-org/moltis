@@ -1,5 +1,6 @@
 // ── Helpers ──────────────────────────────────────────────────
 
+import { decodeHTMLAttribute } from "entities/lib/decode.js";
 import { Marked, Renderer, type Token } from "marked";
 import * as gon from "./gon";
 import { hasTranslation, t } from "./i18n";
@@ -255,6 +256,10 @@ function sanitizeImageSrc(href: string): string | null {
 	return null;
 }
 
+function escAttr(s: string): string {
+	return esc(decodeHTMLAttribute(s));
+}
+
 /** Custom marked renderer that applies our CSS classes. */
 const mdRenderer = new Renderer();
 mdRenderer.code = ({ text, lang }) => {
@@ -275,14 +280,14 @@ mdRenderer.table = function (token) {
 };
 mdRenderer.link = function ({ href, title, tokens }) {
 	const label = this.parser.parseInline(tokens);
-	const titleAttr = title ? ` title="${esc(title)}"` : "";
-	return `<a href="${esc(sanitizeHref(href))}"${titleAttr} target="_blank" rel="noopener noreferrer">${label}</a>`;
+	const titleAttr = title ? ` title="${escAttr(title)}"` : "";
+	return `<a href="${escAttr(sanitizeHref(href))}"${titleAttr} target="_blank" rel="noopener noreferrer">${label}</a>`;
 };
 mdRenderer.image = ({ href, title, text }) => {
 	const safeSrc = sanitizeImageSrc(href);
 	if (!safeSrc) return esc(text);
-	const titleAttr = title ? ` title="${esc(title)}"` : "";
-	return `<img src="${esc(safeSrc)}" alt="${esc(text)}"${titleAttr}>`;
+	const titleAttr = title ? ` title="${escAttr(title)}"` : "";
+	return `<img src="${escAttr(safeSrc)}" alt="${escAttr(text)}"${titleAttr}>`;
 };
 
 mdRenderer.html = ({ text }) => esc(text);
