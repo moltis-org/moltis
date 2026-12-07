@@ -37,6 +37,44 @@ use crate::{
 // Re-export for convenience; canonical definition is in `types.rs`.
 pub use crate::DEFAULT_PROXY_PORT;
 
+/// Maximum bytes allowed for an incoming proxy request line.
+const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024;
+/// Maximum bytes allowed for a single incoming HTTP header line.
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+/// Maximum total bytes buffered for incoming HTTP headers per request.
+const MAX_HEADER_TOTAL_BYTES: usize = 64 * 1024;
+/// Maximum number of incoming HTTP header lines per request.
+const MAX_HEADER_LINES: usize = 128;
+
+#[instrument(skip(reader))]
+async fn read_bounded_line(reader: &mut BufReader<TcpStream>, max_bytes: usize) -> Result<String> {
+    let mut line = String::new();
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    let n = limited.read_line(&mut line).await?;
+    if n > max_bytes {
+        return Err(crate::Error::message("HTTP header line exceeded limit"));
+    }
+    Ok(line)
+}
+
+#[instrument(skip(reader))]
+async fn read_bounded_headers(reader: &mut BufReader<TcpStream>) -> Result<String> {
+    let mut headers = String::new();
+    let mut total_bytes = 0usize;
+    for _ in 0..=MAX_HEADER_LINES {
+        let line = read_bounded_line(reader, MAX_HEADER_LINE_BYTES).await?;
+        if line.is_empty() || line.trim().is_empty() {
+            return Ok(headers);
+        }
+        total_bytes = total_bytes.saturating_add(line.len());
+        if total_bytes > MAX_HEADER_TOTAL_BYTES {
+            return Err(crate::Error::message("HTTP headers exceeded size limit"));
+        }
+        headers.push_str(&line);
+    }
+    Err(crate::Error::message("HTTP headers exceeded count limit"))
+}
+
 /// HTTP CONNECT proxy server that filters outbound connections by domain.
 ///
 /// The proxy handles:
@@ -196,8 +234,15 @@ async fn handle_client_inner(
     upstream_proxy: Arc<UpstreamProxyConfig>,
 ) -> Result<()> {
     let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    reader.read_line(&mut request_line).await?;
+    let request_line = match read_bounded_line(&mut reader, MAX_REQUEST_LINE_BYTES).await {
+        Ok(line) => line,
+        Err(e) => {
+            debug!(peer = %peer, error = %e, "rejected oversized proxy request line");
+            let resp = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\n\r\n";
+            let _ = reader.get_mut().write_all(resp.as_bytes()).await;
+            return Ok(());
+        },
+    };
     let request_line = request_line.trim_end();
 
     if request_line.is_empty() {
@@ -260,13 +305,12 @@ async fn handle_connect(
         return Ok(());
     }
 
-    // Consume remaining request headers.
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line).await?;
-        if line.trim().is_empty() {
-            break;
-        }
+    // Consume remaining request headers with strict size/count bounds.
+    if let Err(e) = read_bounded_headers(&mut reader).await {
+        debug!(peer = %peer, error = %e, "rejected oversized CONNECT headers");
+        let resp = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\n\r\n";
+        reader.get_mut().write_all(resp.as_bytes()).await?;
+        return Ok(());
     }
 
     // Use peer address as session identifier for now.
@@ -641,16 +685,16 @@ async fn handle_http_forward(
         approval_source
     };
 
-    // Read remaining headers.
-    let mut headers = String::new();
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line).await?;
-        if line.trim().is_empty() {
-            break;
-        }
-        headers.push_str(&line);
-    }
+    // Read remaining headers with strict line/total-byte/count bounds.
+    let headers = match read_bounded_headers(&mut reader).await {
+        Ok(h) => h,
+        Err(e) => {
+            debug!(domain, error = %e, "rejected oversized HTTP forward headers");
+            let resp = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\n\r\n";
+            reader.get_mut().write_all(resp.as_bytes()).await?;
+            return Ok(());
+        },
+    };
 
     // Validate single-request body framing before forwarding so clients cannot
     // smuggle or pipeline additional unfiltered requests over an upstream proxy.
@@ -1296,6 +1340,48 @@ mod tests {
         assert!(entry.bytes_received > 0);
 
         upstream_task.await.unwrap();
+        let _ = tx.send(true);
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_http_forward_rejects_oversized_client_headers() {
+        let filter = Arc::new(DomainApprovalManager::new(
+            &["allowed.example".to_string()],
+            std::time::Duration::from_secs(5),
+        ));
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let server = NetworkProxyServer::new(proxy_addr, filter, None);
+        drop(proxy_listener);
+
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let server_task = tokio::spawn(async move {
+            let _ = server.run(rx).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        // Send a single header line exceeding MAX_HEADER_LINE_BYTES (8 KiB).
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let oversized = format!(
+            "GET http://allowed.example/ HTTP/1.1\r\nHost: allowed.example\r\nX-Pad: {}\r\n\r\n",
+            "a".repeat(MAX_HEADER_LINE_BYTES + 64)
+        );
+        let _ = client.write_all(oversized.as_bytes()).await;
+
+        let mut resp = String::new();
+        let read_res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.read_to_string(&mut resp),
+        )
+        .await;
+        assert!(read_res.is_ok(), "oversized header rejection must not hang");
+        read_res.unwrap().unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 431"),
+            "expected 431 response, got: {resp:?}"
+        );
+
         let _ = tx.send(true);
         let _ = server_task.await;
     }
