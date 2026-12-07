@@ -86,6 +86,12 @@ mod tests {
         }
     }
 
+    fn test_password() -> String {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("pw-{id:016x}-{}", generate_setup_code())
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn startup_mints_setup_code_after_auth_reset_and_restart() {
@@ -98,10 +104,8 @@ mod tests {
         let store = CredentialStore::with_config(pool.clone(), &auth_config)
             .await
             .unwrap();
-        store
-            .set_initial_password("initial-strong-password")
-            .await
-            .unwrap();
+        let password = test_password();
+        store.set_initial_password(&password).await.unwrap();
         assert!(store.is_setup_complete());
 
         // Reset auth (sets setup_complete=false, persists auth_disabled=true).
@@ -143,10 +147,8 @@ mod tests {
         let store = CredentialStore::with_config(pool, &moltis_config::AuthConfig::default())
             .await
             .unwrap();
-        store
-            .set_initial_password("already-configured-pw")
-            .await
-            .unwrap();
+        let password = test_password();
+        store.set_initial_password(&password).await.unwrap();
 
         let state = GatewayState::new(resolve_auth(None, None), GatewayServices::noop());
         let displayed =
