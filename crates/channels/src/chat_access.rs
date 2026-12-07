@@ -98,7 +98,13 @@ fn resolve_access_policy_scope(target: &ChannelReplyTarget) -> AccessPolicyScope
             }
         },
         ChannelType::Whatsapp => {
-            if chat_id.ends_with("@s.whatsapp.net") || chat_id.ends_with("@lid") {
+            // WhatsApp DMs use `@s.whatsapp.net` / `@lid` JIDs, or a bare
+            // ASCII-digit phone number for owner self-chat sessions (resolved
+            // to `<number>@s.whatsapp.net` by WhatsApp outbound).
+            if chat_id.ends_with("@s.whatsapp.net")
+                || chat_id.ends_with("@lid")
+                || chat_id.chars().all(|c| c.is_ascii_digit())
+            {
                 AccessPolicyScope::Dm
             } else if chat_id.ends_with("@g.us") {
                 AccessPolicyScope::Group
@@ -342,6 +348,55 @@ mod tests {
                 &allowlisted,
             ),
             Err(ChannelChatAccessDenial::DmNotOnAllowlist)
+        );
+    }
+
+    #[test]
+    fn whatsapp_bare_phone_self_chat_uses_dm_policy() {
+        let open_dm = MockConfig {
+            dm_policy: DmPolicy::Open,
+            group_policy: GroupPolicy::Disabled,
+            ..Default::default()
+        };
+        assert_eq!(
+            check_channel_chat_access(
+                &target(ChannelType::Whatsapp, "15551234567", false),
+                &open_dm
+            ),
+            Ok(())
+        );
+
+        let allowlisted_dm = MockConfig {
+            dm_policy: DmPolicy::Allowlist,
+            allowlist: vec!["15551234567".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            check_channel_chat_access(
+                &target(ChannelType::Whatsapp, "15551234567", false),
+                &allowlisted_dm,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_channel_chat_access(
+                &target(ChannelType::Whatsapp, "15559999999", false),
+                &allowlisted_dm,
+            ),
+            Err(ChannelChatAccessDenial::DmNotOnAllowlist)
+        );
+
+        let disabled_dm = MockConfig {
+            dm_policy: DmPolicy::Disabled,
+            group_policy: GroupPolicy::Open,
+            ..Default::default()
+        };
+        assert_eq!(
+            check_channel_chat_access(
+                &target(ChannelType::Whatsapp, "15551234567", false),
+                &disabled_dm,
+            ),
+            Err(ChannelChatAccessDenial::DmsDisabled)
         );
     }
 
