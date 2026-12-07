@@ -667,6 +667,15 @@ fn opaque_command_reason(bin: &str) -> Option<&'static str> {
             | "scons"
             | "bazel"
             | "buck2"
+            | "tmux"
+            | "screen"
+            | "ssh"
+            | "mosh"
+            | "rsh"
+            | "at"
+            | "batch"
+            | "systemd-run"
+            | "launchctl"
     ) {
         return Some("indirect command execution");
     }

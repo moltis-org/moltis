@@ -22,7 +22,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use {
-    globset::{Glob, GlobSet, GlobSetBuilder},
+    globset::{GlobBuilder, GlobSet, GlobSetBuilder},
     tracing::warn,
 };
 
@@ -73,7 +73,7 @@ impl ExecFsDenyPolicy {
         let mut builder = GlobSetBuilder::new();
         let mut deny_roots = Vec::new();
         for pattern in patterns {
-            let glob = Glob::new(pattern).map_err(|e| {
+            let glob = build_deny_glob(pattern).map_err(|e| {
                 format!("invalid glob in tools.exec.fs_deny_paths '{pattern}': {e}")
             })?;
             builder.add(glob);
@@ -82,7 +82,7 @@ impl ExecFsDenyPolicy {
             // `working_dir = "/data/secrets"`).
             if let Some(dir_pattern) = pattern.strip_suffix("/**")
                 && !dir_pattern.is_empty()
-                && let Ok(dir_glob) = Glob::new(dir_pattern)
+                && let Ok(dir_glob) = build_deny_glob(dir_pattern)
             {
                 builder.add(dir_glob);
             }
@@ -393,8 +393,8 @@ impl ExecFsDenyPolicy {
         let resolved = resolve_real_path_components(candidate);
         let lexical = normalize_lexical(candidate);
         for root in &self.deny_roots {
-            if (resolved.is_absolute() && root.starts_with(&resolved))
-                || (lexical.is_absolute() && root.starts_with(&lexical))
+            if (resolved.is_absolute() && path_starts_with_platform(root, &resolved))
+                || (lexical.is_absolute() && path_starts_with_platform(root, &lexical))
             {
                 return Err(Error::message(format!(
                     "exec denied: recursive command targets ancestor '{}' of denied path '{}' \
@@ -622,6 +622,28 @@ fn is_url_like(s: &str) -> bool {
         || s.starts_with("ssh://")
         || s.starts_with("git://")
         || s.starts_with("ftp://")
+}
+
+/// Compile a deny glob pattern. Uses case-insensitive matching on macOS and
+/// Windows where default filesystems (APFS / NTFS) are case-insensitive so
+/// case-changed paths like `/Data/Secrets/key` cannot bypass `/data/secrets/**`.
+fn build_deny_glob(pattern: &str) -> std::result::Result<globset::Glob, globset::Error> {
+    let case_insensitive = cfg!(any(target_os = "macos", target_os = "windows"));
+    GlobBuilder::new(pattern)
+        .case_insensitive(case_insensitive)
+        .build()
+}
+
+/// Platform-aware `root.starts_with(ancestor)` check (case-insensitive on
+/// macOS/Windows default case-insensitive filesystems).
+fn path_starts_with_platform(root: &Path, ancestor: &Path) -> bool {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        let root_lower = PathBuf::from(root.to_string_lossy().to_lowercase());
+        let anc_lower = PathBuf::from(ancestor.to_string_lossy().to_lowercase());
+        root_lower.starts_with(&anc_lower)
+    } else {
+        root.starts_with(ancestor)
+    }
 }
 
 /// Extract the static absolute literal prefix from a deny glob (e.g.
