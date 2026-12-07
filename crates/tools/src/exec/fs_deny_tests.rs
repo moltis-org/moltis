@@ -193,6 +193,16 @@ fn blocks_relative_paths_and_dotenv_globs_and_working_dir() {
             .is_ok()
     );
     assert!(p.check("tree -L 2", Some(Path::new("/data"))).is_err());
+    // Unrecognized short flag in a cluster (`-T` in `grep -rTm 1 needle`) must
+    // fail closed and still check CWD rather than miscounting `1` as a path.
+    assert!(
+        p.check("grep -rTm 1 needle", Some(Path::new("/data")))
+            .is_err()
+    );
+    assert!(
+        p.check("rg -E utf-8 needle", Some(Path::new("/data")))
+            .is_err()
+    );
     assert!(
         p.check("find -name '*.rs'", Some(Path::new("/data")))
             .is_err()

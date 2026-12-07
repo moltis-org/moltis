@@ -762,15 +762,26 @@ fn segment_defaults_to_cwd(segment: &[ShellToken]) -> bool {
                     }
                     if val.starts_with('-') && val.len() > 1 {
                         let flags = &val[1..];
-                        if flags.contains('e') || flags.contains('f') {
-                            has_explicit_pattern_flag = true;
-                            if flags.ends_with('e') || flags.ends_with('f') {
+                        let is_rg_family = matches!(bin, "rg" | "ripgrep" | "ag" | "ack");
+                        let is_bool = if is_rg_family {
+                            is_known_rg_bool_short_flag
+                        } else {
+                            is_known_grep_bool_short_flag
+                        };
+                        let is_value = if is_rg_family {
+                            is_known_rg_value_short_flag
+                        } else {
+                            is_known_grep_value_short_flag
+                        };
+                        match parse_search_short_flag_cluster(flags, is_bool, is_value) {
+                            SearchClusterParse::NoNextArg { sets_pattern } => {
+                                has_explicit_pattern_flag |= sets_pattern;
+                            },
+                            SearchClusterParse::ConsumesNextArg { sets_pattern } => {
+                                has_explicit_pattern_flag |= sets_pattern;
                                 skip_next = true;
-                            }
-                            continue;
-                        }
-                        if short_flag_consumes_next_arg(flags, is_known_search_bool_short_flag) {
-                            skip_next = true;
+                            },
+                            SearchClusterParse::UnknownFailClosed => return true,
                         }
                         continue;
                     }
@@ -828,8 +839,14 @@ fn segment_defaults_to_cwd(segment: &[ShellToken]) -> bool {
                         continue;
                     }
                     if val.starts_with('-') && val.len() > 1 {
-                        if short_flag_consumes_next_arg(&val[1..], is_known_fd_bool_short_flag) {
-                            skip_next = true;
+                        match parse_short_flag_cluster(
+                            &val[1..],
+                            is_known_fd_bool_short_flag,
+                            is_known_fd_value_short_flag,
+                        ) {
+                            ShortClusterParse::NoNextArg => {},
+                            ShortClusterParse::ConsumesNextArg => skip_next = true,
+                            ShortClusterParse::UnknownFailClosed => return true,
                         }
                         continue;
                     }
@@ -864,8 +881,14 @@ fn segment_defaults_to_cwd(segment: &[ShellToken]) -> bool {
                         continue;
                     }
                     if val.starts_with('-') && val.len() > 1 {
-                        if short_flag_consumes_next_arg(&val[1..], is_known_list_bool_short_flag) {
-                            skip_next = true;
+                        match parse_short_flag_cluster(
+                            &val[1..],
+                            is_known_list_bool_short_flag,
+                            is_known_list_value_short_flag,
+                        ) {
+                            ShortClusterParse::NoNextArg => {},
+                            ShortClusterParse::ConsumesNextArg => skip_next = true,
+                            ShortClusterParse::UnknownFailClosed => return true,
                         }
                         continue;
                     }
@@ -879,25 +902,96 @@ fn segment_defaults_to_cwd(segment: &[ShellToken]) -> bool {
     }
 }
 
-/// Returns `true` if a short-option cluster (`flags` after `-`) ends on a
-/// non-boolean option that will consume the next argv token (e.g. `-m 1`,
-/// `-L 2`). When a value is already attached in the same token (e.g. `-m1`,
-/// `-L2`), returns `false` so the following argument is not skipped.
-fn short_flag_consumes_next_arg(flags: &str, is_bool: fn(char) -> bool) -> bool {
-    for (idx, ch) in flags.char_indices() {
-        if !is_bool(ch) {
-            return idx + ch.len_utf8() == flags.len();
-        }
-    }
-    false
+enum ShortClusterParse {
+    /// All flags in the cluster are boolean, or a known value-taking flag has
+    /// its value attached within the same token (e.g. `-m1`, `-L2`).
+    NoNextArg,
+    /// The cluster ends on a known value-taking option (e.g. `-m 1`, `-L 2`).
+    ConsumesNextArg,
+    /// The cluster contains an unrecognized short flag; fail closed and check
+    /// CWD rather than guessing whether the flag consumes an argument.
+    UnknownFailClosed,
 }
 
-fn is_known_search_bool_short_flag(c: char) -> bool {
+/// Classify a short-option cluster (`flags` after `-`) using explicit boolean
+/// and value-taking allowlists. Unknown flags fail closed so clusters like
+/// `grep -rTm 1 needle` can never trick the scanner into counting `1` as an
+/// explicit search path.
+fn parse_short_flag_cluster(
+    flags: &str,
+    is_bool: fn(char) -> bool,
+    is_value: fn(char) -> bool,
+) -> ShortClusterParse {
+    for (idx, ch) in flags.char_indices() {
+        if is_bool(ch) {
+            continue;
+        }
+        if is_value(ch) {
+            return if idx + ch.len_utf8() == flags.len() {
+                ShortClusterParse::ConsumesNextArg
+            } else {
+                ShortClusterParse::NoNextArg
+            };
+        }
+        return ShortClusterParse::UnknownFailClosed;
+    }
+    ShortClusterParse::NoNextArg
+}
+
+enum SearchClusterParse {
+    NoNextArg { sets_pattern: bool },
+    ConsumesNextArg { sets_pattern: bool },
+    UnknownFailClosed,
+}
+
+fn parse_search_short_flag_cluster(
+    flags: &str,
+    is_bool: fn(char) -> bool,
+    is_value: fn(char) -> bool,
+) -> SearchClusterParse {
+    for (idx, ch) in flags.char_indices() {
+        if is_bool(ch) {
+            continue;
+        }
+        if matches!(ch, 'e' | 'f') || is_value(ch) {
+            let sets_pattern = matches!(ch, 'e' | 'f');
+            return if idx + ch.len_utf8() == flags.len() {
+                SearchClusterParse::ConsumesNextArg { sets_pattern }
+            } else {
+                SearchClusterParse::NoNextArg { sets_pattern }
+            };
+        }
+        return SearchClusterParse::UnknownFailClosed;
+    }
+    SearchClusterParse::NoNextArg {
+        sets_pattern: false,
+    }
+}
+
+fn is_known_fd_value_short_flag(c: char) -> bool {
+    matches!(c, 'e' | 'E' | 't' | 'd' | 'j' | 'c' | 'S')
+}
+
+fn is_known_list_value_short_flag(c: char) -> bool {
+    matches!(c, 'L' | 'I' | 'P' | 'w' | 'B')
+}
+
+fn is_known_grep_value_short_flag(c: char) -> bool {
+    matches!(c, 'A' | 'B' | 'C' | 'm' | 'd' | 'D')
+}
+
+fn is_known_rg_value_short_flag(c: char) -> bool {
+    matches!(
+        c,
+        'A' | 'B' | 'C' | 'm' | 'g' | 't' | 'T' | 'd' | 'j' | 'M' | 'E'
+    )
+}
+
+fn is_known_grep_bool_short_flag(c: char) -> bool {
     matches!(
         c,
         'r' | 'R'
             | 'n'
-            | 'N'
             | 'i'
             | 'l'
             | 'L'
@@ -916,11 +1010,36 @@ fn is_known_search_bool_short_flag(c: char) -> bool {
             | 'o'
             | 'a'
             | 'I'
+            | 'z'
+            | 'Z'
+            | 'b'
+    )
+}
+
+fn is_known_rg_bool_short_flag(c: char) -> bool {
+    matches!(
+        c,
+        'n' | 'N'
+            | 'i'
+            | 'l'
+            | 'c'
+            | 'v'
+            | 'w'
+            | 'x'
+            | 'F'
+            | 'P'
+            | 'H'
+            | 'h'
+            | 'q'
+            | 'o'
+            | 'a'
+            | 'I'
+            | 'L'
             | 'S'
+            | 's'
             | 'u'
             | 'U'
             | 'z'
-            | 'Z'
             | '0'
             | 'b'
             | 'p'
