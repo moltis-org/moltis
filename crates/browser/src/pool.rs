@@ -120,6 +120,9 @@ pub struct BrowserPool {
     /// validates every target IP, and connects directly to validated
     /// `SocketAddr`s so host browsers cannot suffer DNS-rebinding TOCTOU races.
     ssrf_proxy: tokio::sync::OnceCell<crate::ssrf_proxy::BrowserSsrfProxy>,
+    /// Container-reachable SSRF proxy (bound to `0.0.0.0:0` with a local/private
+    /// peer IP check) for sandboxed Docker/Podman/Apple Container browsers.
+    container_ssrf_proxy: tokio::sync::OnceCell<crate::ssrf_proxy::BrowserSsrfProxy>,
     #[cfg(feature = "metrics")]
     active_count: std::sync::atomic::AtomicUsize,
 }
@@ -131,12 +134,14 @@ impl BrowserPool {
             config,
             instances: RwLock::new(HashMap::new()),
             ssrf_proxy: tokio::sync::OnceCell::new(),
+            container_ssrf_proxy: tokio::sync::OnceCell::new(),
             #[cfg(feature = "metrics")]
             active_count: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
     /// Lazily start and return the URL of the pool's localhost SSRF proxy.
+    #[tracing::instrument(level = "debug", skip(self))]
     async fn ssrf_proxy_url(&self) -> Result<String, Error> {
         let allowed = self.config.allowed_domains.clone();
         let proxy = self
@@ -144,6 +149,18 @@ impl BrowserPool {
             .get_or_try_init(|| crate::ssrf_proxy::BrowserSsrfProxy::start(allowed))
             .await?;
         Ok(proxy.proxy_url())
+    }
+
+    /// Lazily start and return the listening port of the container-reachable
+    /// SSRF proxy.
+    #[tracing::instrument(level = "debug", skip(self))]
+    async fn container_ssrf_proxy_port(&self) -> Result<u16, Error> {
+        let allowed = self.config.allowed_domains.clone();
+        let proxy = self
+            .container_ssrf_proxy
+            .get_or_try_init(|| crate::ssrf_proxy::BrowserSsrfProxy::start_for_containers(allowed))
+            .await?;
+        Ok(proxy.port())
     }
 
     /// Get or create a browser instance for the given session ID.
@@ -416,8 +433,14 @@ impl BrowserPool {
     }
 
     /// Launch a browser inside a container (sandboxed mode).
+    #[tracing::instrument(skip(self))]
     async fn launch_sandboxed_browser(&self, session_id: &str) -> Result<BrowserInstance, Error> {
         use crate::container;
+
+        // Start the container-reachable SSRF proxy so containerized Chromium
+        // resolves DNS and dials upstream targets strictly through our
+        // DNS-pinning validator (closes DNS rebinding and popup/OOPIF gaps).
+        let ssrf_proxy_port = self.container_ssrf_proxy_port().await?;
 
         // All container operations (CLI checks, image pulls, container start +
         // readiness polling) use synchronous `std::process::Command` and
@@ -487,18 +510,19 @@ impl BrowserPool {
             }
 
             // Start the container (includes readiness polling)
-            BrowserContainer::start_with_api_version(
-                &image,
-                &prefix,
-                vw,
-                vh,
-                low_mem,
+            BrowserContainer::start_with_options(&container::ContainerStartOptions {
+                image: &image,
+                container_prefix: &prefix,
+                viewport_width: vw,
+                viewport_height: vh,
+                low_memory_threshold_mb: low_mem,
                 session_timeout_ms,
-                profile_dir.as_deref(),
-                host_data_dir.as_deref(),
-                &container_host,
+                profile_dir: profile_dir.as_deref(),
+                host_data_dir: host_data_dir.as_deref(),
+                container_host: &container_host,
                 browserless_api_version,
-            )
+                ssrf_proxy_port: Some(ssrf_proxy_port),
+            })
             .map_err(|e| Error::LaunchFailed(format!("failed to start browser container: {e}")))
         })
         .await

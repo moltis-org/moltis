@@ -27,6 +27,54 @@ pub(crate) fn session_timeout_ms(
         .min(ceiling_ms)
 }
 
+/// Build launch arguments for containerised Chrome.
+///
+/// Always includes `--window-size`; appends low-memory flags when the host
+/// system RAM is below the given threshold. Adds `--user-data-dir` when a
+/// container-side profile path is provided, and `--proxy-server` +
+/// `--proxy-bypass-list=<-loopback>` when routed through the host SSRF proxy.
+pub(crate) fn build_container_launch_args(
+    viewport_width: u32,
+    viewport_height: u32,
+    low_memory_threshold_mb: u64,
+    container_profile_dir: Option<&str>,
+    backend: crate::container::ContainerBackend,
+    proxy_url: Option<&str>,
+) -> Vec<String> {
+    use crate::pool::low_memory_chrome_args;
+
+    let mut args = vec![format!("--window-size={viewport_width},{viewport_height}")];
+
+    if let Some(profile_dir) = container_profile_dir {
+        args.push(format!("--user-data-dir={profile_dir}"));
+    }
+
+    if let Some(proxy) = proxy_url {
+        args.push(format!("--proxy-server={proxy}"));
+        args.push("--proxy-bypass-list=<-loopback>".to_string());
+    }
+
+    // Apple Container VMs may not provide /dev/shm reliably; tell Chrome to
+    // write shared-memory segments to /tmp instead.
+    #[cfg(target_os = "macos")]
+    if backend == crate::container::ContainerBackend::AppleContainer {
+        args.push("--disable-dev-shm-usage".to_string());
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = backend;
+
+    if low_memory_threshold_mb > 0 {
+        let mut sys = sysinfo::System::new();
+        sys.refresh_memory();
+        let total_mb = sys.total_memory() / (1024 * 1024);
+        for flag in low_memory_chrome_args(total_mb, low_memory_threshold_mb) {
+            args.push((*flag).to_string());
+        }
+    }
+
+    args
+}
+
 /// Build the environment passed to a Browserless container.
 ///
 /// V1 receives both timeout names because older images only understand

@@ -160,6 +160,7 @@ fn validate_ssrf_ips(host: &str, ips: &[IpAddr], allowlist: &[ipnet::IpNet]) -> 
 /// Resolve the URL host, validate all resolved IPs against the SSRF policy, and
 /// return the validated [`SocketAddr`] list so callers can pin DNS on the HTTP
 /// client and eliminate DNS-rebinding TOCTOU races.
+#[tracing::instrument(level = "debug", skip(url, allowlist), fields(host = ?url.host_str()))]
 pub async fn ssrf_check_resolve(url: &Url, allowlist: &[ipnet::IpNet]) -> Result<Vec<SocketAddr>> {
     let port = url.port_or_known_default().unwrap_or(443);
     match url.host() {
@@ -184,6 +185,7 @@ pub async fn ssrf_check_resolve(url: &Url, allowlist: &[ipnet::IpNet]) -> Result
 }
 
 /// Resolve the URL host and reject non-global IPs unless explicitly allowlisted.
+#[tracing::instrument(level = "debug", skip(url, allowlist), fields(host = ?url.host_str()))]
 pub async fn ssrf_check(url: &Url, allowlist: &[ipnet::IpNet]) -> Result<()> {
     ssrf_check_resolve(url, allowlist).await.map(|_| ())
 }

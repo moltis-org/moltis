@@ -1,5 +1,5 @@
-//! Localhost HTTP/CONNECT proxy enforcing SSRF validation and DNS pinning for
-//! host browser processes.
+//! Localhost/container HTTP/CONNECT proxy enforcing SSRF validation and DNS
+//! pinning for browser processes.
 //!
 //! Routing browser traffic through this proxy closes the DNS-rebinding TOCTOU
 //! window: the proxy resolves each target hostname once, validates every
@@ -41,8 +41,25 @@ pub struct BrowserSsrfProxy {
 
 impl BrowserSsrfProxy {
     /// Bind an ephemeral localhost listener and spawn the proxy accept loop.
+    #[tracing::instrument(level = "debug", skip(allowed_domains))]
     pub async fn start(allowed_domains: Vec<String>) -> Result<Self, Error> {
-        let listener = TcpListener::bind("127.0.0.1:0")
+        Self::start_on_bind("127.0.0.1:0", allowed_domains, false).await
+    }
+
+    /// Bind an ephemeral container-reachable listener (`0.0.0.0:0`) that only
+    /// accepts connections from loopback or private/container-bridge peers.
+    #[tracing::instrument(level = "debug", skip(allowed_domains))]
+    pub async fn start_for_containers(allowed_domains: Vec<String>) -> Result<Self, Error> {
+        Self::start_on_bind("0.0.0.0:0", allowed_domains, true).await
+    }
+
+    #[tracing::instrument(level = "debug", skip(allowed_domains))]
+    async fn start_on_bind(
+        bind_addr: &str,
+        allowed_domains: Vec<String>,
+        restrict_to_local_peers: bool,
+    ) -> Result<Self, Error> {
+        let listener = TcpListener::bind(bind_addr)
             .await
             .map_err(|e| Error::LaunchFailed(format!("failed to bind browser SSRF proxy: {e}")))?;
         let addr = listener.local_addr().map_err(|e| {
@@ -52,7 +69,14 @@ impl BrowserSsrfProxy {
         let task = tokio::spawn(async move {
             loop {
                 match listener.accept().await {
-                    Ok((stream, _peer)) => {
+                    Ok((stream, peer)) => {
+                        if restrict_to_local_peers && !is_local_or_private_peer(peer.ip()) {
+                            warn!(
+                                peer = %peer,
+                                "rejecting non-local peer on container browser SSRF proxy"
+                            );
+                            continue;
+                        }
                         let domains = allowed_domains.clone();
                         tokio::spawn(async move {
                             if let Err(e) = handle_proxy_client(stream, &domains).await {
@@ -78,11 +102,55 @@ impl BrowserSsrfProxy {
         format!("http://{}", self.addr)
     }
 
+    /// Ephemeral listening port of the proxy.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.addr.port()
+    }
+
     #[cfg(test)]
     #[must_use]
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
+}
+
+/// Return true when `ip` is loopback, private, link-local, CGNAT, or IPv6 ULA
+/// (i.e. reachable from a local host or container bridge, never the public
+/// internet).
+#[must_use]
+pub(crate) fn is_local_or_private_peer(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64)
+        },
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_local_or_private_peer(IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+        },
+    }
+}
+
+/// Build the proxy URL that a containerized browser uses to reach the host
+/// SSRF proxy for the given container runtime backend.
+#[must_use]
+pub(crate) fn container_proxy_url(
+    backend: crate::container::ContainerBackend,
+    port: u16,
+) -> String {
+    let host = match backend {
+        crate::container::ContainerBackend::Docker => "host.docker.internal",
+        crate::container::ContainerBackend::Podman => "host.containers.internal",
+        #[cfg(target_os = "macos")]
+        crate::container::ContainerBackend::AppleContainer => "192.168.64.1",
+    };
+    format!("http://{host}:{port}")
 }
 
 impl Drop for BrowserSsrfProxy {
@@ -91,6 +159,7 @@ impl Drop for BrowserSsrfProxy {
     }
 }
 
+#[tracing::instrument(level = "debug", skip(client, allowed_domains))]
 async fn handle_proxy_client(
     mut client: TcpStream,
     allowed_domains: &[String],
@@ -159,6 +228,7 @@ async fn handle_proxy_client(
     }
 }
 
+#[tracing::instrument(level = "debug", skip(client, allowed_domains))]
 async fn handle_connect(
     client: &mut TcpStream,
     target: &str,
@@ -195,6 +265,10 @@ async fn handle_connect(
     Ok(())
 }
 
+#[tracing::instrument(
+    level = "debug",
+    skip(client, target, header_lines, trailing_body, allowed_domains)
+)]
 async fn handle_http_forward(
     client: &mut TcpStream,
     method: &str,
@@ -314,6 +388,7 @@ async fn handle_http_forward(
 /// Resolve `host:port` once and validate every resolved IP against the SSRF
 /// policy, returning the exact [`SocketAddr`] list to dial so DNS cannot rebind
 /// between validation and `TcpStream::connect`.
+#[tracing::instrument(level = "debug", skip(allowed_domains))]
 pub(crate) async fn resolve_and_validate_host(
     host: &str,
     port: u16,
@@ -356,11 +431,13 @@ pub(crate) async fn resolve_and_validate_host(
         .map_err(|e| e.to_string())
 }
 
+#[tracing::instrument(level = "debug", skip(addrs))]
 async fn connect_validated_addrs(addrs: &[SocketAddr]) -> Result<TcpStream, String> {
     connect_validated_addrs_with_timeouts(addrs, CONNECT_STAGGER_DELAY, CONNECT_ATTEMPT_TIMEOUT)
         .await
 }
 
+#[tracing::instrument(level = "debug", skip(addrs))]
 async fn connect_validated_addrs_with_timeouts(
     addrs: &[SocketAddr],
     stagger: Duration,
@@ -457,6 +534,7 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
+#[tracing::instrument(level = "debug", skip(client, body))]
 async fn write_error_response(client: &mut TcpStream, status: &str, body: &str) {
     let resp = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -646,5 +724,45 @@ mod tests {
             working_addr
         );
         let _ = accept_task.await;
+    }
+
+    #[test]
+    fn local_or_private_peer_allows_local_and_rejects_public_ips() {
+        for allowed in [
+            "127.0.0.1",
+            "10.0.0.5",
+            "172.17.0.2",
+            "192.168.64.2",
+            "169.254.1.2",
+            "100.64.0.2",
+            "::1",
+            "fd00::2",
+            "fe80::1",
+            "::ffff:172.17.0.2",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap_or_else(|e| panic!("{allowed}: {e}"));
+            assert!(is_local_or_private_peer(ip), "{allowed} should be allowed");
+        }
+        for rejected in ["8.8.8.8", "1.1.1.1", "203.0.113.10", "2606:4700:4700::1111"] {
+            let ip: IpAddr = rejected
+                .parse()
+                .unwrap_or_else(|e| panic!("{rejected}: {e}"));
+            assert!(
+                !is_local_or_private_peer(ip),
+                "{rejected} must be rejected as public peer"
+            );
+        }
+    }
+
+    #[test]
+    fn container_proxy_url_matches_backend_host_gateway() {
+        assert_eq!(
+            container_proxy_url(crate::container::ContainerBackend::Docker, 45678),
+            "http://host.docker.internal:45678"
+        );
+        assert_eq!(
+            container_proxy_url(crate::container::ContainerBackend::Podman, 45678),
+            "http://host.containers.internal:45678"
+        );
     }
 }

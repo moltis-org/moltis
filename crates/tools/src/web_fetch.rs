@@ -182,6 +182,7 @@ impl WebFetchTool {
         Ok(client_builder.build()?)
     }
 
+    #[tracing::instrument(level = "debug", skip(self, url_str, accept_language))]
     async fn fetch_url(
         &self,
         url_str: &str,

@@ -21,6 +21,7 @@ pub fn is_private_ip(ip: &IpAddr) -> bool {
 
 /// SSRF protection for async callers returning validated resolved socket
 /// addresses for DNS pinning.
+#[tracing::instrument(level = "debug", skip(url, allowlist), fields(host = ?url.host_str()))]
 pub async fn ssrf_check_resolve(url: &Url, allowlist: &[ipnet::IpNet]) -> Result<Vec<SocketAddr>> {
     moltis_common::ssrf::ssrf_check_resolve(url, allowlist)
         .await
@@ -31,6 +32,7 @@ pub async fn ssrf_check_resolve(url: &Url, allowlist: &[ipnet::IpNet]) -> Result
 ///
 /// Resolves the URL host and rejects private/loopback/link-local/transition IPs
 /// unless explicitly allowlisted.
+#[tracing::instrument(level = "debug", skip(url, allowlist), fields(host = ?url.host_str()))]
 pub async fn ssrf_check(url: &Url, allowlist: &[ipnet::IpNet]) -> Result<()> {
     ssrf_check_resolve(url, allowlist).await.map(|_| ())
 }

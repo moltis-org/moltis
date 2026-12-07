@@ -272,6 +272,7 @@ impl BrowserManager {
     /// click, or redirect on an engine without CDP Fetch support) to a blocked
     /// URL, reset it to `about:blank` and return an error so no content or
     /// screenshot from the disallowed destination can be read.
+    #[tracing::instrument(level = "debug", skip(self, page))]
     async fn enforce_page_url_policy(&self, page: &Page) -> Result<String, Error> {
         let current_url = page.url().await.ok().flatten().unwrap_or_default();
         if !current_url.is_empty()

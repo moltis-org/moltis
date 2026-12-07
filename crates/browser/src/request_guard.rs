@@ -97,6 +97,7 @@ pub(crate) fn validate_url(url: &str) -> Result<(), Error> {
 /// Enforce scheme, domain allowlist, and SSRF policy (including DNS resolution
 /// validation when `allowed_domains` is empty) on any URL without applying
 /// LLM-input garbage heuristics.
+#[tracing::instrument(level = "debug", skip(url, allowed_domains), fields(url = %truncate_url(url)))]
 pub async fn validate_url_ssrf_policy(url: &str, allowed_domains: &[String]) -> Result<(), Error> {
     let parsed = validate_url_syntax_and_scheme(url)?;
 
@@ -127,6 +128,7 @@ pub async fn validate_url_ssrf_policy(url: &str, allowed_domains: &[String]) -> 
 /// validates syntax/scheme/LLM-garbage, checks `allowed_domains`, and enforces
 /// SSRF protection (including DNS resolution checks) when `allowed_domains` is
 /// empty.
+#[tracing::instrument(level = "debug", skip(url, allowed_domains), fields(url = %truncate_url(url)))]
 pub async fn validate_navigation_url(url: &str, allowed_domains: &[String]) -> Result<(), Error> {
     validate_url(url)?;
     validate_url_ssrf_policy(url, allowed_domains).await
@@ -142,6 +144,7 @@ pub async fn validate_navigation_url(url: &str, allowed_domains: &[String]) -> R
 /// - Non-document subresources allow `data:`/`blob:` URIs and explicitly
 ///   allowlisted domains, while still blocking SSRF to private/loopback/
 ///   link-local/metadata/IPv6-transition targets and dangerous schemes.
+#[tracing::instrument(level = "debug", skip(url, allowed_domains), fields(url = %truncate_url(url)))]
 pub async fn validate_browser_request_url(
     url: &str,
     is_document: bool,
@@ -172,6 +175,7 @@ pub async fn validate_browser_request_url(
 /// Always fails closed if CDP `Fetch` interception cannot be enabled so no
 /// browser engine can follow redirects or load URLs without pre-request
 /// validation.
+#[tracing::instrument(level = "debug", skip(page, allowed_domains))]
 pub(crate) async fn install_request_interceptor(
     page: &Page,
     allowed_domains: Vec<String>,
