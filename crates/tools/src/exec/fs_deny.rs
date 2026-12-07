@@ -482,28 +482,33 @@ fn extract_path_candidates(token: &ShellToken, working_dir: Option<&Path>) -> Ve
 }
 
 /// Extract path values attached directly to CLI options (e.g. `-f/etc/shadow`,
-/// `-nf/data/secrets/key`, `-f../secrets/key`, `-f.env`, `-f~/.ssh/id_rsa`).
+/// `-nf/data/secrets/key`, `-nfsecrets/key`, `-nf.env`, `-fsecret.key`,
+/// `-f../secrets/key`, `-f~/.ssh/id_rsa`).
 fn extract_attached_option_paths(val: &str, working_dir: Option<&Path>, out: &mut Vec<PathBuf>) {
-    // Single-dash short option with an attached argument (`-f<arg>`).
+    // POSIX/GNU short options can bundle flags and attach a path value directly
+    // with no whitespace or `=`. Walk every split point across the leading
+    // alphanumeric flag prefix so bundled flags, relative paths, dotfiles, and
+    // bare filenames are all checked against `fs_deny_paths`.
     if val.starts_with('-') && !val.starts_with("--") {
-        let mut chars = val.char_indices();
-        let _dash = chars.next();
-        if let Some((_, flag_ch)) = chars.next()
-            && flag_ch.is_ascii_alphanumeric()
-            && let Some((rest_start, _)) = chars.next()
-        {
+        for (idx, ch) in val.char_indices().skip(1) {
+            if !ch.is_ascii_alphanumeric() {
+                break;
+            }
+            let rest_start = idx + ch.len_utf8();
             let rest = &val[rest_start..];
-            if !rest.is_empty()
-                && (looks_explicitly_path_like(rest) || rest.starts_with('.'))
-                && let Some(p) = resolve_candidate_path(rest, working_dir, true)
+            if rest.is_empty() {
+                break;
+            }
+            if let Some(p) = resolve_candidate_path(rest, working_dir, true)
+                && !out.contains(&p)
             {
                 out.push(p);
             }
         }
     }
 
-    // Bundled flags or long-option prefixes glued to a path containing `/`
-    // (e.g. `-nf/data/secrets/key`, `-rf./secret`, `-f../secrets/key`, `-f~/secrets/key`).
+    // Also inspect any `-...` token containing `/` starting from `/`, `./`,
+    // `../`, or `~/`.
     if let Some(slash_idx) = val.find('/') {
         let candidate_slice = if slash_idx >= 2 && val[..slash_idx].ends_with("..") {
             &val[slash_idx - 2..]
@@ -777,7 +782,7 @@ mod tests {
     #[test]
     fn blocks_paths_attached_to_short_cli_options() {
         let p = policy(
-            &["/data/secrets/**", "**/.env*", "/etc/shadow"],
+            &["/data/secrets/**", "**/.env*", "**/*.key", "/etc/shadow"],
             ExecOpaquePolicy::Allow,
         );
 
@@ -788,6 +793,13 @@ mod tests {
         assert!(
             p.check("grep -nf/data/secrets/patterns input.txt", None)
                 .is_err()
+        );
+        assert!(
+            p.check(
+                "grep -nfsecrets/patterns input.txt",
+                Some(Path::new("/data"))
+            )
+            .is_err()
         );
         assert!(p.check("tar -C/data/secrets -cf - .", None).is_err());
         assert!(
@@ -800,6 +812,17 @@ mod tests {
         assert!(
             p.check("grep -f.env input.txt", Some(Path::new("/tmp/project")))
                 .is_err()
+        );
+        assert!(
+            p.check("grep -nf.env input.txt", Some(Path::new("/tmp/project")))
+                .is_err()
+        );
+        assert!(
+            p.check(
+                "grep -fsecret.key input.txt",
+                Some(Path::new("/tmp/project"))
+            )
+            .is_err()
         );
         // Normal flags without denied paths remain allowed.
         assert!(p.check("ls -la /tmp", Some(Path::new("/tmp"))).is_ok());
