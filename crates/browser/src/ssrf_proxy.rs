@@ -7,12 +7,16 @@
 //! `allowed_domains`), and opens the upstream TCP connection directly to the
 //! validated [`SocketAddr`].
 
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 
 use {
     tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
+        task::JoinSet,
     },
     tracing::{debug, warn},
     url::Url,
@@ -21,6 +25,12 @@ use {
 use crate::error::Error;
 
 const MAX_PROXY_HEADER_BYTES: usize = 64 * 1024;
+/// Delay before racing the next validated IP address (Happy-Eyeballs style)
+/// so a silently blackholed first address (e.g. broken IPv6) cannot stall
+/// connection to a working fallback address.
+const CONNECT_STAGGER_DELAY: Duration = Duration::from_millis(250);
+/// Per-address TCP connect timeout so hung addresses cannot stall the browser.
+const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Embedded localhost HTTP/CONNECT proxy that validates every browser
 /// connection target and connects only to pre-validated resolved IP addresses.
@@ -347,17 +357,77 @@ pub(crate) async fn resolve_and_validate_host(
 }
 
 async fn connect_validated_addrs(addrs: &[SocketAddr]) -> Result<TcpStream, String> {
-    let mut last_err = None;
-    for addr in addrs {
-        match TcpStream::connect(*addr).await {
-            Ok(stream) => return Ok(stream),
-            Err(e) => last_err = Some(e),
+    connect_validated_addrs_with_timeouts(addrs, CONNECT_STAGGER_DELAY, CONNECT_ATTEMPT_TIMEOUT)
+        .await
+}
+
+async fn connect_validated_addrs_with_timeouts(
+    addrs: &[SocketAddr],
+    stagger: Duration,
+    attempt_timeout: Duration,
+) -> Result<TcpStream, String> {
+    if addrs.is_empty() {
+        return Err("no resolved addresses to connect".to_string());
+    }
+
+    let mut remaining = addrs.iter().copied();
+    let mut in_flight: JoinSet<Result<TcpStream, String>> = JoinSet::new();
+    let mut last_err: Option<String> = None;
+
+    let spawn_attempt = |set: &mut JoinSet<Result<TcpStream, String>>, addr: SocketAddr| {
+        set.spawn(async move {
+            match tokio::time::timeout(attempt_timeout, TcpStream::connect(addr)).await {
+                Ok(Ok(stream)) => Ok(stream),
+                Ok(Err(e)) => Err(format!("connect {addr} failed: {e}")),
+                Err(_) => Err(format!(
+                    "connect {addr} timed out after {}ms",
+                    attempt_timeout.as_millis()
+                )),
+            }
+        });
+    };
+
+    if let Some(first) = remaining.next() {
+        spawn_attempt(&mut in_flight, first);
+    }
+
+    while !in_flight.is_empty() {
+        if let Some(next_addr) = remaining.next() {
+            match tokio::time::timeout(stagger, in_flight.join_next()).await {
+                Ok(Some(Ok(Ok(stream)))) => {
+                    in_flight.abort_all();
+                    return Ok(stream);
+                },
+                Ok(Some(Ok(Err(err)))) => {
+                    last_err = Some(err);
+                    // Previous address failed fast; start the next one immediately.
+                    spawn_attempt(&mut in_flight, next_addr);
+                },
+                Ok(Some(Err(join_err))) => {
+                    last_err = Some(format!("connect task failed: {join_err}"));
+                    spawn_attempt(&mut in_flight, next_addr);
+                },
+                Ok(None) => {
+                    spawn_attempt(&mut in_flight, next_addr);
+                },
+                Err(_) => {
+                    // Stagger delay elapsed without a winner; race the next address.
+                    spawn_attempt(&mut in_flight, next_addr);
+                },
+            }
+        } else if let Some(joined) = in_flight.join_next().await {
+            match joined {
+                Ok(Ok(stream)) => {
+                    in_flight.abort_all();
+                    return Ok(stream);
+                },
+                Ok(Err(err)) => last_err = Some(err),
+                Err(join_err) => last_err = Some(format!("connect task failed: {join_err}")),
+            }
         }
     }
-    Err(match last_err {
-        Some(e) => format!("failed to connect upstream: {e}"),
-        None => "no resolved addresses to connect".to_string(),
-    })
+
+    Err(last_err.unwrap_or_else(|| "failed to connect upstream".to_string()))
 }
 
 fn parse_authority(target: &str, default_port: u16) -> Option<(String, u16)> {
@@ -434,9 +504,10 @@ mod tests {
             );
         }
 
-        // HTTPS CONNECT to loopback / metadata / NAT64 must return 403.
+        // HTTPS/WebSocket CONNECT to loopback / private / metadata / NAT64 must return 403.
         for authority in [
             "127.0.0.1:443",
+            "192.168.1.10:9090",
             "169.254.169.254:443",
             "[64:ff9b::a9fe:a9fe]:443",
             "[::1]:443",
@@ -535,5 +606,45 @@ mod tests {
         );
 
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn connect_validated_addrs_fails_over_quickly_to_working_address() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| panic!("bind listener: {e}"));
+        let working_addr = listener
+            .local_addr()
+            .unwrap_or_else(|e| panic!("local addr: {e}"));
+
+        // Pick an ephemeral port that is closed so the first attempt fails.
+        let closed_port = {
+            let tmp = TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap_or_else(|e| panic!("bind tmp: {e}"));
+            tmp.local_addr()
+                .unwrap_or_else(|e| panic!("tmp addr: {e}"))
+                .port()
+        };
+        let dead_addr: SocketAddr = ([127, 0, 0, 1], closed_port).into();
+
+        let accept_task = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+
+        let stream = connect_validated_addrs_with_timeouts(
+            &[dead_addr, working_addr],
+            Duration::from_millis(50),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("expected failover to working addr: {e}"));
+        assert_eq!(
+            stream
+                .peer_addr()
+                .unwrap_or_else(|e| panic!("peer addr: {e}")),
+            working_addr
+        );
+        let _ = accept_task.await;
     }
 }
