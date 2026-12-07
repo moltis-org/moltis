@@ -8,8 +8,9 @@
     "preview": "astro preview --host 127.0.0.1"
   },
   "dependencies": {
+    "@astrojs/markdown-remark": "^7.3.10",
     "@astrojs/mdx": "^7.0.3",
-    "astro": "^7.3.2"
+    "astro": "^7.4.7"
   },
   "devDependencies": {
     "typescript": "^5.0.0"

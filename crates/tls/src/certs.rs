@@ -304,7 +304,8 @@ fn issue_server_cert(
 
 /// Load cert + key PEM files into a `rustls::ServerConfig`.
 pub(crate) fn load_rustls_config(cert_path: &Path, key_path: &Path) -> Result<ServerConfig> {
-    // Ensure a crypto provider is installed (ring via feature flag).
+    // Ensure a crypto provider is installed (ring via feature flag; deprecated in rustls 0.23.48).
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cert_file = std::fs::File::open(cert_path).context("open server cert")?;
     let key_file = std::fs::File::open(key_path).context("open server key")?;
@@ -377,6 +378,7 @@ mod tests {
             client::{WebPkiServerVerifier, danger::ServerCertVerifier},
             pki_types::{ServerName, UnixTime},
         };
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut roots = rustls::RootCertStore::empty();
         for der in rustls_pemfile::certs(&mut BufReader::new(std::fs::read(ca).unwrap().as_slice()))

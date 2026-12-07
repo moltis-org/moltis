@@ -147,3 +147,100 @@ pub(crate) async fn read_pdf(file_path: &str, pages: Option<&str>) -> Result<Val
     .await
     .map_err(|e| Error::message(format!("PDF extraction task failed: {e}")))?
 }
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[cfg(test)]
+mod tests {
+    use super::read_pdf;
+
+    fn minimal_valid_pdf_with_catalog_nesting(text: &str, array_depth: usize) -> Vec<u8> {
+        let stream = format!("BT /F1 12 Tf 72 720 Td ({text}) Tj ET");
+        let nested_entry = if array_depth == 0 {
+            String::new()
+        } else {
+            let mut s = String::with_capacity(array_depth * 2 + 8);
+            s.push_str(" /Extra ");
+            s.extend(std::iter::repeat_n('[', array_depth));
+            s.extend(std::iter::repeat_n(']', array_depth));
+            s
+        };
+        let objects = [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n".to_string(),
+            format!(
+                "4 0 obj\n<< /Length {} >>\nstream\n{stream}\nendstream\nendobj\n",
+                stream.len()
+            ),
+            "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+        ];
+
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::with_capacity(objects.len());
+        for obj in &objects {
+            offsets.push(out.len());
+            out.extend_from_slice(obj.as_bytes());
+        }
+        let xref_offset = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for offset in offsets {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {}{nested_entry} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[tokio::test]
+    async fn read_pdf_extracts_text_from_valid_pdf() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf_path = dir.path().join("valid.pdf");
+        // Verify structurally valid PDF including modest array nesting within lopdf's limit.
+        std::fs::write(
+            &pdf_path,
+            minimal_valid_pdf_with_catalog_nesting("Hello Moltis Security", 10),
+        )
+        .unwrap();
+
+        let result = read_pdf(pdf_path.to_str().unwrap(), None).await.unwrap();
+        assert_eq!(result["kind"], "pdf");
+        assert_eq!(result["total_pages"], 1);
+        assert_eq!(result["pages_returned"], 1);
+        assert!(
+            result["content"]
+                .as_str()
+                .unwrap()
+                .contains("Hello Moltis Security")
+        );
+    }
+
+    #[tokio::test]
+    async fn read_pdf_handles_deeply_nested_pdf_without_stack_overflow() {
+        // Regression coverage for lopdf < 0.42.0 stack overflow on deeply nested
+        // PDF objects (Dependabot alert #158). Uses the exact same structurally
+        // valid PDF (with valid xref/trailer/startxref) as the passing control
+        // test above, differing only in exceeding lopdf's MAX_NESTING_DEPTH (100).
+        let dir = tempfile::tempdir().unwrap();
+        let pdf_path = dir.path().join("nested.pdf");
+        std::fs::write(
+            &pdf_path,
+            minimal_valid_pdf_with_catalog_nesting("Hello Moltis Security", 8_000),
+        )
+        .unwrap();
+
+        let result = read_pdf(pdf_path.to_str().unwrap(), None).await.unwrap();
+        assert_eq!(result["kind"], "pdf_error");
+        let err = result["error"].as_str().unwrap();
+        assert!(
+            err.contains("failed to extract text from PDF"),
+            "unexpected error payload: {err}"
+        );
+    }
+}
