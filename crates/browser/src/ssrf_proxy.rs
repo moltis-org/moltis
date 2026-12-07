@@ -21,6 +21,7 @@ use {
     tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
+        sync::Semaphore,
         task::JoinSet,
     },
     tracing::{debug, warn},
@@ -30,6 +31,12 @@ use {
 use crate::error::Error;
 
 const MAX_PROXY_HEADER_BYTES: usize = 64 * 1024;
+/// Maximum number of concurrent proxy client connections per listener to
+/// prevent file-descriptor or memory exhaustion from stalled peers.
+const MAX_CONCURRENT_PROXY_CONNECTIONS: usize = 256;
+/// Maximum duration a client has to send its HTTP/CONNECT request header block
+/// before the proxy closes the connection (mitigates Slowloris stalls).
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// HTTP Basic auth realm advertised by authenticated container SSRF proxies.
 pub(crate) const PROXY_AUTH_REALM: &str = "moltis-ssrf-proxy";
 const PROXY_AUTH_USERNAME: &str = "moltis";
@@ -143,6 +150,7 @@ impl BrowserSsrfProxy {
         })?;
 
         let auth_for_loop = credentials.clone();
+        let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_CONNECTIONS));
         let task = tokio::spawn(async move {
             loop {
                 match listener.accept().await {
@@ -154,9 +162,18 @@ impl BrowserSsrfProxy {
                             );
                             continue;
                         }
+                        let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+                            warn!(
+                                peer = %peer,
+                                max_connections = MAX_CONCURRENT_PROXY_CONNECTIONS,
+                                "browser SSRF proxy connection limit reached, dropping peer"
+                            );
+                            continue;
+                        };
                         let domains = allowed_domains.clone();
                         let auth = auth_for_loop.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             if let Err(e) =
                                 handle_proxy_client(stream, &domains, auth.as_ref()).await
                             {
@@ -429,21 +446,12 @@ async fn handle_proxy_client(
     allowed_domains: &[String],
     required_auth: Option<&ProxyCredentials>,
 ) -> Result<(), String> {
-    let mut buf = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 4096];
-    let header_end = loop {
-        let n = client
-            .read(&mut chunk)
-            .await
-            .map_err(|e| format!("read client request failed: {e}"))?;
-        if n == 0 {
-            return Ok(());
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = find_header_end(&buf) {
-            break pos;
-        }
-        if buf.len() > MAX_PROXY_HEADER_BYTES {
+    let (buf, header_end) = match read_proxy_headers_with_timeout(&mut client, HEADER_READ_TIMEOUT)
+        .await?
+    {
+        HeaderReadOutcome::Complete(buf, header_end) => (buf, header_end),
+        HeaderReadOutcome::Closed => return Ok(()),
+        HeaderReadOutcome::TooLarge => {
             write_error_response(
                 &mut client,
                 "431 Request Header Fields Too Large",
@@ -451,7 +459,11 @@ async fn handle_proxy_client(
             )
             .await;
             return Ok(());
-        }
+        },
+        HeaderReadOutcome::TimedOut => {
+            write_error_response(&mut client, "408 Request Timeout", "header read timed out").await;
+            return Ok(());
+        },
     };
 
     let header_bytes = &buf[..header_end];
@@ -809,8 +821,53 @@ fn parse_authority(target: &str, default_port: u16) -> Option<(String, u16)> {
     }
 }
 
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
+enum HeaderReadOutcome {
+    Complete(Vec<u8>, usize),
+    Closed,
+    TooLarge,
+    TimedOut,
+}
+
+#[tracing::instrument(level = "debug", skip(client))]
+async fn read_proxy_headers_with_timeout(
+    client: &mut TcpStream,
+    timeout: Duration,
+) -> Result<HeaderReadOutcome, String> {
+    let read_fut = async {
+        let mut buf = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = client
+                .read(&mut chunk)
+                .await
+                .map_err(|e| format!("read client request failed: {e}"))?;
+            if n == 0 {
+                return Ok(HeaderReadOutcome::Closed);
+            }
+            // Start scanning at most 3 bytes before the newly appended chunk so
+            // trickled single-byte writes stay O(n) rather than O(n^2).
+            let search_from = buf.len().saturating_sub(3);
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = find_header_end_from(&buf, search_from) {
+                return Ok(HeaderReadOutcome::Complete(buf, pos));
+            }
+            if buf.len() > MAX_PROXY_HEADER_BYTES {
+                return Ok(HeaderReadOutcome::TooLarge);
+            }
+        }
+    };
+
+    match tokio::time::timeout(timeout, read_fut).await {
+        Ok(result) => result,
+        Err(_) => Ok(HeaderReadOutcome::TimedOut),
+    }
+}
+
+fn find_header_end_from(buf: &[u8], start: usize) -> Option<usize> {
+    buf.get(start..)?
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|rel| start + rel)
 }
 
 #[tracing::instrument(level = "debug", skip(client, body))]
@@ -1211,5 +1268,41 @@ mod tests {
         );
 
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn header_read_times_out_for_stalled_peer() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| panic!("bind: {e}"));
+        let addr = listener
+            .local_addr()
+            .unwrap_or_else(|e| panic!("addr: {e}"));
+
+        let _stalled_client = TcpStream::connect(addr)
+            .await
+            .unwrap_or_else(|e| panic!("connect: {e}"));
+        let (mut server_stream, _) = listener
+            .accept()
+            .await
+            .unwrap_or_else(|e| panic!("accept: {e}"));
+
+        let outcome =
+            read_proxy_headers_with_timeout(&mut server_stream, Duration::from_millis(50))
+                .await
+                .unwrap_or_else(|e| panic!("read outcome: {e}"));
+        assert!(
+            matches!(outcome, HeaderReadOutcome::TimedOut),
+            "stalled peer must time out rather than hang forever"
+        );
+    }
+
+    #[test]
+    fn incremental_header_end_search_handles_split_delimiter() {
+        let data = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\nbody";
+        // Simulate incremental scan starting near the split boundary.
+        let prev_len = b"GET / HTTP/1.1\r\nHost: example.com\r\n".len();
+        let search_from = prev_len.saturating_sub(3);
+        assert_eq!(find_header_end_from(data, search_from), Some(prev_len - 2));
     }
 }
