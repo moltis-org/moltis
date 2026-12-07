@@ -390,7 +390,25 @@ async fn test_restricted_host_landlock_enforces_fs_allow_paths() {
     assert_ne!(blocked_write.exit_code, 0);
     assert!(!secret_write.exists());
 
-    // Native read_file/write_file also honor fs_allow_paths.
+    // Gateway's own /proc/<pid>/environ must NOT be readable by the child.
+    let gateway_pid = std::process::id();
+    let proc_env_res = sandbox
+        .exec(
+            &id,
+            &format!("cat /proc/{gateway_pid}/environ"),
+            &ExecOpts::default(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        proc_env_res.exit_code, 0,
+        "Landlock must block reading the gateway process's /proc/<pid>/environ"
+    );
+
+    // Native read_file/write_file also honor fs_allow_paths and reject symlinks
+    // inside allowed_dir that point outside fs_allow_paths.
+    let escape_link = allowed_dir.path().join("escape_link");
+    std::os::unix::fs::symlink(&secret_file, &escape_link).unwrap();
     assert!(
         sandbox
             .read_file(&id, &allowed_file.display().to_string(), 1024)
@@ -402,5 +420,12 @@ async fn test_restricted_host_landlock_enforces_fs_allow_paths() {
             .read_file(&id, &secret_file.display().to_string(), 1024)
             .await
             .is_err()
+    );
+    assert!(
+        sandbox
+            .read_file(&id, &escape_link.display().to_string(), 1024)
+            .await
+            .is_err(),
+        "native read_file must reject symlink escaping fs_allow_paths"
     );
 }

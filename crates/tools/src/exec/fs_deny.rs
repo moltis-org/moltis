@@ -35,9 +35,25 @@ use crate::{Result, error::Error};
 pub struct ExecFsDenyPolicy {
     deny: GlobSet,
     on_opaque: ExecOpaquePolicy,
+    /// When set, the policy failed to compile from configuration and refuses
+    /// all host `exec` commands (fail-closed) rather than silently disabling
+    /// protection.
+    fail_closed_reason: Option<String>,
 }
 
 impl ExecFsDenyPolicy {
+    /// Construct a fail-closed policy that denies every host `exec` command
+    /// with `reason`. Used when configured `fs_deny_paths` globs fail to compile
+    /// so a single malformed pattern cannot silently disable host protection.
+    #[must_use]
+    pub fn fail_closed(reason: String) -> Self {
+        Self {
+            deny: GlobSet::empty(),
+            on_opaque: ExecOpaquePolicy::Deny,
+            fail_closed_reason: Some(reason),
+        }
+    }
+
     /// Compile a new [`ExecFsDenyPolicy`] from glob patterns and opaque-construct policy.
     ///
     /// Returns `Ok(None)` when `patterns` is empty.
@@ -67,11 +83,21 @@ impl ExecFsDenyPolicy {
         let deny = builder
             .build()
             .map_err(|e| format!("failed to compile tools.exec.fs_deny_paths: {e}"))?;
-        Ok(Some(Self { deny, on_opaque }))
+        Ok(Some(Self {
+            deny,
+            on_opaque,
+            fail_closed_reason: None,
+        }))
     }
 
     /// Evaluate `command` and optional `working_dir` against `fs_deny_paths`.
     pub fn check(&self, command: &str, working_dir: Option<&Path>) -> Result<()> {
+        if let Some(ref reason) = self.fail_closed_reason {
+            return Err(Error::message(format!(
+                "exec denied: invalid tools.exec.fs_deny_paths configuration ({reason})"
+            )));
+        }
+
         if let Some(dir) = working_dir
             && self.matches_path(dir)
         {
@@ -117,12 +143,23 @@ impl ExecFsDenyPolicy {
     }
 
     fn matches_path(&self, raw: &Path) -> bool {
+        // 1. Resolve symlinks left-to-right BEFORE folding `..` so paths like
+        //    `/tmp/symlink_to_secrets_sub/../key` resolve to `/data/secrets/key`
+        //    just like the OS kernel VFS does (even if `key` does not exist yet).
+        let kernel_resolved = resolve_real_path_components(raw);
+        if self.deny.is_match(&kernel_resolved) {
+            return true;
+        }
+
+        // 2. Also match pure lexical normalization (for non-existent paths with
+        //    `..` like `/tmp/../etc/shadow`) and ancestor canonicalization.
         let lexical = normalize_lexical(raw);
-        if self.deny.is_match(&lexical) {
+        if lexical != kernel_resolved && self.deny.is_match(&lexical) {
             return true;
         }
         if let Some(canonical) = canonicalize_with_ancestor(&lexical)
             && canonical != lexical
+            && canonical != kernel_resolved
             && self.deny.is_match(&canonical)
         {
             return true;
@@ -428,8 +465,12 @@ fn extract_path_candidates(token: &ShellToken, working_dir: Option<&Path>) -> Ve
         return raw_values;
     }
 
-    // Skip pure flags (`-n`, `--color`) unless this is a redirect target.
+    // Handle option tokens starting with `-` (unless this is a redirect target):
+    // short options can carry attached path values without whitespace or `=`
+    // (e.g. `grep -f/data/secrets/patterns`, `grep -nf/data/secrets/patterns`,
+    // `grep -f../secrets/key`, `grep -f.env`, `tar -C/data/secrets`).
     if !token.is_redirect_target && val.starts_with('-') {
+        extract_attached_option_paths(val, working_dir, &mut raw_values);
         return raw_values;
     }
 
@@ -438,6 +479,47 @@ fn extract_path_candidates(token: &ShellToken, working_dir: Option<&Path>) -> Ve
     }
 
     raw_values
+}
+
+/// Extract path values attached directly to CLI options (e.g. `-f/etc/shadow`,
+/// `-nf/data/secrets/key`, `-f../secrets/key`, `-f.env`, `-f~/.ssh/id_rsa`).
+fn extract_attached_option_paths(val: &str, working_dir: Option<&Path>, out: &mut Vec<PathBuf>) {
+    // Single-dash short option with an attached argument (`-f<arg>`).
+    if val.starts_with('-') && !val.starts_with("--") {
+        let mut chars = val.char_indices();
+        let _dash = chars.next();
+        if let Some((_, flag_ch)) = chars.next()
+            && flag_ch.is_ascii_alphanumeric()
+            && let Some((rest_start, _)) = chars.next()
+        {
+            let rest = &val[rest_start..];
+            if !rest.is_empty()
+                && (looks_explicitly_path_like(rest) || rest.starts_with('.'))
+                && let Some(p) = resolve_candidate_path(rest, working_dir, true)
+            {
+                out.push(p);
+            }
+        }
+    }
+
+    // Bundled flags or long-option prefixes glued to a path containing `/`
+    // (e.g. `-nf/data/secrets/key`, `-rf./secret`, `-f../secrets/key`, `-f~/secrets/key`).
+    if let Some(slash_idx) = val.find('/') {
+        let candidate_slice = if slash_idx >= 2 && val[..slash_idx].ends_with("..") {
+            &val[slash_idx - 2..]
+        } else if slash_idx >= 1
+            && (val[..slash_idx].ends_with('.') || val[..slash_idx].ends_with('~'))
+        {
+            &val[slash_idx - 1..]
+        } else {
+            &val[slash_idx..]
+        };
+        if let Some(p) = resolve_candidate_path(candidate_slice, working_dir, true)
+            && !out.contains(&p)
+        {
+            out.push(p);
+        }
+    }
 }
 
 fn looks_explicitly_path_like(s: &str) -> bool {
@@ -496,6 +578,39 @@ fn resolve_candidate_path(
     }
 
     None
+}
+
+/// Resolve symlinks component-by-component left-to-right before applying `..`,
+/// matching OS VFS path lookup semantics even when trailing path components do
+/// not yet exist.
+pub(crate) fn resolve_real_path_components(path: &Path) -> PathBuf {
+    let mut acc = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => acc.push(prefix.as_os_str()),
+            Component::RootDir => acc.push(component.as_os_str()),
+            Component::CurDir => {},
+            Component::ParentDir => {
+                // Canonicalize the prefix first so `symlink/..` pops from the
+                // symlink target rather than the symlink's lexical parent.
+                if let Ok(canon) = std::fs::canonicalize(&acc) {
+                    acc = canon;
+                }
+                if matches!(acc.components().next_back(), Some(Component::Normal(_))) {
+                    acc.pop();
+                } else if !path.is_absolute() {
+                    acc.push(component);
+                }
+            },
+            Component::Normal(seg) => {
+                acc.push(seg);
+                if let Ok(canon) = std::fs::canonicalize(&acc) {
+                    acc = canon;
+                }
+            },
+        }
+    }
+    acc
 }
 
 /// Normalize `.` and `..` components without touching the filesystem.
@@ -638,6 +753,67 @@ mod tests {
             p.check(&cmd, None).is_err(),
             "symlink pointing into denied directory must be blocked"
         );
+
+        // Regression: symlink to a subdirectory followed by `..` must resolve
+        // the symlink BEFORE folding `..`, catching `/tmp/link/../api_key`
+        // (both existing and non-existent targets).
+        let sub = secrets.join("private");
+        std::fs::create_dir(&sub).unwrap();
+        let sub_link = dir.path().join("sub_link");
+        std::os::unix::fs::symlink(&sub, &sub_link).unwrap();
+
+        let traversal_existing = format!("cat {}/../api_key", sub_link.display());
+        assert!(
+            p.check(&traversal_existing, None).is_err(),
+            "symlink followed by `..` to existing denied file must be blocked"
+        );
+        let traversal_nonexistent = format!("touch {}/../new_key", sub_link.display());
+        assert!(
+            p.check(&traversal_nonexistent, None).is_err(),
+            "symlink followed by `..` to non-existent denied file must be blocked"
+        );
+    }
+
+    #[test]
+    fn blocks_paths_attached_to_short_cli_options() {
+        let p = policy(
+            &["/data/secrets/**", "**/.env*", "/etc/shadow"],
+            ExecOpaquePolicy::Allow,
+        );
+
+        assert!(
+            p.check("grep -f/data/secrets/patterns input.txt", None)
+                .is_err()
+        );
+        assert!(
+            p.check("grep -nf/data/secrets/patterns input.txt", None)
+                .is_err()
+        );
+        assert!(p.check("tar -C/data/secrets -cf - .", None).is_err());
+        assert!(
+            p.check(
+                "grep -f../secrets/key input.txt",
+                Some(Path::new("/data/work"))
+            )
+            .is_err()
+        );
+        assert!(
+            p.check("grep -f.env input.txt", Some(Path::new("/tmp/project")))
+                .is_err()
+        );
+        // Normal flags without denied paths remain allowed.
+        assert!(p.check("ls -la /tmp", Some(Path::new("/tmp"))).is_ok());
+        assert!(
+            p.check("grep -rn foo /tmp/src", Some(Path::new("/tmp")))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn fail_closed_policy_denies_all_commands() {
+        let p = ExecFsDenyPolicy::fail_closed("invalid glob".into());
+        let err = p.check("echo hello", None).unwrap_err();
+        assert!(err.to_string().contains("invalid tools.exec.fs_deny_paths"));
     }
 
     #[test]

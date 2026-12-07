@@ -431,7 +431,7 @@ not create chat agents, change memory, or affect `spawn_agent` presets.
 | `packages` | array | *(~130 packages)* | Packages to install via `apt-get` in the sandbox image. Empty list to skip. |
 | `wasm_fuel_limit` | optional integer | `null` | Fuel limit for WASM sandbox execution (instructions). |
 | `wasm_epoch_interval_ms` | optional integer | `null` | Epoch interruption interval in milliseconds for WASM sandbox. |
-| `fs_allow_paths` | array | `[]` | Linux-only Landlock VFS allowlist for the `restricted-host` sandbox backend. Empty disables Landlock; when non-empty, listed paths receive read/write/exec access while system runtime paths receive read/exec-only access and all other host paths are denied by the kernel. |
+| `fs_allow_paths` | array | `[]` | Linux-only Landlock VFS allowlist for the `restricted-host` sandbox backend. Empty disables Landlock; when non-empty, listed paths receive read/write/exec access while system runtime paths receive read/exec-only access and all other host paths are denied by the kernel (fails closed if Landlock LSM is unavailable). |
 
 
 ### `tools.exec.sandbox.resource_limits` — ResourceLimitsConfig

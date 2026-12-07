@@ -283,7 +283,7 @@ impl Sandbox for RestrictedHostSandbox {
             .stderr(std::process::Stdio::piped())
             .stdin(std::process::Stdio::null());
 
-        super::landlock::apply_landlock_if_configured(&mut cmd, &self.config.fs_allow_paths);
+        super::landlock::apply_landlock_if_configured(&mut cmd, &self.config.fs_allow_paths)?;
 
         let child = cmd.spawn()?;
         let result = tokio::time::timeout(opts.timeout, child.wait_with_output()).await;
@@ -381,13 +381,22 @@ fn check_restricted_host_path_with_extra(
     path: &str,
     fs_allow_paths: &[std::path::PathBuf],
 ) -> Result<()> {
-    let target = normalize_path(std::path::Path::new(path));
+    let raw = std::path::Path::new(path);
+    let target = normalize_path(raw);
 
     if !fs_allow_paths.is_empty() {
-        let allowed = fs_allow_paths
+        // Resolve symlinks left-to-right on both the target and configured
+        // allowed roots so a symlink inside an allowed directory pointing
+        // outside cannot escape via native read_file/list_files/write_file.
+        let resolved_target = crate::exec::fs_deny::resolve_real_path_components(raw);
+        let lexical_ok = fs_allow_paths
             .iter()
             .any(|dir| target.starts_with(normalize_path(dir)));
-        if allowed {
+        let resolved_ok = fs_allow_paths.iter().any(|dir| {
+            let resolved_dir = crate::exec::fs_deny::resolve_real_path_components(dir);
+            resolved_target.starts_with(&resolved_dir)
+        });
+        if lexical_ok && resolved_ok {
             return Ok(());
         }
         return Err(Error::message(format!(

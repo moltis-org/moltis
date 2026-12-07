@@ -2,8 +2,9 @@
 //!
 //! Webhooks are server-to-server HTTP POST endpoints. Responses intentionally
 //! omit permissive wildcard CORS headers (`Access-Control-Allow-Origin: *`)
-//! so arbitrary third-party web pages cannot invoke or read webhook endpoints
-//! from a user's browser.
+//! and `OPTIONS` preflight approval so third-party web pages cannot read
+//! webhook responses or send preflighted cross-origin requests from a user's
+//! browser.
 
 use std::sync::Arc;
 

@@ -528,3 +528,22 @@ fs_allow_paths = ["relative/work"]
             .any(|d| d.path == "tools.exec.strict_allowlist")
     );
 }
+
+#[test]
+fn exec_fs_deny_invalid_glob_is_error() {
+    let toml = r#"
+[tools.exec]
+fs_deny_paths = ["/data/secrets/**", "/bad/[unclosed"]
+"#;
+    let result = validate_toml_str(toml);
+    let err = result.diagnostics.iter().find(|d| {
+        d.severity == Severity::Error
+            && d.path == "tools.exec.fs_deny_paths[1]"
+            && d.message.contains("invalid glob")
+    });
+    assert!(
+        err.is_some(),
+        "expected Error diagnostic for invalid glob in tools.exec.fs_deny_paths, got: {:?}",
+        result.diagnostics
+    );
+}

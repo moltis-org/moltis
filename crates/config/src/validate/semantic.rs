@@ -308,9 +308,16 @@ pub(super) fn check_semantic_warnings(config: &MoltisConfig, diagnostics: &mut V
         }
     }
 
-    // tools.exec.fs_deny_paths entries should be absolute path globs or start with '**'
+    // tools.exec.fs_deny_paths entries should be valid globs starting with '/' or '**'
     for (idx, entry) in config.tools.exec.fs_deny_paths.iter().enumerate() {
-        if !entry.starts_with('/') && !entry.starts_with("**") {
+        if let Err(err) = globset::Glob::new(entry) {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                category: "invalid-value",
+                path: format!("tools.exec.fs_deny_paths[{idx}]"),
+                message: format!("invalid glob pattern '{entry}': {err}"),
+            });
+        } else if !entry.starts_with('/') && !entry.starts_with("**") {
             diagnostics.push(Diagnostic {
                 severity: Severity::Warning,
                 category: "invalid-value",

@@ -393,8 +393,13 @@ deduplicated events do not count against rate limits.
 - **Unauthenticated webhooks (`auth_mode = "none"`) are disabled by default**
   and require explicit opt-in via `[webhooks] allow_unauthenticated = true`.
 - **No permissive browser CORS.** Webhook ingest endpoints are server-to-server
-  `POST` endpoints and do not emit `Access-Control-Allow-Origin: *`, preventing
-  cross-origin browser requests from invoking or reading ingest responses.
+  `POST` endpoints and do not emit `Access-Control-Allow-Origin: *` or
+  `OPTIONS` preflight headers, preventing third-party web pages from reading
+  ingest responses or sending preflighted cross-origin requests (such as
+  `application/json` or custom auth/signature headers). Browsers can still fire
+  simple cross-origin `POST` requests (e.g. `text/plain`), which is why
+  `auth_mode = "none"` is disabled by default and should be avoided or paired
+  with `allowedCidrs`.
 - **Secrets use constant-time comparison** and fail closed on missing or empty
   auth secrets to prevent timing attacks and misconfiguration bypasses.
 - **Request body size is limited** (default: 1 MB, configurable per webhook).

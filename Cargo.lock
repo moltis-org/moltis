@@ -7702,6 +7702,7 @@ dependencies = [
  "anyhow",
  "chrono-tz",
  "directories",
+ "globset",
  "ipnet",
  "moltis-metrics",
  "moltis-protocol",

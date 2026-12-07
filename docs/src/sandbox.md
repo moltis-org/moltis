@@ -328,15 +328,18 @@ When `fs_allow_paths` is non-empty:
 - Minimal system runtime directories (`/usr`, `/bin`, `/sbin`, `/lib*`,
   `/nix/store`) receive read/execute-only access (never write) so `sh` and
   standard CLI utilities can run.
-- Minimal runtime metadata (`/etc/ld.so.cache`, `/etc/resolv.conf`, `/etc/ssl`,
-  `/proc/self`) and device nodes (`/dev/null`, `/dev/zero`, `/dev/urandom`) are
-  permitted so dynamic linking and redirects like `2>/dev/null` succeed.
-- Everything outside the allowlist (such as `/etc/shadow`, `/root`, `/home`, or
-  other `/data/secrets` directories) is denied by the kernel VFS regardless of
-  shell variable expansion, command substitution, or symlinks.
+- Minimal runtime metadata (`/etc/ld.so.cache`, `/etc/resolv.conf`, `/etc/ssl`)
+  and device nodes (`/dev/null`, `/dev/zero`, `/dev/urandom`) are permitted so
+  dynamic linking and redirects like `2>/dev/null` succeed.
+- Everything outside the allowlist (such as `/etc/shadow`, `/root`, `/home`,
+  `/proc/<gateway_pid>`, or `/data/secrets` directories) is denied by the kernel
+  VFS regardless of shell variable expansion, command substitution, or symlinks.
 
-On kernels without Landlock support or on non-Linux hosts, Moltis logs a warning
-and degrades gracefully to standard `restricted-host` execution.
+Across Linux 5.13+ kernels, Landlock uses best-effort ABI compatibility so older
+Landlock ABIs work smoothly. If `fs_allow_paths` is non-empty on a host without
+Landlock LSM support (Linux < 5.13, Landlock disabled, or non-Linux OS),
+`restricted-host` fails closed and refuses `exec` rather than silently running
+unrestricted. Leave `fs_allow_paths` empty when Landlock is not available.
 
 ### Limitations
 
