@@ -1,0 +1,904 @@
+-- Main Chat workspace: renders the active Moltis session with Moonframe's
+-- `agent-chat` component (ACP-style folded tool groups, thinking disclosures,
+-- streaming markdown, exec approval cards, model picker, context usage), a
+-- rich session header (rename, agent switcher, branch/fork, compact, clear,
+-- share, raw prompt/context inspector, delete), and native Onboarding /
+-- Local Daemon / TLS TOFU / Sign-in flows.
+
+local agent_chat = use "agent-chat"
+local secret_field = use "secret-field"
+local dropdown = use "dropdown"
+
+type State = {
+	password: string,
+	api_key: string,
+	auth_tab: string,
+	-- Session header controls
+	renaming: boolean,
+	rename_draft: string,
+	confirm_delete: boolean,
+	agent_menu_open: boolean,
+	agents: { any },
+	agents_loaded: boolean,
+	-- Context / raw prompt inspector drawer
+	inspector_open: boolean,
+	inspector_tab: string,
+	inspector_loading: boolean,
+	raw_prompt: string?,
+	full_context: string?,
+	-- Share link / transient feedback
+	share_url: string?,
+	notice: string?,
+	error: string?,
+}
+
+local function onboarding_view(m: any): any
+	local allows_local = m and m.allows_local == true
+	return ui.column {
+		grow = true,
+		align = "center",
+		justify = "center",
+		padding = "large",
+		ui.column {
+			class = "center-card",
+			width = 480,
+			gap = "normal",
+			ui.row {
+				align = "center",
+				gap = "small",
+				ui.icon { name = "bot", size = "large" },
+				ui.text {
+					if allows_local then "Where should Moltis run?" else "Connect to a Moltis Server",
+					size = "large",
+					weight = "semibold",
+				},
+			},
+			ui.text {
+				if allows_local
+					then "Install and connect to the local Moltis background daemon (stays running after you close the app), or use this app as a Remote Assistant connected to a server."
+					else "Remote Assistant mode connects to a Moltis daemon running on another machine over HTTPS, LAN, or an SSH tunnel.",
+				tone = "muted",
+				wrap = true,
+			},
+			ui.row {
+				gap = "normal",
+				wrap = true,
+				allows_local and ui.button {
+					"Run on This Computer",
+					icon = "cpu",
+					variant = "primary",
+					to = "provider:moltis",
+					msg = { install_local_daemon = true },
+				},
+				ui.button {
+					if allows_local then "Connect to Remote Server" else "Add Remote Server",
+					icon = "globe",
+					variant = if allows_local then "outline" else "primary",
+					to = "shell",
+					msg = { page = "servers" },
+				},
+				ui.button {
+					"Try Demo Mode",
+					icon = "sparkles",
+					variant = "outline",
+					to = "provider:moltis",
+					msg = { enter_demo = true },
+				},
+			},
+		},
+	}
+end
+
+local function local_not_running_view(phase: any): any
+	local starting = phase.starting == true
+	local can_install = phase.can_install == true
+	return ui.column {
+		grow = true,
+		align = "center",
+		justify = "center",
+		padding = "large",
+		ui.column {
+			class = "center-card",
+			width = 480,
+			gap = "normal",
+			ui.row {
+				align = "center",
+				gap = "small",
+				ui.icon {
+					name = if starting then "loader-circle" else "cpu",
+					size = "large",
+					spin = starting,
+				},
+				ui.text {
+					if starting then "Starting Moltis…" else "Moltis is not running on this computer",
+					size = "large",
+					weight = "semibold",
+				},
+			},
+			ui.text {
+				if starting
+					then "Installing and starting the local Moltis service. Connecting automatically as soon as it is ready."
+					else "Start the local Moltis daemon as a background service, or connect as a Remote Assistant to another server.",
+				tone = "muted",
+				wrap = true,
+			},
+			phase.error and ui.column {
+				class = "error-box",
+				ui.text { phase.error, size = "small", wrap = true },
+			},
+			ui.row {
+				gap = "small",
+				wrap = true,
+				can_install and ui.button {
+					if starting then "Starting…" else "Start Moltis on This Computer",
+					icon = "play",
+					variant = "primary",
+					disabled = starting,
+					to = "provider:moltis",
+					msg = { start_local_daemon = true },
+				},
+				ui.button {
+					"Try Demo Mode",
+					icon = "sparkles",
+					variant = "outline",
+					disabled = starting,
+					to = "provider:moltis",
+					msg = { enter_demo = true },
+				},
+				ui.button {
+					"Connect to Remote Server",
+					icon = "globe",
+					variant = "outline",
+					to = "shell",
+					msg = { page = "servers" },
+				},
+				ui.button {
+					"Retry",
+					icon = "rotate-cw",
+					variant = "ghost",
+					disabled = starting,
+					to = "provider:moltis",
+					msg = { retry = true },
+				},
+			},
+		},
+	}
+end
+
+local function untrusted_cert_view(m: any, phase: any): any
+	local server = m and m.active_server
+	local changed = phase.changed == true
+	return ui.column {
+		grow = true,
+		align = "center",
+		justify = "center",
+		padding = "large",
+		ui.column {
+			class = "center-card",
+			width = 520,
+			gap = "normal",
+			ui.row {
+				align = "center",
+				gap = "small",
+				ui.icon { name = if changed then "shield-alert" else "shield", size = "large" },
+				ui.text {
+					if changed then "Server Certificate Changed" else "Verify Server Certificate",
+					size = "large",
+					weight = "semibold",
+				},
+			},
+			ui.text {
+				if changed
+					then "The TLS certificate presented by " .. (server and server.address or "this server") .. " does not match the fingerprint previously pinned. Verify before trusting."
+					else "Compare this SHA-256 certificate fingerprint with your Moltis daemon before connecting:",
+				tone = "muted",
+				wrap = true,
+			},
+			ui.column {
+				class = "fingerprint-box",
+				ui.text { phase.fingerprint or "", size = "small", wrap = true },
+			},
+			ui.row {
+				gap = "small",
+				ui.button {
+					"Trust & Connect",
+					icon = "shield-check",
+					variant = "primary",
+					to = "provider:moltis",
+					msg = { trust_certificate = phase.fingerprint },
+				},
+				ui.button {
+					"Choose Another Server",
+					variant = "outline",
+					to = "shell",
+					msg = { page = "servers" },
+				},
+			},
+		},
+	}
+end
+
+local function needs_login_view(state: State, m: any, phase: any): any
+	local server = m and m.active_server
+	local busy = phase.busy == true
+	local can_password = not phase.status or phase.status.has_password ~= false
+	local show_key = state.auth_tab == "key" or not can_password
+	return ui.column {
+		grow = true,
+		align = "center",
+		justify = "center",
+		padding = "large",
+		ui.column {
+			class = "center-card",
+			width = 460,
+			gap = "normal",
+			ui.row {
+				align = "center",
+				gap = "small",
+				ui.icon { name = "lock", size = "large" },
+				ui.text { "Sign in to " .. (server and server.name or "Moltis"), size = "large", weight = "semibold" },
+			},
+			ui.text {
+				"Your password is used once to mint a scoped API key stored securely in your system keychain.",
+				size = "small",
+				tone = "muted",
+				wrap = true,
+			},
+			can_password and ui.row {
+				gap = "small",
+				ui.button {
+					"Password",
+					small = true,
+					variant = if not show_key then "primary" else "ghost",
+					msg = { auth_tab = "password" },
+				},
+				ui.button {
+					"API Key",
+					small = true,
+					variant = if show_key then "primary" else "ghost",
+					msg = { auth_tab = "key" },
+				},
+			},
+			not show_key and ui.column {
+				gap = "small",
+				secret_field {
+					id = "login-password",
+					value = state.password,
+					placeholder = "Daemon password",
+					change = "password",
+					submit = "submit-password",
+					disabled = busy,
+					focus = true,
+				},
+				ui.row {
+					gap = "small",
+					ui.button {
+						if busy then "Signing in…" else "Sign In",
+						variant = "primary",
+						disabled = busy or state.password == "",
+						msg = "submit-password",
+					},
+					ui.button {
+						"Switch Server",
+						variant = "outline",
+						to = "shell",
+						msg = { page = "servers" },
+					},
+				},
+			},
+			show_key and ui.column {
+				gap = "small",
+				secret_field {
+					id = "login-api-key",
+					value = state.api_key,
+					placeholder = "mk_…",
+					change = "api-key",
+					submit = "submit-api-key",
+					disabled = busy,
+					focus = true,
+				},
+				ui.row {
+					gap = "small",
+					ui.button {
+						"Connect with API Key",
+						variant = "primary",
+						disabled = busy or state.api_key == "",
+						msg = "submit-api-key",
+					},
+					ui.button {
+						"Switch Server",
+						variant = "outline",
+						to = "shell",
+						msg = { page = "servers" },
+					},
+				},
+			},
+			(phase.error or phase.reason) and ui.column {
+				class = "error-box",
+				ui.text { phase.error or phase.reason, size = "small", wrap = true },
+			},
+		},
+	}
+end
+
+local function connecting_or_failed_view(m: any, phase: any): any
+	local is_failed = phase.kind == "failed"
+	local server = m and m.active_server
+	return ui.column {
+		grow = true,
+		align = "center",
+		justify = "center",
+		padding = "large",
+		ui.column {
+			class = "center-card",
+			width = 460,
+			gap = "normal",
+			ui.row {
+				align = "center",
+				gap = "small",
+				ui.icon {
+					name = if is_failed then "circle-alert" else "loader-circle",
+					size = "large",
+					spin = not is_failed,
+				},
+				ui.text {
+					if is_failed
+						then "Connection Failed"
+						elseif phase.kind == "reconnecting" then "Reconnecting to " .. (server and server.name or "Moltis")
+						else "Connecting to " .. (server and server.name or "Moltis") .. "…",
+					size = "large",
+					weight = "semibold",
+				},
+			},
+			phase.reason and ui.text { phase.reason, size = "small", tone = "muted", wrap = true },
+			ui.row {
+				gap = "small",
+				wrap = true,
+				ui.button {
+					"Retry Now",
+					icon = "rotate-cw",
+					variant = "primary",
+					to = "provider:moltis",
+					msg = { retry = true },
+				},
+				ui.button {
+					"Try Demo Mode",
+					icon = "sparkles",
+					variant = "outline",
+					to = "provider:moltis",
+					msg = { enter_demo = true },
+				},
+				ui.button {
+					"Servers",
+					icon = "server",
+					variant = "outline",
+					to = "shell",
+					msg = { page = "servers" },
+				},
+			},
+		},
+	}
+end
+
+local function stringify_context(val: any): string
+	if type(val) == "string" then
+		return val
+	end
+	if type(val) ~= "table" then
+		return tostring(val)
+	end
+	local lines: { string } = {}
+	for k, v in val do
+		if type(v) == "string" then
+			table.insert(lines, `## {k}\n{v}`)
+		elseif type(v) == "table" then
+			local count = 0
+			for _ in v do
+				count += 1
+			end
+			table.insert(lines, `- **{k}**: ({count} entries)`)
+		else
+			table.insert(lines, `- **{k}**: {tostring(v)}`)
+		end
+	end
+	table.sort(lines)
+	return table.concat(lines, "\n\n")
+end
+
+local function session_header(state: State, m: any): any
+	local info = m.selected_session_info
+	local session_key = m.selected_session or "main"
+	local title = (info and info.title) or session_key
+	local current_agent = (info and info.agent_id) or "main"
+
+	local agent_options: { any } = {}
+	local current_agent_name = current_agent
+	for _, ag in state.agents do
+		local label = if ag.emoji and ag.emoji ~= "" then `{ag.emoji} {ag.name or ag.id}` else (ag.name or ag.id)
+		table.insert(agent_options, { id = ag.id, label = label })
+		if ag.id == current_agent then
+			current_agent_name = label
+		end
+	end
+
+	return ui.column {
+		class = "chat-hdr",
+		shrink = false,
+		gap = "small",
+		ui.row {
+			align = "center",
+			gap = "small",
+			state.renaming and ui.row {
+				grow = true,
+				gap = "small",
+				align = "center",
+				ui.input {
+					id = "rename-session",
+					value = state.rename_draft,
+					placeholder = "Session title…",
+					change = "rename-draft",
+					submit = { save_rename = session_key },
+					keys = { escape = "cancel-rename" },
+					focus = true,
+					grow = true,
+				},
+				ui.button { "Save", small = true, variant = "primary", msg = { save_rename = session_key } },
+				ui.button { "Cancel", small = true, variant = "ghost", msg = "cancel-rename" },
+			} or ui.row {
+				grow = true,
+				gap = "small",
+				align = "center",
+				ui.text { title, weight = "semibold", truncate = true },
+				ui.button {
+					icon = "pencil",
+					small = true,
+					variant = "ghost",
+					tooltip = "Rename session",
+					msg = { start_rename = title },
+				},
+			},
+			#agent_options > 0 and dropdown {
+				icon = "bot",
+				value = current_agent_name,
+				selected = current_agent,
+				options = agent_options,
+				open = state.agent_menu_open,
+				toggle = "toggle-agent-menu",
+				dismiss = "close-agent-menu",
+				event = "set_session_agent",
+				width = 220,
+			},
+			ui.button {
+				icon = "git-branch",
+				small = true,
+				variant = "ghost",
+				tooltip = "Fork / branch this session",
+				msg = { fork_session = session_key },
+			},
+			ui.button {
+				icon = "minimize-2",
+				small = true,
+				variant = "ghost",
+				tooltip = "Compact session context",
+				msg = { compact_session = session_key },
+			},
+			ui.button {
+				icon = "share-2",
+				small = true,
+				variant = "ghost",
+				tooltip = "Create share link",
+				msg = { share_session = session_key },
+			},
+			ui.button {
+				icon = "code",
+				small = true,
+				variant = if state.inspector_open then "outline" else "ghost",
+				tooltip = "Inspect raw prompt & full context",
+				msg = { toggle_inspector = session_key },
+			},
+			not state.confirm_delete and ui.button {
+				icon = "trash-2",
+				small = true,
+				variant = "ghost",
+				tooltip = "Delete session",
+				msg = "ask-delete",
+			},
+			state.confirm_delete and ui.row {
+				gap = "small",
+				align = "center",
+				ui.button {
+					"Confirm Delete",
+					small = true,
+					variant = "danger",
+					msg = { confirm_delete_session = session_key },
+				},
+				ui.button { "Cancel", small = true, variant = "ghost", msg = "cancel-delete" },
+			},
+		},
+		state.share_url and ui.row {
+			class = "notice-ok",
+			align = "center",
+			gap = "small",
+			ui.icon { name = "link", size = "small" },
+			ui.text { "Shared link: " .. state.share_url, size = "small", truncate = true },
+			ui.spacer(),
+			ui.button { "Open", small = true, variant = "outline", to = "app:open", msg = state.share_url },
+			ui.button { icon = "x", small = true, variant = "ghost", msg = "dismiss-banners" },
+		},
+		state.notice and ui.row {
+			class = "notice-ok",
+			align = "center",
+			gap = "small",
+			ui.text { state.notice, size = "small" },
+			ui.spacer(),
+			ui.button { icon = "x", small = true, variant = "ghost", msg = "dismiss-banners" },
+		},
+		state.error and ui.row {
+			class = "error-box",
+			align = "center",
+			gap = "small",
+			ui.text { state.error, size = "small", wrap = true },
+			ui.spacer(),
+			ui.button { icon = "x", small = true, variant = "ghost", msg = "dismiss-banners" },
+		},
+	}
+end
+
+local function inspector_drawer(state: State, session_key: string): any
+	local body_text = if state.inspector_tab == "prompt"
+		then (state.raw_prompt or "No raw prompt returned yet.")
+		else (state.full_context or "No context data returned yet.")
+	return ui.column {
+		class = "chat-inspector",
+		width = 440,
+		shrink = false,
+		gap = "small",
+		ui.row {
+			align = "center",
+			gap = "small",
+			ui.text { "Session Inspector", weight = "semibold" },
+			ui.spacer(),
+			ui.button {
+				icon = "rotate-cw",
+				small = true,
+				variant = "ghost",
+				tooltip = "Refresh",
+				msg = { refresh_inspector = session_key },
+			},
+			ui.button { icon = "x", small = true, variant = "ghost", msg = "close-inspector" },
+		},
+		ui.row {
+			gap = "small",
+			ui.button {
+				"Raw Prompt",
+				small = true,
+				variant = if state.inspector_tab == "prompt" then "primary" else "outline",
+				msg = { inspector_tab = "prompt" },
+			},
+			ui.button {
+				"Full Context",
+				small = true,
+				variant = if state.inspector_tab == "context" then "primary" else "outline",
+				msg = { inspector_tab = "context" },
+			},
+		},
+		state.inspector_loading and ui.row {
+			gap = "small",
+			align = "center",
+			ui.icon { name = "loader-circle", size = "small", spin = true },
+			ui.text { "Loading from daemon…", size = "small", tone = "muted" },
+		},
+		ui.column {
+			class = "code-box",
+			grow = true,
+			scroll = true,
+			ui.text { body_text, size = "small", wrap = true },
+		},
+	}
+end
+
+return mod {
+	title = "Chat",
+	subscribe = { "provider/moltis" },
+
+	styles = {
+		[".chat-hdr"] = {
+			background = "chrome",
+			border = "bottom",
+			border_color = "border",
+			padding = { 8, 16 },
+		},
+		[".chat-inspector"] = {
+			background = "sidebar",
+			border = "left",
+			border_color = "border",
+			padding = { 12, 14 },
+		},
+	},
+
+	init = function(): State
+		return {
+			password = "",
+			api_key = "",
+			auth_tab = "password",
+			renaming = false,
+			rename_draft = "",
+			confirm_delete = false,
+			agent_menu_open = false,
+			agents = {},
+			agents_loaded = false,
+			inspector_open = false,
+			inspector_tab = "prompt",
+			inspector_loading = false,
+			raw_prompt = nil,
+			full_context = nil,
+			share_url = nil,
+			notice = nil,
+			error = nil,
+		}
+	end,
+
+	update = function(state: State, msg: any)
+		if type(msg) == "table" and msg.topic == "provider/moltis" then
+			local m = msg.value
+			if m and m.connected and not state.agents_loaded then
+				state.agents_loaded = true
+				return state, { { to = "provider:moltis", msg = { rpc = "agents.list", params = {}, id = "chat-agents" } } }
+			elseif m and not m.connected then
+				state.agents_loaded = false
+			end
+		elseif type(msg) == "table" and msg.reply == "chat-agents" then
+			if msg.ok and type(msg.data) == "table" then
+				local list = if type(msg.data.agents) == "table" then msg.data.agents else msg.data
+				state.agents = list
+			end
+		elseif type(msg) == "table" and msg.msg == "password" then
+			state.password = msg.value or ""
+		elseif type(msg) == "table" and msg.msg == "api-key" then
+			state.api_key = msg.value or ""
+		elseif type(msg) == "table" and msg.auth_tab then
+			state.auth_tab = msg.auth_tab
+		elseif msg == "submit-password" or (type(msg) == "table" and msg.msg == "submit-password") then
+			local pw = state.password
+			if pw ~= "" then
+				state.password = ""
+				return state, { { to = "provider:moltis", msg = { login_password = pw } } }
+			end
+		elseif msg == "submit-api-key" or (type(msg) == "table" and msg.msg == "submit-api-key") then
+			local key = state.api_key
+			if key ~= "" then
+				state.api_key = ""
+				return state, { { to = "provider:moltis", msg = { login_api_key = key } } }
+			end
+		elseif type(msg) == "table" and msg.start_rename then
+			state.renaming = true
+			state.rename_draft = msg.start_rename
+			state.confirm_delete = false
+		elseif type(msg) == "table" and msg.msg == "rename-draft" then
+			state.rename_draft = msg.value or ""
+		elseif msg == "cancel-rename" then
+			state.renaming = false
+		elseif type(msg) == "table" and msg.save_rename then
+			local label = string.gsub(state.rename_draft, "^%s*(.-)%s*$", "%1")
+			state.renaming = false
+			if label ~= "" then
+				return state, {
+					{
+						to = "provider:moltis",
+						msg = { rpc = "sessions.patch", params = { key = msg.save_rename, label = label }, id = "chat-rename" },
+					},
+				}
+			end
+		elseif type(msg) == "table" and msg.reply == "chat-rename" then
+			if msg.ok then
+				return state, { { to = "provider:moltis", msg = { refresh_sessions = true } } }
+			else
+				state.error = msg.error or "Failed to rename session"
+			end
+		elseif msg == "toggle-agent-menu" then
+			state.agent_menu_open = not state.agent_menu_open
+		elseif msg == "close-agent-menu" then
+			state.agent_menu_open = false
+		elseif type(msg) == "table" and msg.set_session_agent then
+			state.agent_menu_open = false
+			return state, {
+				{
+					to = "provider:moltis",
+					msg = {
+						rpc = "agents.set_session",
+						params = { agent_id = msg.set_session_agent },
+						id = "chat-set-agent",
+					},
+				},
+			}
+		elseif type(msg) == "table" and msg.reply == "chat-set-agent" then
+			if msg.ok then
+				state.notice = "Updated session agent"
+				return state, { { to = "provider:moltis", msg = { refresh_sessions = true } } }
+			else
+				state.error = msg.error or "Could not switch agent"
+			end
+		elseif type(msg) == "table" and msg.fork_session then
+			state.notice = nil
+			state.error = nil
+			return state, {
+				{
+					to = "provider:moltis",
+					msg = { rpc = "sessions.fork", params = { key = msg.fork_session }, id = "chat-fork" },
+				},
+			}
+		elseif type(msg) == "table" and msg.reply == "chat-fork" then
+			if msg.ok then
+				local new_key = type(msg.data) == "table" and (msg.data.key or msg.data.sessionKey)
+				state.notice = "Created branched session"
+				local sends: { any } = { { to = "provider:moltis", msg = { refresh_sessions = true } } }
+				if type(new_key) == "string" and new_key ~= "" then
+					table.insert(sends, { to = "provider:moltis", msg = { select_session = new_key } })
+				end
+				return state, sends
+			else
+				state.error = msg.error or "Failed to fork session"
+			end
+		elseif type(msg) == "table" and msg.compact_session then
+			state.notice = nil
+			state.error = nil
+			return state, {
+				{
+					to = "provider:moltis",
+					msg = { rpc = "chat.compact", params = { sessionKey = msg.compact_session }, id = "chat-compact" },
+				},
+			}
+		elseif type(msg) == "table" and msg.reply == "chat-compact" then
+			if msg.ok then
+				state.notice = "Session compacted"
+			else
+				state.error = msg.error or "Failed to compact session"
+			end
+		elseif type(msg) == "table" and msg.share_session then
+			state.share_url = nil
+			state.error = nil
+			return state, {
+				{
+					to = "provider:moltis",
+					msg = {
+						rpc = "sessions.share.create",
+						params = { key = msg.share_session, visibility = "public" },
+						id = "chat-share",
+					},
+				},
+			}
+		elseif type(msg) == "table" and msg.reply == "chat-share" then
+			if msg.ok and type(msg.data) == "table" then
+				local path = msg.data.path or msg.data.url
+				state.share_url = if type(path) == "string" then path else "Share link created"
+			else
+				state.error = msg.error or "Failed to share session"
+			end
+		elseif type(msg) == "table" and msg.toggle_inspector then
+			state.inspector_open = not state.inspector_open
+			if state.inspector_open then
+				state.inspector_loading = true
+				local key = msg.toggle_inspector
+				return state, {
+					{ to = "provider:moltis", msg = { rpc = "chat.raw_prompt", params = { sessionKey = key }, id = "chat-raw-prompt" } },
+					{ to = "provider:moltis", msg = { rpc = "chat.full_context", params = { sessionKey = key }, id = "chat-full-ctx" } },
+				}
+			end
+		elseif type(msg) == "table" and msg.refresh_inspector then
+			state.inspector_loading = true
+			local key = msg.refresh_inspector
+			return state, {
+				{ to = "provider:moltis", msg = { rpc = "chat.raw_prompt", params = { sessionKey = key }, id = "chat-raw-prompt" } },
+				{ to = "provider:moltis", msg = { rpc = "chat.full_context", params = { sessionKey = key }, id = "chat-full-ctx" } },
+			}
+		elseif msg == "close-inspector" then
+			state.inspector_open = false
+		elseif type(msg) == "table" and msg.inspector_tab then
+			state.inspector_tab = msg.inspector_tab
+		elseif type(msg) == "table" and msg.reply == "chat-raw-prompt" then
+			state.inspector_loading = false
+			if msg.ok then
+				local data = msg.data
+				state.raw_prompt = if type(data) == "table" and type(data.prompt) == "string"
+					then data.prompt
+					else stringify_context(data)
+			else
+				state.raw_prompt = "Error: " .. (msg.error or "unavailable")
+			end
+		elseif type(msg) == "table" and msg.reply == "chat-full-ctx" then
+			state.inspector_loading = false
+			if msg.ok then
+				state.full_context = stringify_context(msg.data)
+			else
+				state.full_context = "Error: " .. (msg.error or "unavailable")
+			end
+		elseif msg == "ask-delete" then
+			state.confirm_delete = true
+		elseif msg == "cancel-delete" then
+			state.confirm_delete = false
+		elseif type(msg) == "table" and msg.confirm_delete_session then
+			state.confirm_delete = false
+			return state, { { to = "provider:moltis", msg = { delete_session = msg.confirm_delete_session } } }
+		elseif msg == "dismiss-banners" then
+			state.share_url = nil
+			state.notice = nil
+			state.error = nil
+		elseif type(msg) == "table" and msg.msg == "open-link" and msg.url then
+			return state, { { to = "app:open", msg = msg.url } }
+		end
+	end,
+
+	view = function(state: State, app: any)
+		local m = app.moltis
+		if m == nil then
+			return ui.column {
+				grow = true,
+				align = "center",
+				justify = "center",
+				ui.icon { name = "loader-circle", size = "large", spin = true },
+			}
+		end
+
+		local phase = m.phase or { kind = "connecting" }
+		if phase.kind == "onboarding" then
+			return onboarding_view(m)
+		elseif phase.kind == "local_not_running" then
+			return local_not_running_view(phase)
+		elseif phase.kind == "untrusted_cert" then
+			return untrusted_cert_view(m, phase)
+		elseif phase.kind == "needs_login" then
+			return needs_login_view(state, m, phase)
+		elseif not m.connected and (phase.kind == "failed" or phase.kind == "connecting" or phase.kind == "reconnecting") then
+			local rows = m.active_chat and m.active_chat.view and m.active_chat.view.rows or {}
+			if #rows == 0 then
+				return connecting_or_failed_view(m, phase)
+			end
+		end
+
+		local agent_name = (m.identity and m.identity.name) or "Moltis"
+		local outdated = m.outdated
+		local session_key = m.selected_session or "main"
+
+		return ui.column {
+			grow = true,
+			gap = "none",
+			outdated and ui.row {
+				class = "outdated-banner",
+				align = "center",
+				gap = "small",
+				ui.icon { name = "arrow-up-circle", size = "small" },
+				ui.text {
+					`Local daemon ({outdated.running}) is older than this app's bundled Moltis ({outdated.bundled}).`,
+					size = "small",
+				},
+				ui.spacer(),
+				ui.button {
+					"Restart Daemon",
+					small = true,
+					variant = "outline",
+					to = "provider:moltis",
+					msg = { restart_local_daemon = true },
+				},
+			},
+			session_header(state, m),
+			ui.row {
+				grow = true,
+				gap = "none",
+				agent_chat {
+					id = "moltis-" .. session_key,
+					title = "Ask " .. agent_name,
+					placeholder = "Message " .. agent_name .. " — / for commands",
+					suggestions = {
+						"What can you help me with?",
+						"Check my connected channels & status",
+						"Summarize recent activity",
+					},
+					view = m.active_chat,
+					to = "provider:moltis",
+					link = "open-link",
+				},
+				state.inspector_open and inspector_drawer(state, session_key),
+			},
+		}
+	end,
+}

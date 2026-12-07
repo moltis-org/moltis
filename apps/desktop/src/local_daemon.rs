@@ -143,6 +143,12 @@ pub fn restart_service(moltis: &Path) -> anyhow::Result<()> {
     run_service_command(&service_binary(moltis)?, "restart")
 }
 
+/// `moltis service stop`: stop the installed user service explicitly.
+/// Never called when the desktop app closes; only triggered by user action.
+pub fn stop_service(moltis: &Path) -> anyhow::Result<()> {
+    run_service_command(&service_binary(moltis)?, "stop")
+}
+
 /// The daemon bundled with this app, if it ships one.
 #[must_use]
 pub fn bundled_daemon() -> Option<PathBuf> {

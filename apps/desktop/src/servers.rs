@@ -44,23 +44,41 @@ pub struct ServerProfile {
 impl ServerProfile {
     /// Offer the local service even before its first launch writes moltis.toml.
     /// Read-only discovery also honours config overrides.
+    #[cfg(feature = "local-daemon")]
     pub fn local() -> Option<Self> {
         let config = moltis_config::discover_and_load_readonly();
         Self::local_for(&config, &moltis_config::config_dir()?).ok()
     }
 
-    /// The local profile read again, when its trust has changed since this
-    /// copy was made. On a clean install the profile is read before the
-    /// daemon's first launch writes `certs/ca.pem`, so it starts out trusting
-    /// only the system store.
+    /// The local profile read again when its endpoint (port, scheme, host, or
+    /// TLS CA) has changed since this copy was made. On a clean install the
+    /// profile is read before the daemon's first launch writes `moltis.toml`
+    /// (with a generated port) and `certs/ca.pem`.
+    #[cfg(feature = "local-daemon")]
     pub fn reloaded_local(&self) -> Option<Self> {
         self.reloaded(Self::local())
     }
 
+    #[cfg(feature = "local-daemon")]
     fn reloaded(&self, fresh: Option<Self>) -> Option<Self> {
-        fresh.filter(|fresh| self.is_local() && fresh.tls() != self.tls())
+        fresh.filter(|fresh| self.is_local() && fresh != self)
     }
 
+    /// True when this is the local profile before `moltis.toml` exists
+    /// (default port is `0`, which `moltis` replaces with a random port on
+    /// first launch).
+    #[cfg(feature = "local-daemon")]
+    #[must_use]
+    pub fn is_unconfigured_local(&self) -> bool {
+        self.is_local()
+            && match &self.kind {
+                ServerKind::Direct { endpoint } => endpoint.base_url().port() == Some(0),
+                #[cfg(feature = "ssh")]
+                ServerKind::Ssh { .. } => false,
+            }
+    }
+
+    #[cfg(feature = "local-daemon")]
     fn local_for(config: &moltis_config::MoltisConfig, dir: &Path) -> moltis_client::Result<Self> {
         Ok(Self {
             id: LOCAL_ID.into(),
@@ -236,6 +254,7 @@ mod tests {
         Endpoint::parse(url, TlsTrust::System).unwrap()
     }
 
+    #[cfg(feature = "local-daemon")]
     #[test]
     fn clean_install_has_a_local_service_profile() {
         let dir = tempfile::tempdir().unwrap();
@@ -247,6 +266,7 @@ mod tests {
         assert!(!dir.path().join("moltis.toml").exists());
     }
 
+    #[cfg(feature = "local-daemon")]
     #[test]
     fn local_profile_picks_up_a_ca_written_after_it_was_read() {
         let dir = tempfile::tempdir().unwrap();
@@ -258,12 +278,23 @@ mod tests {
         let same = ServerProfile::local_for(&config, dir.path()).unwrap();
         assert_eq!(before.reloaded(Some(same)), None);
 
-        // The daemon's first launch writes its CA.
+        // The daemon's first launch writes its CA and picks a real port.
         std::fs::create_dir_all(dir.path().join("certs")).unwrap();
         std::fs::write(dir.path().join("certs/ca.pem"), "PEM").unwrap();
         let after = ServerProfile::local_for(&config, dir.path()).unwrap();
         let reloaded = before.reloaded(Some(after)).unwrap();
         assert_eq!(reloaded.tls(), &TlsTrust::CaPem { pem: "PEM".into() });
+
+        // Picking a random port on first launch also triggers a reload even
+        // before/without TLS changes.
+        let mut with_port = config.clone();
+        with_port.server.port = 58446;
+        let port_before = ServerProfile::local_for(&config, dir.path()).unwrap();
+        assert!(port_before.is_unconfigured_local());
+        let port_after = ServerProfile::local_for(&with_port, dir.path()).unwrap();
+        assert!(!port_after.is_unconfigured_local());
+        let port_reloaded = port_before.reloaded(Some(port_after)).unwrap();
+        assert_eq!(port_reloaded.address(), "https://localhost:58446");
 
         // Remote profiles are never replaced by the local one.
         let remote = ServerProfile::direct("studio", endpoint("https://studio.local:13131"));
@@ -271,6 +302,7 @@ mod tests {
         assert_eq!(remote.reloaded(Some(fresh)), None);
     }
 
+    #[cfg(feature = "local-daemon")]
     #[test]
     fn local_profile_honours_custom_configuration() {
         let dir = tempfile::tempdir().unwrap();

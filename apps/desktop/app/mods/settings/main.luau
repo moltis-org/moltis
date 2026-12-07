@@ -1,0 +1,590 @@
+-- Settings hub: full Moltis Web settings parity across Profile, Environment
+-- Variables, Memory & QMD, Authentication & API Keys, Remote Access (Tailscale,
+-- NetBird, ngrok, Cloudflare), Voice/Phone/Imports, GraphQL/Instrumentation,
+-- and Raw `moltis.toml` Config Editor with live validation & daemon restart.
+
+local secret_field = use "secret-field"
+
+type State = {
+	section: string,
+	loading: boolean,
+	-- Profile
+	agent_name: string,
+	agent_emoji: string,
+	owner_name: string,
+	-- Env vars
+	env_vars: { any },
+	new_env_key: string,
+	new_env_val: string,
+	-- Memory
+	memory_status: any,
+	memory_query: string,
+	memory_results: { any },
+	-- Security / API keys
+	auth_status: any,
+	api_keys: { any },
+	new_key_label: string,
+	created_key: string?,
+	-- Remote access
+	tailscale: any,
+	netbird: any,
+	ngrok: any,
+	cloudflare: any,
+	-- Voice & Imports & System
+	tts_status: any,
+	stt_status: any,
+	graphql_enabled: boolean,
+	instrumentation: any,
+	import_report: string?,
+	-- Raw moltis.toml config
+	config_toml: string,
+	config_path: string,
+	saving: boolean,
+	notice: string?,
+	error: string?,
+}
+
+local SECTIONS: { { id: string, label: string, icon: string } } = {
+	{ id = "profile", label = "Profile", icon = "user" },
+	{ id = "env", label = "Environment", icon = "terminal" },
+	{ id = "memory", label = "Memory", icon = "database" },
+	{ id = "security", label = "Security & Keys", icon = "key" },
+	{ id = "remote", label = "Remote Access", icon = "globe" },
+	{ id = "voice", label = "Voice & Imports", icon = "mic" },
+	{ id = "system", label = "System & GraphQL", icon = "sliders-horizontal" },
+	{ id = "config", label = "moltis.toml", icon = "file-code" },
+}
+
+local function rpc(method: string, params: any, id: string): any
+	return { to = "provider:moltis", msg = { rpc = method, params = params, id = id } }
+end
+
+local function http_req(method: string, path: string, body: any, id: string): any
+	return { to = "provider:moltis", msg = { http = { method = method, path = path, body = body }, id = id } }
+end
+
+local function load_section(section: string): { any }
+	if section == "profile" then
+		return { rpc("agent.identity.get", {}, "st-identity") }
+	elseif section == "env" then
+		return { http_req("GET", "/api/env", nil, "st-env") }
+	elseif section == "memory" then
+		return { rpc("memory.status", {}, "st-mem") }
+	elseif section == "security" then
+		return {
+			http_req("GET", "/api/auth/status", nil, "st-auth"),
+			http_req("GET", "/api/auth/api-keys", nil, "st-keys"),
+		}
+	elseif section == "remote" then
+		return {
+			http_req("GET", "/api/tailscale/status", nil, "st-ts"),
+			http_req("GET", "/api/netbird/status", nil, "st-nb"),
+			http_req("GET", "/api/ngrok/status", nil, "st-ng"),
+			http_req("GET", "/api/cloudflare-tunnel/status", nil, "st-cf"),
+		}
+	elseif section == "voice" then
+		return {
+			rpc("tts.status", {}, "st-tts"),
+			rpc("stt.status", {}, "st-stt"),
+		}
+	elseif section == "system" then
+		return {
+			rpc("graphql.config.get", {}, "st-gql"),
+			rpc("instrumentation.status", {}, "st-inst"),
+		}
+	elseif section == "config" then
+		return { http_req("GET", "/api/config", nil, "st-cfg") }
+	end
+	return {}
+end
+
+return mod {
+	title = "Settings",
+	subscribe = { "provider/moltis" },
+
+	init = function(): State
+		return {
+			section = "profile",
+			loading = false,
+			agent_name = "",
+			agent_emoji = "",
+			owner_name = "",
+			env_vars = {},
+			new_env_key = "",
+			new_env_val = "",
+			memory_status = nil,
+			memory_query = "",
+			memory_results = {},
+			auth_status = nil,
+			api_keys = {},
+			new_key_label = "",
+			created_key = nil,
+			tailscale = nil,
+			netbird = nil,
+			ngrok = nil,
+			cloudflare = nil,
+			tts_status = nil,
+			stt_status = nil,
+			graphql_enabled = false,
+			instrumentation = nil,
+			import_report = nil,
+			config_toml = "",
+			config_path = "",
+			saving = false,
+			notice = nil,
+			error = nil,
+		}
+	end,
+
+	update = function(state: State, msg: any)
+		if msg == "load" then
+			state.loading = true
+			state.error = nil
+			return state, load_section(state.section)
+		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
+			if msg.value and msg.value.connected and state.agent_name == "" and not state.loading then
+				state.loading = true
+				return state, load_section(state.section)
+			end
+		elseif type(msg) == "table" and msg.section then
+			state.section = msg.section
+			state.notice = nil
+			state.error = nil
+			state.loading = true
+			return state, load_section(msg.section)
+		-- Profile
+		elseif type(msg) == "table" and msg.msg == "agent-name" then
+			state.agent_name = msg.value or ""
+		elseif type(msg) == "table" and msg.msg == "agent-emoji" then
+			state.agent_emoji = msg.value or ""
+		elseif type(msg) == "table" and msg.msg == "owner-name" then
+			state.owner_name = msg.value or ""
+		elseif msg == "save-profile" then
+			state.saving = true
+			return state, {
+				rpc("agents.identity.update", {
+					agent_id = "main",
+					name = state.agent_name,
+					emoji = if state.agent_emoji ~= "" then state.agent_emoji else nil,
+					user_name = if state.owner_name ~= "" then state.owner_name else nil,
+				}, "st-saved"),
+			}
+		-- Env vars
+		elseif type(msg) == "table" and msg.msg == "env-key" then
+			state.new_env_key = msg.value or ""
+		elseif type(msg) == "table" and msg.msg == "env-val" then
+			state.new_env_val = msg.value or ""
+		elseif msg == "add-env" then
+			if state.new_env_key == "" then
+				state.error = "Variable name is required"
+				return state
+			end
+			return state, { http_req("POST", "/api/env", { key = state.new_env_key, value = state.new_env_val }, "st-env-saved") }
+		elseif type(msg) == "table" and msg.delete_env then
+			return state, { http_req("DELETE", `/api/env/{msg.delete_env}`, nil, "st-env-saved") }
+		-- Memory
+		elseif type(msg) == "table" and msg.msg == "mem-query" then
+			state.memory_query = msg.value or ""
+		elseif msg == "mem-search" or (type(msg) == "table" and msg.msg == "mem-search") then
+			if state.memory_query ~= "" then
+				return state, { rpc("memory.search", { query = state.memory_query, limit = 10 }, "st-mem-search") }
+			end
+		-- Security / API keys
+		elseif type(msg) == "table" and msg.msg == "key-label" then
+			state.new_key_label = msg.value or ""
+		elseif msg == "create-key" then
+			local label = if state.new_key_label ~= "" then state.new_key_label else "Desktop Key"
+			return state, { http_req("POST", "/api/auth/api-keys", { label = label, scopes = { "operator.read", "operator.write", "operator.approvals" } }, "st-key-created") }
+		elseif type(msg) == "table" and msg.revoke_key then
+			return state, { http_req("DELETE", `/api/auth/api-keys/{msg.revoke_key}`, nil, "st-key-revoked") }
+		-- Imports
+		elseif type(msg) == "table" and msg.detect_import then
+			state.import_report = `Detecting {msg.detect_import}…`
+			return state, { rpc(msg.detect_import, {}, "st-import-detect") }
+		-- GraphQL
+		elseif msg == "toggle-graphql" then
+			local next_val = not state.graphql_enabled
+			return state, { rpc("graphql.config.set", { enabled = next_val }, "st-gql-saved") }
+		-- Raw config
+		elseif type(msg) == "table" and msg.msg == "cfg-toml" then
+			state.config_toml = msg.value or ""
+		elseif msg == "validate-cfg" then
+			return state, { http_req("POST", "/api/config/validate", { toml = state.config_toml }, "st-cfg-valid") }
+		elseif msg == "save-cfg" then
+			state.saving = true
+			return state, { http_req("POST", "/api/config", { toml = state.config_toml }, "st-cfg-saved") }
+		elseif msg == "restart-daemon" then
+			return state, { http_req("POST", "/api/restart", nil, "st-saved") }
+		-- Replies
+		elseif type(msg) == "table" and msg.reply == "st-identity" then
+			state.loading = false
+			if msg.ok and type(msg.data) == "table" then
+				state.agent_name = msg.data.name or ""
+				state.agent_emoji = msg.data.emoji or ""
+				state.owner_name = msg.data.user_name or ""
+			end
+		elseif type(msg) == "table" and msg.reply == "st-env" then
+			state.loading = false
+			if msg.ok and type(msg.data) == "table" then
+				state.env_vars = msg.data.variables or msg.data.env or msg.data
+			end
+		elseif type(msg) == "table" and msg.reply == "st-env-saved" then
+			if msg.ok then
+				state.new_env_key = ""
+				state.new_env_val = ""
+				state.notice = "Environment variables updated"
+				return state, { http_req("GET", "/api/env", nil, "st-env") }
+			else
+				state.error = msg.error or "Failed to update environment variable"
+			end
+		elseif type(msg) == "table" and msg.reply == "st-mem" then
+			state.loading = false
+			if msg.ok then
+				state.memory_status = msg.data
+			end
+		elseif type(msg) == "table" and msg.reply == "st-mem-search" then
+			if msg.ok and type(msg.data) == "table" then
+				state.memory_results = msg.data.results or msg.data
+			else
+				state.error = msg.error or "Memory search failed"
+			end
+		elseif type(msg) == "table" and msg.reply == "st-auth" then
+			state.loading = false
+			if msg.ok then
+				state.auth_status = msg.data
+			end
+		elseif type(msg) == "table" and msg.reply == "st-keys" then
+			if msg.ok and type(msg.data) == "table" then
+				state.api_keys = msg.data.keys or msg.data
+			end
+		elseif type(msg) == "table" and msg.reply == "st-key-created" then
+			if msg.ok and type(msg.data) == "table" then
+				state.created_key = msg.data.key
+				state.new_key_label = ""
+				state.notice = "API key minted (copy it now — shown once)"
+				return state, { http_req("GET", "/api/auth/api-keys", nil, "st-keys") }
+			else
+				state.error = msg.error or "Failed to create API key"
+			end
+		elseif type(msg) == "table" and msg.reply == "st-key-revoked" then
+			if msg.ok then
+				state.notice = "API key revoked"
+				return state, { http_req("GET", "/api/auth/api-keys", nil, "st-keys") }
+			end
+		elseif type(msg) == "table" and msg.reply == "st-ts" then
+			state.loading = false
+			if msg.ok then state.tailscale = msg.data end
+		elseif type(msg) == "table" and msg.reply == "st-nb" then
+			if msg.ok then state.netbird = msg.data end
+		elseif type(msg) == "table" and msg.reply == "st-ng" then
+			if msg.ok then state.ngrok = msg.data end
+		elseif type(msg) == "table" and msg.reply == "st-cf" then
+			if msg.ok then state.cloudflare = msg.data end
+		elseif type(msg) == "table" and msg.reply == "st-tts" then
+			state.loading = false
+			if msg.ok then state.tts_status = msg.data end
+		elseif type(msg) == "table" and msg.reply == "st-stt" then
+			if msg.ok then state.stt_status = msg.data end
+		elseif type(msg) == "table" and msg.reply == "st-import-detect" then
+			if msg.ok then
+				state.import_report = "Detection succeeded — open source is available for import."
+			else
+				state.import_report = msg.error or "Not detected on daemon host."
+			end
+		elseif type(msg) == "table" and msg.reply == "st-gql" then
+			state.loading = false
+			if msg.ok and type(msg.data) == "table" then
+				state.graphql_enabled = msg.data.enabled == true
+			end
+		elseif type(msg) == "table" and msg.reply == "st-gql-saved" then
+			if msg.ok then
+				state.graphql_enabled = not state.graphql_enabled
+				state.notice = "GraphQL setting updated"
+			end
+		elseif type(msg) == "table" and msg.reply == "st-inst" then
+			if msg.ok then state.instrumentation = msg.data end
+		elseif type(msg) == "table" and msg.reply == "st-cfg" then
+			state.loading = false
+			if msg.ok and type(msg.data) == "table" then
+				state.config_toml = msg.data.toml or ""
+				state.config_path = msg.data.path or ""
+			elseif not msg.ok then
+				state.error = msg.error or "Failed to load moltis.toml"
+			end
+		elseif type(msg) == "table" and msg.reply == "st-cfg-valid" then
+			if msg.ok and type(msg.data) == "table" and msg.data.valid then
+				state.notice = "Configuration syntax & schema are valid."
+				state.error = nil
+			else
+				state.error = (type(msg.data) == "table" and msg.data.error) or msg.error or "Validation failed"
+			end
+		elseif type(msg) == "table" and msg.reply == "st-cfg-saved" then
+			state.saving = false
+			if msg.ok then
+				state.notice = "Saved moltis.toml. Restart daemon for changes to take effect."
+			else
+				state.error = msg.error or "Failed to save moltis.toml"
+			end
+		elseif type(msg) == "table" and msg.reply == "st-saved" then
+			state.saving = false
+			if msg.ok then
+				state.notice = "Saved settings"
+			else
+				state.error = msg.error or "Failed to save"
+			end
+		end
+	end,
+
+	view = function(state: State, app: any)
+		local connected = app.moltis and app.moltis.connected == true
+		if not connected then
+			return ui.column {
+				class = "page-shell",
+				grow = true,
+				align = "center",
+				justify = "center",
+				ui.text { "Connect to a Moltis daemon to edit settings.", tone = "muted" },
+			}
+		end
+
+		local nav_buttons: { any } = {}
+		for _, sec in SECTIONS do
+			table.insert(nav_buttons, ui.button {
+				sec.label,
+				icon = sec.icon :: any,
+				small = true,
+				variant = if state.section == sec.id then "primary" else "outline",
+				msg = { section = sec.id },
+			})
+		end
+
+		local env_rows: { any } = {}
+		for _, v in state.env_vars do
+			table.insert(env_rows, ui.row {
+				key = tostring(v.id or v.key),
+				class = "page-card",
+				align = "center",
+				gap = "small",
+				ui.text { v.key or "", weight = "semibold" },
+				ui.text { "••••••••", size = "small", tone = "muted" },
+				ui.spacer(),
+				v.id and ui.button { icon = "trash-2", small = true, variant = "ghost", msg = { delete_env = v.id } },
+			})
+		end
+
+		local key_rows: { any } = {}
+		for _, k in state.api_keys do
+			table.insert(key_rows, ui.row {
+				key = tostring(k.id or k.label),
+				class = "page-card",
+				align = "center",
+				gap = "small",
+				ui.column {
+					grow = true,
+					gap = "none",
+					ui.text { k.label or "API Key", weight = "semibold" },
+					k.key_prefix and ui.text { k.key_prefix .. "…", size = "small", tone = "muted" },
+				},
+				k.id and ui.button { "Revoke", small = true, variant = "ghost", msg = { revoke_key = k.id } },
+			})
+		end
+
+		local mem_rows: { any } = {}
+		for idx, r in state.memory_results do
+			table.insert(mem_rows, ui.column {
+				key = tostring(idx),
+				class = "page-card",
+				gap = "none",
+				ui.text { r.path or r.source or "Match", size = "small", weight = "semibold" },
+				ui.text { r.text or r.snippet or r.content or "", size = "small", tone = "muted", wrap = true },
+			})
+		end
+
+		local function tunnel_card(name: string, data: any): any
+			local active = type(data) == "table" and (data.running == true or data.connected == true or data.enabled == true)
+			return ui.row {
+				class = "page-card",
+				align = "center",
+				gap = "small",
+				ui.icon { name = "globe", size = "normal" },
+				ui.column {
+					grow = true,
+					gap = "none",
+					ui.text { name, weight = "semibold" },
+					type(data) == "table" and (data.url or data.hostname) and ui.text { data.url or data.hostname, size = "small", tone = "muted" },
+				},
+				ui.row { class = "tag-pill", state = if active then "success" else nil, ui.text { if active then "Active" else "Inactive", size = "small" } },
+			}
+		end
+
+		local content: any = nil
+		if state.section == "profile" then
+			content = ui.column {
+				class = "page-form",
+				ui.text { "Identity & User Profile", weight = "semibold" },
+				ui.row {
+					gap = "small",
+					ui.input { id = "st-aname", value = state.agent_name, placeholder = "Assistant name (e.g. Moltis)", change = "agent-name", grow = true },
+					ui.input { id = "st-aemoji", value = state.agent_emoji, placeholder = "Emoji", change = "agent-emoji", width = 90 },
+				},
+				ui.input { id = "st-owner", value = state.owner_name, placeholder = "Your name (how the assistant addresses you)", change = "owner-name" },
+				ui.row { ui.button { if state.saving then "Saving…" else "Save Profile", icon = "check", variant = "primary", msg = "save-profile" } },
+			}
+		elseif state.section == "env" then
+			content = ui.column {
+				gap = "normal",
+				ui.column {
+					class = "page-form",
+					ui.text { "Add Environment Variable", weight = "semibold" },
+					ui.row {
+						gap = "small",
+						ui.input { id = "st-ekey", value = state.new_env_key, placeholder = "KEY_NAME", change = "env-key", width = 220 },
+						secret_field { id = "st-eval", value = state.new_env_val, placeholder = "Secret value", change = "env-val" },
+						ui.button { "Add", icon = "plus", variant = "primary", msg = "add-env" },
+					},
+				},
+				#env_rows > 0 and ui.column { gap = "small", table.unpack(env_rows) }
+					or ui.text { "No custom environment variables stored.", size = "small", tone = "muted" },
+			}
+		elseif state.section == "memory" then
+			content = ui.column {
+				gap = "normal",
+				ui.row {
+					gap = "small",
+					ui.input { id = "st-mq", value = state.memory_query, placeholder = "Search agent memory (Enter)…", change = "mem-query", submit = "mem-search", grow = true },
+					ui.button { "Search", icon = "search", variant = "primary", msg = "mem-search" },
+				},
+				#mem_rows > 0 and ui.column { gap = "small", table.unpack(mem_rows) }
+					or ui.text { "Enter a query to search indexed MEMORY.md & memory/*.md chunks.", size = "small", tone = "muted" },
+			}
+		elseif state.section == "security" then
+			content = ui.column {
+				gap = "normal",
+				ui.column {
+					class = "page-form",
+					ui.text { "Create Scoped API Key", weight = "semibold" },
+					ui.row {
+						gap = "small",
+						ui.input { id = "st-klabel", value = state.new_key_label, placeholder = "Key label (e.g. Laptop Remote)", change = "key-label", grow = true },
+						ui.button { "Generate Key", icon = "key", variant = "primary", msg = "create-key" },
+					},
+					state.created_key and ui.column {
+						class = "code-box",
+						ui.text { state.created_key, size = "small", wrap = true },
+					},
+				},
+				#key_rows > 0 and ui.column { gap = "small", table.unpack(key_rows) }
+					or ui.text { "No API keys minted yet.", size = "small", tone = "muted" },
+			}
+		elseif state.section == "remote" then
+			content = ui.column {
+				gap = "small",
+				tunnel_card("Tailscale", state.tailscale),
+				tunnel_card("NetBird", state.netbird),
+				tunnel_card("ngrok", state.ngrok),
+				tunnel_card("Cloudflare Tunnel", state.cloudflare),
+			}
+		elseif state.section == "voice" then
+			content = ui.column {
+				gap = "normal",
+				ui.row {
+					class = "page-card",
+					align = "center",
+					ui.text { "Text-to-Speech (TTS)", weight = "semibold" },
+					ui.spacer(),
+					ui.text { type(state.tts_status) == "table" and (state.tts_status.provider or "Configured") or "Unavailable", size = "small", tone = "muted" },
+				},
+				ui.row {
+					class = "page-card",
+					align = "center",
+					ui.text { "Speech-to-Text (STT)", weight = "semibold" },
+					ui.spacer(),
+					ui.text { type(state.stt_status) == "table" and (state.stt_status.provider or "Configured") or "Unavailable", size = "small", tone = "muted" },
+				},
+				ui.column {
+					class = "page-form",
+					ui.text { "Import from Other Assistants", weight = "semibold" },
+					ui.row {
+						gap = "small",
+						wrap = true,
+						ui.button { "Detect OpenClaw", small = true, variant = "outline", msg = { detect_import = "openclaw.detect" } },
+						ui.button { "Detect Claude", small = true, variant = "outline", msg = { detect_import = "claude.detect" } },
+						ui.button { "Detect Codex", small = true, variant = "outline", msg = { detect_import = "codex.detect" } },
+						ui.button { "Detect Hermes", small = true, variant = "outline", msg = { detect_import = "hermes.detect" } },
+					},
+					state.import_report and ui.text { state.import_report, size = "small", tone = "muted" },
+				},
+			}
+		elseif state.section == "system" then
+			content = ui.column {
+				gap = "normal",
+				ui.row {
+					class = "page-card",
+					align = "center",
+					ui.column {
+						grow = true,
+						gap = "none",
+						ui.text { "GraphQL Endpoint", weight = "semibold" },
+						ui.text { "Expose /graphql API on the Moltis daemon.", size = "small", tone = "muted" },
+					},
+					ui.button {
+						if state.graphql_enabled then "Enabled" else "Disabled",
+						variant = if state.graphql_enabled then "primary" else "outline",
+						msg = "toggle-graphql",
+					},
+				},
+				ui.row {
+					class = "page-card",
+					align = "center",
+					ui.column {
+						grow = true,
+						gap = "none",
+						ui.text { "Daemon Process", weight = "semibold" },
+						ui.text { "Restart the connected Moltis gateway daemon.", size = "small", tone = "muted" },
+					},
+					ui.button { "Restart Gateway", icon = "rotate-cw", variant = "outline", msg = "restart-daemon" },
+				},
+			}
+		elseif state.section == "config" then
+			content = ui.column {
+				gap = "small",
+				state.config_path ~= "" and ui.text { state.config_path, size = "small", tone = "muted" },
+				ui.input {
+					id = "st-cfg-toml",
+					value = state.config_toml,
+					multiline = true,
+					rows = 18,
+					max_rows = 30,
+					change = "cfg-toml",
+				},
+				ui.row {
+					gap = "small",
+					ui.button { "Validate", icon = "check-circle", variant = "outline", msg = "validate-cfg" },
+					ui.button { if state.saving then "Saving…" else "Save moltis.toml", icon = "save", variant = "primary", disabled = state.saving, msg = "save-cfg" },
+					ui.button { "Restart Daemon", icon = "rotate-cw", variant = "outline", msg = "restart-daemon" },
+				},
+			}
+		end
+
+		return ui.column {
+			class = "page-shell",
+			grow = true,
+			scroll = true,
+			ui.row {
+				align = "center",
+				gap = "small",
+				ui.column {
+					grow = true,
+					gap = "none",
+					ui.text { "Settings", size = "title", weight = "semibold" },
+					ui.text { "Daemon profile, secrets, memory, security, remote access, voice, and raw moltis.toml.", size = "small", tone = "muted" },
+				},
+				ui.button { icon = "rotate-cw", variant = "outline", tooltip = "Refresh", msg = "load" },
+			},
+			ui.row { gap = "small", wrap = true, table.unpack(nav_buttons) },
+			state.notice and ui.row { class = "notice-ok", ui.text { state.notice, size = "small" } },
+			state.error and ui.row { class = "error-box", ui.text { state.error, size = "small", wrap = true } },
+			content,
+		}
+	end,
+}

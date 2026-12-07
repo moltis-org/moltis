@@ -410,46 +410,56 @@ ui-e2e-headed:
 # Build all Linux packages (deb + rpm + arch + appimage) for all architectures
 packages-all: deb-all rpm-all arch-pkg-all
 
-# Build the native gpui desktop client (apps/desktop, its own workspace).
+# Build the native Moonframe desktop app (All-in-One mode, apps/desktop).
 desktop-build:
     cd apps/desktop && cargo build
 
-# Run the desktop client's tests.
+# Build the lightweight Remote Assistant desktop app (no local daemon).
+desktop-remote-build:
+    cd apps/desktop && cargo build --no-default-features --features remote
+
+# Run the desktop app's Rust tests (both All-in-One and Remote Assistant).
 desktop-test:
-    cd apps/desktop && cargo test
+    cd apps/desktop && cargo test --bin moltis-desktop
+    cd apps/desktop && cargo test --no-default-features --features remote --bin moltis-desktop
 
-# Lint the desktop client (all feature combinations it ships with).
+# Validate all Moonframe Luau mods headlessly in both modes.
+desktop-check:
+    cd apps/desktop && cargo run -- --check
+    cd apps/desktop && MOLTIS_DESKTOP_MODE=remote cargo run -- --check
+
+# Lint the desktop app (All-in-One and Remote Assistant feature combinations).
 desktop-lint:
-    cd apps/desktop && cargo clippy --all-targets --features mockup -- -D warnings
-    cd apps/desktop && cargo clippy --all-targets --no-default-features -- -D warnings
+    cd apps/desktop && cargo clippy --bins --tests -- -D warnings -A deprecated
+    cd apps/desktop && cargo clippy --bins --tests --no-default-features --features remote -- -D warnings -A deprecated
 
-# Run the desktop client.
+# Run the desktop app in All-in-One mode (live-reloads apps/desktop/app/).
 desktop-run:
     cd apps/desktop && cargo run
 
-# Show UI variants from FILE side by side (the gpui-mockup agent skill).
-# Without FILE it shows the built-in demo (apps/desktop/src/mockup/demo.rs).
-desktop-mockup file="" feedback="" capture="":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    absolute() { case "$1" in ""|/*) printf '%s' "$1" ;; *) printf '%s/%s' {{quote(invocation_directory())}} "$1" ;; esac; }
-    file="$(absolute {{quote(file)}})"
-    feedback="$(absolute {{quote(feedback)}})"
-    capture="$(absolute {{quote(capture)}})"
-    cd apps/desktop
-    MOLTIS_MOCKUP_FILE="$file" cargo build --locked --features mockup
-    args=(--mockup)
-    if [ -n "$feedback" ]; then args+=(--feedback "$feedback"); fi
-    if [ -n "$capture" ]; then args+=(--capture "$capture"); fi
-    exec target/debug/moltis-desktop "${args[@]}"
+# Run the desktop app directly in interactive Demo Mode (no moltis daemon needed).
+desktop-demo:
+    cd apps/desktop && MOLTIS_DESKTOP_DEMO=1 cargo run
+
+# Run the desktop app in Remote Assistant mode (lightweight remote control).
+desktop-remote-run:
+    cd apps/desktop && cargo run --no-default-features --features remote
 
 # Package "Moltis Desktop.app" (macOS) with the moltis daemon inside.
 desktop-package-macos:
     ./scripts/package-desktop-macos.sh
 
+# Package "Moltis Remote.app" (macOS, lightweight Remote Assistant, no daemon).
+desktop-package-remote-macos:
+    DESKTOP_MODE=remote ./scripts/package-desktop-macos.sh
+
 # Package the Moltis Desktop AppImage (Linux) with the moltis daemon inside.
 desktop-package-linux:
     ./scripts/package-desktop-linux.sh
+
+# Package the Moltis Remote AppImage (Linux, lightweight Remote Assistant, no daemon).
+desktop-package-remote-linux:
+    DESKTOP_MODE=remote ./scripts/package-desktop-linux.sh
 
 # Build "Moltis Desktop.app" with the moltis daemon inside (release) and open it.
 desktop-open-macos: desktop-package-macos

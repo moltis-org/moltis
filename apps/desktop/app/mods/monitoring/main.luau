@@ -1,0 +1,217 @@
+-- Monitoring & Metrics workspace: live daemon telemetry, token usage & cost
+-- breakdown, LLM/tool counters, and historical sparklines using Moonframe's
+-- `stat-tile` and `sparkline` components.
+
+local stat_tile = use "stat-tile"
+local sparkline = use "sparkline"
+
+type State = {
+	loading: boolean,
+	metrics: any,
+	history: { any },
+	usage: any,
+	cost: any,
+	error: string?,
+}
+
+local function http_get(path: string, id: string): any
+	return { to = "provider:moltis", msg = { http = { method = "GET", path = path }, id = id } }
+end
+
+local function rpc(method: string, params: any, id: string): any
+	return { to = "provider:moltis", msg = { rpc = method, params = params, id = id } }
+end
+
+local function load_all(): { any }
+	return {
+		http_get("/api/metrics", "mon-metrics"),
+		http_get("/api/metrics/history", "mon-history"),
+		rpc("usage.status", {}, "mon-usage"),
+		rpc("usage.cost", {}, "mon-cost"),
+	}
+end
+
+local function fmt_num(n: any): string
+	if type(n) ~= "number" then
+		return "0"
+	end
+	if n >= 1000000 then
+		return string.format("%.1fM", n / 1000000)
+	elseif n >= 1000 then
+		return string.format("%.1fk", n / 1000)
+	end
+	return tostring(math.floor(n))
+end
+
+local function normalize_series(points: { any }, key: string): { number }
+	local raw: { number } = {}
+	local max_v = 1
+	for _, pt in points do
+		local v = tonumber(pt[key]) or 0
+		table.insert(raw, v)
+		if v > max_v then
+			max_v = v
+		end
+	end
+	local norm: { number } = {}
+	for _, v in raw do
+		table.insert(norm, math.clamp(v / max_v, 0, 1))
+	end
+	return norm
+end
+
+return mod {
+	title = "Monitoring",
+	subscribe = { "provider/moltis" },
+
+	init = function(): State
+		return {
+			loading = false,
+			metrics = nil,
+			history = {},
+			usage = nil,
+			cost = nil,
+			error = nil,
+		}
+	end,
+
+	update = function(state: State, msg: any)
+		if msg == "load" then
+			state.loading = true
+			state.error = nil
+			return state, load_all()
+		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
+			if msg.value and msg.value.connected and state.metrics == nil and not state.loading then
+				state.loading = true
+				return state, load_all()
+			end
+		elseif type(msg) == "table" and msg.reply == "mon-metrics" then
+			state.loading = false
+			if msg.ok then
+				state.metrics = msg.data
+			elseif msg.status == 503 then
+				state.error = "Metrics collection is disabled in moltis.toml."
+			else
+				state.error = msg.error or "Failed to load metrics"
+			end
+		elseif type(msg) == "table" and msg.reply == "mon-history" then
+			if msg.ok and type(msg.data) == "table" then
+				state.history = msg.data.points or msg.data
+			end
+		elseif type(msg) == "table" and msg.reply == "mon-usage" then
+			if msg.ok then
+				state.usage = msg.data
+			end
+		elseif type(msg) == "table" and msg.reply == "mon-cost" then
+			if msg.ok then
+				state.cost = msg.data
+			end
+		end
+	end,
+
+	view = function(state: State, app: any)
+		local connected = app.moltis and app.moltis.connected == true
+		if not connected then
+			return ui.column {
+				class = "page-shell",
+				grow = true,
+				align = "center",
+				justify = "center",
+				ui.text { "Connect to a Moltis daemon to view live metrics.", tone = "muted" },
+			}
+		end
+
+		local snap = (type(state.metrics) == "table" and (state.metrics.snapshot or state.metrics)) or {}
+		local llm = snap.llm or {}
+		local tools = snap.tools or {}
+		local sessions_stat = snap.sessions or {}
+
+		local total_tokens = (tonumber(llm.input_tokens) or 0) + (tonumber(llm.output_tokens) or 0)
+		local req_series = normalize_series(state.history, "llm_completions")
+		local tok_series = normalize_series(state.history, "tokens_total")
+
+		local provider_rows: { any } = {}
+		local by_provider = snap.by_provider or (type(state.cost) == "table" and state.cost.by_provider) or {}
+		if type(by_provider) == "table" then
+			for prov, entry in by_provider do
+				if type(entry) == "table" then
+					table.insert(provider_rows, ui.row {
+						key = string.sub(string.gsub("prov_" .. tostring(prov), "[^%w_%-]", "_"), 1, 64),
+						class = "page-card",
+						align = "center",
+						gap = "small",
+						ui.text { tostring(prov), weight = "semibold" },
+						ui.spacer(),
+						ui.text { `In: {fmt_num(entry.input_tokens or entry.inputTokens)}`, size = "small", tone = "muted" },
+						ui.text { `Out: {fmt_num(entry.output_tokens or entry.outputTokens)}`, size = "small", tone = "muted" },
+						entry.completions and ui.text { `{fmt_num(entry.completions)} calls`, size = "small", tone = "muted" },
+					})
+				end
+			end
+		end
+
+		local total_cost = type(state.cost) == "table" and (state.cost.total_usd or state.cost.totalCostUsd)
+
+		return ui.column {
+			class = "page-shell",
+			grow = true,
+			scroll = true,
+			ui.row {
+				align = "center",
+				gap = "small",
+				ui.column {
+					grow = true,
+					gap = "none",
+					ui.text { "Monitoring & Metrics", size = "title", weight = "semibold" },
+					ui.text { "LLM completions, token usage, tool executions, and historical telemetry.", size = "small", tone = "muted" },
+				},
+				ui.button {
+					if state.loading then "Refreshing…" else "Refresh",
+					icon = if state.loading then "loader-circle" else "rotate-cw",
+					variant = "outline",
+					msg = "load",
+				},
+			},
+			state.error and ui.row { class = "error-box", ui.text { state.error, size = "small", wrap = true } },
+			ui.row {
+				gap = "normal",
+				wrap = true,
+				stat_tile {
+					label = "LLM Completions",
+					value = fmt_num(llm.completions or llm.total_requests or 0),
+					icon = "sparkles",
+					detail = if llm.errors and llm.errors > 0 then `{llm.errors} errors` else "Healthy",
+					width = 210,
+					#req_series > 1 and sparkline { values = req_series, samples = math.min(#req_series, 24), height = 18 },
+				},
+				stat_tile {
+					label = "Total Tokens",
+					value = fmt_num(total_tokens),
+					icon = "cpu",
+					detail = `In {fmt_num(llm.input_tokens)} · Out {fmt_num(llm.output_tokens)}`,
+					width = 210,
+					#tok_series > 1 and sparkline { values = tok_series, samples = math.min(#tok_series, 24), height = 18 },
+				},
+				stat_tile {
+					label = "Tool Executions",
+					value = fmt_num(tools.executions or tools.total or 0),
+					icon = "wrench",
+					detail = if tools.errors and tools.errors > 0 then `{tools.errors} failed` else "No failures",
+					width = 210,
+				},
+				stat_tile {
+					label = "Active Sessions",
+					value = fmt_num(sessions_stat.active or #(app.moltis and app.moltis.sessions or {})),
+					icon = "message-square",
+					detail = if total_cost then string.format("Est. cost $%.4f", tonumber(total_cost) or 0) else "Connected",
+					width = 210,
+				},
+			},
+			#provider_rows > 0 and ui.column {
+				gap = "small",
+				ui.text { "Usage by Provider", weight = "semibold" },
+				table.unpack(provider_rows),
+			},
+		}
+	end,
+}

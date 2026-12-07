@@ -1,0 +1,406 @@
+//! Snapshot state of the `moltis` native provider published to Luau as `app.moltis`.
+
+use std::collections::HashMap;
+#[cfg(feature = "local-daemon")]
+use std::{path::PathBuf, time::Instant};
+
+use {
+    moltis_client::{
+        Endpoint, SecretString,
+        auth::AuthStatus,
+        protocol::client_api::{AgentIdentity, ContextTokenUsage, ExecApprovalRequest, ModelEntry},
+    },
+    serde::Serialize,
+    serde_json::{Value, json},
+};
+
+use crate::{
+    chat_view::{ProjectInput, project},
+    history::TranscriptCache,
+    mode::AppMode,
+    servers::{LOCAL_ID, ServerKind, ServerProfile, ServerStore},
+    sessions::{Recency, Sessions, today_start_ms},
+};
+
+/// Where the active server connection currently stands.
+#[derive(Debug, Clone)]
+pub enum ConnectionPhase {
+    /// No server selected yet (e.g. Remote Assistant with no saved servers).
+    Onboarding,
+    Connecting {
+        attempt: u32,
+    },
+    Connected,
+    Reconnecting {
+        reason: String,
+        retry_in_ms: u64,
+    },
+    NeedsLogin {
+        reason: String,
+        status: Option<AuthStatus>,
+        busy: bool,
+        error: Option<String>,
+    },
+    UntrustedCertificate {
+        fingerprint: String,
+        changed: bool,
+    },
+    #[cfg(feature = "local-daemon")]
+    LocalNotRunning {
+        moltis_path: Option<PathBuf>,
+        starting: bool,
+        error: Option<String>,
+    },
+    Failed {
+        reason: String,
+    },
+}
+
+/// A daemon discovered on the LAN via mDNS (`_moltis._tcp`).
+#[derive(Debug, Clone, Serialize)]
+pub struct NearbyServer {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub port: u16,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ServerSummary {
+    id: String,
+    name: String,
+    address: String,
+    is_local: bool,
+    kind: &'static str,
+}
+
+impl From<&ServerProfile> for ServerSummary {
+    fn from(profile: &ServerProfile) -> Self {
+        let kind = match &profile.kind {
+            ServerKind::Direct { .. } => "direct",
+            #[cfg(feature = "ssh")]
+            ServerKind::Ssh { .. } => "ssh",
+        };
+        Self {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            address: profile.address(),
+            is_local: profile.is_local(),
+            kind,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SessionSummary {
+    key: String,
+    title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview: Option<String>,
+    updated_at: u64,
+    recency: &'static str,
+    replying: bool,
+    unread: bool,
+    message_count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_id: Option<String>,
+}
+
+/// Complete mutable state of the Moltis provider.
+pub struct ProviderState {
+    pub mode: AppMode,
+    pub demo: bool,
+    pub store: ServerStore,
+    pub active: Option<ServerProfile>,
+    pub phase: ConnectionPhase,
+    pub connected_once: bool,
+    pub auto_started: bool,
+    #[cfg(feature = "local-daemon")]
+    pub local_starting_until: Option<Instant>,
+    pub endpoint: Option<Endpoint>,
+    pub api_key: Option<SecretString>,
+    pub daemon_version: Option<String>,
+    pub outdated: Option<(String, String)>,
+    pub sessions: Sessions,
+    pub transcripts: TranscriptCache,
+    pub models: Vec<ModelEntry>,
+    pub active_model: Option<String>,
+    pub contexts: HashMap<String, ContextTokenUsage>,
+    pub identity: Option<AgentIdentity>,
+    pub approvals: Vec<ExecApprovalRequest>,
+    pub auto_accept: bool,
+    pub nearby: Vec<NearbyServer>,
+    pub scanning_nearby: bool,
+    pub seq: u64,
+    pub generation: u64,
+    pub data_epoch: u64,
+    pub toast: Option<String>,
+}
+
+impl ProviderState {
+    #[must_use]
+    pub fn new(mode: AppMode) -> Self {
+        let store = ServerStore::load(ServerStore::default_path());
+        let active = initial_server(mode, &store);
+        let phase = if active.is_some() {
+            ConnectionPhase::Connecting { attempt: 1 }
+        } else {
+            ConnectionPhase::Onboarding
+        };
+        Self {
+            mode,
+            demo: false,
+            store,
+            active,
+            phase,
+            connected_once: false,
+            auto_started: false,
+            #[cfg(feature = "local-daemon")]
+            local_starting_until: None,
+            endpoint: None,
+            api_key: None,
+            daemon_version: None,
+            outdated: None,
+            sessions: Sessions::default(),
+            transcripts: TranscriptCache::default(),
+            models: Vec::new(),
+            active_model: None,
+            contexts: HashMap::new(),
+            identity: None,
+            approvals: Vec::new(),
+            auto_accept: false,
+            nearby: Vec::new(),
+            scanning_nearby: false,
+            seq: 0,
+            generation: 0,
+            data_epoch: 0,
+            toast: None,
+        }
+    }
+
+    pub fn invalidate_data(&mut self) {
+        self.data_epoch += 1;
+        self.transcripts.invalidate();
+    }
+
+    pub fn reset_for_server_switch(&mut self) {
+        self.invalidate_data();
+        self.connected_once = false;
+        self.auto_started = false;
+        #[cfg(feature = "local-daemon")]
+        {
+            self.local_starting_until = None;
+        }
+        self.endpoint = None;
+        self.api_key = None;
+        self.daemon_version = None;
+        self.outdated = None;
+        self.sessions = Sessions::default();
+        self.transcripts = TranscriptCache::default();
+        self.models.clear();
+        self.active_model = None;
+        self.contexts.clear();
+        self.identity = None;
+        self.approvals.clear();
+    }
+
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        matches!(self.phase, ConnectionPhase::Connected)
+    }
+
+    /// Build the JSON snapshot published to Luau as `app.moltis`.
+    #[must_use]
+    pub fn snapshot(&self) -> Value {
+        let connected = self.is_connected();
+        let reconnecting = matches!(self.phase, ConnectionPhase::Reconnecting { .. });
+        let today = today_start_ms();
+
+        let mut servers: Vec<ServerSummary> = Vec::new();
+        #[cfg(feature = "local-daemon")]
+        if self.mode.allows_local_daemon()
+            && let Some(local) = ServerProfile::local()
+        {
+            servers.push(ServerSummary::from(&local));
+        }
+        for profile in self.store.servers() {
+            servers.push(ServerSummary::from(profile));
+        }
+
+        let sessions: Vec<SessionSummary> = self
+            .sessions
+            .entries()
+            .iter()
+            .map(|entry| SessionSummary {
+                key: entry.key.clone(),
+                title: entry.title().to_string(),
+                preview: entry.preview.clone(),
+                updated_at: entry.updated_at,
+                recency: match Recency::of(entry.updated_at, today) {
+                    Recency::Today => "today",
+                    Recency::Earlier => "earlier",
+                },
+                replying: entry.replying,
+                unread: entry.has_unread(),
+                message_count: entry.message_count,
+                model: entry.model.clone(),
+                agent_id: entry.agent_id.clone(),
+            })
+            .collect();
+
+        let selected_key = self
+            .sessions
+            .selected()
+            .unwrap_or(crate::sessions::MAIN_SESSION)
+            .to_string();
+        let active_chat = project(&ProjectInput {
+            session_key: &selected_key,
+            connected,
+            reconnecting,
+            transcript: self.transcripts.get(&selected_key),
+            models: &self.models,
+            active_model: self.active_model.as_deref(),
+            context: self.contexts.get(&selected_key).copied(),
+            identity: self.identity.as_ref(),
+            approvals: &self.approvals,
+            auto_accept: self.auto_accept,
+        });
+
+        let phase_json = match &self.phase {
+            ConnectionPhase::Onboarding => json!({ "kind": "onboarding" }),
+            ConnectionPhase::Connecting { attempt } => json!({
+                "kind": "connecting",
+                "attempt": attempt,
+            }),
+            ConnectionPhase::Connected => json!({ "kind": "connected" }),
+            ConnectionPhase::Reconnecting {
+                reason,
+                retry_in_ms,
+            } => json!({
+                "kind": "reconnecting",
+                "reason": reason,
+                "retry_in_ms": retry_in_ms,
+            }),
+            ConnectionPhase::NeedsLogin {
+                reason,
+                status,
+                busy,
+                error,
+            } => json!({
+                "kind": "needs_login",
+                "reason": reason,
+                "status": status,
+                "busy": busy,
+                "error": error,
+            }),
+            ConnectionPhase::UntrustedCertificate {
+                fingerprint,
+                changed,
+            } => json!({
+                "kind": "untrusted_cert",
+                "fingerprint": fingerprint,
+                "changed": changed,
+            }),
+            #[cfg(feature = "local-daemon")]
+            ConnectionPhase::LocalNotRunning {
+                moltis_path,
+                starting,
+                error,
+            } => json!({
+                "kind": "local_not_running",
+                "moltis_path": moltis_path.as_ref().map(|p| p.display().to_string()),
+                "can_install": moltis_path.is_some(),
+                "starting": starting,
+                "error": error,
+            }),
+            ConnectionPhase::Failed { reason } => json!({
+                "kind": "failed",
+                "reason": reason,
+            }),
+        };
+
+        let outdated_json = self
+            .outdated
+            .as_ref()
+            .map(|(running, bundled)| json!({ "running": running, "bundled": bundled }));
+
+        let identity_json = self.identity.as_ref().map(|id| {
+            json!({
+                "name": id.name,
+                "emoji": id.emoji,
+                "owner_name": id.user_name,
+            })
+        });
+
+        let web_url = self
+            .endpoint
+            .as_ref()
+            .map(|ep| ep.base_url().as_str().trim_end_matches('/').to_string());
+
+        let selected_session_info = sessions.iter().find(|s| s.key == selected_key).cloned();
+
+        let active_server = if self.demo {
+            Some(ServerSummary {
+                id: crate::provider::demo::DEMO_SERVER_ID.into(),
+                name: "Demo Workspace".into(),
+                address: "in-memory demo".into(),
+                is_local: false,
+                kind: "demo",
+            })
+        } else {
+            self.active.as_ref().map(ServerSummary::from)
+        };
+
+        json!({
+            "mode": self.mode.as_str(),
+            "demo": self.demo,
+            "allows_local": self.mode.allows_local_daemon(),
+            "supports_ssh": cfg!(feature = "ssh"),
+            "supports_mdns": cfg!(feature = "mdns"),
+            "connected": connected,
+            "phase": phase_json,
+            "active_server": active_server,
+            "servers": servers,
+            "nearby": self.nearby,
+            "scanning_nearby": self.scanning_nearby,
+            "daemon_version": self.daemon_version,
+            "outdated": outdated_json,
+            "web_url": web_url,
+            "identity": identity_json,
+            "sessions": sessions,
+            "selected_session": selected_key,
+            "selected_session_info": selected_session_info,
+            "active_chat": active_chat,
+            "models": self.models,
+            "active_model": self.active_model,
+            "approvals_count": self.approvals.len(),
+            "approvals": self.approvals,
+            "toast": self.toast,
+        })
+    }
+}
+
+/// Pick the initial server profile on launch.
+fn initial_server(mode: AppMode, store: &ServerStore) -> Option<ServerProfile> {
+    if let Some(last_id) = store.last_used() {
+        if last_id == LOCAL_ID {
+            #[cfg(feature = "local-daemon")]
+            if mode.allows_local_daemon() {
+                return ServerProfile::local();
+            }
+        } else if let Some(saved) = store.get(last_id) {
+            return Some(saved.clone());
+        }
+    }
+    #[cfg(feature = "local-daemon")]
+    if mode.allows_local_daemon() {
+        return ServerProfile::local();
+    }
+    let _ = mode;
+    store.servers().first().cloned()
+}
