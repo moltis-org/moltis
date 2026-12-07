@@ -378,7 +378,7 @@ pub(crate) async fn extract_pdf_from_bytes_with_timeout(
             });
         }
 
-        if let Err(reason) = validate_loaded_document(&doc, budget_after_load, deadline) {
+        if let Err(reason) = validate_loaded_document(&mut doc, budget_after_load, deadline) {
             return Ok(PdfExtractOutcome::Error {
                 payload: pdf_error_payload(
                     &file_path_owned,

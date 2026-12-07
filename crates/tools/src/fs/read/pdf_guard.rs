@@ -973,19 +973,30 @@ pub(crate) fn validate_objstm_during_load(
     Some((object_id, object.clone()))
 }
 
+fn is_image_xobject_stream(doc: &pdf_extract::Document, stream: &pdf_extract::Stream) -> bool {
+    stream
+        .dict
+        .get(b"Subtype")
+        .ok()
+        .and_then(|obj| doc.dereference(obj).ok())
+        .and_then(|(_, obj)| obj.as_name().ok())
+        == Some(b"Image")
+}
+
 /// Post-load guard: inspect every parsed `Object::Stream` in `doc.objects`
-/// (continuing from `budget_after_load`) and check for any load-time `/ObjStm`
-/// rejection markers before `output_doc_page` can decompress any content or
-/// XObject stream.
+/// (continuing from `budget_after_load`), check for any load-time `/ObjStm`
+/// rejection markers, and neutralize `/Subtype /Image` stream payloads before
+/// `output_doc_page` runs.
 pub(crate) fn validate_loaded_document(
-    doc: &pdf_extract::Document,
+    doc: &mut pdf_extract::Document,
     budget_after_load: usize,
     deadline: Instant,
 ) -> Result<(), String> {
     let mut total_budget_used = budget_after_load;
     let mut stream_count = 0usize;
+    let mut image_xobject_ids = Vec::new();
 
-    for obj in doc.objects.values() {
+    for (&id, obj) in &doc.objects {
         if Instant::now() >= deadline {
             return Err("PDF text extraction timed out".to_string());
         }
@@ -1011,6 +1022,23 @@ pub(crate) fn validate_loaded_document(
         }
 
         validate_parsed_stream(stream, &mut total_budget_used)?;
+
+        if is_image_xobject_stream(doc, stream) {
+            image_xobject_ids.push(id);
+        }
+    }
+
+    // Image XObjects (`/Subtype /Image`) hold raster pixel data, never PDF
+    // text operators. `pdf_extract` 0.12 does not check `/Subtype` on `Do`,
+    // so clearing image stream payloads here prevents both wasted decoding of
+    // repeated images and spoofed `/Subtype /Image` streams smuggling `Do`
+    // recursion into `output_doc_page`.
+    for id in image_xobject_ids {
+        if let Some(pdf_extract::Object::Stream(stream)) = doc.objects.get_mut(&id) {
+            stream.content.clear();
+            stream.dict.remove(b"Filter");
+            stream.dict.set(b"Length", pdf_extract::Object::Integer(0));
+        }
     }
 
     Ok(())
@@ -1070,13 +1098,6 @@ fn validate_content_stream_ops(
             return Err("PDF text extraction timed out".to_string());
         }
 
-        budget.xobject_calls += 1;
-        if budget.xobject_calls > MAX_PDF_XOBJECT_CALLS {
-            return Err(format!(
-                "PDF page exceeds maximum Form XObject invocation count ({MAX_PDF_XOBJECT_CALLS})"
-            ));
-        }
-
         let Some(name) = op.operands.first().and_then(|o| o.as_name().ok()) else {
             continue;
         };
@@ -1092,6 +1113,20 @@ fn validate_content_stream_ops(
         let Ok(xf) = target.as_stream() else {
             continue;
         };
+
+        // Image XObjects were already validated and neutralized in
+        // `validate_loaded_document`, so repeated images neither trigger
+        // Form-only limits nor recurse in `pdf_extract`.
+        if maybe_id.is_some() && is_image_xobject_stream(doc, xf) {
+            continue;
+        }
+
+        budget.xobject_calls += 1;
+        if budget.xobject_calls > MAX_PDF_XOBJECT_CALLS {
+            return Err(format!(
+                "PDF page exceeds maximum Form XObject invocation count ({MAX_PDF_XOBJECT_CALLS})"
+            ));
+        }
 
         if let Some(xf_id) = maybe_id
             && active_xobjects.contains(&xf_id)

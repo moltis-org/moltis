@@ -843,3 +843,122 @@ async fn read_pdf_enforces_extraction_timeout_deadline() {
         "expected timeout error, got: {result}"
     );
 }
+
+#[tokio::test]
+async fn read_pdf_allows_repeated_large_image_xobjects_without_blocking() {
+    // A valid page that repeats a 1.1 MiB JPEG (`/Subtype /Image`) 20 times
+    // (22 MiB > 16 MiB Form expanded-bytes cap) AND another scanned page that
+    // draws an image XObject 300 times (> 256 Form call cap) must succeed
+    // without hitting Form-only limits.
+    let fake_jpeg = vec![0xFFu8; 1_100 * 1024];
+    let mut page_stream =
+        String::from("BT /F1 12 Tf 72 720 Td (Report with repeated logo) Tj ET\n");
+    for _ in 0..20 {
+        page_stream.push_str("/Im1 Do\n");
+    }
+
+    let mut image_obj = format!(
+        "6 0 obj\n<< /Type /XObject /Subtype /Image /Width 100 /Height 100 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
+        fake_jpeg.len()
+    )
+    .into_bytes();
+    image_obj.extend_from_slice(&fake_jpeg);
+    image_obj.extend_from_slice(b"\nendstream\nendobj\n");
+
+    let objects = vec![
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec(),
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec(),
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /XObject << /Im1 6 0 R >> >> >>\nendobj\n".to_vec(),
+        format!(
+            "4 0 obj\n<< /Length {} >>\nstream\n{page_stream}\nendstream\nendobj\n",
+            page_stream.len()
+        )
+        .into_bytes(),
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_vec(),
+        image_obj,
+    ];
+    let pdf = assemble_pdf(&objects, "");
+
+    let outcome = extract_pdf_from_bytes(
+        "/tmp/repeated-large-image.pdf",
+        pdf,
+        None,
+        1,
+        MAX_READ_OUTPUT_BYTES,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(outcome, PdfExtractOutcome::Extracted { .. }));
+    let result = into_payload(outcome);
+    assert_eq!(result["kind"], "pdf");
+    assert_eq!(result["has_text"], true);
+    assert!(
+        result["content"]
+            .as_str()
+            .unwrap()
+            .contains("Report with repeated logo"),
+        "expected text alongside repeated images, got: {result}"
+    );
+
+    // 300 repeated image `Do` calls (> 256 Form call limit) on a scanned page
+    // must return the scanned-PDF response (`has_text: false`), not `pdf_error`.
+    let many_images_stream = "/Im1 Do\n".repeat(300);
+    let scanned_objects = vec![
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec(),
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec(),
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /XObject << /Im1 5 0 R >> >> >>\nendobj\n".to_vec(),
+        format!(
+            "4 0 obj\n<< /Length {} >>\nstream\n{many_images_stream}\nendstream\nendobj\n",
+            many_images_stream.len()
+        )
+        .into_bytes(),
+        b"5 0 obj\n<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >>\nstream\n\x00\nendstream\nendobj\n".to_vec(),
+    ];
+    let scanned_pdf = assemble_pdf(&scanned_objects, "");
+
+    let scanned_outcome = extract_pdf_from_bytes(
+        "/tmp/many-scanned-images.pdf",
+        scanned_pdf,
+        None,
+        1,
+        MAX_READ_OUTPUT_BYTES,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        scanned_outcome,
+        PdfExtractOutcome::Extracted { .. }
+    ));
+    let scanned_result = into_payload(scanned_outcome);
+    assert_eq!(scanned_result["kind"], "pdf");
+    assert_eq!(scanned_result["has_text"], false);
+}
+
+#[tokio::test]
+async fn read_pdf_neutralizes_spoofed_image_xobject_cyclic_do() {
+    // A crafted stream marked `/Subtype /Image` whose payload is `/Im1 Do`
+    // must be neutralized before `pdf_extract::output_doc_page` runs so it
+    // cannot smuggle Form XObject recursion past the image skip.
+    let objects = vec![
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec(),
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec(),
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /XObject << /Im1 5 0 R >> >> >>\nendobj\n".to_vec(),
+        b"4 0 obj\n<< /Length 7 >>\nstream\n/Im1 Do\nendstream\nendobj\n".to_vec(),
+        b"5 0 obj\n<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /Length 7 >>\nstream\n/Im1 Do\nendstream\nendobj\n".to_vec(),
+    ];
+    let pdf = assemble_pdf(&objects, "");
+
+    let outcome = extract_pdf_from_bytes(
+        "/tmp/spoofed-image-cycle.pdf",
+        pdf,
+        None,
+        1,
+        MAX_READ_OUTPUT_BYTES,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(outcome, PdfExtractOutcome::Extracted { .. }));
+    let result = into_payload(outcome);
+    assert_eq!(result["kind"], "pdf");
+    assert_eq!(result["has_text"], false);
+}
