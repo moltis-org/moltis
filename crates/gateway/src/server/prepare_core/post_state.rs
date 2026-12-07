@@ -1302,6 +1302,7 @@ pub(super) async fn complete_startup(
             )
             .with_on_event(on_spawn_event)
             .with_agents_config(agents_config)
+            .with_failover(config.failover.clone())
             .with_task_store(Arc::clone(&spawn_task_store));
             tool_registry.register(Box::new(spawn_tool));
         }

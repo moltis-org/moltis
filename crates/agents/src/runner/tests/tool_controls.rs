@@ -77,6 +77,38 @@ async fn active_tools_allows_selected_tool() {
     assert_eq!(result.tool_calls_made, 1);
 }
 
+#[tokio::test]
+async fn empty_active_tools_keeps_all_tools_available() {
+    let provider = Arc::new(ToolCallingProvider {
+        call_count: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let mut tools = ToolRegistry::new();
+    tools.register(Box::new(EchoTool));
+
+    let tool_context = serde_json::json!({
+        "active_tools": [],
+    });
+
+    let result = run_agent_loop_with_context_and_limits(
+        provider,
+        &tools,
+        "You are a test bot.",
+        &UserContent::text("Hi"),
+        None,
+        None,
+        Some(tool_context),
+        None,
+        None,
+        AgentLoopLimits::default(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(result.text, "Done!");
+    assert_eq!(result.tool_calls_made, 1);
+    assert_eq!(result.iterations, 2);
+}
+
 // ── tool_choice = none ──────────────────────────────────────────────────
 
 #[tokio::test]

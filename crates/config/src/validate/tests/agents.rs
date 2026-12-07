@@ -460,3 +460,62 @@ binary = "claude"
         warning
     );
 }
+
+#[test]
+fn preset_fallback_models_recognized_in_schema() {
+    let toml = r#"
+[agents.presets.scout]
+model = "openai-codex::gpt-5.4-mini"
+fallback_models = [
+    "github-copilot::gpt-5.4-mini",
+    "openrouter/openai/gpt-4o-mini",
+]
+"#;
+    let result = validate_toml_str(toml);
+    let unexpected: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.path.contains("fallback_models"))
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "fallback_models should be recognized with no errors/warnings, got: {unexpected:?}"
+    );
+}
+
+#[test]
+fn preset_fallback_models_rejects_empty_entry() {
+    let toml = r#"
+[agents.presets.scout]
+model = "openai-codex::gpt-5.4-mini"
+fallback_models = ["github-copilot::gpt-5.4-mini", "  "]
+"#;
+    let result = validate_toml_str(toml);
+    assert!(result.diagnostics.iter().any(|d| {
+        d.severity == Severity::Error
+            && d.category == "invalid-value"
+            && d.path == "agents.presets.scout.fallback_models[1]"
+    }));
+}
+
+#[test]
+fn preset_empty_active_tools_does_not_reject_forced_tool_choice() {
+    let toml = r#"
+[agents.presets.router]
+[agents.presets.router.tool_controls]
+active_tools = []
+[agents.presets.router.tool_controls.tool_choice]
+type = "tool"
+name = "classify_destination"
+"#;
+    let result = validate_toml_str(toml);
+    let errors: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error && d.path.contains("tool_controls"))
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "empty active_tools should not conflict with forced tool_choice, got: {errors:?}"
+    );
+}

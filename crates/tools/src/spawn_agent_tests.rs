@@ -847,3 +847,617 @@ async fn test_timeout_cancels_long_running_agent() {
     assert!(result.is_err());
     assert!(result.unwrap_err().to_string().contains("timed out"));
 }
+
+// ── Issue #1277: active_tools: [] handling ──────────────────────────────
+
+#[tokio::test]
+async fn test_empty_active_tools_preserves_default_tools() {
+    let (provider, seen_tool_names) = MockProvider::with_capture("done", "mock");
+    let spawn_tool = SpawnAgentTool::new(
+        make_empty_provider_registry(),
+        provider,
+        registry_with_tools(&["spawn_agent", "exec", "web_fetch", "task_list"]),
+    );
+
+    let result = spawn_tool
+        .execute(serde_json::json!({
+            "task": "inspect page",
+            "active_tools": [],
+        }))
+        .await
+        .unwrap();
+
+    assert_eq!(result["text"], "done");
+    let mut seen = seen_tool_names.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(seen, vec![
+        "exec".to_string(),
+        "task_list".to_string(),
+        "web_fetch".to_string(),
+    ]);
+}
+
+#[tokio::test]
+async fn test_empty_active_tools_preserves_preset_allow_and_handles_full_optional_payload() {
+    // Reproduces the DeepSeek-V4-Flash / vLLM tool-call payload from #1277 where
+    // the model populates every optional schema property with empty arrays / nulls.
+    let (provider, seen_tool_names) = MockProvider::with_capture("snapshotted", "mock");
+    let spawn_tool = SpawnAgentTool::new(
+        make_empty_provider_registry(),
+        provider,
+        registry_with_tools(&["spawn_agent", "browser", "exec", "web_fetch", "task_list"]),
+    )
+    .with_agents_config(agents_config_with_presets(None, &[("qa", AgentPreset {
+        tools: PresetToolPolicy {
+            allow: vec!["browser".into(), "exec".into(), "task_list".into()],
+            deny: vec!["task_list".into()],
+        },
+        ..Default::default()
+    })]));
+
+    let result = spawn_tool
+        .execute(serde_json::json!({
+            "task": "navigate to https://example.com and snapshot",
+            "preset": "qa",
+            "context": "smoke test",
+            "active_tools": [],
+            "allow_tools": [],
+            "deny_tools": [],
+            "model": null,
+            "nonblocking": false,
+            "tool_choice": { "type": "auto", "name": null },
+        }))
+        .await
+        .unwrap();
+
+    assert_eq!(result["text"], "snapshotted");
+    let mut seen = seen_tool_names.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(seen, vec!["browser".to_string(), "exec".to_string()]);
+}
+
+#[tokio::test]
+async fn test_empty_or_null_active_tools_preserves_preset_tool_controls() {
+    let (provider, seen_tool_names) = MockProvider::with_capture("routed", "mock");
+    let spawn_tool = SpawnAgentTool::new(
+        make_empty_provider_registry(),
+        provider,
+        registry_with_tools(&["browser", "exec", "web_fetch"]),
+    )
+    .with_agents_config(agents_config_with_presets(None, &[(
+        "router",
+        AgentPreset {
+            tool_controls: moltis_config::schema::AgentToolControls {
+                active_tools: Some(vec!["web_fetch".into()]),
+                tool_choice: Some(moltis_config::schema::ToolChoice::Auto),
+                session_key: None,
+            },
+            ..Default::default()
+        },
+    )]));
+
+    // Empty array keeps preset's active_tools.
+    spawn_tool
+        .execute(serde_json::json!({
+            "task": "fetch",
+            "preset": "router",
+            "active_tools": [],
+            "tool_choice": null,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(seen_tool_names.lock().unwrap().clone(), vec![
+        "web_fetch".to_string()
+    ]);
+
+    // Null active_tools also keeps preset's active_tools.
+    spawn_tool
+        .execute(serde_json::json!({
+            "task": "fetch again",
+            "preset": "router",
+            "active_tools": null,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(seen_tool_names.lock().unwrap().clone(), vec![
+        "web_fetch".to_string()
+    ]);
+
+    // Explicit non-empty active_tools overrides preset's active_tools.
+    spawn_tool
+        .execute(serde_json::json!({
+            "task": "run exec",
+            "preset": "router",
+            "active_tools": ["exec"],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(seen_tool_names.lock().unwrap().clone(), vec![
+        "exec".to_string()
+    ]);
+}
+
+#[tokio::test]
+async fn test_tool_choice_none_still_disables_all_tools() {
+    let (provider, seen_tool_names) = MockProvider::with_capture("text-only", "mock");
+    let spawn_tool = SpawnAgentTool::new(
+        make_empty_provider_registry(),
+        provider,
+        registry_with_tools(&["exec", "web_fetch"]),
+    );
+
+    let result = spawn_tool
+        .execute(serde_json::json!({
+            "task": "summarize without tools",
+            "tool_choice": { "type": "none" },
+        }))
+        .await
+        .unwrap();
+
+    assert_eq!(result["text"], "text-only");
+    assert!(seen_tool_names.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_invalid_active_tools_still_errors() {
+    let (provider, _) = MockProvider::with_capture("ok", "mock");
+    let spawn_tool = SpawnAgentTool::new(
+        make_empty_provider_registry(),
+        provider,
+        registry_with_tools(&["exec"]),
+    );
+
+    let err = spawn_tool
+        .execute(serde_json::json!({
+            "task": "bad type",
+            "active_tools": "exec",
+        }))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("must be an array"));
+}
+
+// ── Issue #949: sub-agent provider failover ─────────────────────────────
+
+struct ErroringProvider {
+    provider_name: String,
+    model_id: String,
+    error_msg: String,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ErroringProvider {
+    fn with_counter(
+        provider_name: impl Into<String>,
+        model_id: impl Into<String>,
+        error_msg: impl Into<String>,
+    ) -> (Arc<dyn LlmProvider>, Arc<std::sync::atomic::AtomicUsize>) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider: Arc<dyn LlmProvider> = Arc::new(Self {
+            provider_name: provider_name.into(),
+            model_id: model_id.into(),
+            error_msg: error_msg.into(),
+            calls: Arc::clone(&calls),
+        });
+        (provider, calls)
+    }
+}
+
+#[async_trait]
+impl LlmProvider for ErroringProvider {
+    fn name(&self) -> &str {
+        &self.provider_name
+    }
+
+    fn id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn supports_tools(&self) -> bool {
+        true
+    }
+
+    async fn complete(
+        &self,
+        _messages: &[ChatMessage],
+        _tools: &[serde_json::Value],
+    ) -> anyhow::Result<CompletionResponse> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        anyhow::bail!("{}", self.error_msg)
+    }
+
+    fn stream(
+        &self,
+        _messages: Vec<ChatMessage>,
+    ) -> Pin<Box<dyn Stream<Item = StreamEvent> + Send + '_>> {
+        Box::pin(tokio_stream::once(StreamEvent::Error(
+            self.error_msg.clone(),
+        )))
+    }
+}
+
+struct NamedSuccessProvider {
+    provider_name: String,
+    model_id: String,
+    response: String,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl NamedSuccessProvider {
+    fn with_counter(
+        provider_name: impl Into<String>,
+        model_id: impl Into<String>,
+        response: impl Into<String>,
+    ) -> (Arc<dyn LlmProvider>, Arc<std::sync::atomic::AtomicUsize>) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider: Arc<dyn LlmProvider> = Arc::new(Self {
+            provider_name: provider_name.into(),
+            model_id: model_id.into(),
+            response: response.into(),
+            calls: Arc::clone(&calls),
+        });
+        (provider, calls)
+    }
+}
+
+#[async_trait]
+impl LlmProvider for NamedSuccessProvider {
+    fn name(&self) -> &str {
+        &self.provider_name
+    }
+
+    fn id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn supports_tools(&self) -> bool {
+        true
+    }
+
+    async fn complete(
+        &self,
+        _messages: &[ChatMessage],
+        _tools: &[serde_json::Value],
+    ) -> anyhow::Result<CompletionResponse> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(CompletionResponse {
+            reasoning: None,
+            text: Some(self.response.clone()),
+            tool_calls: vec![],
+            usage: Usage {
+                input_tokens: 4,
+                output_tokens: 2,
+                ..Default::default()
+            },
+        })
+    }
+
+    fn stream(
+        &self,
+        _messages: Vec<ChatMessage>,
+    ) -> Pin<Box<dyn Stream<Item = StreamEvent> + Send + '_>> {
+        Box::pin(tokio_stream::empty())
+    }
+}
+
+fn registry_with_providers(
+    entries: &[(&str, &str, Arc<dyn LlmProvider>)],
+) -> Arc<tokio::sync::RwLock<ProviderRegistry>> {
+    let mut reg = ProviderRegistry::empty();
+    for (provider_name, model_id, provider) in entries {
+        reg.register(
+            moltis_providers::ModelInfo {
+                id: (*model_id).to_string(),
+                provider: (*provider_name).to_string(),
+                display_name: (*model_id).to_string(),
+                created_at: None,
+                recommended: false,
+                capabilities: moltis_providers::ModelCapabilities::default(),
+            },
+            Arc::clone(provider),
+        );
+    }
+    Arc::new(tokio::sync::RwLock::new(reg))
+}
+
+#[tokio::test]
+async fn test_preset_fallback_models_failover_on_rate_limit() {
+    let (primary, primary_calls) =
+        ErroringProvider::with_counter("openai", "primary-model", "429 rate limit exceeded");
+    let (fallback, fallback_calls) =
+        NamedSuccessProvider::with_counter("anthropic", "fallback-model", "recovered via fallback");
+    let reg = registry_with_providers(&[
+        ("openai", "primary-model", Arc::clone(&primary)),
+        ("anthropic", "fallback-model", Arc::clone(&fallback)),
+    ]);
+
+    let spawn_tool =
+        SpawnAgentTool::new(reg, primary, Arc::new(ToolRegistry::new())).with_agents_config(
+            agents_config_with_presets(None, &[("scout", AgentPreset {
+                model: Some("primary-model".into()),
+                fallback_models: vec!["fallback-model".into()],
+                ..Default::default()
+            })]),
+        );
+
+    let result = spawn_tool
+        .execute(serde_json::json!({
+            "task": "check logs",
+            "preset": "scout",
+        }))
+        .await
+        .unwrap();
+
+    assert_eq!(result["text"], "recovered via fallback");
+    assert_eq!(primary_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(fallback_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn test_preset_fallback_models_walks_chain_skips_unknown_and_deduplicates() {
+    let (primary, primary_calls) =
+        ErroringProvider::with_counter("provider-a", "model-a", "503 service unavailable");
+    let (first_fb, first_fb_calls) = ErroringProvider::with_counter(
+        "provider-b",
+        "model-b",
+        "401 unauthorized: invalid api key",
+    );
+    let (second_fb, second_fb_calls) =
+        NamedSuccessProvider::with_counter("provider-c", "model-c", "third time charm");
+    let reg = registry_with_providers(&[
+        ("provider-a", "model-a", Arc::clone(&primary)),
+        ("provider-b", "model-b", Arc::clone(&first_fb)),
+        ("provider-c", "model-c", Arc::clone(&second_fb)),
+    ]);
+
+    let spawn_tool =
+        SpawnAgentTool::new(reg, primary, Arc::new(ToolRegistry::new())).with_agents_config(
+            agents_config_with_presets(None, &[("analyst", AgentPreset {
+                model: Some("model-a".into()),
+                // Includes primary duplicate, unknown model, duplicate fallback, then valid fallback.
+                fallback_models: vec![
+                    "model-a".into(),
+                    "nonexistent-model".into(),
+                    "model-b".into(),
+                    "model-b".into(),
+                    "model-c".into(),
+                ],
+                ..Default::default()
+            })]),
+        );
+
+    let result = spawn_tool
+        .execute(serde_json::json!({
+            "task": "deep analysis",
+            "preset": "analyst",
+        }))
+        .await
+        .unwrap();
+
+    assert_eq!(result["text"], "third time charm");
+    // Deduplication ensures primary and first fallback are each tried only once.
+    assert_eq!(primary_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(first_fb_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(second_fb_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn test_preset_fallback_models_does_not_failover_on_invalid_request() {
+    let (primary, primary_calls) = ErroringProvider::with_counter(
+        "openai",
+        "primary-model",
+        "400 bad request: invalid_request",
+    );
+    let (fallback, fallback_calls) =
+        NamedSuccessProvider::with_counter("anthropic", "fallback-model", "should not run");
+    let reg = registry_with_providers(&[
+        ("openai", "primary-model", Arc::clone(&primary)),
+        ("anthropic", "fallback-model", Arc::clone(&fallback)),
+    ]);
+
+    let spawn_tool =
+        SpawnAgentTool::new(reg, primary, Arc::new(ToolRegistry::new())).with_agents_config(
+            agents_config_with_presets(None, &[("scout", AgentPreset {
+                model: Some("primary-model".into()),
+                fallback_models: vec!["fallback-model".into()],
+                ..Default::default()
+            })]),
+        );
+
+    let err = spawn_tool
+        .execute(serde_json::json!({
+            "task": "bad payload",
+            "preset": "scout",
+        }))
+        .await
+        .unwrap_err();
+
+    assert!(err.to_string().contains("bad request"));
+    assert_eq!(primary_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(fallback_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn test_preset_fallback_models_override_global_failover_chain() {
+    let (primary, _) =
+        ErroringProvider::with_counter("openai", "primary-model", "429 rate limit exceeded");
+    let (preset_fb, preset_fb_calls) =
+        NamedSuccessProvider::with_counter("copilot", "preset-fallback", "from preset fallback");
+    let (global_fb, global_fb_calls) =
+        NamedSuccessProvider::with_counter("openrouter", "global-fallback", "from global fallback");
+    let reg = registry_with_providers(&[
+        ("openai", "primary-model", Arc::clone(&primary)),
+        ("copilot", "preset-fallback", Arc::clone(&preset_fb)),
+        ("openrouter", "global-fallback", Arc::clone(&global_fb)),
+    ]);
+
+    let spawn_tool = SpawnAgentTool::new(reg, primary, Arc::new(ToolRegistry::new()))
+        .with_failover(FailoverConfig {
+            enabled: true,
+            exact_model: true, // even with exact_model=true, explicit preset fallback_models runs
+            fallback_models: vec!["global-fallback".into()],
+        })
+        .with_agents_config(agents_config_with_presets(None, &[(
+            "scout",
+            AgentPreset {
+                model: Some("primary-model".into()),
+                fallback_models: vec!["preset-fallback".into()],
+                ..Default::default()
+            },
+        )]));
+
+    let result = spawn_tool
+        .execute(serde_json::json!({
+            "task": "recon",
+            "preset": "scout",
+        }))
+        .await
+        .unwrap();
+
+    assert_eq!(result["text"], "from preset fallback");
+    assert_eq!(preset_fb_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(global_fb_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn test_preset_missing_primary_promotes_registered_fallback() {
+    let (default_p, default_calls) =
+        NamedSuccessProvider::with_counter("default", "default-model", "from default");
+    let (fallback, fallback_calls) =
+        NamedSuccessProvider::with_counter("backup", "backup-model", "from backup");
+    let reg = registry_with_providers(&[("backup", "backup-model", Arc::clone(&fallback))]);
+
+    let spawn_tool =
+        SpawnAgentTool::new(reg, default_p, Arc::new(ToolRegistry::new())).with_agents_config(
+            agents_config_with_presets(None, &[("analyst", AgentPreset {
+                model: Some("offline-ollama-model".into()),
+                fallback_models: vec!["backup-model".into()],
+                ..Default::default()
+            })]),
+        );
+
+    let result = spawn_tool
+        .execute(serde_json::json!({
+            "task": "analyze",
+            "preset": "analyst",
+        }))
+        .await
+        .unwrap();
+
+    assert_eq!(result["text"], "from backup");
+    assert_eq!(result["model"], "backup::backup-model");
+    assert_eq!(fallback_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(default_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn test_global_failover_applies_to_default_sub_agent_provider() {
+    let (primary, primary_calls) =
+        ErroringProvider::with_counter("openai", "default-model", "429 rate limit exceeded");
+    let (backup, backup_calls) =
+        NamedSuccessProvider::with_counter("anthropic", "backup-model", "from global failover");
+    let reg = registry_with_providers(&[
+        ("openai", "default-model", Arc::clone(&primary)),
+        ("anthropic", "backup-model", Arc::clone(&backup)),
+    ]);
+
+    let spawn_tool = SpawnAgentTool::new(reg, primary, Arc::new(ToolRegistry::new()))
+        .with_failover(FailoverConfig {
+            enabled: true,
+            exact_model: false,
+            fallback_models: Vec::new(), // auto-discover registered fallbacks
+        });
+
+    let result = spawn_tool
+        .execute(serde_json::json!({ "task": "do task" }))
+        .await
+        .unwrap();
+
+    assert_eq!(result["text"], "from global failover");
+    assert_eq!(primary_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(backup_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn test_global_failover_respects_disabled_and_exact_model() {
+    let (primary, primary_calls) = ErroringProvider::with_counter(
+        "openai",
+        "pinned-model",
+        "401 unauthorized: invalid api key",
+    );
+    let (backup, backup_calls) =
+        NamedSuccessProvider::with_counter("anthropic", "backup-model", "should not run");
+    let reg = registry_with_providers(&[
+        ("openai", "pinned-model", Arc::clone(&primary)),
+        ("anthropic", "backup-model", Arc::clone(&backup)),
+    ]);
+
+    // Case 1: failover disabled.
+    let disabled_tool = SpawnAgentTool::new(
+        Arc::clone(&reg),
+        Arc::clone(&primary),
+        Arc::new(ToolRegistry::new()),
+    )
+    .with_failover(FailoverConfig {
+        enabled: false,
+        exact_model: false,
+        fallback_models: vec!["backup-model".into()],
+    });
+    let err = disabled_tool
+        .execute(serde_json::json!({ "task": "no failover" }))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("401 unauthorized"));
+    assert_eq!(backup_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Case 2: exact_model = true suppresses global failover when a model is pinned.
+    let exact_tool = SpawnAgentTool::new(reg, primary, Arc::new(ToolRegistry::new()))
+        .with_failover(FailoverConfig {
+            enabled: true,
+            exact_model: true,
+            fallback_models: vec!["backup-model".into()],
+        });
+    let err = exact_tool
+        .execute(serde_json::json!({
+            "task": "exact model",
+            "model": "pinned-model",
+        }))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("401 unauthorized"));
+    assert_eq!(primary_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(backup_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn test_delegate_only_child_spawn_inherits_failover_config() {
+    let (primary, primary_calls) =
+        ErroringProvider::with_counter("openai", "default-model", "429 rate limit exceeded");
+    let (backup, backup_calls) = NamedSuccessProvider::with_counter(
+        "anthropic",
+        "backup-model",
+        "nested failover succeeded",
+    );
+    let reg = registry_with_providers(&[
+        ("openai", "default-model", Arc::clone(&primary)),
+        ("anthropic", "backup-model", Arc::clone(&backup)),
+    ]);
+
+    let spawn_tool = SpawnAgentTool::new(reg, primary, Arc::new(ToolRegistry::new()))
+        .with_failover(FailoverConfig {
+            enabled: true,
+            exact_model: false,
+            fallback_models: vec!["backup-model".into()],
+        });
+
+    let child_tools = spawn_tool.build_sub_tools(&[], &[], true);
+    let nested_spawn = child_tools.get("spawn_agent").expect("nested spawn_agent");
+    let result = nested_spawn
+        .execute(serde_json::json!({ "task": "nested task" }))
+        .await
+        .unwrap();
+
+    assert_eq!(result["text"], "nested failover succeeded");
+    assert_eq!(primary_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(backup_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

@@ -21,12 +21,13 @@ use {
     moltis_agents::{
         AgentRunError,
         model::LlmProvider,
+        provider_chain::ProviderChain,
         runner::{AgentLoopLimits, RunnerEvent, run_agent_loop_with_context_and_limits},
         tool_registry::{AgentTool, ToolRegistry},
     },
     moltis_config::{
         AgentRuntimeLimits,
-        schema::{AgentPreset, AgentsConfig},
+        schema::{AgentPreset, AgentsConfig, FailoverConfig},
     },
     moltis_providers::ProviderRegistry,
     moltis_sessions::{metadata::SqliteSessionMetadata, store::SessionStore},
@@ -82,6 +83,7 @@ pub struct SpawnAgentTool {
     default_provider: Arc<dyn LlmProvider>,
     tool_registry: Arc<ToolRegistry>,
     agents_config: Option<Arc<tokio::sync::RwLock<AgentsConfig>>>,
+    failover_config: Option<FailoverConfig>,
     on_event: Option<OnSpawnEvent>,
     session_deps: Option<SessionDeps>,
     task_store: Arc<SpawnTaskStore>,
@@ -98,6 +100,7 @@ impl SpawnAgentTool {
             default_provider,
             tool_registry,
             agents_config: None,
+            failover_config: None,
             on_event: None,
             session_deps: None,
             task_store: default_spawn_task_store(),
@@ -116,6 +119,13 @@ impl SpawnAgentTool {
         agents_config: Arc<tokio::sync::RwLock<AgentsConfig>>,
     ) -> Self {
         self.agents_config = Some(agents_config);
+        self
+    }
+
+    /// Attach global failover configuration used when a preset does not define
+    /// its own `fallback_models`.
+    pub fn with_failover(mut self, failover_config: FailoverConfig) -> Self {
+        self.failover_config = Some(failover_config);
         self
     }
 
@@ -174,6 +184,7 @@ impl SpawnAgentTool {
             default_provider: Arc::clone(&self.default_provider),
             tool_registry: Arc::clone(&self.tool_registry),
             agents_config: self.agents_config.clone(),
+            failover_config: self.failover_config.clone(),
             on_event: self.on_event.clone(),
             session_deps: self.session_deps.clone(),
             task_store: Arc::clone(&self.task_store),
@@ -242,6 +253,148 @@ impl SpawnAgentTool {
             ))
         })?;
         Ok((Some(preset_name), Some(preset)))
+    }
+
+    /// Resolve the primary provider and any failover chain for this sub-agent.
+    ///
+    /// Precedence for fallbacks:
+    /// 1. Non-empty `preset.fallback_models` (unless the caller explicitly
+    ///    overrode `model` to a different model than `preset.model`).
+    /// 2. Global `failover_config` attached via [`Self::with_failover`]
+    ///    (respecting `enabled` and `exact_model`, matching main chat runner).
+    async fn resolve_provider(
+        &self,
+        explicit_model: Option<&str>,
+        preset: Option<&AgentPreset>,
+        preset_name: Option<&str>,
+    ) -> crate::Result<Arc<dyn LlmProvider>> {
+        let model_id = explicit_model
+            .map(str::to_string)
+            .or_else(|| preset.and_then(|p| p.model.clone()));
+
+        let use_preset_fallbacks = preset.is_some_and(|p| {
+            !p.fallback_models.is_empty()
+                && explicit_model.is_none_or(|m| p.model.as_deref() == Some(m))
+        });
+
+        let reg = self.provider_registry.read().await;
+
+        let resolve_model_list = |models: &[String], source: &str| -> Vec<Arc<dyn LlmProvider>> {
+            let mut resolved = Vec::with_capacity(models.len());
+            for fallback_id in models {
+                if let Some(provider) = reg.get(fallback_id) {
+                    resolved.push(provider);
+                } else {
+                    tracing::warn!(
+                        preset = ?preset_name,
+                        source,
+                        fallback_model = %fallback_id,
+                        "fallback model not found in provider registry; skipping"
+                    );
+                }
+            }
+            resolved
+        };
+
+        let (primary, raw_fallbacks) = if use_preset_fallbacks {
+            let preset_fallback_ids = preset
+                .map(|p| p.fallback_models.as_slice())
+                .unwrap_or_default();
+            let resolved_fallbacks = resolve_model_list(preset_fallback_ids, "preset");
+
+            let primary = if let Some(ref id) = model_id {
+                if let Some(base_provider) = reg.get(id) {
+                    Self::maybe_apply_reasoning_effort(base_provider, preset)
+                } else if explicit_model.is_none() && !resolved_fallbacks.is_empty() {
+                    tracing::warn!(
+                        preset = ?preset_name,
+                        model = %id,
+                        "preset primary model not found in provider registry; falling back to preset fallback_models"
+                    );
+                    let mut iter = resolved_fallbacks.into_iter();
+                    let promoted = iter
+                        .next()
+                        .ok_or_else(|| Error::message(format!("unknown model: {id}")))?;
+                    let remaining: Vec<Arc<dyn LlmProvider>> = iter.collect();
+                    drop(reg);
+                    return Ok(Self::build_provider_chain(
+                        Self::maybe_apply_reasoning_effort(promoted, preset),
+                        remaining,
+                        preset,
+                    ));
+                } else {
+                    return Err(Error::message(format!("unknown model: {id}")));
+                }
+            } else {
+                let base = Arc::clone(&self.default_provider);
+                Self::maybe_apply_reasoning_effort(base, preset)
+            };
+
+            (primary, resolved_fallbacks)
+        } else {
+            let primary = if let Some(ref id) = model_id {
+                let base_provider = reg
+                    .get(id)
+                    .ok_or_else(|| Error::message(format!("unknown model: {id}")))?;
+                Self::maybe_apply_reasoning_effort(base_provider, preset)
+            } else {
+                let base = Arc::clone(&self.default_provider);
+                Self::maybe_apply_reasoning_effort(base, preset)
+            };
+
+            let fallbacks = if let Some(ref failover) = self.failover_config {
+                let model_pinned = model_id.is_some();
+                if !failover.enabled || (failover.exact_model && model_pinned) {
+                    Vec::new()
+                } else if failover.fallback_models.is_empty() {
+                    reg.fallback_providers_for(primary.id(), primary.name())
+                } else {
+                    resolve_model_list(&failover.fallback_models, "global")
+                }
+            } else {
+                Vec::new()
+            };
+
+            (primary, fallbacks)
+        };
+
+        drop(reg);
+
+        Ok(Self::build_provider_chain(primary, raw_fallbacks, preset))
+    }
+
+    fn build_provider_chain(
+        primary: Arc<dyn LlmProvider>,
+        raw_fallbacks: Vec<Arc<dyn LlmProvider>>,
+        preset: Option<&AgentPreset>,
+    ) -> Arc<dyn LlmProvider> {
+        if raw_fallbacks.is_empty() {
+            return primary;
+        }
+
+        let mut seen = HashSet::new();
+        seen.insert((
+            primary.name().to_string(),
+            moltis_providers::model_id::raw_model_id(primary.id()).to_string(),
+        ));
+
+        let mut chain = Vec::with_capacity(1 + raw_fallbacks.len());
+        chain.push(Arc::clone(&primary));
+        for fallback in raw_fallbacks {
+            let key = (
+                fallback.name().to_string(),
+                moltis_providers::model_id::raw_model_id(fallback.id()).to_string(),
+            );
+            if seen.insert(key) {
+                chain.push(Self::maybe_apply_reasoning_effort(fallback, preset));
+            }
+        }
+
+        if chain.len() == 1 {
+            primary
+        } else {
+            Arc::new(ProviderChain::new(chain))
+        }
     }
 }
 
@@ -416,7 +569,7 @@ impl AgentTool for SpawnAgentTool {
                 "active_tools": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Optional per-turn whitelist of tool names visible to the sub-agent. Overrides preset tool_controls.active_tools."
+                    "description": "Optional non-empty per-turn whitelist of tool names visible to the sub-agent. Omit or pass empty to keep preset/default tools; use tool_choice {type:'none'} to disable all tools. Overrides preset tool_controls.active_tools when non-empty."
                 },
                 "tool_choice": {
                     "type": "object",
@@ -441,9 +594,6 @@ impl AgentTool for SpawnAgentTool {
         let runtime_limits =
             AgentRuntimeLimits::resolve_for_spawned_agent(&config.tools, preset.as_ref());
         let explicit_model = str_param(&params, "model").map(String::from);
-        let model_id = explicit_model
-            .clone()
-            .or_else(|| preset.as_ref().and_then(|p| p.model.clone()));
 
         let explicit_allow_tools = string_array_param(&params, "allow_tools")?;
         let allow_tools = if explicit_allow_tools.is_empty() {
@@ -475,10 +625,22 @@ impl AgentTool for SpawnAgentTool {
             .as_ref()
             .map(|p| p.tool_controls.clone())
             .unwrap_or_default();
-        if params.get("active_tools").is_some() {
-            tool_controls.active_tools = Some(string_array_param(&params, "active_tools")?);
+        if let Some(raw_active_tools) = params.get("active_tools")
+            && !raw_active_tools.is_null()
+        {
+            let explicit_active_tools = string_array_param(&params, "active_tools")?;
+            if explicit_active_tools.is_empty() {
+                tracing::warn!(
+                    preset = ?preset_name,
+                    "ignoring empty active_tools array in spawn_agent call; keeping preset/default tools"
+                );
+            } else {
+                tool_controls.active_tools = Some(explicit_active_tools);
+            }
         }
-        if let Some(value) = params.get("tool_choice") {
+        if let Some(value) = params.get("tool_choice")
+            && !value.is_null()
+        {
             tool_controls.tool_choice = Some(
                 serde_json::from_value(value.clone())
                     .map_err(|e| Error::message(format!("invalid tool_choice parameter: {e}")))?,
@@ -494,17 +656,14 @@ impl AgentTool for SpawnAgentTool {
             .into());
         }
 
-        // Resolve provider (and apply reasoning_effort from preset if set).
-        let provider = if let Some(id) = model_id {
-            let reg = self.provider_registry.read().await;
-            let base_provider = reg
-                .get(&id)
-                .ok_or_else(|| Error::message(format!("unknown model: {id}")))?;
-            Self::maybe_apply_reasoning_effort(base_provider, preset.as_ref())
-        } else {
-            let base = Arc::clone(&self.default_provider);
-            Self::maybe_apply_reasoning_effort(base, preset.as_ref())
-        };
+        // Resolve provider (with preset/global failover chain and reasoning_effort).
+        let provider = self
+            .resolve_provider(
+                explicit_model.as_deref(),
+                preset.as_ref(),
+                preset_name.as_deref(),
+            )
+            .await?;
 
         // Capture model ID before provider is moved into the sub-agent loop.
         let model_id = provider.id().to_string();
@@ -578,7 +737,9 @@ impl AgentTool for SpawnAgentTool {
         if let Some(ref key) = session_key {
             tool_context["_session_key"] = serde_json::Value::String(key.clone());
         }
-        if let Some(active_tools) = tool_controls.active_tools {
+        if let Some(active_tools) = tool_controls.active_tools
+            && !active_tools.is_empty()
+        {
             tool_context["active_tools"] = serde_json::json!(active_tools);
         }
         if let Some(tool_choice) = tool_controls.tool_choice {
