@@ -38,8 +38,14 @@ fn blocks_direct_absolute_and_glued_redirect_paths() {
     // denied paths still match `fs_deny_paths`.
     assert!(p.check("cat /data/sec\\\nrets/api_key", None).is_err());
     assert!(p.check("cat \"/data/sec\\\nrets/api_key\"", None).is_err());
-    // `file://` URLs must be unpacked and checked like local paths.
+    // `file:` / `file://` URLs (RFC 8089) must be unpacked and checked like local paths.
     assert!(p.check("curl file:///data/secrets/api_key", None).is_err());
+    assert!(p.check("curl file:/data/secrets/api_key", None).is_err());
+    assert!(p.check("curl FILE:/data/secrets/api_key", None).is_err());
+    assert!(
+        p.check("curl file:secrets/api_key", Some(Path::new("/data")))
+            .is_err()
+    );
     assert!(
         p.check("curl file://localhost/data/secrets/api_key", None)
             .is_err()
@@ -60,6 +66,7 @@ fn blocks_direct_absolute_and_glued_redirect_paths() {
             .is_err()
     );
     assert!(p.check("curl file:///tmp/public.txt", None).is_ok());
+    assert!(p.check("curl file:/tmp/public.txt", None).is_ok());
     // Multi-byte UTF-8 paths spanning byte index 7 must not panic.
     assert!(p.check("cat /tmp/日本語.txt", None).is_ok());
 
@@ -93,6 +100,17 @@ fn blocks_relative_paths_and_dotenv_globs_and_working_dir() {
         p.check("cat README.md", Some(Path::new("/tmp/project")))
             .is_ok()
     );
+
+    // Recursive tools targeting an ancestor of a denied path must be blocked.
+    assert!(p.check("grep -r . /data", None).is_err());
+    assert!(p.check("grep -rn secret /data", None).is_err());
+    assert!(p.check("tar cf /tmp/o.tar /data", None).is_err());
+    assert!(p.check("cp -r /data /tmp/out", None).is_err());
+    assert!(p.check("ls -R /data", None).is_err());
+    assert!(p.check("rg secret", Some(Path::new("/data"))).is_err());
+    // Non-recursive listing of the ancestor or recursive search outside it is allowed.
+    assert!(p.check("ls /data", None).is_ok());
+    assert!(p.check("grep -rn foo /tmp/project", None).is_ok());
 }
 
 #[cfg(unix)]

@@ -34,6 +34,11 @@ use crate::{Result, error::Error};
 #[derive(Debug, Clone)]
 pub struct ExecFsDenyPolicy {
     deny: GlobSet,
+    /// Absolute literal path prefixes extracted from `fs_deny_paths` (e.g.
+    /// `/data/secrets` from `/data/secrets/**`). Used to block recursive tools
+    /// (`grep -r`, `rg`, `tar`, `cp -r`, `find`, `ls -R`, `rsync`, etc.) from
+    /// descending into a denied subtree via an ancestor directory like `/data`.
+    deny_roots: Vec<PathBuf>,
     on_opaque: ExecOpaquePolicy,
     /// When set, the policy failed to compile from configuration and refuses
     /// all host `exec` commands (fail-closed) rather than silently disabling
@@ -49,6 +54,7 @@ impl ExecFsDenyPolicy {
     pub fn fail_closed(reason: String) -> Self {
         Self {
             deny: GlobSet::empty(),
+            deny_roots: Vec::new(),
             on_opaque: ExecOpaquePolicy::Deny,
             fail_closed_reason: Some(reason),
         }
@@ -65,6 +71,7 @@ impl ExecFsDenyPolicy {
             return Ok(None);
         }
         let mut builder = GlobSetBuilder::new();
+        let mut deny_roots = Vec::new();
         for pattern in patterns {
             let glob = Glob::new(pattern).map_err(|e| {
                 format!("invalid glob in tools.exec.fs_deny_paths '{pattern}': {e}")
@@ -79,12 +86,23 @@ impl ExecFsDenyPolicy {
             {
                 builder.add(dir_glob);
             }
+            if let Some(root) = extract_absolute_deny_root(pattern) {
+                let lexical = normalize_lexical(&root);
+                if !deny_roots.contains(&lexical) {
+                    deny_roots.push(lexical);
+                }
+                let resolved = resolve_real_path_components(&root);
+                if !deny_roots.contains(&resolved) {
+                    deny_roots.push(resolved);
+                }
+            }
         }
         let deny = builder
             .build()
             .map_err(|e| format!("failed to compile tools.exec.fs_deny_paths: {e}"))?;
         Ok(Some(Self {
             deny,
+            deny_roots,
             on_opaque,
             fail_closed_reason: None,
         }))
@@ -153,11 +171,17 @@ impl ExecFsDenyPolicy {
             // Record inline `HOME=...` assignments (e.g. `HOME=/tmp cat ~/creds/key`)
             // before inspecting arguments in the same segment.
             self.record_home_assignments(segment, &candidate_dirs, &mut candidate_homes)?;
+            let is_recursive = segment_is_recursive_traversal(segment);
             for token in segment {
                 for dir in &candidate_dirs {
                     for home in &candidate_homes {
-                        self.check_token(token, dir.as_deref(), home.as_deref())?;
+                        self.check_token(token, dir.as_deref(), home.as_deref(), is_recursive)?;
                     }
+                }
+            }
+            if is_recursive && segment_defaults_to_cwd(segment) {
+                for dir in candidate_dirs.iter().flatten() {
+                    self.check_recursive_ancestor(dir)?;
                 }
             }
             self.record_dir_change(segment, &mut candidate_dirs, &candidate_homes)?;
@@ -236,7 +260,7 @@ impl ExecFsDenyPolicy {
             CdTarget::Home => {
                 for home in candidate_homes {
                     if let Some(dir) = home {
-                        self.check_candidate(dir)?;
+                        self.check_candidate(dir, false)?;
                         let entry = Some(dir.clone());
                         if !candidate_dirs.contains(&entry) && !new_dirs.contains(&entry) {
                             if candidate_dirs.len() + new_dirs.len() >= MAX_TRACKED_DIRS {
@@ -268,7 +292,7 @@ impl ExecFsDenyPolicy {
                                 resolve_real_path_components(&resolved),
                                 normalize_lexical(&resolved),
                             ] {
-                                self.check_candidate(&candidate)?;
+                                self.check_candidate(&candidate, false)?;
                                 let entry = Some(candidate);
                                 if !candidate_dirs.contains(&entry) && !new_dirs.contains(&entry) {
                                     if candidate_dirs.len() + new_dirs.len() >= MAX_TRACKED_DIRS {
@@ -296,12 +320,40 @@ impl ExecFsDenyPolicy {
         Ok(())
     }
 
-    fn check_candidate(&self, candidate: &Path) -> Result<()> {
+    fn check_candidate(&self, candidate: &Path, is_recursive: bool) -> Result<()> {
         if self.matches_path(candidate) {
             return Err(Error::message(format!(
                 "exec denied: path '{}' matches tools.exec.fs_deny_paths",
                 candidate.display()
             )));
+        }
+        if is_recursive {
+            self.check_recursive_ancestor(candidate)?;
+        }
+        Ok(())
+    }
+
+    /// Block recursive traversal commands (`grep -r`, `rg`, `tar`, `cp -r`,
+    /// `find`, `ls -R`, `rsync`, etc.) targeting an ancestor directory of any
+    /// absolute `fs_deny_paths` root (e.g. `grep -r . /data` when
+    /// `/data/secrets/**` is denied).
+    fn check_recursive_ancestor(&self, candidate: &Path) -> Result<()> {
+        if self.deny_roots.is_empty() {
+            return Ok(());
+        }
+        let resolved = resolve_real_path_components(candidate);
+        let lexical = normalize_lexical(candidate);
+        for root in &self.deny_roots {
+            if (resolved.is_absolute() && root.starts_with(&resolved))
+                || (lexical.is_absolute() && root.starts_with(&lexical))
+            {
+                return Err(Error::message(format!(
+                    "exec denied: recursive command targets ancestor '{}' of denied path '{}' \
+                     in tools.exec.fs_deny_paths",
+                    candidate.display(),
+                    root.display()
+                )));
+            }
         }
         Ok(())
     }
@@ -313,6 +365,7 @@ impl ExecFsDenyPolicy {
         token: &ShellToken,
         working_dir: Option<&Path>,
         home_dir: Option<&Path>,
+        is_recursive: bool,
     ) -> Result<()> {
         let val = token.value.as_str();
         if val.is_empty() {
@@ -325,7 +378,7 @@ impl ExecFsDenyPolicy {
             && !rhs.is_empty()
             && let Some(p) = resolve_candidate_path(rhs, working_dir, home_dir, true)?
         {
-            self.check_candidate(&p)?;
+            self.check_candidate(&p, is_recursive)?;
         }
 
         // Command names like `cat` or `git` without `/` are executables, not paths.
@@ -338,13 +391,13 @@ impl ExecFsDenyPolicy {
         // (e.g. `grep -f/data/secrets/patterns`, `grep -nnnnnnnnf.env`,
         // `grep -f../secrets/key`, `tar -C/data/secrets`).
         if !token.is_redirect_target && val.starts_with('-') {
-            return self.check_attached_option_paths(val, working_dir, home_dir);
+            return self.check_attached_option_paths(val, working_dir, home_dir, is_recursive);
         }
 
         if let Some(p) =
             resolve_candidate_path(val, working_dir, home_dir, token.is_redirect_target)?
         {
-            self.check_candidate(&p)?;
+            self.check_candidate(&p, is_recursive)?;
         }
 
         Ok(())
@@ -358,6 +411,7 @@ impl ExecFsDenyPolicy {
         val: &str,
         working_dir: Option<&Path>,
         home_dir: Option<&Path>,
+        is_recursive: bool,
     ) -> Result<()> {
         if val.starts_with('-') && !val.starts_with("--") {
             if val.len() > MAX_OPTION_PATH_BYTES {
@@ -376,7 +430,7 @@ impl ExecFsDenyPolicy {
                     break;
                 }
                 if let Some(p) = resolve_candidate_path(rest, working_dir, home_dir, true)? {
-                    self.check_candidate(&p)?;
+                    self.check_candidate(&p, is_recursive)?;
                 }
             }
         }
@@ -400,7 +454,7 @@ impl ExecFsDenyPolicy {
                 ));
             }
             if let Some(p) = resolve_candidate_path(candidate_slice, working_dir, home_dir, true)? {
-                self.check_candidate(&p)?;
+                self.check_candidate(&p, is_recursive)?;
             }
         }
 
@@ -433,677 +487,13 @@ impl ExecFsDenyPolicy {
     }
 }
 
-#[derive(Debug, Clone)]
-struct ShellToken {
-    value: String,
-    is_command_pos: bool,
-    is_redirect_target: bool,
-    segment_id: usize,
-}
+#[path = "fs_deny_scan.rs"]
+mod scan;
 
-/// Shell-aware tokenizer that separates words on unquoted whitespace and shell
-/// control/redirection operators (`;`, `&`, `|`, `<`, `>`, `(`, `)`, `\n`) while
-/// respecting single quotes, double quotes, and backslash escapes.
-fn tokenize_shell_words(command: &str) -> Vec<ShellToken> {
-    let chars: Vec<char> = command.chars().collect();
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut has_token = false;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut at_command_start = true;
-    let mut next_is_redirect = false;
-    let mut segment_id: usize = 0;
-    let mut i = 0;
-
-    let flush = |current: &mut String,
-                 has_token: &mut bool,
-                 at_command_start: &mut bool,
-                 next_is_redirect: &mut bool,
-                 segment_id: &mut usize,
-                 tokens: &mut Vec<ShellToken>| {
-        if *has_token {
-            let value = std::mem::take(current);
-            let is_redirect = *next_is_redirect;
-            let is_cmd = *at_command_start && !is_redirect;
-            let tok_segment_id = *segment_id;
-            if !is_redirect {
-                let is_compound_keyword = is_cmd
-                    && matches!(
-                        value.as_str(),
-                        "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "time"
-                    );
-                // Env-var assignment prefix (`FOO=bar cmd`) and compound shell
-                // keywords leave the next token in command position.
-                if is_compound_keyword {
-                    *segment_id += 1;
-                } else if !(is_cmd && is_shell_assignment(&value)) {
-                    *at_command_start = false;
-                }
-            }
-            *next_is_redirect = false;
-            *has_token = false;
-            tokens.push(ShellToken {
-                value,
-                is_command_pos: is_cmd,
-                is_redirect_target: is_redirect,
-                segment_id: tok_segment_id,
-            });
-        }
-    };
-
-    while i < chars.len() {
-        let c = chars[i];
-        if in_single {
-            if c == '\'' {
-                in_single = false;
-            } else {
-                current.push(c);
-            }
-            has_token = true;
-            i += 1;
-            continue;
-        }
-
-        if in_double {
-            if c == '"' {
-                in_double = false;
-                i += 1;
-            } else if c == '\\' && i + 1 < chars.len() {
-                // POSIX shell treats backslash-newline as a line continuation
-                // (drops both characters) rather than an embedded newline.
-                if chars[i + 1] == '\n' {
-                    i += 2;
-                } else if chars[i + 1] == '\r' && chars.get(i + 2) == Some(&'\n') {
-                    i += 3;
-                } else {
-                    current.push(chars[i + 1]);
-                    has_token = true;
-                    i += 2;
-                }
-            } else {
-                current.push(c);
-                has_token = true;
-                i += 1;
-            }
-            continue;
-        }
-
-        match c {
-            '\'' => {
-                in_single = true;
-                has_token = true;
-                i += 1;
-            },
-            '"' => {
-                in_double = true;
-                has_token = true;
-                i += 1;
-            },
-            '\\' if i + 1 < chars.len() => {
-                // Drop POSIX shell line continuations (`\` + newline) so
-                // `/data/sec\<LF>rets/key` tokenizes as `/data/secrets/key`.
-                if chars[i + 1] == '\n' {
-                    i += 2;
-                } else if chars[i + 1] == '\r' && chars.get(i + 2) == Some(&'\n') {
-                    i += 3;
-                } else {
-                    current.push(chars[i + 1]);
-                    has_token = true;
-                    i += 2;
-                }
-            },
-            '\n' | ';' | '|' | '&' => {
-                // Handle `&>` and `&>>` redirections without resetting command start.
-                if c == '&' && chars.get(i + 1) == Some(&'>') {
-                    flush(
-                        &mut current,
-                        &mut has_token,
-                        &mut at_command_start,
-                        &mut next_is_redirect,
-                        &mut segment_id,
-                        &mut tokens,
-                    );
-                    i += if chars.get(i + 2) == Some(&'>') {
-                        3
-                    } else {
-                        2
-                    };
-                    next_is_redirect = true;
-                    continue;
-                }
-                flush(
-                    &mut current,
-                    &mut has_token,
-                    &mut at_command_start,
-                    &mut next_is_redirect,
-                    &mut segment_id,
-                    &mut tokens,
-                );
-                if matches!(c, '|' | '&') && chars.get(i + 1) == Some(&c) {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                at_command_start = true;
-                next_is_redirect = false;
-                segment_id += 1;
-            },
-            '<' | '>' => {
-                // Drop numeric fd prefix glued to redirect (e.g. `2>/etc/passwd`).
-                if has_token && current.chars().all(|ch| ch.is_ascii_digit()) {
-                    current.clear();
-                    has_token = false;
-                } else {
-                    flush(
-                        &mut current,
-                        &mut has_token,
-                        &mut at_command_start,
-                        &mut next_is_redirect,
-                        &mut segment_id,
-                        &mut tokens,
-                    );
-                }
-                // Consume `>>`, `<<`, `<<<`, `<>`, `>&`, `<&`.
-                if matches!(chars.get(i + 1), Some('<' | '>' | '&')) {
-                    i += 2;
-                    if c == '<' && chars.get(i) == Some(&'<') {
-                        i += 1;
-                    }
-                } else {
-                    i += 1;
-                }
-                next_is_redirect = true;
-            },
-            '(' | ')' => {
-                flush(
-                    &mut current,
-                    &mut has_token,
-                    &mut at_command_start,
-                    &mut next_is_redirect,
-                    &mut segment_id,
-                    &mut tokens,
-                );
-                i += 1;
-                if c == '(' {
-                    at_command_start = true;
-                }
-                segment_id += 1;
-            },
-            w if w.is_whitespace() => {
-                flush(
-                    &mut current,
-                    &mut has_token,
-                    &mut at_command_start,
-                    &mut next_is_redirect,
-                    &mut segment_id,
-                    &mut tokens,
-                );
-                i += 1;
-            },
-            _ => {
-                current.push(c);
-                has_token = true;
-                i += 1;
-            },
-        }
-    }
-
-    flush(
-        &mut current,
-        &mut has_token,
-        &mut at_command_start,
-        &mut next_is_redirect,
-        &mut segment_id,
-        &mut tokens,
-    );
-
-    tokens
-}
-
-fn split_command_segments(tokens: &[ShellToken]) -> Vec<&[ShellToken]> {
-    let mut segments = Vec::new();
-    let mut start = 0;
-    while start < tokens.len() {
-        let seg_id = tokens[start].segment_id;
-        let mut end = start + 1;
-        while end < tokens.len() && tokens[end].segment_id == seg_id {
-            end += 1;
-        }
-        segments.push(&tokens[start..end]);
-        start = end;
-    }
-    segments
-}
-
-/// Extract the effective executable basename and its remaining segment tokens,
-/// skipping leading env assignments (`FOO=bar`), `builtin`, and `command [-p] [--]`.
-/// Returns `None` for `command -v`/`-V` queries or segments with no command word.
-fn resolve_effective_command(segment: &[ShellToken]) -> Option<(&str, &[ShellToken])> {
-    let mut idx = 0;
-    while idx < segment.len() {
-        let tok = &segment[idx];
-        if tok.is_redirect_target {
-            idx += 1;
-            continue;
-        }
-        if tok.is_command_pos && is_shell_assignment(&tok.value) {
-            idx += 1;
-            continue;
-        }
-        break;
-    }
-
-    let mut cmd_idx = idx;
-    loop {
-        let tok = segment.get(cmd_idx)?;
-        if tok.is_redirect_target {
-            cmd_idx += 1;
-            continue;
-        }
-        let bin = Path::new(&tok.value)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&tok.value);
-        if bin == "builtin" {
-            cmd_idx += 1;
-            while let Some(arg) = segment.get(cmd_idx) {
-                if arg.is_redirect_target {
-                    cmd_idx += 1;
-                    continue;
-                }
-                if arg.value == "--" {
-                    cmd_idx += 1;
-                }
-                break;
-            }
-            continue;
-        }
-        if bin == "command" {
-            cmd_idx += 1;
-            while let Some(arg) = segment.get(cmd_idx) {
-                if arg.is_redirect_target {
-                    cmd_idx += 1;
-                    continue;
-                }
-                if arg.value == "--" {
-                    cmd_idx += 1;
-                    break;
-                }
-                if arg.value.starts_with('-') && arg.value.len() > 1 {
-                    if arg.value.contains('v') || arg.value.contains('V') {
-                        return None;
-                    }
-                    cmd_idx += 1;
-                    continue;
-                }
-                break;
-            }
-            continue;
-        }
-        return Some((bin, &segment[cmd_idx + 1..]));
-    }
-}
-
-enum CdTarget<'a> {
-    Home,
-    Path(&'a str),
-    Opaque,
-}
-
-fn extract_cd_target<'a>(bin: &str, args: &'a [ShellToken]) -> CdTarget<'a> {
-    let mut end_of_opts = false;
-    for tok in args {
-        if tok.is_redirect_target {
-            continue;
-        }
-        let val = tok.value.as_str();
-        if !end_of_opts {
-            if val == "--" {
-                end_of_opts = true;
-                continue;
-            }
-            if val == "-" {
-                return CdTarget::Opaque;
-            }
-            if bin == "cd"
-                && val.starts_with('-')
-                && val.len() > 1
-                && val[1..].chars().all(|c| matches!(c, 'L' | 'P' | 'e' | '@'))
-            {
-                continue;
-            }
-            if bin == "pushd" {
-                if val == "-n" {
-                    continue;
-                }
-                if (val.starts_with('+') || val.starts_with('-'))
-                    && val.len() > 1
-                    && val[1..].chars().all(|c| c.is_ascii_digit())
-                {
-                    return CdTarget::Opaque;
-                }
-            }
-        }
-        return CdTarget::Path(val);
-    }
-
-    if bin == "cd" {
-        CdTarget::Home
-    } else {
-        CdTarget::Opaque
-    }
-}
-
-fn is_shell_assignment(word: &str) -> bool {
-    let Some((name, _)) = word.split_once('=') else {
-        return false;
-    };
-    !name.is_empty()
-        && name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-/// Detect opaque shell constructs that static argv inspection cannot resolve.
-fn detect_opaque_construct(command: &str, tokens: &[ShellToken]) -> Option<&'static str> {
-    let chars: Vec<char> = command.chars().collect();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut i = 0;
-
-    while i < chars.len() {
-        let c = chars[i];
-        if in_single {
-            if c == '\'' {
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == '\\' && i + 1 < chars.len() {
-            i += 2;
-            continue;
-        }
-        if c == '"' {
-            in_double = !in_double;
-            i += 1;
-            continue;
-        }
-        if !in_double && c == '\'' {
-            in_single = true;
-            i += 1;
-            continue;
-        }
-
-        if c == '`' {
-            return Some("backtick command substitution");
-        }
-        if c == '$' {
-            match chars.get(i + 1) {
-                Some('(') => return Some("command substitution $(...)"),
-                Some('{') => return Some("variable expansion ${...}"),
-                Some('\'') if !in_double => return Some("ANSI-C quoting $'...'"),
-                Some(next)
-                    if next.is_ascii_alphanumeric()
-                        || matches!(*next, '_' | '@' | '*' | '#' | '?' | '-' | '$' | '!' | '"') =>
-                {
-                    return Some("variable expansion");
-                },
-                _ => {},
-            }
-        }
-        if !in_double && matches!(c, '<' | '>') && chars.get(i + 1) == Some(&'(') {
-            return Some("process substitution");
-        }
-        // Unquoted pathname globbing, brace expansion, and named-user tilde
-        // expansion (`~user`, `~+`, `~-`) are expanded by `sh -c` after this
-        // static check and can resolve to denied host paths (e.g.
-        // `cat /data/sec*/key`, `cat .e*`, `cat /data/{secrets}/key`,
-        // `cat ~root/.ssh/id_rsa`). Quoted literals (`"foo*"`, `'{a,b}'`) and
-        // plain current-user `~` / `~/...` (expanded statically) are allowed.
-        if !in_double {
-            match c {
-                '*' => return Some("shell glob expansion (*)"),
-                '?' => return Some("shell glob expansion (?)"),
-                '[' => {
-                    // Allow the standalone shell test builtin `[ expr ]`, where
-                    // `[` is bounded on both sides by whitespace/start.
-                    let prev_is_boundary = i == 0
-                        || chars[i - 1].is_whitespace()
-                        || matches!(chars[i - 1], ';' | '|' | '&' | '(' | '\n');
-                    let next_is_ws = chars.get(i + 1).is_some_and(|next| next.is_whitespace());
-                    if !(prev_is_boundary && next_is_ws) {
-                        return Some("shell glob expansion ([...])");
-                    }
-                },
-                '{' => return Some("shell brace expansion ({...})"),
-                '~' => {
-                    // POSIX shells only perform tilde expansion at the start of
-                    // a word or immediately after `=` / `:` (variable
-                    // assignments and option values). Ignore mid-word tildes
-                    // such as Git revisions (`HEAD~1`, `main~2`).
-                    let starts_tilde_prefix = i == 0
-                        || chars[i - 1].is_whitespace()
-                        || matches!(
-                            chars[i - 1],
-                            ';' | '|' | '&' | '(' | '<' | '>' | '\n' | '=' | ':'
-                        );
-                    if starts_tilde_prefix {
-                        let is_plain_home = match chars.get(i + 1) {
-                            None | Some('/') => true,
-                            Some(next) => {
-                                next.is_whitespace()
-                                    || matches!(next, ';' | '|' | '&' | '<' | '>' | ')' | ':')
-                            },
-                        };
-                        if !is_plain_home {
-                            return Some("tilde expansion (~user)");
-                        }
-                    }
-                },
-                _ => {},
-            }
-        }
-        i += 1;
-    }
-
-    // Check for indirect/delegated execution (`eval`, shells, script interpreters,
-    // `env`, `xargs`, `base64 -d` / `--decode` / `-D`, `find -exec`) and opaque
-    // directory-stack navigation (`popd`, `cd -`, `pushd +N`) that can read or
-    // write arbitrary paths invisible to static argv inspection.
-    for segment in split_command_segments(tokens) {
-        let Some((bin, args)) = resolve_effective_command(segment) else {
-            continue;
-        };
-        if let Some(reason) = opaque_command_reason(bin) {
-            return Some(reason);
-        }
-        if bin == "popd" {
-            return Some("directory stack navigation (popd)");
-        }
-        if matches!(bin, "cd" | "pushd") && matches!(extract_cd_target(bin, args), CdTarget::Opaque)
-        {
-            return Some("opaque directory navigation (cd - / pushd)");
-        }
-        if bin == "base64"
-            && args
-                .iter()
-                .any(|tok| matches!(tok.value.as_str(), "-d" | "-D" | "--decode"))
-        {
-            return Some("base64 decoding");
-        }
-        if bin == "find"
-            && args
-                .iter()
-                .any(|tok| matches!(tok.value.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))
-        {
-            return Some("find -exec delegation");
-        }
-        if bin == "git" && has_opaque_git_override(args) {
-            return Some("git config/exec override");
-        }
-    }
-
-    None
-}
-
-/// Detect `git` invocations that override config or external execution hooks
-/// (`git -c alias.x='!...'`, `git --config-env=...`, `git --exec-path=...`,
-/// and transport subcommand `--upload-pack` / `--receive-pack` options before
-/// `--`). Global `-c` is checked strictly before the subcommand so benign
-/// subcommand flags like `git switch -c branch` and searches like
-/// `git grep -- --upload-pack` remain allowed.
-fn has_opaque_git_override(args: &[ShellToken]) -> bool {
-    let mut subcommand: Option<&str> = None;
-    let mut after_subcommand_double_dash = false;
-    let mut skip_next = false;
-
-    for tok in args {
-        if tok.is_redirect_target {
-            continue;
-        }
-        let val = tok.value.as_str();
-        if let Some(sub) = subcommand {
-            if after_subcommand_double_dash {
-                continue;
-            }
-            if val == "--" {
-                after_subcommand_double_dash = true;
-                continue;
-            }
-            let is_transport_subcmd = matches!(
-                sub,
-                "clone"
-                    | "fetch"
-                    | "pull"
-                    | "push"
-                    | "ls-remote"
-                    | "archive"
-                    | "send-pack"
-                    | "fetch-pack"
-                    | "submodule"
-            );
-            if is_transport_subcmd
-                && (matches!(val, "--upload-pack" | "--receive-pack")
-                    || val.starts_with("--upload-pack=")
-                    || val.starts_with("--receive-pack="))
-            {
-                return true;
-            }
-            continue;
-        }
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        if val == "--" {
-            subcommand = Some("");
-            after_subcommand_double_dash = true;
-            continue;
-        }
-        if val == "-c"
-            || (val.starts_with("-c") && val.len() > 2)
-            || val == "--config-env"
-            || val.starts_with("--config-env=")
-            || val == "--exec-path"
-            || val.starts_with("--exec-path=")
-        {
-            return true;
-        }
-        if matches!(
-            val,
-            "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix"
-        ) {
-            skip_next = true;
-            continue;
-        }
-        if !val.starts_with('-') {
-            subcommand = Some(val);
-        }
-    }
-    false
-}
-
-/// Classify commands in command position that can delegate execution or evaluate
-/// opaque code/path strings invisible to static argv inspection.
-fn opaque_command_reason(bin: &str) -> Option<&'static str> {
-    if matches!(
-        bin,
-        "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish" | "csh" | "tcsh"
-    ) {
-        return Some("shell delegation");
-    }
-    if matches!(
-        bin,
-        "eval"
-            | "exec"
-            | "source"
-            | "."
-            | "env"
-            | "xargs"
-            | "nohup"
-            | "nice"
-            | "ionice"
-            | "timeout"
-            | "stdbuf"
-            | "setsid"
-            | "script"
-            | "sudo"
-            | "doas"
-            | "su"
-            | "runuser"
-            | "chroot"
-            | "unshare"
-            | "nsenter"
-            | "strace"
-            | "ltrace"
-            | "watch"
-            | "parallel"
-            | "flock"
-            | "taskset"
-            | "chrt"
-            | "numactl"
-            | "prlimit"
-            | "expect"
-            | "busybox"
-            | "toybox"
-    ) {
-        return Some("indirect command execution");
-    }
-    if matches!(
-        bin,
-        "python"
-            | "python2"
-            | "python3"
-            | "perl"
-            | "ruby"
-            | "node"
-            | "nodejs"
-            | "deno"
-            | "bun"
-            | "php"
-            | "lua"
-            | "awk"
-            | "gawk"
-            | "mawk"
-            | "nawk"
-            | "sed"
-            | "gsed"
-            | "tclsh"
-            | "wish"
-            | "osascript"
-            | "pwsh"
-            | "powershell"
-    ) || bin.starts_with("python3.")
-        || bin.starts_with("python2.")
-    {
-        return Some("script interpreter execution");
-    }
-    None
-}
+use scan::{
+    CdTarget, ShellToken, detect_opaque_construct, extract_cd_target, resolve_effective_command,
+    split_command_segments, tokenize_shell_words,
+};
 
 /// Maximum byte length for a single-dash option or attached option path to
 /// inspect (matches POSIX/Linux `PATH_MAX` = 4096). Larger single-dash options
@@ -1131,12 +521,119 @@ fn is_url_like(s: &str) -> bool {
         || s.starts_with("ftp://")
 }
 
+/// Extract the static absolute literal prefix from a deny glob (e.g.
+/// `/data/secrets/**` -> `/data/secrets`, `/etc/shadow` -> `/etc/shadow`).
+/// Returns `None` for relative or leading-wildcard globs like `**/.env*`.
+fn extract_absolute_deny_root(pattern: &str) -> Option<PathBuf> {
+    if !pattern.starts_with('/') {
+        return None;
+    }
+    let meta_pos = pattern.find(['*', '?', '[', '{']);
+    let prefix = match meta_pos {
+        Some(pos) => &pattern[..pos],
+        None => pattern,
+    };
+    let trimmed = prefix.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+/// Returns `true` when `segment` invokes a command that recursively walks
+/// directory subtrees (e.g. `grep -r`, `rg`, `find`, `tar`, `cp -r`, `ls -R`,
+/// `rsync`, `zip`, `tree`, `du`).
+fn segment_is_recursive_traversal(segment: &[ShellToken]) -> bool {
+    let Some((bin, args)) = resolve_effective_command(segment) else {
+        return false;
+    };
+    if matches!(
+        bin,
+        "rg" | "ripgrep"
+            | "ag"
+            | "ack"
+            | "fd"
+            | "fdfind"
+            | "find"
+            | "tar"
+            | "zip"
+            | "rsync"
+            | "tree"
+            | "du"
+            | "cpio"
+            | "pax"
+            | "7z"
+            | "7za"
+            | "rar"
+    ) {
+        return true;
+    }
+    let has_recursive_flag = |allow_archive: bool| -> bool {
+        for tok in args {
+            if tok.is_redirect_target {
+                continue;
+            }
+            let val = tok.value.as_str();
+            if val == "--" {
+                break;
+            }
+            if matches!(val, "--recursive" | "--dereference-recursive")
+                || (allow_archive && val == "--archive")
+            {
+                return true;
+            }
+            if val.starts_with('-') && !val.starts_with("--") {
+                let flags = &val[1..];
+                if flags.contains('r')
+                    || flags.contains('R')
+                    || (allow_archive && flags.contains('a'))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    match bin {
+        "grep" | "egrep" | "fgrep" | "zgrep" | "ls" | "diff" | "chmod" | "chown" | "rm" | "scp" => {
+            has_recursive_flag(false)
+        },
+        "cp" => has_recursive_flag(true),
+        _ => false,
+    }
+}
+
+/// Returns `true` for recursive commands that implicitly walk the current
+/// working directory when invoked without an explicit path argument (e.g.
+/// `rg secret`, `find`, `fd`, `tree`, `du`, `ls -R`, `grep -r pattern`).
+fn segment_defaults_to_cwd(segment: &[ShellToken]) -> bool {
+    let Some((bin, _)) = resolve_effective_command(segment) else {
+        return false;
+    };
+    matches!(
+        bin,
+        "rg" | "ripgrep"
+            | "ag"
+            | "ack"
+            | "fd"
+            | "fdfind"
+            | "find"
+            | "tree"
+            | "du"
+            | "ls"
+            | "grep"
+            | "egrep"
+            | "fgrep"
+            | "zgrep"
+    )
+}
+
 fn strip_file_url_prefix(s: &str) -> Option<&str> {
     if s.as_bytes()
-        .get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file://"))
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file:"))
     {
-        s.get(7..)
+        s.get(5..)
     } else {
         None
     }
@@ -1180,31 +677,43 @@ fn resolve_candidate_path(
         return Ok(None);
     }
 
-    // Extract and normalize local filesystem paths from `file://` URLs
-    // (including `file:///...`, `file://localhost/...`, and percent-encoded
-    // characters) so tools like `curl`, `wget`, and `git clone` cannot bypass
+    // Extract and normalize local filesystem paths from RFC 8089 `file:` URLs
+    // (including `file:///...`, `file:/...`, `file://localhost/...`,
+    // `file://host/...`, relative `file:path`, and percent-encoded characters)
+    // so tools like `curl`, `wget`, and `git clone` cannot bypass
     // `fs_deny_paths` via a file URL scheme.
     if let Some(rest) = strip_file_url_prefix(raw) {
         let without_query = rest.split(['?', '#']).next().unwrap_or(rest);
-        let path_part = if without_query.starts_with('/') {
-            without_query
-        } else if let Some(after_local) = without_query
-            .strip_prefix("localhost")
-            .or_else(|| without_query.strip_prefix("LOCALHOST"))
-            && after_local.starts_with('/')
-        {
-            after_local
-        } else if let Some((_, after_host)) = without_query.split_once('/') {
-            // Strip arbitrary host authority (`file://127.0.0.1/data/secrets/key`)
-            // and inspect the rooted path component.
-            return Ok(Some(PathBuf::from(format!(
-                "/{}",
-                percent_decode_path(after_host)
-            ))));
-        } else {
-            without_query
-        };
-        return Ok(Some(PathBuf::from(percent_decode_path(path_part))));
+        if let Some(after_slashes) = without_query.strip_prefix("//") {
+            let path_part = if after_slashes.starts_with('/') {
+                after_slashes
+            } else if let Some(after_local) = after_slashes
+                .strip_prefix("localhost")
+                .or_else(|| after_slashes.strip_prefix("LOCALHOST"))
+                && after_local.starts_with('/')
+            {
+                after_local
+            } else if let Some((_, after_host)) = after_slashes.split_once('/') {
+                // Strip arbitrary host authority (`file://127.0.0.1/data/secrets/key`)
+                // and inspect the rooted path component.
+                return Ok(Some(PathBuf::from(format!(
+                    "/{}",
+                    percent_decode_path(after_host)
+                ))));
+            } else {
+                after_slashes
+            };
+            return Ok(Some(PathBuf::from(percent_decode_path(path_part))));
+        }
+        let decoded = percent_decode_path(without_query);
+        let file_path = PathBuf::from(&decoded);
+        if file_path.is_absolute() {
+            return Ok(Some(file_path));
+        }
+        return Ok(Some(match working_dir {
+            Some(dir) => dir.join(file_path),
+            None => file_path,
+        }));
     }
 
     // Expand `~` and `~/...` against the child shell's effective `HOME`
