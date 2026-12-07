@@ -13,8 +13,9 @@ use {
 
 use {
     super::pdf_guard::{
-        BoundedTextWriter, MAX_PDF_EXTRACTED_PAGE_BYTES, MAX_PDF_EXTRACTED_TOTAL_BYTES,
-        validate_loaded_document, validate_objstm_during_load, validate_raw_pdf_streams,
+        BoundedTextWriter, LoadBudgetGuard, MAX_PDF_EXTRACTED_PAGE_BYTES,
+        MAX_PDF_EXTRACTED_TOTAL_BYTES, validate_loaded_document, validate_objstm_during_load,
+        validate_xref_chain_before_load,
     },
     crate::{Result, error::Error},
 };
@@ -287,21 +288,28 @@ pub(crate) async fn extract_pdf_from_bytes(
     let offset = offset.max(1);
 
     tokio::task::spawn_blocking(move || -> Result<PdfExtractOutcome> {
-        if let Err(reason) = validate_raw_pdf_streams(&bytes) {
-            return Ok(PdfExtractOutcome::Error {
-                payload: pdf_error_payload(
-                    &file_path_owned,
-                    format!("failed to extract text from PDF: {reason}"),
-                ),
-            });
-        }
+        let xref_budget_used = match validate_xref_chain_before_load(&bytes) {
+            Ok(used) => used,
+            Err(reason) => {
+                return Ok(PdfExtractOutcome::Error {
+                    payload: pdf_error_payload(
+                        &file_path_owned,
+                        format!("failed to extract text from PDF: {reason}"),
+                    ),
+                });
+            },
+        };
 
+        let budget_guard = LoadBudgetGuard::enter(xref_budget_used);
         let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             pdf_extract::Document::load_mem_with_options(
                 &bytes,
                 pdf_extract::LoadOptions::with_filter(validate_objstm_during_load),
             )
         }));
+        let budget_after_load = budget_guard.total_used();
+        drop(budget_guard);
+
         let mut doc = match loaded {
             Ok(Ok(doc)) => doc,
             Ok(Err(e)) => {
@@ -333,7 +341,7 @@ pub(crate) async fn extract_pdf_from_bytes(
             });
         }
 
-        if let Err(reason) = validate_loaded_document(&doc) {
+        if let Err(reason) = validate_loaded_document(&doc, budget_after_load) {
             return Ok(PdfExtractOutcome::Error {
                 payload: pdf_error_payload(
                     &file_path_owned,
@@ -1035,17 +1043,15 @@ mod tests {
 
     #[tokio::test]
     async fn read_pdf_rejects_disallowed_filters_indirect_and_obj_in_string() {
-        // 1. ASCIIHexDecode-wrapped FlateDecode, RunLengthDecode, and short names.
+        // 1. ASCIIHexDecode-wrapped FlateDecode, RunLengthDecode, short names,
+        //    indirect `/Filter`, and `( obj )` string literal hiding `/Filter`.
         for filter_spec in [
             " /Filter [/ASCIIHexDecode /FlateDecode]",
             " /Filter /RunLengthDecode",
             " /Filter /Fl",
             " /Filter /AHx",
             " /Filter 99 0 R",
-            // String literal containing ` obj ` must not hide preceding /Filter.
             " /Type /XRef /Filter /LZWDecode /Note ( obj )",
-            // Duplicate /Filter entries must be rejected fail-closed.
-            " /Filter /FlateDecode /Filter []",
         ] {
             let pdf_bytes = build_single_stream_pdf(b"789c", filter_spec, 0);
             let outcome = extract_pdf_from_bytes(
@@ -1062,25 +1068,70 @@ mod tests {
                 "expected filter spec '{filter_spec}' to be rejected"
             );
         }
+
+        // 2. Duplicate `/Filter` keys in an `/XRef` stream dictionary are
+        //    rejected fail-closed before `Document::load_mem`.
+        let mut dup_xref = b"%PDF-1.5\n".to_vec();
+        let xref_offset = dup_xref.len();
+        dup_xref.extend_from_slice(
+            format!(
+                "1 0 obj\n<< /Type /XRef /Size 2 /W [1 2 1] /Length 4 /Filter /FlateDecode /Filter [] >>\nstream\n789c\nendstream\nendobj\nstartxref\n{xref_offset}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let dup_outcome = extract_pdf_from_bytes(
+            "/tmp/dup-xref-filter.pdf",
+            dup_xref,
+            None,
+            1,
+            MAX_READ_OUTPUT_BYTES,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(dup_outcome, PdfExtractOutcome::Error { .. }));
     }
 
     #[tokio::test]
     async fn read_pdf_enforces_document_wide_ascii85_work_budget() {
-        // 5 streams × ~7 MiB of ASCII85 `z` runs (= 35 MiB > 32 MiB total budget)
-        // must fail fast against the shared document-wide work budget.
-        let z_run = vec![b'z'; 1_800_000]; // 1.8M * 4 = 7.2 MiB decoded per stream
-        let mut fake_pdf = b"%PDF-1.4\n".to_vec();
-        for obj_num in 1..=5 {
-            fake_pdf.extend_from_slice(
-                format!(
-                    "{obj_num} 0 obj\n<< /Length {} /Filter /ASCII85Decode >>\nstream\n",
-                    z_run.len() + 2
-                )
-                .as_bytes(),
-            );
-            fake_pdf.extend_from_slice(&z_run);
-            fake_pdf.extend_from_slice(b"~>\nendstream\nendobj\n");
+        // 5 streams × ~7.2 MiB of ASCII85 `z` runs (= 36 MiB > 32 MiB total budget)
+        // inside a structurally valid PDF must fail fast against the shared
+        // document-wide work budget.
+        let z_run = vec![b'z'; 1_800_000];
+        let mut objects: Vec<Vec<u8>> = vec![
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec(),
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec(),
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>\nendobj\n".to_vec(),
+        ];
+        for obj_num in 4..=8 {
+            let mut obj = format!(
+                "{obj_num} 0 obj\n<< /Length {} /Filter /ASCII85Decode >>\nstream\n",
+                z_run.len() + 2
+            )
+            .into_bytes();
+            obj.extend_from_slice(&z_run);
+            obj.extend_from_slice(b"~>\nendstream\nendobj\n");
+            objects.push(obj);
         }
+        let mut fake_pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for obj in &objects {
+            offsets.push(fake_pdf.len());
+            fake_pdf.extend_from_slice(obj);
+        }
+        let xref_offset = fake_pdf.len();
+        fake_pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for off in offsets {
+            fake_pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        fake_pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
 
         let outcome = extract_pdf_from_bytes(
             "/tmp/ascii85-budget.pdf",
@@ -1159,18 +1210,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_pdf_rejects_padded_stream_exceeding_dict_window() {
-        // More than 64 KiB of whitespace or a >64 KiB `%` comment separating
-        // `>>` from `stream` must fail closed rather than skipping validation.
+    async fn read_pdf_rejects_padded_xref_stream_bomb() {
+        // Even with >64 KiB of whitespace or `%` comments separating `>>` from
+        // `stream` in an `/XRef` stream, forward parsing from `startxref`
+        // catches the FlateDecode bomb before `Document::load_mem` runs.
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        let zeros = vec![b'0'; 64 * 1024];
+        let mut written = 0usize;
+        while written <= MAX_PDF_DECOMPRESSED_STREAM_BYTES + 256 * 1024 {
+            encoder.write_all(&zeros).unwrap();
+            written += zeros.len();
+        }
+        let bomb_stream = encoder.finish().unwrap();
+
         let space_pad = " ".repeat(70 * 1024);
-        let comment_pad = format!("%{}\n", "a".repeat(70 * 1024));
+        let comment_pad = format!("\n%{}\n", "a".repeat(70 * 1024));
         for gap in [space_pad, comment_pad] {
-            let mut pdf = b"%PDF-1.4\n1 0 obj\n<< /Length 4 /Filter /FlateDecode >>".to_vec();
+            let mut pdf = b"%PDF-1.5\n".to_vec();
+            let xref_offset = pdf.len();
+            pdf.extend_from_slice(
+                format!(
+                    "1 0 obj\n<< /Type /XRef /Size 2 /W [1 2 1] /Length {} /Filter /FlateDecode >>",
+                    bomb_stream.len()
+                )
+                .as_bytes(),
+            );
             pdf.extend_from_slice(gap.as_bytes());
-            pdf.extend_from_slice(b"stream\n789c\nendstream\nendobj\n");
+            pdf.extend_from_slice(b"stream\n");
+            pdf.extend_from_slice(&bomb_stream);
+            pdf.extend_from_slice(
+                format!("\nendstream\nendobj\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes(),
+            );
 
             let outcome = extract_pdf_from_bytes(
-                "/tmp/padded-stream.pdf",
+                "/tmp/padded-xref-bomb.pdf",
                 pdf,
                 None,
                 1,
@@ -1185,10 +1258,39 @@ mod tests {
                 result["error"]
                     .as_str()
                     .unwrap()
-                    .contains("whitespace/comment gap"),
-                "expected gap-limit rejection, got: {result}"
+                    .contains("maximum decompressed size"),
+                "expected padded XRef bomb rejection, got: {result}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn read_pdf_allows_valid_comments_with_double_lt_and_avoids_quadratic_scan() {
+        // Regression for both:
+        // 1. `<< /Length N % << hello\n>>\nstream\n` (valid comment inside stream dict)
+        // 2. 20,000 `<< ` tokens inside a 60 KiB comment (must stay O(n)).
+        let raw_stream = b"BT /F1 12 Tf 72 720 Td (Comment with many double lt ok) Tj ET";
+        let many_lt_comment = format!(" % {} hello\n", "<< ".repeat(20_000));
+        let pdf_bytes = build_single_stream_pdf(raw_stream, &many_lt_comment, 0);
+
+        let outcome = extract_pdf_from_bytes(
+            "/tmp/many-lt-comment.pdf",
+            pdf_bytes,
+            None,
+            1,
+            MAX_READ_OUTPUT_BYTES,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, PdfExtractOutcome::Extracted { .. }));
+        let result = into_payload(outcome);
+        assert_eq!(result["kind"], "pdf");
+        assert!(
+            result["content"]
+                .as_str()
+                .unwrap()
+                .contains("Comment with many double lt ok")
+        );
     }
 
     #[tokio::test]
@@ -1234,13 +1336,19 @@ mod tests {
         }
         let bomb_stream = encoder.finish().unwrap();
 
-        let mut pdf = format!(
-            "%PDF-1.5\n% << /Note (\n1 0 obj\n<< /Type /XRef /Length {} /Filter /FlateDecode % )\n>>\nstream\n",
-            bomb_stream.len()
-        )
-        .into_bytes();
+        let mut pdf = b"%PDF-1.5\n% << /Note (\n".to_vec();
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "1 0 obj\n<< /Type /XRef /Size 2 /W [1 2 1] /Length {} /Filter /FlateDecode % )\n>>\nstream\n",
+                bomb_stream.len()
+            )
+            .as_bytes(),
+        );
         pdf.extend_from_slice(&bomb_stream);
-        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        pdf.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes(),
+        );
 
         let outcome = extract_pdf_from_bytes(
             "/tmp/comment-spoof-bomb.pdf",

@@ -1,52 +1,50 @@
 //! Defense-in-depth PDF decompression and text-amplification guards.
 //!
-//! `lopdf` 0.42 decompresses `/XRef` and `/ObjStm` streams during
-//! `Document::load_mem`, and `pdf_extract` decompresses content/font/XObject
-//! streams during `output_doc_page`, using unbounded `flate2::read_to_end` /
-//! `weezl` buffers. This module bounds every stage using a **strict filter
-//! allowlist** and fail-closed validation:
+//! `lopdf` 0.42 decompresses streams in three places using unbounded
+//! `flate2::read_to_end` / `weezl` buffers:
+//! 1. `/XRef` streams during `Reader::read` (reached via `startxref`, `/Prev`,
+//!    and `/XRefStm` byte offsets).
+//! 2. `/ObjStm` streams during `Reader::load_objects_raw` (via
+//!    `ObjectStream::new`).
+//! 3. Content/font/XObject streams during `pdf_extract::output_doc_page`.
 //!
-//! 1. Pre-parse raw stream validation matching `lopdf::parser::stream`
-//!    (`dictionary`, `space`, `stream`, `space0`, `eol` including lone `\r`):
-//!    - Requires a balanced `<< ... >>` stream dictionary immediately before
-//!      `stream` (modulo whitespace and `%` comments), so ordinary page text
-//!      containing `stream\n` is neither counted as stream objects nor probed
-//!      as compressed data.
-//!    - Parses the dictionary's top-level `/Filter` entry fail-closed against a
-//!      strict allowlist (`None`, `FlateDecode`, `ASCII85Decode`,
-//!      `[ASCII85Decode, FlateDecode]`, or opaque image filters that `lopdf`
-//!      does not decompress), rejecting `LZWDecode`, `ASCIIHexDecode`,
-//!      `RunLengthDecode`, short filter names, deep filter chains, and indirect
-//!      `/Filter` references.
-//!    - Measures allowed `FlateDecode` / `ASCII85Decode` streams against the
-//!      full remaining buffer `&bytes[data_start..]` (never truncating at a
-//!      forged literal `endstream` inside a deflate stored block), charging
-//!      both ASCII85 and FlateDecode output to a shared document-wide budget.
-//! 2. Load-time `lopdf::FilterFunc` validating `/ObjStm` streams using
-//!    `lopdf`'s own `/Length`-parsed `Stream` BEFORE `ObjectStream::new` runs.
-//! 3. Post-load `Document` stream sweep validating every parsed stream filter
-//!    (fail-closed when `/Filter` is present and cannot be resolved as direct
-//!    allowlisted names) and decompressed size.
-//! 4. Per-page `BoundedTextWriter` capping extracted text against Form XObject
-//!    amplification bombs.
+//! This module bounds every one of those stages in single-pass O(N) time with
+//! zero backward heuristics and a strict fail-closed filter allowlist:
+//! - [`validate_xref_chain_before_load`] mirrors `lopdf::Reader::get_xref_start`
+//!   and walks the exact `startxref` -> `/Prev` / `/XRefStm` chain forward from
+//!   known top-level byte offsets, rejecting `/Encrypt` trailers (which bypass
+//!   `load_objects_raw`'s filter hook), enforcing [`AllowedStreamFilter`], and
+//!   measuring `/XRef` streams against the full remaining tail
+//!   `&buf[data_start..]` (so embedded literal `endstream` bytes cannot hide a
+//!   FlateDecode bomb).
+//! - [`LoadBudgetGuard`] + [`validate_objstm_during_load`] validate every
+//!   `/ObjStm` stream using `lopdf`'s own `/Length`-parsed `Stream` BEFORE
+//!   `ObjectStream::new` runs, charging a shared document-wide 32 MiB budget.
+//! - [`validate_loaded_document`] sweeps every remaining `Object::Stream` in
+//!   `doc.objects` fail-closed before `output_doc_page` runs.
+//! - [`BoundedTextWriter`] caps extracted page text (2 MiB/page, 4 MiB/request)
+//!   against Form XObject text-amplification bombs.
 
 use {
     flate2::read::{DeflateDecoder, ZlibDecoder},
-    std::io,
+    std::{cell::RefCell, collections::HashSet, io},
 };
 
 /// Maximum decompressed bytes permitted for any single PDF stream.
 pub(crate) const MAX_PDF_DECOMPRESSED_STREAM_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum total decompressed/decoded bytes permitted across all streams in
-/// one PDF (shared across ASCII85 and FlateDecode stages).
+/// one PDF (shared across `/XRef`, `/ObjStm`, ASCII85, and FlateDecode stages).
 pub(crate) const MAX_PDF_TOTAL_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 
 /// Maximum number of stream objects permitted in one PDF.
 const MAX_PDF_STREAMS: usize = 4_096;
 
-/// Maximum dictionary scan window before a `stream` keyword.
-const MAX_STREAM_DICT_BYTES: usize = 64 * 1024;
+/// Maximum number of xref sections followed through `/Prev` and `/XRefStm`.
+const MAX_XREF_SECTIONS: usize = 256;
+
+/// Maximum total xref entries scanned across plain-text `xref` tables.
+const MAX_XREF_TABLE_ENTRIES: usize = 250_000;
 
 /// Maximum extracted text bytes buffered for any single page (guards against
 /// Form XObject / text-amplification bombs even in uncompressed PDFs).
@@ -55,9 +53,8 @@ pub(crate) const MAX_PDF_EXTRACTED_PAGE_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum extracted text bytes buffered across all requested pages.
 pub(crate) const MAX_PDF_EXTRACTED_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
-/// Internal dictionary key inserted by [`validate_objstm_during_load`] when a
-/// stream fails load-time validation, avoiding thread-locals/globals even if
-/// `lopdf` parses objects on a Rayon thread pool.
+/// Internal dictionary key inserted by [`validate_objstm_during_load`] when an
+/// `/ObjStm` fails load-time validation so `ObjectStream::new` never runs on it.
 const REJECTED_STREAM_MARKER_KEY: &[u8] = b"__moltis_rejected_pdf_stream__";
 
 /// Strict allowlist of PDF stream filters permitted for text extraction.
@@ -129,17 +126,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if needle.is_empty() || from + needle.len() > haystack.len() {
-        return None;
-    }
-    haystack[from..]
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|pos| from + pos)
-}
-
-/// Skip PDF whitespace and `% ...` comments moving forward.
+/// Skip PDF whitespace and `% ...` comments moving forward in O(n).
 fn skip_ws_and_comments(buf: &[u8], mut i: usize) -> usize {
     while i < buf.len() {
         if is_pdf_whitespace(buf[i]) {
@@ -219,11 +206,44 @@ fn parse_pdf_name(buf: &[u8], mut i: usize) -> Option<(Vec<u8>, usize)> {
     Some((decoded, i))
 }
 
+/// Parse an unsigned ASCII decimal integer starting at `buf[i]`.
+fn parse_usize_token(buf: &[u8], i: usize) -> Option<(usize, usize)> {
+    let mut end = i;
+    while end < buf.len() && buf[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end == i {
+        return None;
+    }
+    let val = std::str::from_utf8(&buf[i..end])
+        .ok()?
+        .parse::<usize>()
+        .ok()?;
+    Some((val, end))
+}
+
+/// Parse a non-negative integer dictionary value (rejecting indirect
+/// references `<obj> <gen> R` and non-integers fail-closed).
+fn parse_direct_offset(buf: &[u8], start: usize) -> Result<(usize, usize), String> {
+    let Some((val, end)) = parse_usize_token(buf, start) else {
+        return Err("PDF xref /Prev or /XRefStm entry is not a direct offset".to_string());
+    };
+    let next = skip_ws_and_comments(buf, end);
+    if next < buf.len() && buf[next].is_ascii_digit() {
+        // Guard against `<obj> <gen> R` indirect references.
+        if let Some((_, gen_end)) = parse_usize_token(buf, next) {
+            let after_gen = skip_ws_and_comments(buf, gen_end);
+            if buf.get(after_gen) == Some(&b'R') {
+                return Err("PDF xref /Prev or /XRefStm entry is an indirect reference".to_string());
+            }
+        }
+    }
+    Ok((val, end))
+}
+
 /// Scan forward from `start` (where `&bytes[start..start+2] == b"<<"`) to find
 /// the matching `>>`, properly skipping literal strings `(...)`, hex strings
-/// `<...>`, `%` comments, and nested `<< ... >>`. Returns `None` on unmatched
-/// `)` (which cannot occur outside strings/comments in a valid PDF dictionary
-/// and catches `<<` tokens embedded inside a preceding string literal).
+/// `<...>`, `%` comments, and nested `<< ... >>`.
 fn scan_balanced_dict_end(bytes: &[u8], start: usize, limit_end: usize) -> Option<usize> {
     if bytes.get(start..start + 2) != Some(b"<<") {
         return None;
@@ -263,82 +283,8 @@ fn scan_balanced_dict_end(bytes: &[u8], start: usize, limit_end: usize) -> Optio
     None
 }
 
-enum DictBeforeStream {
-    /// Found closing `>>` ending at this byte offset immediately before `stream`.
-    Found(usize),
-    /// Hit a non-whitespace, non-comment, non-`>>` byte (e.g. ordinary page text
-    /// containing `stream\n`).
-    NotPrecededByDict,
-    /// Exhausted `MAX_STREAM_DICT_BYTES` while still scanning whitespace/comments
-    /// (e.g. >64 KiB of spaces padding `>>` away from `stream`); fail closed.
-    WindowExhausted,
-}
-
-/// Walk backwards from `stream_pos` over PDF whitespace and `%` comment lines
-/// to verify whether `stream` is immediately preceded by a closing `>>`
-/// (as required by `lopdf::parser::stream`). Fails closed via
-/// [`DictBeforeStream::WindowExhausted`] if the 64 KiB scan window fills with
-/// whitespace/comments before finding a non-whitespace token.
-fn dict_end_before_stream(bytes: &[u8], stream_pos: usize) -> DictBeforeStream {
-    let floor = stream_pos.saturating_sub(MAX_STREAM_DICT_BYTES);
-    let mut end = stream_pos;
-    loop {
-        while end > floor && is_pdf_whitespace(bytes[end - 1]) {
-            end -= 1;
-        }
-        if end >= 2 && &bytes[end - 2..end] == b">>" {
-            return DictBeforeStream::Found(end);
-        }
-        if end <= floor && floor > 0 {
-            return DictBeforeStream::WindowExhausted;
-        }
-        // Check the full current line (not clamped to `floor`) for a `%`
-        // comment marker so a >64 KiB single comment line still triggers
-        // `WindowExhausted` instead of looking like ordinary text.
-        let line_start = bytes[..end]
-            .iter()
-            .rposition(|&b| b == b'\n' || b == b'\r')
-            .map_or(0, |idx| idx + 1);
-        if let Some(pct_rel) = bytes[line_start..end].iter().position(|&b| b == b'%') {
-            end = line_start + pct_rel;
-            if end <= floor && floor > 0 {
-                return DictBeforeStream::WindowExhausted;
-            }
-            continue;
-        }
-        return DictBeforeStream::NotPrecededByDict;
-    }
-}
-
-/// Collect every `<< ... >>` slice ending at `dict_end` within
-/// `MAX_STREAM_DICT_BYTES` that balances cleanly under
-/// [`scan_balanced_dict_end`].
-///
-/// Checking *all* balanced candidates (rather than picking only the leftmost or
-/// rightmost one) closes both attack directions: a string literal containing
-/// `(<< hello)` fails `scan_balanced_dict_end` on its unmatched `)`, while a
-/// forged comment opening like `% << /Note (\n1 0 obj\n<< /Filter /FlateDecode % )\n>>`
-/// cannot shadow the real inner stream dictionary because both balanced
-/// candidates are validated and enforced.
-fn collect_balanced_dicts_ending_at(bytes: &[u8], dict_end: usize) -> Vec<&[u8]> {
-    let floor = dict_end.saturating_sub(MAX_STREAM_DICT_BYTES);
-    let Some(last_start) = dict_end.checked_sub(2) else {
-        return Vec::new();
-    };
-    let mut matches = Vec::new();
-    for idx in floor..=last_start {
-        if bytes.get(idx..idx + 2) == Some(b"<<")
-            && scan_balanced_dict_end(bytes, idx, dict_end) == Some(dict_end)
-        {
-            matches.push(&bytes[idx..dict_end]);
-        }
-    }
-    matches
-}
-
 /// Skip a single PDF value inside a dictionary (nested `<<...>>`, `[...]`,
-/// `(...)`, `<...>`, `/Name`, or primitive/indirect-ref tokens) when advancing
-/// past non-`/Filter` dictionary entries.
+/// `(...)`, `<...>`, `/Name`, or primitive/indirect-ref tokens).
 fn skip_dict_value(dict: &[u8], mut i: usize) -> Result<usize, String> {
     i = skip_ws_and_comments(dict, i);
     if i >= dict.len() {
@@ -346,11 +292,11 @@ fn skip_dict_value(dict: &[u8], mut i: usize) -> Result<usize, String> {
     }
     match dict[i] {
         b'<' if dict.get(i + 1) == Some(&b'<') => scan_balanced_dict_end(dict, i, dict.len())
-            .ok_or_else(|| "malformed nested dictionary in PDF stream header".to_string()),
+            .ok_or_else(|| "malformed nested dictionary in PDF header".to_string()),
         b'(' => skip_literal_string(dict, i)
-            .ok_or_else(|| "unterminated string literal in PDF stream header".to_string()),
+            .ok_or_else(|| "unterminated string literal in PDF header".to_string()),
         b'<' => skip_hex_string(dict, i)
-            .ok_or_else(|| "unterminated hex string in PDF stream header".to_string()),
+            .ok_or_else(|| "unterminated hex string in PDF header".to_string()),
         b'[' => {
             let mut depth = 1usize;
             i += 1;
@@ -362,18 +308,17 @@ fn skip_dict_value(dict: &[u8], mut i: usize) -> Result<usize, String> {
                         }
                     },
                     b'(' => {
-                        i = skip_literal_string(dict, i).ok_or_else(|| {
-                            "unterminated string in PDF stream header array".to_string()
-                        })?;
+                        i = skip_literal_string(dict, i)
+                            .ok_or_else(|| "unterminated string in PDF header array".to_string())?;
                     },
                     b'<' if dict.get(i + 1) == Some(&b'<') => {
                         i = scan_balanced_dict_end(dict, i, dict.len()).ok_or_else(|| {
-                            "malformed dictionary in PDF stream header array".to_string()
+                            "malformed dictionary in PDF header array".to_string()
                         })?;
                     },
                     b'<' => {
                         i = skip_hex_string(dict, i).ok_or_else(|| {
-                            "unterminated hex string in PDF stream header array".to_string()
+                            "unterminated hex string in PDF header array".to_string()
                         })?;
                     },
                     b'[' => {
@@ -388,15 +333,14 @@ fn skip_dict_value(dict: &[u8], mut i: usize) -> Result<usize, String> {
                 }
             }
             if depth != 0 {
-                return Err("unterminated array in PDF stream header".to_string());
+                return Err("unterminated array in PDF header".to_string());
             }
             Ok(i)
         },
         b'/' => parse_pdf_name(dict, i)
             .map(|(_, next)| next)
-            .ok_or_else(|| "malformed name in PDF stream header".to_string()),
+            .ok_or_else(|| "malformed name in PDF header".to_string()),
         _ => {
-            // Primitive token (number, bool, null) or indirect reference `n g R`.
             let token_end = |start: usize| {
                 let mut k = start;
                 while k < dict.len() && !is_pdf_delimiter_or_whitespace(dict[k]) {
@@ -420,41 +364,6 @@ fn skip_dict_value(dict: &[u8], mut i: usize) -> Result<usize, String> {
             Ok(t1_end)
         },
     }
-}
-
-/// Parse the top-level `/Filter` entry of a balanced stream dictionary
-/// `<< ... >>` fail-closed against [`classify_filter_list`].
-fn parse_stream_dict_filter(dict: &[u8]) -> Result<AllowedStreamFilter, String> {
-    if dict.len() < 4 || !dict.starts_with(b"<<") || !dict.ends_with(b">>") {
-        return Err("invalid PDF stream dictionary boundaries".to_string());
-    }
-    let body = &dict[2..dict.len() - 2];
-    let mut i = 0usize;
-    let mut parsed_filter: Option<AllowedStreamFilter> = None;
-
-    while i < body.len() {
-        i = skip_ws_and_comments(body, i);
-        if i >= body.len() {
-            break;
-        }
-        let Some((key, after_key)) = parse_pdf_name(body, i) else {
-            return Err("unexpected token in PDF stream dictionary".to_string());
-        };
-        let val_start = skip_ws_and_comments(body, after_key);
-        if key == b"Filter" {
-            if parsed_filter.is_some() {
-                return Err("PDF stream dictionary contains duplicate /Filter entries".to_string());
-            }
-            let (filters, next_i) = parse_direct_filter_value(body, val_start)?;
-            let refs: Vec<&[u8]> = filters.iter().map(Vec::as_slice).collect();
-            parsed_filter = Some(classify_filter_list(&refs)?);
-            i = next_i;
-        } else {
-            i = skip_dict_value(body, val_start)?;
-        }
-    }
-
-    Ok(parsed_filter.unwrap_or(AllowedStreamFilter::None))
 }
 
 /// Parse a direct `/Filter` value (either `/Name` or `[ /Name1 /Name2 ... ]`).
@@ -488,6 +397,141 @@ fn parse_direct_filter_value(buf: &[u8], start: usize) -> Result<(Vec<Vec<u8>>, 
     Err("PDF stream /Filter entry is indirect or unsupported".to_string())
 }
 
+struct XrefDictMeta {
+    filter: AllowedStreamFilter,
+    prev: Option<usize>,
+    xref_stm: Option<usize>,
+    has_encrypt: bool,
+}
+
+/// Parse top-level `/Filter`, `/Prev`, `/XRefStm`, and `/Encrypt` entries from
+/// a balanced trailer or `/XRef` stream dictionary in a single forward pass.
+fn parse_xref_dict_meta(dict: &[u8], check_filter: bool) -> Result<XrefDictMeta, String> {
+    if dict.len() < 4 || !dict.starts_with(b"<<") || !dict.ends_with(b">>") {
+        return Err("invalid PDF trailer/xref dictionary boundaries".to_string());
+    }
+    let body = &dict[2..dict.len() - 2];
+    let mut i = 0usize;
+    let mut parsed_filter: Option<AllowedStreamFilter> = None;
+    let mut prev: Option<usize> = None;
+    let mut xref_stm: Option<usize> = None;
+    let mut has_encrypt = false;
+
+    while i < body.len() {
+        i = skip_ws_and_comments(body, i);
+        if i >= body.len() {
+            break;
+        }
+        let Some((key, after_key)) = parse_pdf_name(body, i) else {
+            return Err("unexpected token in PDF trailer/xref dictionary".to_string());
+        };
+        let val_start = skip_ws_and_comments(body, after_key);
+        if check_filter && key == b"Filter" {
+            if parsed_filter.is_some() {
+                return Err("PDF stream dictionary contains duplicate /Filter entries".to_string());
+            }
+            let (filters, next_i) = parse_direct_filter_value(body, val_start)?;
+            let refs: Vec<&[u8]> = filters.iter().map(Vec::as_slice).collect();
+            parsed_filter = Some(classify_filter_list(&refs)?);
+            i = next_i;
+        } else if key == b"Prev" {
+            let (offset, next_i) = parse_direct_offset(body, val_start)?;
+            prev = Some(offset);
+            i = next_i;
+        } else if key == b"XRefStm" {
+            let (offset, next_i) = parse_direct_offset(body, val_start)?;
+            xref_stm = Some(offset);
+            i = next_i;
+        } else if key == b"Encrypt" {
+            has_encrypt = true;
+            i = skip_dict_value(body, val_start)?;
+        } else {
+            i = skip_dict_value(body, val_start)?;
+        }
+    }
+
+    Ok(XrefDictMeta {
+        filter: parsed_filter.unwrap_or(AllowedStreamFilter::None),
+        prev,
+        xref_stm,
+        has_encrypt,
+    })
+}
+
+/// Mirror `lopdf::Reader::get_xref_start` byte-for-byte.
+fn find_xref_start(buf: &[u8]) -> Result<usize, String> {
+    let seek_pos = buf.len().saturating_sub(512);
+    let eof_pos = buf[seek_pos..]
+        .windows(b"%%EOF".len())
+        .rposition(|w| w == b"%%EOF")
+        .map(|rel| seek_pos + rel)
+        .filter(|&pos| pos > 25)
+        .ok_or_else(|| "missing PDF %%EOF marker".to_string())?;
+
+    let start_search = eof_pos - 25;
+    let startxref_pos = buf[start_search..eof_pos]
+        .windows(b"startxref".len())
+        .rposition(|w| w == b"startxref")
+        .map(|rel| start_search + rel)
+        .ok_or_else(|| "missing PDF startxref marker".to_string())?;
+
+    let num_start = skip_ws_and_comments(buf, startxref_pos + b"startxref".len());
+    let (xref_offset, _) = parse_usize_token(buf, num_start)
+        .ok_or_else(|| "invalid PDF startxref offset".to_string())?;
+    if xref_offset > buf.len() {
+        return Err("PDF startxref offset exceeds file length".to_string());
+    }
+    Ok(xref_offset)
+}
+
+fn keyword_at(buf: &[u8], i: usize, kw: &[u8]) -> bool {
+    buf.get(i..i + kw.len()) == Some(kw)
+        && buf
+            .get(i + kw.len())
+            .is_none_or(|&b| is_pdf_delimiter_or_whitespace(b))
+}
+
+/// Advance forward past a plain-text `xref` table (starting right after the
+/// `xref` keyword) to the `trailer` keyword and return the offset right after
+/// `trailer`.
+fn skip_plain_xref_table_to_trailer(buf: &[u8], mut i: usize) -> Result<usize, String> {
+    let mut total_entries = 0usize;
+    loop {
+        i = skip_ws_and_comments(buf, i);
+        if i >= buf.len() {
+            return Err("unexpected EOF while scanning PDF xref table".to_string());
+        }
+        if keyword_at(buf, i, b"trailer") {
+            return Ok(i + b"trailer".len());
+        }
+        // Subsection header: `<first_obj> <entry_count>`.
+        let (_, after_first) = parse_usize_token(buf, i)
+            .ok_or_else(|| "malformed PDF xref subsection header".to_string())?;
+        let count_start = skip_ws_and_comments(buf, after_first);
+        let (count, after_count) = parse_usize_token(buf, count_start)
+            .ok_or_else(|| "malformed PDF xref subsection count".to_string())?;
+        total_entries = total_entries.saturating_add(count);
+        if total_entries > MAX_XREF_TABLE_ENTRIES {
+            return Err("PDF xref table exceeds maximum entry count".to_string());
+        }
+        i = after_count;
+        for _ in 0..count {
+            // Each entry is `<offset> <generation> <f|n>`.
+            i = skip_ws_and_comments(buf, i);
+            let (_, after_off) = parse_usize_token(buf, i)
+                .ok_or_else(|| "malformed PDF xref entry offset".to_string())?;
+            let gen_start = skip_ws_and_comments(buf, after_off);
+            let (_, after_gen) = parse_usize_token(buf, gen_start)
+                .ok_or_else(|| "malformed PDF xref entry generation".to_string())?;
+            let flag_pos = skip_ws_and_comments(buf, after_gen);
+            if !matches!(buf.get(flag_pos), Some(b'f' | b'n')) {
+                return Err("malformed PDF xref entry flag".to_string());
+            }
+            i = flag_pos + 1;
+        }
+    }
+}
+
 /// Read from `reader` using a fixed 16 KiB scratch buffer, returning `Err(())`
 /// as soon as decompressed output exceeds `limit`.
 fn bounded_measure_stream<R: io::Read>(mut reader: R, limit: usize) -> Result<usize, ()> {
@@ -512,8 +556,9 @@ fn bounded_measure_stream<R: io::Read>(mut reader: R, limit: usize) -> Result<us
 }
 
 /// Bounded ASCII85 decoder matching `lopdf::Stream::decode_ascii85` with both
-/// a per-stream cap and a shared document-wide work budget. Stops cleanly at
-/// `~>` or any byte outside `'!'..='u'` (matching `lopdf`).
+/// a per-stream cap and a shared document-wide work budget. Fails closed on
+/// mid-group `z` or `u32` group overflow so malformed ASCII85 trailers can
+/// never hide a wrapped FlateDecode bomb.
 fn decode_ascii85_bounded(
     input: &[u8],
     stream_limit: usize,
@@ -683,95 +728,104 @@ fn measure_allowed_filter(
     }
 }
 
-/// Pre-parse guard: scan real PDF streams BEFORE `lopdf::Document::load_mem`
-/// can decompress `/XRef` or `/ObjStm` streams into unbounded memory.
+/// Pre-parse guard: walk the exact `startxref` -> `/Prev` / `/XRefStm` chain
+/// forward from known top-level byte offsets (mirroring `lopdf::Reader::read`)
+/// BEFORE `Document::load_mem_with_options` can decompress any `/XRef` stream.
 ///
-/// Matches `lopdf::parser::stream` (`dictionary`, `space`, `stream`, `space0`,
-/// `eol` including lone `\r`), validates the preceding stream dictionary
-/// fail-closed against [`AllowedStreamFilter`], and passes the full remaining
-/// buffer `&bytes[data_start..]` to self-delimiting zlib/deflate and ASCII85
-/// decoders (never truncating at a forged literal `endstream` inside a deflate
-/// stored block).
-pub(crate) fn validate_raw_pdf_streams(bytes: &[u8]) -> Result<(), String> {
+/// Returns the cumulative decompressed bytes already consumed by `/XRef`
+/// streams so [`LoadBudgetGuard`] and [`validate_loaded_document`] enforce one
+/// shared document-wide 32 MiB budget.
+pub(crate) fn validate_xref_chain_before_load(bytes: &[u8]) -> Result<usize, String> {
+    let pdf_offset = bytes
+        .windows(b"%PDF-".len())
+        .position(|w| w == b"%PDF-")
+        .ok_or_else(|| "missing %PDF- header".to_string())?;
+    let buf = &bytes[pdf_offset..];
+
+    let initial_xref = find_xref_start(buf)?;
+    let mut queue = vec![initial_xref];
+    let mut seen = HashSet::new();
     let mut total_budget_used = 0usize;
-    let mut stream_count = 0usize;
-    let mut cursor = 0usize;
 
-    while let Some(pos) = find_subslice(bytes, b"stream", cursor) {
-        let preceded_ok = pos == 0 || is_pdf_delimiter_or_whitespace(bytes[pos - 1]);
-        let after_kw = pos + b"stream".len();
-
-        // Match `lopdf::parser::stream`: `tag("stream"), space0, eol`, where
-        // `space0` is `' '` / `'\t'` and `eol` is `\r\n` | `\n` | `\r`.
-        let mut idx = after_kw;
-        while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t') {
-            idx += 1;
-        }
-        let data_start = if bytes.get(idx..idx + 2) == Some(b"\r\n") {
-            Some(idx + 2)
-        } else if matches!(bytes.get(idx), Some(b'\n' | b'\r')) {
-            Some(idx + 1)
-        } else {
-            None
-        };
-
-        let Some(data_start) = data_start.filter(|_| preceded_ok) else {
-            cursor = after_kw;
+    while let Some(offset) = queue.pop() {
+        if !seen.insert(offset) {
             continue;
-        };
-
-        // Only tokens immediately preceded by a closing `>>` (modulo PDF
-        // whitespace/comments) can be parsed as streams by `lopdf::parser::stream`.
-        // Page text containing `stream\n` is skipped, whereas >64 KiB of
-        // whitespace/comment padding before `stream` fails closed so padded
-        // /XRef bombs cannot hide past the scan window.
-        let dict_end = match dict_end_before_stream(bytes, pos) {
-            DictBeforeStream::Found(end) => end,
-            DictBeforeStream::NotPrecededByDict => {
-                cursor = data_start;
-                continue;
-            },
-            DictBeforeStream::WindowExhausted => {
-                return Err(
-                    "PDF whitespace/comment gap before stream exceeds safety limit".to_string(),
-                );
-            },
-        };
-
-        stream_count += 1;
-        if stream_count > MAX_PDF_STREAMS {
+        }
+        if seen.len() > MAX_XREF_SECTIONS {
             return Err(format!(
-                "PDF exceeds maximum stream count ({MAX_PDF_STREAMS})"
+                "PDF exceeds maximum xref section count ({MAX_XREF_SECTIONS})"
             ));
         }
-
-        // Validate EVERY balanced `<< ... >>` candidate ending at `dict_end`
-        // (fail closed if none exist or if any candidate declares a disallowed
-        // filter) so a forged opening inside an earlier comment can never hide
-        // the real stream dictionary's `/Filter`.
-        let dicts = collect_balanced_dicts_ending_at(bytes, dict_end);
-        if dicts.is_empty() {
-            return Err("PDF stream dictionary could not be validated safely".to_string());
+        if offset > buf.len() {
+            return Err("PDF xref offset exceeds file length".to_string());
         }
-        let mut distinct_filters: Vec<AllowedStreamFilter> = Vec::with_capacity(dicts.len());
-        for dict in dicts {
-            let filter = parse_stream_dict_filter(dict)?;
-            if !distinct_filters.contains(&filter) {
-                distinct_filters.push(filter);
+
+        let i = skip_ws_and_comments(buf, offset);
+        if keyword_at(buf, i, b"xref") {
+            let after_trailer = skip_plain_xref_table_to_trailer(buf, i + b"xref".len())?;
+            let dict_start = skip_ws_and_comments(buf, after_trailer);
+            let dict_end = scan_balanced_dict_end(buf, dict_start, buf.len())
+                .ok_or_else(|| "malformed PDF trailer dictionary".to_string())?;
+            let meta = parse_xref_dict_meta(&buf[dict_start..dict_end], false)?;
+            if meta.has_encrypt {
+                return Err("document is encrypted and requires a password".to_string());
+            }
+            if let Some(prev) = meta.prev {
+                queue.push(prev);
+            }
+            if let Some(xref_stm) = meta.xref_stm {
+                queue.push(xref_stm);
+            }
+        } else {
+            // Cross-reference stream object: `<obj> <gen> obj << ... >> stream ...`.
+            let (_, after_obj_num) = parse_usize_token(buf, i)
+                .ok_or_else(|| "invalid PDF xref section or object header".to_string())?;
+            let gen_start = skip_ws_and_comments(buf, after_obj_num);
+            let (_, after_gen) = parse_usize_token(buf, gen_start)
+                .ok_or_else(|| "invalid PDF xref object generation".to_string())?;
+            let obj_kw = skip_ws_and_comments(buf, after_gen);
+            if !keyword_at(buf, obj_kw, b"obj") {
+                return Err("expected 'obj' in PDF xref stream header".to_string());
+            }
+            let dict_start = skip_ws_and_comments(buf, obj_kw + b"obj".len());
+            let dict_end = scan_balanced_dict_end(buf, dict_start, buf.len())
+                .ok_or_else(|| "malformed PDF xref stream dictionary".to_string())?;
+            let meta = parse_xref_dict_meta(&buf[dict_start..dict_end], true)?;
+            if meta.has_encrypt {
+                return Err("document is encrypted and requires a password".to_string());
+            }
+
+            let stream_kw = skip_ws_and_comments(buf, dict_end);
+            if !keyword_at(buf, stream_kw, b"stream") {
+                return Err("expected 'stream' after PDF xref dictionary".to_string());
+            }
+            // Match `lopdf::parser::stream`: `tag("stream"), space0, eol`.
+            let mut idx = stream_kw + b"stream".len();
+            while idx < buf.len() && matches!(buf[idx], b' ' | b'\t') {
+                idx += 1;
+            }
+            let data_start = if buf.get(idx..idx + 2) == Some(b"\r\n") {
+                idx + 2
+            } else if matches!(buf.get(idx), Some(b'\n' | b'\r')) {
+                idx + 1
+            } else {
+                return Err("expected EOL after PDF xref stream keyword".to_string());
+            };
+
+            // Measure full remaining tail (never truncating at literal `endstream`)
+            // so forged `endstream` bytes inside deflate stored blocks cannot hide a bomb.
+            measure_allowed_filter(meta.filter, &buf[data_start..], &mut total_budget_used)?;
+
+            if let Some(prev) = meta.prev {
+                queue.push(prev);
+            }
+            if let Some(xref_stm) = meta.xref_stm {
+                queue.push(xref_stm);
             }
         }
-
-        // Measure against the full remaining tail (not bounded by a literal
-        // `endstream` search) because zlib/deflate and ASCII85 are
-        // self-delimiting and `lopdf` resolves stream extent from `/Length`.
-        for filter in distinct_filters {
-            measure_allowed_filter(filter, &bytes[data_start..], &mut total_budget_used)?;
-        }
-
-        cursor = data_start;
     }
 
-    Ok(())
+    Ok(total_budget_used)
 }
 
 /// Validate a single parsed `lopdf::Stream` object fail-closed against the
@@ -793,14 +847,58 @@ fn validate_parsed_stream(
     measure_allowed_filter(allowed, &stream.content, total_budget_used)
 }
 
+struct LoadBudgetState {
+    total_budget_used: usize,
+    stream_count: usize,
+}
+
+thread_local! {
+    static LOAD_BUDGET: RefCell<LoadBudgetState> = const {
+        RefCell::new(LoadBudgetState {
+            total_budget_used: 0,
+            stream_count: 0,
+        })
+    };
+}
+
+/// RAII scope tracking cumulative decompression budget across `/XRef` and
+/// `/ObjStm` streams during `Document::load_mem_with_options`. Always resets
+/// thread-local state on drop (including unwinds).
+pub(crate) struct LoadBudgetGuard;
+
+impl LoadBudgetGuard {
+    pub(crate) fn enter(initial_budget_used: usize) -> Self {
+        LOAD_BUDGET.with(|slot| {
+            let mut state = slot.borrow_mut();
+            state.total_budget_used = initial_budget_used;
+            state.stream_count = 0;
+        });
+        Self
+    }
+
+    pub(crate) fn total_used(&self) -> usize {
+        LOAD_BUDGET.with(|slot| slot.borrow().total_budget_used)
+    }
+}
+
+impl Drop for LoadBudgetGuard {
+    fn drop(&mut self) {
+        LOAD_BUDGET.with(|slot| {
+            let mut state = slot.borrow_mut();
+            state.total_budget_used = 0;
+            state.stream_count = 0;
+        });
+    }
+}
+
 /// `lopdf::FilterFunc` invoked during `Document::load_mem_with_options` on
 /// every parsed object BEFORE `ObjectStream::new` decompresses `/ObjStm`
-/// containers, closing any parser/scanner discrepancy on object streams.
+/// containers.
 ///
-/// When an `/ObjStm` fails validation, the object is replaced in place with a
-/// marker dictionary so `ObjectStream::new` never runs on it and
-/// [`validate_loaded_document`] surfaces the exact error without any
-/// thread-local or global state.
+/// Validates every `/ObjStm` against the strict filter allowlist, per-stream
+/// 8 MiB cap, and cumulative 32 MiB document budget. Rejected `/ObjStm` objects
+/// are replaced in place with a marker dictionary so `ObjectStream::new` never
+/// runs on them and [`validate_loaded_document`] surfaces the exact error.
 pub(crate) fn validate_objstm_during_load(
     object_id: (u32, u16),
     object: &mut pdf_extract::Object,
@@ -808,8 +906,17 @@ pub(crate) fn validate_objstm_during_load(
     if let Ok(stream) = object.as_stream()
         && stream.dict.has_type(b"ObjStm")
     {
-        let mut single_total = 0usize;
-        if let Err(reason) = validate_parsed_stream(stream, &mut single_total) {
+        let check_result = LOAD_BUDGET.with(|slot| {
+            let mut state = slot.borrow_mut();
+            state.stream_count += 1;
+            if state.stream_count > MAX_PDF_STREAMS {
+                return Err(format!(
+                    "PDF exceeds maximum stream count ({MAX_PDF_STREAMS})"
+                ));
+            }
+            validate_parsed_stream(stream, &mut state.total_budget_used)
+        });
+        if let Err(reason) = check_result {
             let mut marker = pdf_extract::Dictionary::new();
             marker.set(
                 REJECTED_STREAM_MARKER_KEY,
@@ -825,12 +932,15 @@ pub(crate) fn validate_objstm_during_load(
     Some((object_id, object.clone()))
 }
 
-/// Post-load guard: inspect parsed `Object::Stream` filter arrays using
-/// `lopdf`'s own dictionary parser (and check for any load-time `/ObjStm`
-/// rejection markers) so indirect/hex-escaped filter tricks cannot trigger
-/// unbounded decompression during text extraction.
-pub(crate) fn validate_loaded_document(doc: &pdf_extract::Document) -> Result<(), String> {
-    let mut total_budget_used = 0usize;
+/// Post-load guard: inspect every parsed `Object::Stream` in `doc.objects`
+/// (continuing from `budget_after_load`) and check for any load-time `/ObjStm`
+/// rejection markers before `output_doc_page` can decompress any content or
+/// XObject stream.
+pub(crate) fn validate_loaded_document(
+    doc: &pdf_extract::Document,
+    budget_after_load: usize,
+) -> Result<(), String> {
+    let mut total_budget_used = budget_after_load;
     let mut stream_count = 0usize;
 
     for obj in doc.objects.values() {
@@ -848,6 +958,11 @@ pub(crate) fn validate_loaded_document(doc: &pdf_extract::Document) -> Result<()
             return Err(format!(
                 "PDF exceeds maximum stream count ({MAX_PDF_STREAMS})"
             ));
+        }
+
+        // `/ObjStm` streams were already validated and charged during load.
+        if stream.dict.has_type(b"ObjStm") {
+            continue;
         }
 
         validate_parsed_stream(stream, &mut total_budget_used)?;
