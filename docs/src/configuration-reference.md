@@ -907,10 +907,10 @@ Each channel account (`channels.<channel_type>.<account_name>`) is an arbitrary 
 | `models` | array of string | `[]` | Preferred model IDs shown first in model pickers. |
 | `fetch_models` | bool | `true` | Whether to fetch provider model catalogs dynamically. |
 | `stream_transport` | enum (`sse`, `websocket`, `auto`) | `"sse"` | Streaming transport for this provider. |
-| `wire_api` | enum (`chat-completions`, `responses`) | `"chat-completions"` | Wire format for this provider's HTTP API. |
+| `wire_api` | enum (`chat-completions`, `responses`) | `"chat-completions"` | Wire format for OpenAI, OpenAI-compatible, and `custom-*` provider HTTP APIs. |
 | `alias` | optional string | — | Alias used in metrics labels instead of the provider name. |
 | `tool_mode` | enum (`auto`, `native`, `text`, `off`) | `"auto"` | How tool calling is handled for this provider. |
-| `cache_retention` | enum (`none`, `short`, `long`) | `"short"` | Prompt cache retention policy. |
+| `cache_retention` | enum (`none`, `short`, `long`) | `"short"` | Prompt cache retention policy. Honoured by `anthropic` (`cache_control` TTL), `openrouter` for `anthropic/*` models (`cache_control` passthrough), and `openai` / `openai-codex` Responses API requests (sends per-session `prompt_cache_key` unless set to `"none"`). Ignored by other providers. |
 | `policy` | optional `ToolPolicyConfig` (see below) | — | Tool policy override merged on top of global `[tools.policy]`. |
 | `model_overrides` | map of `ModelOverride` | `{}` | Per-model context window overrides. Keys are model IDs. |
 

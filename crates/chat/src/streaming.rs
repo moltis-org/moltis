@@ -253,7 +253,12 @@ pub(crate) async fn run_streaming(
         #[cfg(feature = "metrics")]
         let stream_start = Instant::now();
 
-        let mut stream = provider.stream(messages.clone());
+        let stream_options = moltis_agents::model::AgentToolControls {
+            session_key: Some(session_key.to_string()),
+            ..Default::default()
+        };
+        let mut stream =
+            provider.stream_with_tools_and_options(messages.clone(), vec![], stream_options);
         let mut accumulated = String::new();
         let mut accumulated_reasoning = String::new();
         let mut raw_llm_responses: Vec<Value> = Vec::new();

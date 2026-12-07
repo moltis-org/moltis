@@ -3,7 +3,12 @@ use std::collections::{HashMap, HashSet};
 use tracing::warn;
 
 use {
-    crate::{openai_compat::split_responses_instructions_and_input, raw_model_id},
+    crate::{
+        openai_compat::{
+            derive_prompt_cache_key, split_responses_instructions_and_input_for_model,
+        },
+        raw_model_id,
+    },
     moltis_agents::model::{AgentToolControls, ChatMessage},
 };
 
@@ -19,7 +24,8 @@ impl OpenAiProvider {
         tools: &[serde_json::Value],
         options: &AgentToolControls,
     ) -> anyhow::Result<serde_json::Value> {
-        let (instructions, input) = split_responses_instructions_and_input(messages);
+        let (instructions, input) =
+            split_responses_instructions_and_input_for_model(&self.model, messages);
         let mut body = serde_json::json!({
             "model": self.model,
             "input": input,
@@ -27,6 +33,14 @@ impl OpenAiProvider {
         });
         if let Some(instructions) = instructions {
             body["instructions"] = serde_json::Value::String(instructions);
+        }
+        if !matches!(self.cache_retention, moltis_config::CacheRetention::None)
+            && let Some(cache_key) = options
+                .session_key
+                .as_deref()
+                .and_then(derive_prompt_cache_key)
+        {
+            body["prompt_cache_key"] = serde_json::Value::String(cache_key);
         }
         if !tools.is_empty() {
             body["tools"] =
@@ -565,6 +579,49 @@ mod tests {
         assert_eq!(body["tools"][0]["name"], "get_weather");
         assert_eq!(body["tool_choice"], "auto");
         assert_eq!(body["instructions"], "Be concise");
+        assert!(body.get("prompt_cache_key").is_none());
+    }
+
+    #[test]
+    fn responses_sse_body_for_gpt6_2_uses_developer_message_and_prompt_cache_key() {
+        let mut provider = provider("gpt-6.2-sol", "openai", "https://api.openai.com/v1");
+        provider.reasoning_effort = Some(moltis_agents::model::ReasoningEffort::High);
+        let options = AgentToolControls {
+            session_key: Some("session:openai-gpt62".to_string()),
+            ..Default::default()
+        };
+
+        let Ok(body) = provider.prepare_responses_sse_body(
+            vec![
+                ChatMessage::system("Be concise"),
+                ChatMessage::user("Weather?"),
+            ],
+            &[],
+            &options,
+        ) else {
+            panic!("responses request body should be valid");
+        };
+
+        assert!(
+            body.get("instructions").is_none(),
+            "gpt-6.2+ on /v1/responses must omit top-level instructions when moved to developer message"
+        );
+        assert_eq!(body["input"][0]["role"], "developer");
+        assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
+        assert_eq!(body["input"][0]["content"][0]["text"], "Be concise");
+        assert_eq!(body["input"][1]["role"], "user");
+        assert_eq!(
+            body["prompt_cache_key"],
+            derive_prompt_cache_key("session:openai-gpt62").unwrap_or_default()
+        );
+
+        let no_cache = provider.with_cache_retention(moltis_config::CacheRetention::None);
+        let Ok(body_no_cache) =
+            no_cache.prepare_responses_sse_body(vec![ChatMessage::user("Weather?")], &[], &options)
+        else {
+            panic!("responses request body should be valid");
+        };
+        assert!(body_no_cache.get("prompt_cache_key").is_none());
     }
 
     #[test]

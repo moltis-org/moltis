@@ -293,3 +293,133 @@ async fn explicit_strict_tools_overrides_fireworks_kimi_default() -> anyhow::Res
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn builtin_openai_honors_wire_api_responses_and_registers_gpt6_reasoning()
+-> anyhow::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").context("bind test server")?;
+    let base_url = format!("http://{}/v1", listener.local_addr().context("local addr")?);
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let result = (|| -> anyhow::Result<(String, Value)> {
+            let (mut stream, _) = listener.accept().context("accept request")?;
+            let mut buffer = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let (path, content_length) = loop {
+                let read = stream.read(&mut chunk).context("read request")?;
+                anyhow::ensure!(read > 0, "connection closed before headers completed");
+                buffer.extend_from_slice(&chunk[..read]);
+                let headers = String::from_utf8_lossy(&buffer);
+                if let Some((head, _)) = headers.split_once("\r\n\r\n") {
+                    let request_line = head.lines().next().unwrap_or("");
+                    let path = request_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("")
+                        .to_string();
+                    let len = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then_some(value.trim())
+                        })
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .context("content length")?;
+                    break (path, len);
+                }
+            };
+            let body_start = buffer
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .context("body")?
+                + 4;
+            while buffer.len() - body_start < content_length {
+                let read = stream.read(&mut chunk).context("read body")?;
+                anyhow::ensure!(read > 0, "connection closed before body completed");
+                buffer.extend_from_slice(&chunk[..read]);
+            }
+            let body: Value =
+                serde_json::from_slice(&buffer[body_start..body_start + content_length])
+                    .context("json body")?;
+            let sse = concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            stream
+                .write_all(resp.as_bytes())
+                .context("write response")?;
+            Ok((path, body))
+        })();
+        let _ = tx.send(result);
+    });
+
+    let mut config = ProvidersConfig {
+        offered: vec!["openai".into()],
+        ..ProvidersConfig::default()
+    };
+    config.providers.insert("openai".into(), ProviderEntry {
+        api_key: Some(Secret::new("test-key".into())),
+        base_url: Some(base_url),
+        models: vec!["gpt-6-luna".into()],
+        fetch_models: false,
+        wire_api: moltis_config::WireApi::Responses,
+        ..ProviderEntry::default()
+    });
+
+    let mut registry = ProviderRegistry::empty();
+    registry.register_builtin_providers(&config, &HashMap::new(), &HashMap::new());
+
+    let listed = registry.list_models_with_reasoning_variants();
+    assert!(
+        listed.iter().any(|m| m.id == "openai::gpt-6-luna"
+            && m.capabilities.reasoning
+            && m.capabilities.tools),
+        "gpt-6-luna must be registered with reasoning + tools capabilities"
+    );
+    assert!(
+        listed
+            .iter()
+            .any(|m| m.id == "openai::gpt-6-luna@reasoning-high"),
+        "gpt-6-luna must expose reasoning variants"
+    );
+
+    let provider = registry
+        .get("openai::gpt-6-luna@reasoning-high")
+        .context("registered gpt-6-luna provider")?;
+    let controls = moltis_agents::model::AgentToolControls {
+        session_key: Some("session:issue-1298".into()),
+        ..Default::default()
+    };
+    let response = provider
+        .complete_with_options(
+            &[ChatMessage::system("sys"), ChatMessage::user("hi")],
+            &[],
+            &controls,
+        )
+        .await
+        .context("responses completion succeeds")?;
+    assert_eq!(response.text.as_deref(), Some("ok"));
+
+    let (path, body) = rx
+        .recv()
+        .context("captured request")?
+        .context("test server captured request")?;
+    assert_eq!(
+        path, "/v1/responses",
+        "built-in openai provider must honor wire_api = \"responses\""
+    );
+    assert_eq!(body["model"], "gpt-6-luna");
+    assert_eq!(body["reasoning"]["effort"], "high");
+    assert_eq!(
+        body["prompt_cache_key"],
+        crate::openai_compat::derive_prompt_cache_key("session:issue-1298").unwrap_or_default()
+    );
+    Ok(())
+}
