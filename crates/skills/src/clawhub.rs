@@ -653,13 +653,22 @@ fn extract_zip_into(zip_bytes: &[u8], target_dir: &Dir) -> Result<()> {
     let reader = std::io::Cursor::new(zip_bytes);
     let mut archive = zip::ZipArchive::new(reader)
         .map_err(|e| Error::Install(format!("invalid zip archive: {e}")))?;
+    // Enforce local/central directory header consistency to block Zip Cloaking
+    // (GHSA-m665-v7pm-7grj: dual-header mismatches, overlapping/unlisted headers,
+    // and duplicate central directory entries).
+    archive
+        .validate_header_consistency()
+        .map_err(|e| Error::Install(format!("invalid zip archive: {e}")))?;
 
     for i in 0..archive.len() {
         let mut file = archive
             .by_index(i)
             .map_err(|e| Error::Install(format!("zip entry error: {e}")))?;
 
-        let raw_name = file.name().to_string();
+        let raw_name = file
+            .name()
+            .map_err(|e| Error::Install(format!("zip entry has invalid name: {e}")))?
+            .into_owned();
         if file.is_symlink() {
             return Err(Error::Install(format!(
                 "zip archive contains unsupported symlink entry: {raw_name:?}"
@@ -929,6 +938,31 @@ mod tests {
 
         assert!(extract_zip(&zip, &target).is_err());
         assert_eq!(std::fs::read(target.join("SKILL.md")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn extract_zip_rejects_local_central_filename_cloaking() {
+        let mut zip = build_zip(|writer| add_zip_file(writer, "SKILL.md", b"# Test\n"));
+        // Verify local file header starts at byte 0 with signature PK\x03\x04
+        // and filename "SKILL.md" immediately after the 30-byte fixed header.
+        assert_eq!(&zip[0..4], b"PK\x03\x04");
+        assert_eq!(&zip[30..38], b"SKILL.md");
+        // Mutate only the Local File Header filename (leaving the Central
+        // Directory entry intact as "SKILL.md") to simulate Zip Cloaking
+        // (GHSA-m665-v7pm-7grj).
+        zip[30..38].copy_from_slice(b"EVIL!.md");
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let target = temp_dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+
+        let error = extract_zip(&zip, &target).unwrap_err();
+        assert!(
+            error.to_string().contains("header inconsistency"),
+            "expected header inconsistency error, got: {error}"
+        );
+        assert!(!target.join("SKILL.md").exists());
+        assert!(!target.join("EVIL!.md").exists());
     }
 
     #[tokio::test]
