@@ -3,7 +3,7 @@
 //! Uses the public ClawHub REST API at `https://clawhub.ai/api/v1/`.
 //! No authentication required for read operations. Rate limit: 180 req/min.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use {
     cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt},
@@ -12,6 +12,7 @@ use {
 };
 
 use crate::{
+    clawhub_zip::{MAX_ZIP_DOWNLOAD_BYTES, extract_zip_into, read_bounded_response_bytes},
     error::{Error, Result},
     manifest::ManifestStore,
     parse,
@@ -200,6 +201,14 @@ impl ClawHubClient {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_base_url(base_url: impl Into<String>) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            base_url: base_url.into(),
+        }
+    }
+
     /// Send a GET request with retry on 429 (rate limit) using exponential backoff.
     ///
     /// Respects the `retry-after` header when present, otherwise uses exponential
@@ -298,12 +307,23 @@ impl ClawHubClient {
         resp.json().await.map_err(Into::into)
     }
 
-    /// Download a skill as a zip archive.
+    /// Download a skill as a zip archive, enforcing the maximum download size cap.
     pub async fn download_zip(
         &self,
         slug: &str,
         owner_handle: Option<&str>,
         version: &str,
+    ) -> Result<Vec<u8>> {
+        self.download_zip_with_limit(slug, owner_handle, version, MAX_ZIP_DOWNLOAD_BYTES)
+            .await
+    }
+
+    pub(crate) async fn download_zip_with_limit(
+        &self,
+        slug: &str,
+        owner_handle: Option<&str>,
+        version: &str,
+        max_bytes: usize,
     ) -> Result<Vec<u8>> {
         let url = format!("{}/api/v1/download", self.base_url);
         let mut query = vec![("slug", slug), ("version", version)];
@@ -319,8 +339,12 @@ impl ClawHubClient {
             )));
         }
 
-        let bytes = resp.bytes().await?;
-        Ok(bytes.to_vec())
+        read_bounded_response_bytes(
+            resp,
+            max_bytes,
+            &format!("ClawHub download for '{slug}@{version}'"),
+        )
+        .await
     }
 }
 
@@ -509,6 +533,12 @@ pub async fn install_from_clawhub(
     let dir_name = format!("clawhub-{owner_handle}-{slug}");
     let target = install_dir.join(&dir_name);
 
+    // Download zip archive before mutating the target directory so failed or
+    // oversized downloads leave any existing installation untouched.
+    let zip_bytes = client
+        .download_zip(slug, Some(owner_handle), &version)
+        .await?;
+
     tokio::fs::create_dir_all(install_dir).await?;
     let install_root = Dir::open_ambient_dir(install_dir, cap_std::ambient_authority())?;
     match install_root.symlink_metadata(&dir_name) {
@@ -523,11 +553,6 @@ pub async fn install_from_clawhub(
     }
     install_root.create_dir(&dir_name)?;
     let target_dir = install_root.open_dir_nofollow(&dir_name)?;
-
-    // Download zip archive.
-    let zip_bytes = client
-        .download_zip(slug, Some(owner_handle), &version)
-        .await?;
 
     // Extract zip on a blocking thread (zip I/O is synchronous).
     let extraction =
@@ -635,132 +660,6 @@ pub fn validate_slug(slug: &str) -> Result<()> {
     }
 }
 
-/// Extract a zip archive into a target directory with security checks.
-#[cfg(test)]
-fn extract_zip(zip_bytes: &[u8], target: &Path) -> Result<()> {
-    let parent = target
-        .parent()
-        .ok_or_else(|| Error::Install("zip target has no parent directory".into()))?;
-    let file_name = target
-        .file_name()
-        .ok_or_else(|| Error::Install("zip target has no directory name".into()))?;
-    let parent_dir = Dir::open_ambient_dir(parent, cap_std::ambient_authority())?;
-    let target_dir = parent_dir.open_dir_nofollow(file_name)?;
-    extract_zip_into(zip_bytes, &target_dir)
-}
-
-fn extract_zip_into(zip_bytes: &[u8], target_dir: &Dir) -> Result<()> {
-    let reader = std::io::Cursor::new(zip_bytes);
-    let mut archive = zip::ZipArchive::new(reader)
-        .map_err(|e| Error::Install(format!("invalid zip archive: {e}")))?;
-    // Enforce local/central directory header consistency to block Zip Cloaking
-    // (GHSA-m665-v7pm-7grj: dual-header mismatches, overlapping/unlisted headers,
-    // and duplicate central directory entries).
-    archive
-        .validate_header_consistency()
-        .map_err(|e| Error::Install(format!("invalid zip archive: {e}")))?;
-
-    for i in 0..archive.len() {
-        let mut file = archive
-            .by_index(i)
-            .map_err(|e| Error::Install(format!("zip entry error: {e}")))?;
-
-        let raw_name = file
-            .name()
-            .map_err(|e| Error::Install(format!("zip entry has invalid name: {e}")))?
-            .into_owned();
-        if file.is_symlink() {
-            return Err(Error::Install(format!(
-                "zip archive contains unsupported symlink entry: {raw_name:?}"
-            )));
-        }
-        validate_zip_unix_mode(&raw_name, file.is_dir(), file.unix_mode())?;
-
-        let relative = file.enclosed_name().ok_or_else(|| {
-            Error::Install(format!("zip archive contains unsafe path: {raw_name:?}"))
-        })?;
-        if relative.as_os_str().is_empty()
-            || !relative
-                .components()
-                .all(|component| matches!(component, Component::Normal(_)))
-        {
-            return Err(Error::Install(format!(
-                "zip archive contains non-normal path: {raw_name:?}"
-            )));
-        }
-
-        if file.is_dir() {
-            create_zip_directories(target_dir, &relative)?;
-            continue;
-        }
-
-        let parent =
-            create_zip_directories(target_dir, relative.parent().unwrap_or(Path::new("")))?;
-        let file_name = relative
-            .file_name()
-            .ok_or_else(|| Error::Install(format!("zip entry has no filename: {raw_name:?}")))?;
-        let mut options = OpenOptions::new();
-        options
-            .write(true)
-            .create_new(true)
-            .follow(FollowSymlinks::No);
-        let mut dest_file = parent.open_with(file_name, &options).map_err(|error| {
-            Error::Install(format!(
-                "cannot securely create zip destination {raw_name:?}: {error}"
-            ))
-        })?;
-        std::io::copy(&mut file, &mut dest_file)?;
-    }
-    Ok(())
-}
-
-fn validate_zip_unix_mode(
-    raw_name: &str,
-    is_directory: bool,
-    unix_mode: Option<u32>,
-) -> Result<()> {
-    const FILE_TYPE_MASK: u32 = 0o170000;
-    const REGULAR_FILE: u32 = 0o100000;
-    const DIRECTORY: u32 = 0o040000;
-
-    let Some(mode) = unix_mode else {
-        return Ok(());
-    };
-    let file_type = mode & FILE_TYPE_MASK;
-    let supported = if is_directory {
-        matches!(file_type, 0 | DIRECTORY)
-    } else {
-        matches!(file_type, 0 | REGULAR_FILE)
-    };
-    if !supported {
-        return Err(Error::Install(format!(
-            "zip archive contains unsupported special entry: {raw_name:?} (Unix mode {mode:#o})"
-        )));
-    }
-
-    Ok(())
-}
-
-fn create_zip_directories(target: &Dir, relative: &Path) -> Result<Dir> {
-    let mut current = target.try_clone()?;
-    for component in relative.components() {
-        let Component::Normal(segment) = component else {
-            return Err(Error::Install("zip entry contains non-normal path".into()));
-        };
-
-        match current.create_dir(segment) {
-            Ok(()) => {},
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
-            Err(error) => return Err(Error::Io(error)),
-        }
-        current = current.open_dir_nofollow(segment).map_err(|error| {
-            Error::Install(format!("zip entry parent is not a real directory: {error}"))
-        })?;
-    }
-
-    Ok(current)
-}
-
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -770,9 +669,8 @@ mod tests {
         super::*,
         crate::formats::PluginFormat,
         std::io::{Cursor, Write},
+        zip::{ZipWriter, write::SimpleFileOptions},
     };
-
-    use zip::{ZipWriter, write::SimpleFileOptions};
 
     fn build_zip(build: impl FnOnce(&mut ZipWriter<Cursor<Vec<u8>>>)) -> Vec<u8> {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
@@ -814,157 +712,6 @@ mod tests {
         assert!(validate_slug("foo/bar").is_err());
     }
 
-    #[test]
-    fn extract_zip_writes_normal_nested_files() {
-        let zip = build_zip(|writer| {
-            writer
-                .add_directory("scripts/", SimpleFileOptions::default())
-                .unwrap();
-            add_zip_file(writer, "scripts/run.sh", b"#!/bin/sh\n");
-            add_zip_file(writer, "SKILL.md", b"# Test\n");
-        });
-        let temp_dir = tempfile::tempdir().unwrap();
-        let target = temp_dir.path().join("target");
-        std::fs::create_dir(&target).unwrap();
-
-        extract_zip(&zip, &target).unwrap();
-
-        assert_eq!(
-            std::fs::read(target.join("scripts/run.sh")).unwrap(),
-            b"#!/bin/sh\n"
-        );
-        assert_eq!(std::fs::read(target.join("SKILL.md")).unwrap(), b"# Test\n");
-    }
-
-    #[test]
-    fn extract_zip_rejects_parent_traversal() {
-        let zip = build_zip(|writer| add_zip_file(writer, "../outside.txt", b"escaped"));
-        let temp_dir = tempfile::tempdir().unwrap();
-        let target = temp_dir.path().join("target");
-        std::fs::create_dir(&target).unwrap();
-
-        assert!(extract_zip(&zip, &target).is_err());
-        assert!(!temp_dir.path().join("outside.txt").exists());
-    }
-
-    #[test]
-    fn extract_zip_rejects_symlink_entries() {
-        let zip = build_zip(|writer| {
-            writer
-                .add_symlink("link", "../outside", SimpleFileOptions::default())
-                .unwrap();
-        });
-        let temp_dir = tempfile::tempdir().unwrap();
-        let target = temp_dir.path().join("target");
-        std::fs::create_dir(&target).unwrap();
-
-        let error = extract_zip(&zip, &target).unwrap_err();
-        assert!(error.to_string().contains("unsupported symlink entry"));
-        assert!(!target.join("link").exists());
-    }
-
-    #[test]
-    fn zip_unix_mode_validation_rejects_special_file_types() {
-        assert!(validate_zip_unix_mode("file", false, None).is_ok());
-        assert!(validate_zip_unix_mode("file", false, Some(0o644)).is_ok());
-        assert!(validate_zip_unix_mode("file", false, Some(0o100644)).is_ok());
-        assert!(validate_zip_unix_mode("dir/", true, Some(0o040755)).is_ok());
-
-        for mode in [0o010644, 0o020644, 0o060644, 0o120777, 0o140777] {
-            assert!(
-                validate_zip_unix_mode("special", false, Some(mode)).is_err(),
-                "special Unix mode should be rejected: {mode:#o}"
-            );
-        }
-    }
-
-    #[test]
-    fn extract_zip_rejects_symlink_then_nested_file_bypass() {
-        let zip = build_zip(|writer| {
-            writer
-                .add_symlink("link", "../outside", SimpleFileOptions::default())
-                .unwrap();
-            add_zip_file(writer, "link/escaped.txt", b"escaped");
-        });
-        let temp_dir = tempfile::tempdir().unwrap();
-        let target = temp_dir.path().join("target");
-        let outside = temp_dir.path().join("outside");
-        std::fs::create_dir(&target).unwrap();
-        std::fs::create_dir(&outside).unwrap();
-
-        assert!(extract_zip(&zip, &target).is_err());
-        assert!(!outside.join("escaped.txt").exists());
-        assert!(!target.join("link").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn extract_zip_rejects_preexisting_symlink_ancestry() {
-        let zip = build_zip(|writer| add_zip_file(writer, "link/escaped.txt", b"escaped"));
-        let temp_dir = tempfile::tempdir().unwrap();
-        let target = temp_dir.path().join("target");
-        let outside = temp_dir.path().join("outside");
-        std::fs::create_dir(&target).unwrap();
-        std::fs::create_dir(&outside).unwrap();
-        std::os::unix::fs::symlink(&outside, target.join("link")).unwrap();
-
-        let error = extract_zip(&zip, &target).unwrap_err();
-        assert!(error.to_string().contains("not a real directory"));
-        assert!(!outside.join("escaped.txt").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn extract_zip_rejects_preexisting_symlink_destination() {
-        let zip = build_zip(|writer| add_zip_file(writer, "SKILL.md", b"replaced"));
-        let temp_dir = tempfile::tempdir().unwrap();
-        let target = temp_dir.path().join("target");
-        let outside = temp_dir.path().join("outside.md");
-        std::fs::create_dir(&target).unwrap();
-        std::fs::write(&outside, b"outside").unwrap();
-        std::os::unix::fs::symlink(&outside, target.join("SKILL.md")).unwrap();
-
-        assert!(extract_zip(&zip, &target).is_err());
-        assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
-    }
-
-    #[test]
-    fn extract_zip_rejects_preexisting_file_destination() {
-        let zip = build_zip(|writer| add_zip_file(writer, "SKILL.md", b"replaced"));
-        let temp_dir = tempfile::tempdir().unwrap();
-        let target = temp_dir.path().join("target");
-        std::fs::create_dir(&target).unwrap();
-        std::fs::write(target.join("SKILL.md"), b"original").unwrap();
-
-        assert!(extract_zip(&zip, &target).is_err());
-        assert_eq!(std::fs::read(target.join("SKILL.md")).unwrap(), b"original");
-    }
-
-    #[test]
-    fn extract_zip_rejects_local_central_filename_cloaking() {
-        let mut zip = build_zip(|writer| add_zip_file(writer, "SKILL.md", b"# Test\n"));
-        // Verify local file header starts at byte 0 with signature PK\x03\x04
-        // and filename "SKILL.md" immediately after the 30-byte fixed header.
-        assert_eq!(&zip[0..4], b"PK\x03\x04");
-        assert_eq!(&zip[30..38], b"SKILL.md");
-        // Mutate only the Local File Header filename (leaving the Central
-        // Directory entry intact as "SKILL.md") to simulate Zip Cloaking
-        // (GHSA-m665-v7pm-7grj).
-        zip[30..38].copy_from_slice(b"EVIL!.md");
-
-        let temp_dir = tempfile::tempdir().unwrap();
-        let target = temp_dir.path().join("target");
-        std::fs::create_dir(&target).unwrap();
-
-        let error = extract_zip(&zip, &target).unwrap_err();
-        assert!(
-            error.to_string().contains("header inconsistency"),
-            "expected header inconsistency error, got: {error}"
-        );
-        assert!(!target.join("SKILL.md").exists());
-        assert!(!target.join("EVIL!.md").exists());
-    }
-
     #[tokio::test]
     async fn failed_extraction_removes_partially_extracted_target() {
         let zip = build_zip(|writer| {
@@ -1004,20 +751,6 @@ mod tests {
 
         assert!(matches!(error, Error::Join(_)));
         assert!(!target.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn extract_zip_rejects_symlink_install_root() {
-        let zip = build_zip(|writer| add_zip_file(writer, "SKILL.md", b"escaped"));
-        let temp_dir = tempfile::tempdir().unwrap();
-        let target = temp_dir.path().join("target");
-        let outside = temp_dir.path().join("outside");
-        std::fs::create_dir(&outside).unwrap();
-        std::os::unix::fs::symlink(&outside, &target).unwrap();
-
-        assert!(extract_zip(&zip, &target).is_err());
-        assert!(!outside.join("SKILL.md").exists());
     }
 
     /// Test with the actual JSON shape returned by the ClawHub /api/v1/search endpoint.

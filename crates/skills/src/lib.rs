@@ -4,6 +4,7 @@
 //! and markdown instructions, following the Agent Skills open standard.
 
 pub mod clawhub;
+mod clawhub_zip;
 pub mod discover;
 pub mod error;
 pub mod formats;
