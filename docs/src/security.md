@@ -509,8 +509,10 @@ TCP peer is a trusted proxy**:
   spoof forwarding headers.
 - For reverse proxies on another host, container network, or multi-hop proxy
   chain, configure `server.trusted_proxies` in `moltis.toml` (e.g.
-  `trusted_proxies = ["127.0.0.1/32", "10.0.0.0/8"]`) or set
-  `MOLTIS_TRUSTED_PROXIES="127.0.0.1/32,10.0.0.0/8"`. Moltis walks
+  `trusted_proxies = ["127.0.0.1/32", "172.18.0.2/32"]`) or set
+  `MOLTIS_TRUSTED_PROXIES="127.0.0.1/32,172.18.0.2/32"` pinned to your reverse
+  proxy's exact IP/CIDR (avoid trusting an entire container or private subnet
+  when other workloads share the host or network). Moltis walks
   `X-Forwarded-For` right-to-left, stripping trusted proxy hops and using the
   rightmost untrusted IP (failing closed to the TCP peer on invalid entries).
 

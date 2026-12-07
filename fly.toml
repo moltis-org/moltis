@@ -7,10 +7,10 @@ MOLTIS_CONFIG_DIR      = '/data/config'
 MOLTIS_DATA_DIR        = '/data'
 MOLTIS_DEPLOY_PLATFORM = 'flyio'
 MOLTIS_NO_TLS          = 'true'
-# Trust Fly.io internal edge proxy subnets (6PN fdaa::/16 + local bridge 172.16.0.0/12).
-# Narrow this list if untrusted co-tenant apps share your Fly private network,
-# as peers within trusted_proxies can supply X-Forwarded-For for throttling/CIDR checks.
-MOLTIS_TRUSTED_PROXIES = '127.0.0.1/32,::1/128,172.16.0.0/12,fdaa::/16'
+# Required before deploy: set MOLTIS_TRUSTED_PROXIES via
+# `fly secrets set MOLTIS_TRUSTED_PROXIES=<proxy-ip-or-cidr>` to the exact proxy IP/CIDR
+# fronting this machine. Startup fails closed when MOLTIS_BEHIND_PROXY=true on 0.0.0.0
+# without explicit trusted proxies, rather than trusting entire shared subnets (172.16.0.0/12, fdaa::/16).
 
 [processes]
 app = '--bind 0.0.0.0 --port 8080 --no-tls'

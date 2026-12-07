@@ -11,6 +11,8 @@
 # Required in Coolify UI:
 # - MOLTIS_PASSWORD (initial auth password)
 # - SERVICE_FQDN_MOLTIS_13131 (your domain, e.g. https://moltis.example.com)
+# - MOLTIS_TRUSTED_PROXIES (exact IP/CIDR of Coolify's reverse proxy container,
+#   e.g. 172.18.0.2/32 from `docker inspect coolify-proxy`)
 #
 # If you do not mount docker.sock, Moltis will still run, but sandboxed command
 # execution falls back to no container isolation.
@@ -33,9 +35,9 @@ services:
       - MOLTIS_PASSWORD=${MOLTIS_PASSWORD:?}
       - MOLTIS_NO_TLS=true
       - MOLTIS_BEHIND_PROXY=true
-      # Trust the local Docker bridge subnet used by Coolify's reverse proxy.
-      # Pin this to your proxy container's exact IP/CIDR if untrusted containers share the host.
-      - MOLTIS_TRUSTED_PROXIES=127.0.0.1/32,::1/128,172.16.0.0/12
+      # Required: pin to Coolify's reverse proxy container IP/CIDR (e.g. 172.18.0.2/32).
+      # Do not trust the whole Docker bridge subnet (172.16.0.0/12) when other containers share the host.
+      - MOLTIS_TRUSTED_PROXIES=${MOLTIS_TRUSTED_PROXIES:?}
       - MOLTIS_DEPLOY_PLATFORM=coolify
       - MOLTIS_CONFIG_DIR=/data/config
       - MOLTIS_DATA_DIR=/data

@@ -15,9 +15,10 @@ services:
         value: /tmp/moltis
       - key: MOLTIS_BEHIND_PROXY
         value: "true"
-      # Trust Render's internal proxy subnet (narrow if untrusted co-tenants share this private network).
+      # Required: set in the Render dashboard to your reverse proxy IP/CIDR.
+      # Do not trust all of 10.0.0.0/8 when other services share your Render private network.
       - key: MOLTIS_TRUSTED_PROXIES
-        value: "127.0.0.1/32,::1/128,10.0.0.0/8"
+        sync: false
       - key: MOLTIS_DEPLOY_PLATFORM
         value: render
     dockerCommand: moltis --bind 0.0.0.0 --port 10000 --no-tls

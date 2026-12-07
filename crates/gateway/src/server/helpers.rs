@@ -452,7 +452,7 @@ pub(crate) fn validate_behind_proxy_trusted_proxies(
                 "MOLTIS_BEHIND_PROXY=true on non-loopback bind '{bind}' requires \
                  server.trusted_proxies (in moltis.toml) or MOLTIS_TRUSTED_PROXIES \
                  to list your reverse proxy IP/CIDR (e.g. \
-                 MOLTIS_TRUSTED_PROXIES=\"172.16.0.0/12\" or \"127.0.0.1/32\"). \
+                 MOLTIS_TRUSTED_PROXIES=\"172.18.0.2/32\" or \"127.0.0.1/32\"). \
                  Without explicit trusted_proxies, forwarding headers from a \
                  non-loopback proxy are ignored and all clients share a single \
                  rate-limit bucket (enabling remote login lockout DoS)."
