@@ -110,6 +110,30 @@ impl ExecFsDenyPolicy {
         working_dir: Option<&Path>,
         home_dir: Option<&Path>,
     ) -> Result<()> {
+        self.check_internal(command, working_dir, home_dir, true)
+    }
+
+    /// Evaluate literal terminal input (such as tmux `send_keys` / `paste`
+    /// text) against `fs_deny_paths` without applying shell `on_opaque` syntax
+    /// rejection (so pasting JSON like `{"enabled":true}` into an interactive
+    /// editor is not falsely rejected as shell brace expansion while explicit
+    /// denied host paths remain blocked).
+    pub fn check_paths_only_with_home(
+        &self,
+        text: &str,
+        working_dir: Option<&Path>,
+        home_dir: Option<&Path>,
+    ) -> Result<()> {
+        self.check_internal(text, working_dir, home_dir, false)
+    }
+
+    fn check_internal(
+        &self,
+        command: &str,
+        working_dir: Option<&Path>,
+        home_dir: Option<&Path>,
+        check_opaque: bool,
+    ) -> Result<()> {
         if let Some(ref reason) = self.fail_closed_reason {
             return Err(Error::message(format!(
                 "exec denied: invalid tools.exec.fs_deny_paths configuration ({reason})"
@@ -127,7 +151,7 @@ impl ExecFsDenyPolicy {
 
         let tokens = tokenize_shell_words(command);
 
-        if let Some(reason) = detect_opaque_construct(command, &tokens) {
+        if check_opaque && let Some(reason) = detect_opaque_construct(command, &tokens) {
             match self.on_opaque {
                 ExecOpaquePolicy::Deny => {
                     return Err(Error::message(format!(
@@ -231,13 +255,21 @@ impl ExecFsDenyPolicy {
             return Ok(());
         }
 
-        let mut new_dirs: Vec<PathBuf> = Vec::new();
+        let mut new_dirs: Vec<Option<PathBuf>> = Vec::new();
         match extract_cd_target(bin, args) {
             CdTarget::Home => {
                 for home in candidate_homes {
                     if let Some(dir) = home {
-                        if !new_dirs.contains(dir) {
-                            new_dirs.push(dir.clone());
+                        self.check_candidate(dir)?;
+                        let entry = Some(dir.clone());
+                        if !candidate_dirs.contains(&entry) && !new_dirs.contains(&entry) {
+                            if candidate_dirs.len() + new_dirs.len() >= MAX_TRACKED_DIRS {
+                                return Err(Error::message(
+                                    "exec denied: command exceeds tracked working-directory \
+                                     limit while tools.exec.fs_deny_paths is configured",
+                                ));
+                            }
+                            new_dirs.push(entry);
                         }
                     } else {
                         return Err(Error::message(
@@ -260,14 +292,16 @@ impl ExecFsDenyPolicy {
                                 resolve_real_path_components(&resolved),
                                 normalize_lexical(&resolved),
                             ] {
-                                if !new_dirs.contains(&candidate) {
+                                self.check_candidate(&candidate)?;
+                                let entry = Some(candidate);
+                                if !candidate_dirs.contains(&entry) && !new_dirs.contains(&entry) {
                                     if candidate_dirs.len() + new_dirs.len() >= MAX_TRACKED_DIRS {
                                         return Err(Error::message(
                                             "exec denied: command exceeds tracked working-directory \
                                              limit while tools.exec.fs_deny_paths is configured",
                                         ));
                                     }
-                                    new_dirs.push(candidate);
+                                    new_dirs.push(entry);
                                 }
                             }
                         }
@@ -281,19 +315,7 @@ impl ExecFsDenyPolicy {
             },
         }
 
-        for dir in new_dirs {
-            self.check_candidate(&dir)?;
-            let entry = Some(dir);
-            if !candidate_dirs.contains(&entry) {
-                if candidate_dirs.len() >= MAX_TRACKED_DIRS {
-                    return Err(Error::message(
-                        "exec denied: command exceeds tracked working-directory limit while \
-                         tools.exec.fs_deny_paths is configured",
-                    ));
-                }
-                candidate_dirs.push(entry);
-            }
-        }
+        candidate_dirs.extend(new_dirs);
 
         Ok(())
     }
@@ -925,9 +947,66 @@ fn detect_opaque_construct(command: &str, tokens: &[ShellToken]) -> Option<&'sta
         {
             return Some("find -exec delegation");
         }
+        if bin == "git" && has_opaque_git_override(args) {
+            return Some("git config/exec override");
+        }
     }
 
     None
+}
+
+/// Detect `git` invocations that override config or external execution hooks
+/// (`git -c alias.x='!...'`, `git --config-env=...`, `git --exec-path=...`,
+/// `--upload-pack`, `--receive-pack`). Global `-c` is checked strictly before
+/// the subcommand so benign subcommand flags such as `git switch -c branch`
+/// remain allowed.
+fn has_opaque_git_override(args: &[ShellToken]) -> bool {
+    let mut before_subcommand = true;
+    let mut skip_next = false;
+
+    for tok in args {
+        if tok.is_redirect_target {
+            continue;
+        }
+        let val = tok.value.as_str();
+        if matches!(val, "--upload-pack" | "--receive-pack")
+            || val.starts_with("--upload-pack=")
+            || val.starts_with("--receive-pack=")
+        {
+            return true;
+        }
+        if !before_subcommand {
+            continue;
+        }
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if val == "--" {
+            before_subcommand = false;
+            continue;
+        }
+        if val == "-c"
+            || (val.starts_with("-c") && val.len() > 2)
+            || val == "--config-env"
+            || val.starts_with("--config-env=")
+            || val == "--exec-path"
+            || val.starts_with("--exec-path=")
+        {
+            return true;
+        }
+        if matches!(
+            val,
+            "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix"
+        ) {
+            skip_next = true;
+            continue;
+        }
+        if !val.starts_with('-') {
+            before_subcommand = false;
+        }
+    }
+    false
 }
 
 /// Classify commands in command position that can delegate execution or evaluate
@@ -993,6 +1072,8 @@ fn opaque_command_reason(bin: &str) -> Option<&'static str> {
             | "gawk"
             | "mawk"
             | "nawk"
+            | "sed"
+            | "gsed"
             | "tclsh"
             | "wish"
             | "osascript"

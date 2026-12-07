@@ -160,6 +160,7 @@ impl ProcessTool {
         &self,
         target: &ExecutionTarget,
         inner_command: &str,
+        check_opaque: bool,
     ) -> anyhow::Result<()> {
         let Some(ref policy) = self.fs_deny_policy else {
             return Ok(());
@@ -172,7 +173,11 @@ impl ProcessTool {
             },
             _ => moltis_config::home_dir(),
         };
-        policy.check_with_home(inner_command, None, child_home.as_deref())?;
+        if check_opaque {
+            policy.check_with_home(inner_command, None, child_home.as_deref())?;
+        } else {
+            policy.check_paths_only_with_home(inner_command, None, child_home.as_deref())?;
+        }
         Ok(())
     }
 
@@ -324,7 +329,7 @@ impl ProcessTool {
 
         let target = self.resolve_target(session_key).await;
         if target.runs_on_host() {
-            if let Err(e) = self.check_host_fs_deny(&target, command) {
+            if let Err(e) = self.check_host_fs_deny(&target, command, true) {
                 return ProcessResult::err(format!("failed to start tmux session: {e}"));
             }
             let approval_cmd = format!("tmux {tmux_cmd}");
@@ -407,7 +412,7 @@ impl ProcessTool {
         let tmux_cmd = format!("send-keys -t '{session_name}' '{escaped_keys}'");
         let target = self.resolve_target(session_key).await;
         if target.runs_on_host() {
-            if let Err(e) = self.check_host_fs_deny(&target, keys) {
+            if let Err(e) = self.check_host_fs_deny(&target, keys, false) {
                 return ProcessResult::err(format!("failed to send keys: {e}"));
             }
             let approval_cmd = format!("tmux {tmux_cmd}");
@@ -455,7 +460,7 @@ impl ProcessTool {
 
         let target = self.resolve_target(session_key).await;
         if target.runs_on_host() {
-            if let Err(e) = self.check_host_fs_deny(&target, text) {
+            if let Err(e) = self.check_host_fs_deny(&target, text, false) {
                 return ProcessResult::err(format!("failed to paste: {e}"));
             }
             let approval_cmd = format!("tmux {set_cmd} && tmux {paste_cmd}");

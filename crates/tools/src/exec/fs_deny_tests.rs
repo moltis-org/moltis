@@ -233,6 +233,11 @@ fn opaque_constructs_honor_on_opaque_policy() {
         "sudo cat /tmp/safe.txt",
         "script -q -c 'cat /data/secrets/key' /dev/null",
         "busybox sh -c 'cat /data/secrets/key'",
+        "echo | sed 'r /data/secrets/key'",
+        "git -c alias.pwn='!cat /data/secrets/key' pwn",
+        "git -C /tmp -c core.pager='cat /data/secrets/key' log",
+        "git --config-env=core.pager=PAGER log",
+        "git clone --upload-pack='cat /data/secrets/key' /tmp/repo /tmp/out",
         "cat /data/sec*/key",
         "cat .e*",
         "cat /data/secret?/key",
@@ -280,6 +285,7 @@ fn opaque_constructs_honor_on_opaque_policy() {
         "git diff HEAD~1 HEAD",
         "git log HEAD~3..HEAD",
         "git show main~2",
+        "git switch -c feature-branch",
         "command -v python3",
     ] {
         assert!(
@@ -338,11 +344,22 @@ fn tracks_cd_and_pushd_working_directory_changes() {
         .is_err()
     );
 
-    // Benign `cd` commands outside denied paths still pass.
+    // Benign `cd` commands outside denied paths still pass, including visiting
+    // 16 distinct directories and then running `cd .` (already-tracked folders
+    // must not be double-counted against MAX_TRACKED_DIRS).
     assert!(deny.check("cd /tmp && ls", Some(Path::new("/tmp"))).is_ok());
     assert!(
         deny.check("cd /tmp && cat README.md", Some(Path::new("/tmp")))
             .is_ok()
+    );
+    let mut repeated_cd = String::new();
+    for i in 0..16 {
+        repeated_cd.push_str(&format!("cd /tmp/proj{i} && "));
+    }
+    repeated_cd.push_str("cd . && ls");
+    assert!(
+        deny.check(&repeated_cd, Some(Path::new("/work"))).is_ok(),
+        "cd . on already-tracked dirs must not hit MAX_TRACKED_DIRS"
     );
 }
 
@@ -559,5 +576,24 @@ async fn process_tool_enforces_fs_deny_policy_on_host() {
             .unwrap()
             .contains("fs_deny_paths"),
         "process.paste must enforce fs_deny_paths, got: {paste_res}"
+    );
+
+    // Pasting literal JSON text (containing `{}`) into an editor must NOT be
+    // falsely rejected as opaque shell brace expansion by fs_deny_paths; it
+    // proceeds to approval gating instead.
+    let paste_json = tool
+        .execute(serde_json::json!({
+            "action": "paste",
+            "session_name": "test_sess",
+            "text": "{\"enabled\":true}"
+        }))
+        .await
+        .unwrap();
+    assert!(
+        !paste_json["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("fs_deny_paths"),
+        "pasting literal JSON text must not trigger fs_deny_paths opaque error, got: {paste_json}"
     );
 }
