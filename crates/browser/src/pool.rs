@@ -110,6 +110,9 @@ struct BrowserInstance {
     child_process: Option<tokio::process::Child>,
     /// The browser kind used for this instance.
     kind: Option<BrowserKind>,
+    /// Per-instance SSRF proxy credentials (set for container browsers so CDP
+    /// `Fetch.authRequired` answers `407 Proxy Authentication Required`).
+    proxy_credentials: Option<crate::ssrf_proxy::ProxyCredentials>,
 }
 
 /// Pool of browser instances for reuse.
@@ -151,16 +154,18 @@ impl BrowserPool {
         Ok(proxy.proxy_url())
     }
 
-    /// Lazily start and return the listening port of the container-reachable
-    /// SSRF proxy.
+    /// Lazily start and return the listening port and credentials of the
+    /// container-reachable SSRF proxy.
     #[tracing::instrument(level = "debug", skip(self))]
-    async fn container_ssrf_proxy_port(&self) -> Result<u16, Error> {
+    async fn container_ssrf_proxy_info(
+        &self,
+    ) -> Result<(u16, Option<crate::ssrf_proxy::ProxyCredentials>), Error> {
         let allowed = self.config.allowed_domains.clone();
         let proxy = self
             .container_ssrf_proxy
             .get_or_try_init(|| crate::ssrf_proxy::BrowserSsrfProxy::start_for_containers(allowed))
             .await?;
-        Ok(proxy.port())
+        Ok((proxy.port(), proxy.credentials()))
     }
 
     /// Get or create a browser instance for the given session ID.
@@ -283,6 +288,7 @@ impl BrowserPool {
             &page,
             self.config.allowed_domains.clone(),
             session_id,
+            inst.proxy_credentials.clone(),
         )
         .await?;
 
@@ -439,8 +445,9 @@ impl BrowserPool {
 
         // Start the container-reachable SSRF proxy so containerized Chromium
         // resolves DNS and dials upstream targets strictly through our
-        // DNS-pinning validator (closes DNS rebinding and popup/OOPIF gaps).
-        let ssrf_proxy_port = self.container_ssrf_proxy_port().await?;
+        // authenticated, DNS-pinning validator (closes DNS rebinding and
+        // popup/OOPIF gaps without exposing an unauthenticated LAN proxy).
+        let (ssrf_proxy_port, proxy_credentials) = self.container_ssrf_proxy_info().await?;
 
         // All container operations (CLI checks, image pulls, container start +
         // readiness polling) use synchronous `std::process::Command` and
@@ -614,6 +621,7 @@ impl BrowserPool {
             container: Some(container),
             child_process: None,
             kind: None,
+            proxy_credentials,
         })
     }
 
@@ -803,6 +811,7 @@ impl BrowserPool {
             container: None,
             child_process: None,
             kind: Some(selected.kind),
+            proxy_credentials: None,
         })
     }
 
@@ -1016,6 +1025,7 @@ impl BrowserPool {
             container: None,
             child_process: Some(child),
             kind: Some(spec.kind),
+            proxy_credentials: None,
         })
     }
 }

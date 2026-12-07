@@ -514,6 +514,23 @@ TCP peer is a trusted proxy**:
   `X-Forwarded-For` right-to-left, stripping trusted proxy hops and using the
   rightmost untrusted IP (failing closed to the TCP peer on invalid entries).
 
+```admonish warning title="Non-loopback proxies and pass-through header spoofing"
+- **Configure `server.trusted_proxies` / `MOLTIS_TRUSTED_PROXIES` for any non-loopback proxy**
+  (such as a reverse proxy in a separate Docker container or on another host). If
+  `MOLTIS_BEHIND_PROXY=true` is set without `trusted_proxies`, non-loopback proxy
+  peers are not trusted: forwarding headers are ignored and every client shares a
+  single rate-limit bucket keyed to the proxy IP (allowing a single remote caller to
+  exhaust `/api/auth/login` limits for all users), and webhook `allowed_cidrs` will
+  see only the proxy IP.
+- **Never run a pass-through proxy that leaves client forwarding headers intact.**
+  With `MOLTIS_BEHIND_PROXY=true`, your reverse proxy must append the real client IP
+  to `X-Forwarded-For` (e.g. `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`)
+  and overwrite or strip `X-Real-IP` and `CF-Connecting-IP`. If a trusted proxy
+  forwards client-supplied `X-Forwarded-For`, `X-Real-IP`, or `CF-Connecting-IP`
+  headers without appending or stripping them, a client can spoof the rightmost value
+  to bypass login rate limits and webhook `allowed_cidrs`.
+```
+
 ### Production Guidance
 
 Built-in throttling is the first layer. For internet-facing deployments, add
@@ -558,12 +575,19 @@ no loopback bypass, no exceptions.
 
 ### Deploying behind a proxy
 
-1. **Set `MOLTIS_BEHIND_PROXY=true`** if your proxy does not add
-   forwarding headers (safest option — eliminates any ambiguity). If your
-   reverse proxy connects from a non-loopback address (such as a Docker bridge
-   or private load balancer) or traverses multiple proxy hops, also set
+1. **Configure proxy forwarding headers and set `MOLTIS_BEHIND_PROXY=true`**:
+   Configure your reverse proxy to append the real client IP to
+   `X-Forwarded-For` (`$proxy_add_x_forwarded_for`) and overwrite or strip
+   `X-Real-IP` and `CF-Connecting-IP` (or strip all three headers completely if
+   you do not forward client IPs — never pass client-supplied forwarding headers
+   through untouched). Setting `MOLTIS_BEHIND_PROXY=true` disables loopback
+   auth bypass unconditionally. If your reverse proxy connects from a
+   non-loopback address (such as a separate Docker container or private load
+   balancer) or traverses multiple proxy hops, you **must** also set
    `server.trusted_proxies` (or `MOLTIS_TRUSTED_PROXIES`) to your proxy
-   IPs/CIDRs so forwarded client IPs are verified accurately.
+   IPs/CIDRs; otherwise all users share a single rate-limit bucket keyed to the
+   proxy IP (enabling login lockout DoS) and webhook `allowed_cidrs` will not
+   match real client IPs.
 
 2. **Set a password or register a passkey** during initial setup.
    Once a password is configured (Tier 1), authentication is required

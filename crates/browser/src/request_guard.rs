@@ -11,8 +11,10 @@ use {
         Page,
         cdp::browser_protocol::{
             fetch::{
-                ContinueRequestParams, EnableParams as FetchEnableParams, EventRequestPaused,
-                FailRequestParams, RequestPattern, RequestStage,
+                AuthChallengeResponse, AuthChallengeResponseResponse, AuthChallengeSource,
+                ContinueRequestParams, ContinueWithAuthParams, EnableParams as FetchEnableParams,
+                EventAuthRequired, EventRequestPaused, FailRequestParams, RequestPattern,
+                RequestStage,
             },
             network::{ErrorReason, ResourceType},
         },
@@ -175,11 +177,12 @@ pub async fn validate_browser_request_url(
 /// Always fails closed if CDP `Fetch` interception cannot be enabled so no
 /// browser engine can follow redirects or load URLs without pre-request
 /// validation.
-#[tracing::instrument(level = "debug", skip(page, allowed_domains))]
+#[tracing::instrument(level = "debug", skip(page, allowed_domains, proxy_credentials))]
 pub(crate) async fn install_request_interceptor(
     page: &Page,
     allowed_domains: Vec<String>,
     session_id: &str,
+    proxy_credentials: Option<crate::ssrf_proxy::ProxyCredentials>,
 ) -> Result<(), Error> {
     let mut paused_events = page
         .event_listener::<EventRequestPaused>()
@@ -190,20 +193,71 @@ pub(crate) async fn install_request_interceptor(
             ))
         })?;
 
-    let enable = FetchEnableParams::builder()
-        .pattern(
-            RequestPattern::builder()
-                .url_pattern("*")
-                .request_stage(RequestStage::Request)
-                .build(),
-        )
-        .build();
+    let auth_events = if proxy_credentials.is_some() {
+        Some(page.event_listener::<EventAuthRequired>().await.map_err(|e| {
+            Error::LaunchFailed(format!(
+                "failed to subscribe to CDP Fetch.authRequired events for SSRF proxy auth: {e}"
+            ))
+        })?)
+    } else {
+        None
+    };
+
+    let mut enable_builder = FetchEnableParams::builder().pattern(
+        RequestPattern::builder()
+            .url_pattern("*")
+            .request_stage(RequestStage::Request)
+            .build(),
+    );
+    if proxy_credentials.is_some() {
+        enable_builder = enable_builder.handle_auth_requests(true);
+    }
+    let enable = enable_builder.build();
 
     page.execute(enable).await.map_err(|e| {
         Error::LaunchFailed(format!(
             "failed to enable CDP Fetch request interception for SSRF guard: {e}"
         ))
     })?;
+
+    if let (Some(mut auth_stream), Some(creds)) = (auth_events, proxy_credentials) {
+        let page_auth = page.clone();
+        let sid_auth = session_id.to_string();
+        tokio::spawn(async move {
+            while let Some(event) = auth_stream.next().await {
+                let page_for_auth = page_auth.clone();
+                let creds_for_auth = creds.clone();
+                let sid_for_auth = sid_auth.clone();
+                tokio::spawn(async move {
+                    let is_our_proxy = event.auth_challenge.source
+                        == Some(AuthChallengeSource::Proxy)
+                        && event.auth_challenge.realm == crate::ssrf_proxy::PROXY_AUTH_REALM;
+                    let response = if is_our_proxy {
+                        AuthChallengeResponse {
+                            response: AuthChallengeResponseResponse::ProvideCredentials,
+                            username: Some(creds_for_auth.username().to_string()),
+                            password: Some(creds_for_auth.password_exposed().to_string()),
+                        }
+                    } else {
+                        AuthChallengeResponse::new(AuthChallengeResponseResponse::Default)
+                    };
+                    if let Err(e) = page_for_auth
+                        .execute(ContinueWithAuthParams::new(
+                            event.request_id.clone(),
+                            response,
+                        ))
+                        .await
+                    {
+                        debug!(
+                            session_id = %sid_for_auth,
+                            error = %e,
+                            "failed to respond to CDP Fetch.authRequired challenge"
+                        );
+                    }
+                });
+            }
+        });
+    }
 
     let page_clone = page.clone();
     let sid = session_id.to_string();

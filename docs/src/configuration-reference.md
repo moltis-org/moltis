@@ -137,7 +137,7 @@ Gateway server configuration.
 | `rpc_timeout_ms` | integer | `5000` | Milliseconds the web UI waits for a WebSocket RPC reply before failing with a `TIMEOUT` error. |
 | `shiki_cdn_url` | optional string | — | Base URL for the Shiki syntax-highlighting library loaded by the web UI. Defaults to `https://esm.sh/shiki@3.2.1?bundle` when unset. |
 | `terminal_enabled` | bool | `true` | Enable or disable the host terminal in the web UI. Set to `false` to prevent an unsandboxed shell. The `MOLTIS_TERMINAL_DISABLED` env var (`1` or `true`) takes precedence. |
-| `trusted_proxies` | array | `[]` | Trusted reverse-proxy IPs or CIDRs whose forwarding headers (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`) are honored when `MOLTIS_BEHIND_PROXY=true`. When unset, only loopback peers (`127.0.0.0/8`, `::1`) are trusted by default. The `MOLTIS_TRUSTED_PROXIES` env var (comma-separated IPs/CIDRs) takes precedence. |
+| `trusted_proxies` | array | `[]` | Trusted reverse-proxy IPs or CIDRs whose forwarding headers (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`) are honored when `MOLTIS_BEHIND_PROXY=true`. When unset, only loopback peers (`127.0.0.0/8`, `::1`) are trusted by default; **required** when running behind a non-loopback proxy (e.g. a separate Docker container or load balancer) so clients do not share a single rate-limit bucket or fail webhook `allowed_cidrs`. Ensure trusted proxies append `X-Forwarded-For` and overwrite or strip `X-Real-IP` / `CF-Connecting-IP`. The `MOLTIS_TRUSTED_PROXIES` env var (comma-separated IPs/CIDRs) takes precedence. |
 
 
 ### `auth` — AuthConfig

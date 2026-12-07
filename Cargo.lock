@@ -7467,6 +7467,7 @@ dependencies = [
  "moltis-config",
  "moltis-metrics",
  "rand 0.10.4",
+ "secrecy 0.8.0",
  "serde",
  "serde_json",
  "serial_test",

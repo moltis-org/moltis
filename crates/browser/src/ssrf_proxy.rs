@@ -8,11 +8,16 @@
 //! validated [`SocketAddr`].
 
 use std::{
+    fmt,
     net::{IpAddr, SocketAddr},
+    sync::Arc,
     time::Duration,
 };
 
 use {
+    base64::{Engine as _, engine::general_purpose::STANDARD as BASE64},
+    rand::Rng,
+    secrecy::{ExposeSecret, Secret},
     tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
@@ -25,6 +30,9 @@ use {
 use crate::error::Error;
 
 const MAX_PROXY_HEADER_BYTES: usize = 64 * 1024;
+/// HTTP Basic auth realm advertised by authenticated container SSRF proxies.
+pub(crate) const PROXY_AUTH_REALM: &str = "moltis-ssrf-proxy";
+const PROXY_AUTH_USERNAME: &str = "moltis";
 /// Delay before racing the next validated IP address (Happy-Eyeballs style)
 /// so a silently blackholed first address (e.g. broken IPv6) cannot stall
 /// connection to a working fallback address.
@@ -32,10 +40,74 @@ const CONNECT_STAGGER_DELAY: Duration = Duration::from_millis(250);
 /// Per-address TCP connect timeout so hung addresses cannot stall the browser.
 const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Embedded localhost HTTP/CONNECT proxy that validates every browser
+/// Per-instance proxy authentication credentials used by container-reachable
+/// SSRF proxies so unauthorized LAN/private-network peers cannot use the proxy.
+#[derive(Clone)]
+pub(crate) struct ProxyCredentials {
+    username: String,
+    password: Arc<Secret<String>>,
+    expected_auth_header: Arc<Secret<String>>,
+}
+
+impl fmt::Debug for ProxyCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyCredentials")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl ProxyCredentials {
+    fn generate() -> Self {
+        let mut bytes = [0u8; 32];
+        rand::rng().fill_bytes(&mut bytes);
+        let password = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let raw_pair = format!("{PROXY_AUTH_USERNAME}:{password}");
+        let encoded = BASE64.encode(raw_pair.as_bytes());
+        let expected_auth_header = format!("Basic {encoded}");
+        Self {
+            username: PROXY_AUTH_USERNAME.to_string(),
+            password: Arc::new(Secret::new(password)),
+            expected_auth_header: Arc::new(Secret::new(expected_auth_header)),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn username(&self) -> &str {
+        &self.username
+    }
+
+    #[must_use]
+    pub(crate) fn password_exposed(&self) -> &str {
+        self.password.expose_secret()
+    }
+
+    #[must_use]
+    fn matches_header(&self, header_value: &str) -> bool {
+        constant_time_eq(
+            self.expected_auth_header.expose_secret().as_bytes(),
+            header_value.trim().as_bytes(),
+        )
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Embedded localhost/container HTTP/CONNECT proxy that validates every browser
 /// connection target and connects only to pre-validated resolved IP addresses.
 pub struct BrowserSsrfProxy {
     addr: SocketAddr,
+    credentials: Option<ProxyCredentials>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -43,21 +115,25 @@ impl BrowserSsrfProxy {
     /// Bind an ephemeral localhost listener and spawn the proxy accept loop.
     #[tracing::instrument(level = "debug", skip(allowed_domains))]
     pub async fn start(allowed_domains: Vec<String>) -> Result<Self, Error> {
-        Self::start_on_bind("127.0.0.1:0", allowed_domains, false).await
+        Self::start_on_bind("127.0.0.1:0", allowed_domains, false, None).await
     }
 
     /// Bind an ephemeral container-reachable listener (`0.0.0.0:0`) that only
-    /// accepts connections from loopback or private/container-bridge peers.
+    /// accepts connections from loopback or private/container-bridge peers and
+    /// requires per-instance HTTP Basic `Proxy-Authorization` so other LAN
+    /// hosts cannot use the proxy to reach localhost or internal targets.
     #[tracing::instrument(level = "debug", skip(allowed_domains))]
     pub async fn start_for_containers(allowed_domains: Vec<String>) -> Result<Self, Error> {
-        Self::start_on_bind("0.0.0.0:0", allowed_domains, true).await
+        let credentials = ProxyCredentials::generate();
+        Self::start_on_bind("0.0.0.0:0", allowed_domains, true, Some(credentials)).await
     }
 
-    #[tracing::instrument(level = "debug", skip(allowed_domains))]
+    #[tracing::instrument(level = "debug", skip(allowed_domains, credentials))]
     async fn start_on_bind(
         bind_addr: &str,
         allowed_domains: Vec<String>,
         restrict_to_local_peers: bool,
+        credentials: Option<ProxyCredentials>,
     ) -> Result<Self, Error> {
         let listener = TcpListener::bind(bind_addr)
             .await
@@ -66,6 +142,7 @@ impl BrowserSsrfProxy {
             Error::LaunchFailed(format!("failed to read browser SSRF proxy address: {e}"))
         })?;
 
+        let auth_for_loop = credentials.clone();
         let task = tokio::spawn(async move {
             loop {
                 match listener.accept().await {
@@ -78,8 +155,11 @@ impl BrowserSsrfProxy {
                             continue;
                         }
                         let domains = allowed_domains.clone();
+                        let auth = auth_for_loop.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_proxy_client(stream, &domains).await {
+                            if let Err(e) =
+                                handle_proxy_client(stream, &domains, auth.as_ref()).await
+                            {
                                 debug!(error = %e, "browser SSRF proxy connection closed");
                             }
                         });
@@ -92,7 +172,11 @@ impl BrowserSsrfProxy {
             }
         });
 
-        Ok(Self { addr, task })
+        Ok(Self {
+            addr,
+            credentials,
+            task,
+        })
     }
 
     /// Proxy URL suitable for Chromium `--proxy-server` and `HTTP_PROXY` /
@@ -106,6 +190,12 @@ impl BrowserSsrfProxy {
     #[must_use]
     pub fn port(&self) -> u16 {
         self.addr.port()
+    }
+
+    /// Per-instance proxy authentication credentials (set for container proxies).
+    #[must_use]
+    pub(crate) fn credentials(&self) -> Option<ProxyCredentials> {
+        self.credentials.clone()
     }
 
     #[cfg(test)]
@@ -137,20 +227,175 @@ pub(crate) fn is_local_or_private_peer(ip: IpAddr) -> bool {
     }
 }
 
+/// Resolved proxy URL and extra container runtime arguments needed for a
+/// containerized browser to reach the Moltis SSRF proxy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ContainerProxyEndpoint {
+    pub proxy_url: String,
+    pub extra_run_args: Vec<String>,
+}
+
 /// Build the proxy URL that a containerized browser uses to reach the host
-/// SSRF proxy for the given container runtime backend.
+/// SSRF proxy when Moltis runs directly on the host (or with host networking).
 #[must_use]
-pub(crate) fn container_proxy_url(
+pub(crate) fn host_container_proxy_endpoint(
     backend: crate::container::ContainerBackend,
     port: u16,
-) -> String {
-    let host = match backend {
-        crate::container::ContainerBackend::Docker => "host.docker.internal",
-        crate::container::ContainerBackend::Podman => "host.containers.internal",
+) -> ContainerProxyEndpoint {
+    match backend {
+        crate::container::ContainerBackend::Docker => ContainerProxyEndpoint {
+            proxy_url: format!("http://host.docker.internal:{port}"),
+            extra_run_args: vec!["--add-host=host.docker.internal:host-gateway".to_string()],
+        },
+        crate::container::ContainerBackend::Podman => ContainerProxyEndpoint {
+            proxy_url: format!("http://host.containers.internal:{port}"),
+            extra_run_args: Vec::new(),
+        },
         #[cfg(target_os = "macos")]
-        crate::container::ContainerBackend::AppleContainer => "192.168.64.1",
-    };
-    format!("http://{host}:{port}")
+        crate::container::ContainerBackend::AppleContainer => ContainerProxyEndpoint {
+            proxy_url: format!("http://192.168.64.1:{port}"),
+            extra_run_args: Vec::new(),
+        },
+    }
+}
+
+/// Resolve how a newly launched browser container can reach the Moltis SSRF
+/// proxy.
+///
+/// - When Moltis runs directly on the host, the container connects via the
+///   runtime's host gateway (`host.docker.internal`, `host.containers.internal`,
+///   or `192.168.64.1`).
+/// - When Moltis itself runs inside a container (launching sibling browser
+///   containers via the Docker/Podman socket), `host.docker.internal` points to
+///   the Docker host rather than the Moltis container. We inspect our own
+///   container's network configuration:
+///   - If `NetworkMode == "host"`, the proxy listens in the host namespace so
+///     the host gateway endpoint reaches it directly.
+///   - If Moltis is attached to a bridge or user-defined network with a
+///     non-loopback IP, we attach the sibling browser container to the same
+///     network (`--network <net>`) and point `--proxy-server` at Moltis's
+///     container IP.
+///   - Otherwise (e.g. remote daemon where no shared network can be resolved),
+///     return `None` so we never inject an unreachable proxy URL; CDP
+///     `Fetch.requestPaused` interception still enforces fail-closed SSRF checks.
+pub(crate) fn resolve_container_proxy_endpoint(
+    backend: crate::container::ContainerBackend,
+    port: u16,
+    in_container: bool,
+) -> Option<ContainerProxyEndpoint> {
+    if !in_container {
+        return Some(host_container_proxy_endpoint(backend, port));
+    }
+
+    let self_id = discover_self_container_id()?;
+    let output = std::process::Command::new(backend.cli())
+        .args([
+            "inspect",
+            "--format",
+            "{{.HostConfig.NetworkMode}}|{{range $k,$v := .NetworkSettings.Networks}}{{$k}}={{$v.IPAddress}};{{end}}",
+            &self_id,
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        warn!(
+            backend = backend.cli(),
+            container = %self_id,
+            "failed to inspect Moltis container network for sibling browser SSRF proxy; \
+             falling back to CDP Fetch interception"
+        );
+        return None;
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    match parse_self_container_network(&stdout) {
+        Some(SelfContainerNetwork::Host) => Some(host_container_proxy_endpoint(backend, port)),
+        Some(SelfContainerNetwork::Attached { network, ip }) => {
+            let formatted_ip = match ip {
+                IpAddr::V6(v6) => format!("[{v6}]"),
+                IpAddr::V4(v4) => v4.to_string(),
+            };
+            Some(ContainerProxyEndpoint {
+                proxy_url: format!("http://{formatted_ip}:{port}"),
+                extra_run_args: vec!["--network".to_string(), network],
+            })
+        },
+        None => {
+            warn!(
+                backend = backend.cli(),
+                container = %self_id,
+                "could not resolve shared container network for sibling browser SSRF proxy; \
+                 falling back to CDP Fetch interception"
+            );
+            None
+        },
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SelfContainerNetwork {
+    Host,
+    Attached { network: String, ip: IpAddr },
+}
+
+fn parse_self_container_network(inspect_output: &str) -> Option<SelfContainerNetwork> {
+    let trimmed = inspect_output.trim();
+    let (mode, networks_raw) = trimmed.split_once('|')?;
+    if mode.trim().eq_ignore_ascii_case("host") {
+        return Some(SelfContainerNetwork::Host);
+    }
+    for entry in networks_raw.split(';') {
+        let Some((name, ip_str)) = entry.split_once('=') else {
+            continue;
+        };
+        let net_name = name.trim();
+        let ip_str = ip_str.trim();
+        if net_name.is_empty() || ip_str.is_empty() {
+            continue;
+        }
+        if let Ok(ip) = ip_str.parse::<IpAddr>()
+            && !ip.is_loopback()
+            && !ip.is_unspecified()
+        {
+            return Some(SelfContainerNetwork::Attached {
+                network: net_name.to_string(),
+                ip,
+            });
+        }
+    }
+    None
+}
+
+fn discover_self_container_id() -> Option<String> {
+    if let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo")
+        && let Some(id) = parse_container_id_from_mountinfo(&mountinfo)
+    {
+        return Some(id);
+    }
+    std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_container_id_from_mountinfo(mountinfo: &str) -> Option<String> {
+    for line in mountinfo.lines() {
+        for marker in ["/containers/", "/docker/containers/"] {
+            if let Some(idx) = line.find(marker) {
+                let rest = &line[idx + marker.len()..];
+                if let Some((candidate, after)) = rest.split_once('/')
+                    && (after.starts_with("hostname")
+                        || after.starts_with("hosts")
+                        || after.starts_with("resolv.conf"))
+                    && candidate.len() >= 12
+                    && candidate.chars().all(|c| c.is_ascii_hexdigit())
+                {
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 impl Drop for BrowserSsrfProxy {
@@ -159,10 +404,11 @@ impl Drop for BrowserSsrfProxy {
     }
 }
 
-#[tracing::instrument(level = "debug", skip(client, allowed_domains))]
+#[tracing::instrument(level = "debug", skip(client, allowed_domains, required_auth))]
 async fn handle_proxy_client(
     mut client: TcpStream,
     allowed_domains: &[String],
+    required_auth: Option<&ProxyCredentials>,
 ) -> Result<(), String> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
@@ -211,10 +457,23 @@ async fn handle_proxy_client(
         return Ok(());
     };
 
+    let header_lines: Vec<&str> = lines.collect();
+    if let Some(creds) = required_auth {
+        let provided = header_lines.iter().find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("proxy-authorization")
+                .then(|| val.trim())
+        });
+        if !provided.is_some_and(|val| creds.matches_header(val)) {
+            write_proxy_auth_required(&mut client).await;
+            return Ok(());
+        }
+    }
+
     if method.eq_ignore_ascii_case("CONNECT") {
         handle_connect(&mut client, target, allowed_domains).await
     } else {
-        let header_lines: Vec<&str> = lines.collect();
         handle_http_forward(
             &mut client,
             method,
@@ -355,6 +614,7 @@ async fn handle_http_forward(
         if let Some((name, _)) = line.split_once(':') {
             let trimmed = name.trim();
             if trimmed.eq_ignore_ascii_case("proxy-connection")
+                || trimmed.eq_ignore_ascii_case("proxy-authorization")
                 || trimmed.eq_ignore_ascii_case("connection")
             {
                 continue;
@@ -538,6 +798,20 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 async fn write_error_response(client: &mut TcpStream, status: &str, body: &str) {
     let resp = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = client.write_all(resp.as_bytes()).await;
+}
+
+#[tracing::instrument(level = "debug", skip(client))]
+async fn write_proxy_auth_required(client: &mut TcpStream) {
+    let body = "proxy authentication required";
+    let resp = format!(
+        "HTTP/1.1 407 Proxy Authentication Required\r\n\
+         Proxy-Authenticate: Basic realm=\"{PROXY_AUTH_REALM}\"\r\n\
+         Content-Type: text/plain\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = client.write_all(resp.as_bytes()).await;
@@ -755,14 +1029,153 @@ mod tests {
     }
 
     #[test]
-    fn container_proxy_url_matches_backend_host_gateway() {
+    fn host_container_proxy_endpoint_matches_backend_host_gateway() {
+        let docker =
+            host_container_proxy_endpoint(crate::container::ContainerBackend::Docker, 45678);
+        assert_eq!(docker.proxy_url, "http://host.docker.internal:45678");
+        assert_eq!(docker.extra_run_args, vec![
+            "--add-host=host.docker.internal:host-gateway"
+        ]);
+
+        let podman =
+            host_container_proxy_endpoint(crate::container::ContainerBackend::Podman, 45678);
+        assert_eq!(podman.proxy_url, "http://host.containers.internal:45678");
+        assert!(podman.extra_run_args.is_empty());
+    }
+
+    #[test]
+    fn parse_self_container_network_handles_host_bridge_compose_and_invalid() {
         assert_eq!(
-            container_proxy_url(crate::container::ContainerBackend::Docker, 45678),
-            "http://host.docker.internal:45678"
+            parse_self_container_network("host|host=;"),
+            Some(SelfContainerNetwork::Host)
         );
         assert_eq!(
-            container_proxy_url(crate::container::ContainerBackend::Podman, 45678),
-            "http://host.containers.internal:45678"
+            parse_self_container_network("moltis_default|moltis_default=172.18.0.2;"),
+            Some(SelfContainerNetwork::Attached {
+                network: "moltis_default".to_string(),
+                ip: "172.18.0.2".parse().unwrap_or_else(|e| panic!("{e}")),
+            })
         );
+        assert_eq!(
+            parse_self_container_network("default|bridge=172.17.0.3;"),
+            Some(SelfContainerNetwork::Attached {
+                network: "bridge".to_string(),
+                ip: "172.17.0.3".parse().unwrap_or_else(|e| panic!("{e}")),
+            })
+        );
+        assert_eq!(parse_self_container_network("none|"), None);
+        assert_eq!(
+            parse_self_container_network("default|bridge=127.0.0.1;"),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_container_id_from_mountinfo_extracts_id() {
+        let sample = "123 45 8:1 /var/lib/docker/containers/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/hostname /etc/hostname rw - ext4 /dev/sda1 rw\n";
+        assert_eq!(
+            parse_container_id_from_mountinfo(sample).as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+    }
+
+    #[tokio::test]
+    async fn container_proxy_requires_auth_and_strips_proxy_auth_header_upstream() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| panic!("bind test server: {e}"));
+        let server_addr = listener
+            .local_addr()
+            .unwrap_or_else(|e| panic!("local addr: {e}"));
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let body = "auth-ok";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let proxy = BrowserSsrfProxy::start_for_containers(vec!["127.0.0.1".to_string()])
+            .await
+            .unwrap_or_else(|e| panic!("start container proxy: {e}"));
+        let proxy_loopback: SocketAddr = ([127, 0, 0, 1], proxy.port()).into();
+        let creds = proxy
+            .credentials()
+            .unwrap_or_else(|| panic!("container proxy must generate credentials"));
+
+        // 1. Missing Proxy-Authorization must return 407 even for allowlisted 127.0.0.1.
+        let unauth_http = format!(
+            "GET http://127.0.0.1:{}/secret HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            server_addr.port(),
+            server_addr.port()
+        );
+        let resp = send_raw_proxy_request(proxy_loopback, &unauth_http).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 407 Proxy Authentication Required"),
+            "unauthenticated HTTP must return 407, got: {resp}"
+        );
+
+        let unauth_connect = format!(
+            "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            server_addr.port(),
+            server_addr.port()
+        );
+        let resp = send_raw_proxy_request(proxy_loopback, &unauth_connect).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 407 Proxy Authentication Required"),
+            "unauthenticated CONNECT must return 407, got: {resp}"
+        );
+
+        // 2. Wrong credentials must return 407.
+        let wrong_auth = format!(
+            "GET http://127.0.0.1:{}/secret HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: Basic d3Jvbmc6d3Jvbmc=\r\n\r\n",
+            server_addr.port(),
+            server_addr.port()
+        );
+        let resp = send_raw_proxy_request(proxy_loopback, &wrong_auth).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 407 Proxy Authentication Required"),
+            "wrong credentials must return 407, got: {resp}"
+        );
+
+        // 3. Valid credentials succeed and Proxy-Authorization is stripped before upstream.
+        let valid_header = creds.expected_auth_header.expose_secret();
+        let authed_http = format!(
+            "GET http://127.0.0.1:{}/ok HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: {valid_header}\r\n\r\n",
+            server_addr.port(),
+            server_addr.port()
+        );
+        let resp = send_raw_proxy_request(proxy_loopback, &authed_http).await;
+        assert!(
+            resp.contains("HTTP/1.1 200 OK") && resp.ends_with("auth-ok"),
+            "authenticated request should succeed, got: {resp}"
+        );
+        let upstream_req = rx.await.unwrap_or_else(|e| panic!("upstream recv: {e}"));
+        assert!(
+            !upstream_req
+                .to_ascii_lowercase()
+                .contains("proxy-authorization"),
+            "Proxy-Authorization must be stripped before forwarding upstream: {upstream_req}"
+        );
+
+        // 4. Valid credentials still cannot reach non-allowlisted metadata IP.
+        let authed_meta = format!(
+            "GET http://169.254.169.254/latest/meta-data/ HTTP/1.1\r\nHost: 169.254.169.254\r\nProxy-Authorization: {valid_header}\r\n\r\n"
+        );
+        let resp = send_raw_proxy_request(proxy_loopback, &authed_meta).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403 Forbidden"),
+            "authenticated request to metadata IP must still be blocked: {resp}"
+        );
+
+        let _ = server.await;
     }
 }

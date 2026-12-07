@@ -54,6 +54,9 @@ port = {port}                           # Port number (auto-generated for this i
                                          # Interactive desktop sessions only (never over SSH/containers/CI).
 # trusted_proxies = []                   # Trusted reverse-proxy IPs/CIDRs honored when MOLTIS_BEHIND_PROXY=true.
                                          # When unset, only loopback peers (127.0.0.0/8, ::1) are trusted by default.
+                                         # REQUIRED for non-loopback proxies (e.g. separate container/LB) so clients
+                                         # do not share one rate-limit bucket; proxies must append X-Forwarded-For
+                                         # and overwrite or strip X-Real-IP / CF-Connecting-IP.
                                          # Env var MOLTIS_TRUSTED_PROXIES (comma-separated) takes precedence.
 
 # ══════════════════════════════════════════════════════════════════════════════

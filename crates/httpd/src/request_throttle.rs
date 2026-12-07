@@ -412,6 +412,24 @@ pub fn resolve_client_ip_with_trusted_proxies(
         return peer_ip;
     }
     if !is_trusted_proxy_peer(peer_ip, trusted_proxies) {
+        if matches!(
+            trusted_proxies,
+            moltis_config::schema::TrustedProxyPolicy::DefaultLoopback
+        ) && (headers.contains_key("x-forwarded-for")
+            || headers.contains_key("x-real-ip")
+            || headers.contains_key("cf-connecting-ip"))
+        {
+            static WARNED_UNTRUSTED_PROXY: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED_UNTRUSTED_PROXY.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    peer_ip = %peer_ip,
+                    "ignoring forwarding headers from non-loopback peer while MOLTIS_BEHIND_PROXY=true \
+                     and server.trusted_proxies / MOLTIS_TRUSTED_PROXIES is unset; all clients behind \
+                     this proxy will share one rate-limit bucket until trusted_proxies is configured"
+                );
+            }
+        }
         return peer_ip;
     }
     extract_forwarded_ip(headers, trusted_proxies).unwrap_or(peer_ip)

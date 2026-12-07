@@ -312,7 +312,7 @@ pub enum ContainerBackend {
 
 impl ContainerBackend {
     /// Get the CLI command name for this backend.
-    fn cli(&self) -> &'static str {
+    pub(crate) fn cli(&self) -> &'static str {
         match self {
             Self::Docker => "docker",
             Self::Podman => "podman",
@@ -535,14 +535,20 @@ impl BrowserContainer {
         let profile_mount_dir =
             profile_dir.map(|dir| profile_mount_dir_for_backend(backend, dir, host_data_dir));
         let container_profile_dir = profile_mount_dir.as_ref().map(|_| CONTAINER_PROFILE_PATH);
-        let proxy_url = ssrf_proxy_port.map(|p| crate::ssrf_proxy::container_proxy_url(backend, p));
+        let proxy_endpoint = ssrf_proxy_port.and_then(|p| {
+            crate::ssrf_proxy::resolve_container_proxy_endpoint(
+                backend,
+                p,
+                is_running_in_container(),
+            )
+        });
         let launch_args = build_container_launch_args(
             viewport_width,
             viewport_height,
             low_memory_threshold_mb,
             container_profile_dir,
             backend,
-            proxy_url.as_deref(),
+            proxy_endpoint.as_ref().map(|ep| ep.proxy_url.as_str()),
         );
         let websocket_url = browserless::websocket_url(
             container_host,
@@ -579,7 +585,10 @@ impl BrowserContainer {
                 browserless_api_version,
                 &launch_args,
                 profile_mount_dir.as_deref(),
-                proxy_url.is_some(),
+                proxy_endpoint
+                    .as_ref()
+                    .map(|ep| ep.extra_run_args.as_slice())
+                    .unwrap_or(&[]),
             )?,
             #[cfg(target_os = "macos")]
             ContainerBackend::AppleContainer => start_apple_container(
@@ -755,7 +764,7 @@ fn start_oci_container(
     browserless_api_version: BrowserlessApiVersion,
     launch_args: &[String],
     profile_dir: Option<&Path>,
-    add_host_gateway: bool,
+    extra_run_args: &[String],
 ) -> Result<String> {
     let cli = backend.cli();
     let container_name = new_browser_container_name(container_prefix);
@@ -773,9 +782,7 @@ fn start_oci_container(
         "--shm-size=2gb".to_string(),
     ];
 
-    if add_host_gateway && backend == ContainerBackend::Docker {
-        run_args.push("--add-host=host.docker.internal:host-gateway".to_string());
-    }
+    run_args.extend(extra_run_args.iter().cloned());
 
     for env in browserless_env {
         run_args.push("-e".to_string());
