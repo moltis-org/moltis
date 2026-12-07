@@ -1296,7 +1296,7 @@ mod webhook_cidr_tests {
         crate::request_throttle::resolve_client_ip_with_trusted_proxies,
         axum::http::{HeaderMap, HeaderValue},
         moltis_config::schema::TrustedProxyPolicy,
-        std::net::SocketAddr,
+        std::net::{IpAddr, SocketAddr},
     };
 
     #[test]
@@ -1316,10 +1316,9 @@ mod webhook_cidr_tests {
             true,
             &TrustedProxyPolicy::DefaultLoopback,
         );
-        assert!(
-            !is_webhook_ip_allowed(ip, &allowed),
-            "spoofed leftmost XFF must not bypass CIDR allowlist (resolved {ip})"
-        );
+        let expected: IpAddr = "203.0.113.50".parse().unwrap();
+        assert!(ip == expected);
+        assert!(!is_webhook_ip_allowed(ip, &allowed));
     }
 
     #[test]
@@ -1337,10 +1336,8 @@ mod webhook_cidr_tests {
                 true,
                 &TrustedProxyPolicy::DefaultLoopback,
             );
-            assert!(
-                !is_webhook_ip_allowed(ip, &allowed),
-                "untrusted peer {peer_str} must not spoof XFF/X-Real-IP (resolved {ip})"
-            );
+            assert!(ip == peer.ip());
+            assert!(!is_webhook_ip_allowed(ip, &allowed));
         }
     }
 
@@ -1355,10 +1352,8 @@ mod webhook_cidr_tests {
 
         let ip =
             resolve_client_ip_with_trusted_proxies(&headers, docker_bridge_peer, true, &trusted);
-        assert!(
-            !is_webhook_ip_allowed(ip, &allowed),
-            "untrusted proxy peer must not have its XFF honored (resolved {ip})"
-        );
+        assert!(ip == docker_bridge_peer.ip());
+        assert!(!is_webhook_ip_allowed(ip, &allowed));
     }
 
     #[test]
@@ -1377,9 +1372,8 @@ mod webhook_cidr_tests {
         );
 
         let ip = resolve_client_ip_with_trusted_proxies(&headers, proxy_peer, true, &trusted);
-        assert!(
-            is_webhook_ip_allowed(ip, &allowed),
-            "legitimate client IP behind trusted proxy chain should match allowlist (resolved {ip})"
-        );
+        let expected: IpAddr = "192.0.2.42".parse().unwrap();
+        assert!(ip == expected);
+        assert!(is_webhook_ip_allowed(ip, &allowed));
     }
 }
