@@ -299,19 +299,18 @@ pub async fn handle_room_message(
     )
     .await;
 
-    let reply_to = ChannelReplyTarget {
-        direct_chat: false,
-        ack_message_id: None,
-        channel_type: ChannelType::Matrix,
-        account_id: account_id.clone(),
-        chat_id: room_id.clone(),
-        thread_id: None,
-        message_id: if config.reply_to_message {
+    let reply_to = super::reply_target::build_reply_target(
+        &account_id,
+        &room_id,
+        if config.reply_to_message {
             Some(event_id.clone())
         } else {
             None
         },
-    };
+        direct_flag,
+        active_members,
+        joined_members,
+    );
 
     let meta = ChannelMessageMeta {
         channel_type: ChannelType::Matrix,
@@ -570,15 +569,14 @@ pub async fn handle_poll_response(
 
     record_message_received();
 
-    let reply_to = ChannelReplyTarget {
-        direct_chat: false,
-        ack_message_id: None,
-        channel_type: ChannelType::Matrix,
-        account_id: account_id.clone(),
-        chat_id: room_id,
-        thread_id: None,
-        message_id: None,
-    };
+    let reply_to = super::reply_target::build_reply_target(
+        &account_id,
+        &room_id,
+        None,
+        direct_flag,
+        active_members,
+        joined_members,
+    );
 
     if let Err(error) = sink
         .dispatch_interaction(&callback_data, reply_to, Some(&sender_id))
