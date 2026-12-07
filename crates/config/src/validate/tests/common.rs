@@ -380,3 +380,42 @@ name = "   "
         result.diagnostics
     );
 }
+
+#[test]
+fn heartbeat_active_hours_validation_rejects_unparseable_values() {
+    for (toml_str, expected_path) in [
+        (
+            "[heartbeat.active_hours]\nstart = \"24:00\"\n",
+            "heartbeat.active_hours.start",
+        ),
+        (
+            "[heartbeat.active_hours]\nend = \"24:00:00\"\n",
+            "heartbeat.active_hours.end",
+        ),
+        (
+            "[heartbeat.active_hours]\ntimezone = \"Mars/Olympus\"\n",
+            "heartbeat.active_hours.timezone",
+        ),
+    ] {
+        let result = validate_toml_str(toml_str);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error && d.path == expected_path),
+            "expected error at {expected_path} for `{toml_str}`, got: {:?}",
+            result.diagnostics
+        );
+    }
+
+    let valid = "[heartbeat.active_hours]\nstart = \"08:00\"\nend = \"24:00\"\ntimezone = \"Europe/Berlin\"\n";
+    let result = validate_toml_str(valid);
+    assert!(
+        !result
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error),
+        "expected no errors for valid active_hours, got: {:?}",
+        result.diagnostics
+    );
+}

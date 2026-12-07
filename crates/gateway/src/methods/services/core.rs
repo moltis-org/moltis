@@ -391,6 +391,12 @@ pub(super) fn register(reg: &mut MethodRegistry) {
                                 format!("invalid heartbeat tool_controls: {msg}"),
                             ));
                         }
+                        if let Err((_, msg)) = patch.active_hours.validate() {
+                            return Err(ErrorShape::new(
+                                error_codes::INVALID_REQUEST,
+                                format!("invalid heartbeat active_hours: {msg}"),
+                            ));
+                        }
                         state.heartbeat_config = patch.clone();
                         patch
                     };

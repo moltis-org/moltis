@@ -758,5 +758,30 @@ async fn heartbeat_update_propagates_tool_controls_and_active_hours() {
         other => panic!("expected AgentTurn payload, got {other:?}"),
     }
 
+    // Unparseable active_hours must be rejected without mutating synced hours.
+    let invalid_hours_req = serde_json::json!({
+        "type": "req",
+        "id": "hb-ah-invalid",
+        "method": "heartbeat.update",
+        "params": {
+            "active_hours": {
+                "end": "24:00:00"
+            }
+        }
+    });
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        invalid_hours_req.to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let msg = ws.next().await.unwrap().unwrap();
+    let frame: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+    assert_eq!(
+        frame["ok"], false,
+        "invalid active_hours should be rejected: {frame:?}"
+    );
+    let synced_after = mock_cron.get_active_hours().unwrap();
+    assert_eq!(synced_after.end, "23:00");
+
     ws.close(None).await.ok();
 }

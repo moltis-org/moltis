@@ -382,6 +382,14 @@ pub(super) fn check_semantic_warnings(config: &MoltisConfig, diagnostics: &mut V
         &config.heartbeat.tool_controls,
         diagnostics,
     );
+    if let Err((subpath, message)) = config.heartbeat.active_hours.validate() {
+        diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            category: "invalid-value",
+            path: format!("heartbeat.active_hours{subpath}"),
+            message,
+        });
+    }
 
     // A zero workspace file limit would silently drop all AGENTS.md / TOOLS.md content.
     if config.chat.workspace_file_max_chars == 0 {
