@@ -140,6 +140,13 @@ fn detect_unquoted_shell_operator(command: &str) -> Option<&'static str> {
             b'&' if i + 1 < bytes.len() && bytes[i + 1] == b'&' => return Some("&&"),
             b'|' if i + 1 < bytes.len() && bytes[i + 1] == b'|' => return Some("||"),
             b'|' => return Some("|"),
+            b'>' if i + 1 < bytes.len() && bytes[i + 1] == b'>' => return Some(">>"),
+            b'>' => return Some(">"),
+            b'<' if i + 2 < bytes.len() && bytes[i + 1] == b'<' && bytes[i + 2] == b'<' => {
+                return Some("<<<");
+            },
+            b'<' if i + 1 < bytes.len() && bytes[i + 1] == b'<' => return Some("<<"),
+            b'<' => return Some("<"),
             b';' => {
                 // Reject standalone `;` or trailing `;` (e.g. `ls; pwd`), while
                 // allowing mid-word `;` like `--format=%H;%s`.
@@ -1051,6 +1058,10 @@ mod tests {
         let (program, args) = parse_remote_command(r#"printf "%s" "a && b | c > d""#).unwrap();
         assert_eq!(program, "printf");
         assert_eq!(args, ["%s", "a && b | c > d"]);
+
+        let (program, args) = parse_remote_command(r"printf %s a\>b").unwrap();
+        assert_eq!(program, "printf");
+        assert_eq!(args, ["%s", "a>b"]);
     }
 
     #[test]
@@ -1064,9 +1075,12 @@ mod tests {
             ("ls; pwd", ";"),
             ("ls ; pwd", ";"),
             ("echo hi > /tmp/out", ">"),
+            ("echo hi>/tmp/out", ">"),
             ("echo hi >\"/tmp/out\"", ">"),
             ("echo hi >> /tmp/out", ">>"),
+            ("echo hi>>/tmp/out", ">>"),
             ("cat < /tmp/in", "<"),
+            ("cat</tmp/in", "<"),
             ("git status 2>&1", "2>&1"),
             ("sleep 5 &", "&"),
             ("cd repo", "working_dir"),

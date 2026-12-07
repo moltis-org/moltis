@@ -111,7 +111,6 @@ impl ModelGroup {
 pub fn group_models(models: &[ModelEntry]) -> Vec<ModelGroup> {
     let mut groups: Vec<ModelGroup> = Vec::new();
     let mut index_by_base: HashMap<String, usize> = HashMap::new();
-    let mut supports_reasoning_flags: Vec<bool> = Vec::new();
 
     for entry in models {
         let (base_id, effort) = split_reasoning_suffix(&entry.id);
@@ -131,14 +130,12 @@ pub fn group_models(models: &[ModelEntry]) -> Vec<ModelGroup> {
                 efforts: Vec::new(),
                 preferred: entry.preferred,
             });
-            supports_reasoning_flags.push(entry.supports_reasoning);
             index_by_base.insert(base_id.to_string(), idx);
             idx
         };
 
         let group = &mut groups[group_idx];
         group.preferred |= entry.preferred;
-        supports_reasoning_flags[group_idx] |= entry.supports_reasoning;
 
         match effort {
             None => {
@@ -156,12 +153,8 @@ pub fn group_models(models: &[ModelEntry]) -> Vec<ModelGroup> {
         }
     }
 
-    for (group, supports_reasoning) in groups.iter_mut().zip(supports_reasoning_flags) {
-        if group.efforts.is_empty() && supports_reasoning {
-            group
-                .efforts
-                .extend(STANDARD_EFFORTS.iter().map(|tag| (*tag).to_string()));
-        } else if group.efforts.len() > 1 {
+    for group in &mut groups {
+        if group.efforts.len() > 1 {
             group
                 .efforts
                 .sort_by(|a, b| effort_sort_key(a).cmp(&effort_sort_key(b)));
@@ -413,7 +406,9 @@ mod tests {
     }
 
     #[test]
-    fn group_models_populates_standard_efforts_when_base_supports_reasoning_without_variants() {
+    fn group_models_does_not_invent_disabled_reasoning_variants() {
+        // When `models.list` omits `@reasoning-*` variants (e.g. because the user
+        // disabled them), grouping must not resurrect them as selectable choices.
         let raw = vec![entry(
             "deepseek::deepseek-flash",
             "deepseek",
@@ -424,8 +419,8 @@ mod tests {
 
         let groups = group_models(&raw);
         assert_eq!(groups.len(), 1);
-        assert!(groups[0].supports_reasoning());
-        assert_eq!(groups[0].efforts, STANDARD_EFFORTS);
+        assert!(!groups[0].supports_reasoning());
+        assert!(groups[0].efforts.is_empty());
     }
 
     #[test]
