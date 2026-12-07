@@ -245,12 +245,16 @@ impl BrowserPool {
         // Install pre-request CDP Fetch interception before any navigation so
         // HTTP redirects, link clicks, JS navigations, and subresources are
         // validated against the URL/SSRF policy before Chromium transmits them.
+        // Fail closed for Chromium-family engines; allow renderless CDP engines
+        // without Fetch support to fall back to action-level URL checks.
+        let require_interception = inst.kind.is_none_or(BrowserKind::supports_screenshots);
         crate::request_guard::install_request_interceptor(
             &page,
             self.config.allowed_domains.clone(),
             session_id,
+            require_interception,
         )
-        .await;
+        .await?;
 
         // Explicitly set viewport on page to ensure it matches config
         // (browser-level viewport may not always be applied to new pages)

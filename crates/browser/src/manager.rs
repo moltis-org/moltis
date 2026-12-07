@@ -276,8 +276,11 @@ impl BrowserManager {
         let current_url = page.url().await.ok().flatten().unwrap_or_default();
         if !current_url.is_empty()
             && current_url != "about:blank"
-            && let Err(err) =
-                validate_navigation_url(&current_url, &self.config.allowed_domains).await
+            && let Err(err) = crate::request_guard::validate_url_ssrf_policy(
+                &current_url,
+                &self.config.allowed_domains,
+            )
+            .await
         {
             let _ = page.goto("about:blank").await;
             return Err(err);
@@ -750,6 +753,7 @@ impl BrowserManager {
         let sid = require_session(session_id, "back")?;
 
         let page = self.pool.get_page(&sid).await?;
+        self.enforce_page_url_policy(&page).await?;
 
         page.evaluate("history.back()")
             .await
@@ -775,6 +779,7 @@ impl BrowserManager {
         let sid = require_session(session_id, "forward")?;
 
         let page = self.pool.get_page(&sid).await?;
+        self.enforce_page_url_policy(&page).await?;
 
         page.evaluate("history.forward()")
             .await

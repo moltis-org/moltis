@@ -32,9 +32,11 @@ pub(crate) fn truncate_url(url: &str) -> String {
     }
 }
 
-/// Validate a URL's syntax, scheme (`http`/`https` only), host presence, and
-/// absence of malformed LLM garbage.
-pub(crate) fn validate_url(url: &str) -> Result<(), Error> {
+/// Validate a URL's syntax, scheme (`http`/`https` only), and host presence.
+///
+/// Used for both LLM-supplied URLs and page-supplied URLs (redirects, clicks,
+/// scripts, subresources) without applying LLM-garbage heuristics.
+pub(crate) fn validate_url_syntax_and_scheme(url: &str) -> Result<url::Url, Error> {
     if url.is_empty() {
         return Err(Error::InvalidAction("URL cannot be empty".to_string()));
     }
@@ -58,6 +60,14 @@ pub(crate) fn validate_url(url: &str) -> Result<(), Error> {
             truncate_url(url)
         )));
     }
+
+    Ok(parsed)
+}
+
+/// Validate an LLM-supplied navigation URL: checks syntax, scheme, host
+/// presence, and rejects obvious LLM prompt/JSON leakage patterns.
+pub(crate) fn validate_url(url: &str) -> Result<(), Error> {
+    let _ = validate_url_syntax_and_scheme(url)?;
 
     let suspicious_patterns = [
         "}}}",           // JSON garbage
@@ -84,12 +94,11 @@ pub(crate) fn validate_url(url: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Full navigation URL policy check: validates syntax/scheme, checks
-/// `allowed_domains`, and when no explicit allowlist overrides it, enforces
-/// SSRF protection (blocking private, loopback, link-local, cloud-metadata,
-/// and IPv6-transition addresses — including DNS resolution checks).
-pub async fn validate_navigation_url(url: &str, allowed_domains: &[String]) -> Result<(), Error> {
-    validate_url(url)?;
+/// Enforce scheme, domain allowlist, and SSRF policy (including DNS resolution
+/// validation when `allowed_domains` is empty) on any URL without applying
+/// LLM-input garbage heuristics.
+pub async fn validate_url_ssrf_policy(url: &str, allowed_domains: &[String]) -> Result<(), Error> {
+    let parsed = validate_url_syntax_and_scheme(url)?;
 
     if !crate::types::is_domain_allowed(url, allowed_domains) {
         if allowed_domains.is_empty() {
@@ -106,9 +115,6 @@ pub async fn validate_navigation_url(url: &str, allowed_domains: &[String]) -> R
     }
 
     if allowed_domains.is_empty() {
-        let parsed = url::Url::parse(url).map_err(|e| {
-            Error::InvalidAction(format!("invalid URL '{}': {}", truncate_url(url), e))
-        })?;
         moltis_common::ssrf::ssrf_check(&parsed, &[])
             .await
             .map_err(|e| Error::NavigationFailed(e.to_string()))?;
@@ -117,10 +123,22 @@ pub async fn validate_navigation_url(url: &str, allowed_domains: &[String]) -> R
     Ok(())
 }
 
+/// Full navigation URL policy check for LLM-supplied `navigate` calls:
+/// validates syntax/scheme/LLM-garbage, checks `allowed_domains`, and enforces
+/// SSRF protection (including DNS resolution checks) when `allowed_domains` is
+/// empty.
+pub async fn validate_navigation_url(url: &str, allowed_domains: &[String]) -> Result<(), Error> {
+    validate_url(url)?;
+    validate_url_ssrf_policy(url, allowed_domains).await
+}
+
 /// Validate a paused CDP browser network request before Chromium sends it.
 ///
-/// - Document navigations (including HTTP redirects and JS-triggered
-///   navigations) must satisfy [`validate_navigation_url`].
+/// Does **not** apply LLM-garbage URL heuristics so legitimate page-supplied
+/// URLs (e.g. `https://example.com/js/functions.js`) are never falsely blocked.
+///
+/// - Document navigations (including HTTP redirects, link clicks, iframes, and
+///   JS-triggered navigations) must satisfy [`validate_url_ssrf_policy`].
 /// - Non-document subresources allow `data:`/`blob:` URIs and explicitly
 ///   allowlisted domains, while still blocking SSRF to private/loopback/
 ///   link-local/metadata/IPv6-transition targets and dangerous schemes.
@@ -140,10 +158,10 @@ pub async fn validate_browser_request_url(
         if !allowed_domains.is_empty() && crate::types::is_domain_allowed(url, allowed_domains) {
             return Ok(());
         }
-        return validate_navigation_url(url, &[]).await;
+        return validate_url_ssrf_policy(url, &[]).await;
     }
 
-    validate_navigation_url(url, allowed_domains).await
+    validate_url_ssrf_policy(url, allowed_domains).await
 }
 
 /// Install a CDP `Fetch.requestPaused` interceptor on `page` so every browser
@@ -151,41 +169,54 @@ pub async fn validate_browser_request_url(
 /// subresources — is validated against the URL/SSRF policy *before* Chromium
 /// transmits it on the wire.
 ///
-/// If the connected browser engine does not implement the CDP `Fetch` domain
-/// (e.g. minimal renderless CDP servers), logs a warning and falls back to
-/// action-level URL validation.
+/// When `require_interception` is `true` (Chromium-family browsers), failure to
+/// enable CDP `Fetch` interception fails closed so navigation cannot proceed
+/// unprotected. Renderless CDP engines that do not implement the `Fetch` domain
+/// pass `require_interception = false` and rely on action-level URL checks.
 pub(crate) async fn install_request_interceptor(
     page: &Page,
     allowed_domains: Vec<String>,
     session_id: &str,
-) {
+    require_interception: bool,
+) -> Result<(), Error> {
     let mut paused_events = match page.event_listener::<EventRequestPaused>().await {
         Ok(stream) => stream,
         Err(e) => {
+            if require_interception {
+                return Err(Error::LaunchFailed(format!(
+                    "failed to subscribe to CDP Fetch.requestPaused events for SSRF guard: {e}"
+                )));
+            }
             warn!(
                 session_id,
                 error = %e,
                 "failed to subscribe to CDP Fetch.requestPaused events; relying on action-level URL validation"
             );
-            return;
+            return Ok(());
         },
     };
 
     let enable = FetchEnableParams::builder()
         .pattern(
             RequestPattern::builder()
+                .url_pattern("*")
                 .request_stage(RequestStage::Request)
                 .build(),
         )
         .build();
 
     if let Err(e) = page.execute(enable).await {
+        if require_interception {
+            return Err(Error::LaunchFailed(format!(
+                "failed to enable CDP Fetch request interception for SSRF guard: {e}"
+            )));
+        }
         warn!(
             session_id,
             error = %e,
             "CDP Fetch.enable unsupported by browser engine; relying on action-level URL validation"
         );
-        return;
+        return Ok(());
     }
 
     let page_clone = page.clone();
@@ -231,6 +262,8 @@ pub(crate) async fn install_request_interceptor(
             });
         }
     });
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -260,6 +293,28 @@ mod tests {
                 "subresource request to {blocked} must be blocked"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn browser_request_url_allows_legitimate_page_scripts_without_llm_heuristics() {
+        // Legitimate subresources and redirected page paths containing substrings
+        // like `functions.` must not be blocked by LLM-garbage heuristics.
+        assert!(
+            validate_browser_request_url("https://8.8.8.8/js/functions.js", false, &[])
+                .await
+                .is_ok()
+        );
+        assert!(
+            validate_browser_request_url("https://8.8.8.8/docs/functions.html", true, &[])
+                .await
+                .is_ok()
+        );
+        // LLM-provided `navigate` input still rejects obvious LLM leakage.
+        assert!(
+            validate_navigation_url("https://8.8.8.8/path/functions.browser", &[])
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -295,7 +350,7 @@ mod tests {
                 .is_ok()
         );
         assert!(
-            validate_browser_request_url("http://127.0.0.1:8080/app.js", false, &allowed)
+            validate_browser_request_url("http://127.0.0.1:8080/js/functions.js", false, &allowed)
                 .await
                 .is_ok()
         );
