@@ -76,6 +76,19 @@ approval_mode = "always"  # always require approval
 **Recommendation**: Keep `approval_mode = "smart"` (the default) for most use
 cases. Only use `"never"` in fully automated, sandboxed environments.
 
+When `allowlist` is empty in `"smart"` (`"on-miss"`) mode, Moltis auto-approves
+only strictly read-only built-in utilities (excluding interpreters and
+file-writing tools such as `awk`, `sed`, `xargs`, `tee`, `env`, `command`,
+`sort`, `uniq`, and `yq`) when the command has no shell chaining (`;`, `&&`,
+`||`, `&`, newlines), redirections (`>`, `<`), subshells, or command
+substitutions (`$(...)`, backticks). Simple pipelines (`|`) are auto-approved
+only when every segment is independently safe.
+
+When a non-empty `allowlist` is configured, it is authoritative in both
+`"on-miss"` and `"never"` modes: built-in safe binaries do not bypass the
+explicit allowlist, and chained/redirected commands never match a single-command
+allowlist entry.
+
 ### Built-in Dangerous Command Blocklist
 
 Even with `approval_mode = "never"` or `security_level = "full"`, Moltis

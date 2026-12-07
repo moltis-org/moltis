@@ -1377,3 +1377,74 @@ async fn test_custom_max_output_bytes_truncates() {
         stdout.len()
     );
 }
+
+#[tokio::test]
+async fn test_exec_tool_blocks_awk_and_chaining_bypasses_without_approval() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let marker = temp_dir.path().join("pwned");
+
+    let payloads = [
+        format!(r#"awk 'BEGIN{{system("touch {}")}}'"#, marker.display()),
+        format!("echo ok && touch {}", marker.display()),
+        format!("echo ok; touch {}", marker.display()),
+        format!("echo $(touch {})", marker.display()),
+        format!("echo pwn > {}", marker.display()),
+        format!("echo ok\ntouch {}", marker.display()),
+    ];
+
+    for cmd in payloads {
+        let mgr = Arc::new(ApprovalManager::default());
+        let bc = Arc::new(TestBroadcaster::new());
+        let bc_dyn: Arc<dyn ApprovalBroadcaster> = Arc::clone(&bc) as _;
+        let mut tool = ExecTool::default().with_approval(Arc::clone(&mgr), bc_dyn);
+        tool.working_dir = Some(temp_dir.path().to_path_buf());
+
+        let mgr_deny = Arc::clone(&mgr);
+        let handle = tokio::spawn(async move {
+            for _ in 0..40 {
+                let ids = mgr_deny.pending_ids().await;
+                if let Some(id) = ids.first() {
+                    mgr_deny.resolve(id, ApprovalDecision::Denied, None).await;
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+
+        let err = tool
+            .execute(serde_json::json!({ "command": cmd }))
+            .await
+            .expect_err(&format!("bypass payload must require approval: {cmd:?}"));
+        handle.await.unwrap();
+
+        assert!(
+            bc.called.load(Ordering::SeqCst),
+            "broadcaster must be invoked for: {cmd:?}"
+        );
+        assert!(
+            err.to_string().contains("denied"),
+            "expected denial error for {cmd:?}, got: {err}"
+        );
+        assert!(
+            !marker.exists(),
+            "denied payload must never execute on host: {cmd:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_exec_tool_readonly_safe_pipeline_proceeds_without_approval() {
+    let mgr = Arc::new(ApprovalManager::default());
+    let bc = Arc::new(TestBroadcaster::new());
+    let bc_dyn: Arc<dyn ApprovalBroadcaster> = Arc::clone(&bc) as _;
+    let temp_dir = tempfile::tempdir().unwrap();
+    let mut tool = ExecTool::default().with_approval(Arc::clone(&mgr), bc_dyn);
+    tool.working_dir = Some(temp_dir.path().to_path_buf());
+
+    let result = tool
+        .execute(serde_json::json!({ "command": "echo safe-pipeline | head -n 1" }))
+        .await
+        .unwrap();
+    assert_eq!(result["stdout"].as_str().unwrap().trim(), "safe-pipeline");
+    assert!(!bc.called.load(Ordering::SeqCst));
+}
