@@ -1,5 +1,26 @@
 use super::*;
 
+fn json_passkey_finish_body(setup_code: Option<&str>) -> String {
+    let mut payload = serde_json::json!({
+        "challenge_id": "test-challenge",
+        "name": "Test Passkey",
+        "credential": {
+            "id": "Y3JlZC1pZA",
+            "rawId": "Y3JlZC1pZA",
+            "type": "public-key",
+            "response": {
+                "attestationObject": "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YVk",
+                "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIn0"
+            },
+            "extensions": {}
+        }
+    });
+    if let Some(code) = setup_code {
+        payload["setup_code"] = serde_json::Value::String(code.to_owned());
+    }
+    payload.to_string()
+}
+
 /// Start a test server backed by a persistent SQLite file on disk, optionally
 /// running the real startup setup-code initialization.
 #[cfg(feature = "web-ui")]
@@ -176,7 +197,9 @@ pub(super) async fn reset_and_restart_behind_proxy_requires_new_setup_code() {
     assert_eq!(stale_code_resp.status(), 403);
     assert!(!store2.is_setup_complete());
 
-    // 5. Remote passkey setup WITHOUT setup code must also fail with 403.
+    // 5. Remote passkey setup (both begin and finish) WITHOUT or WITH wrong setup
+    // code must fail with 403; providing the valid setup code passes setup-code
+    // validation (reaching 501 passkeys-not-configured on this test server).
     let passkey_resp = client
         .post(format!(
             "http://{addr2}/api/auth/setup/passkey/register/begin"
@@ -187,6 +210,43 @@ pub(super) async fn reset_and_restart_behind_proxy_requires_new_setup_code() {
         .await
         .unwrap();
     assert_eq!(passkey_resp.status(), 403);
+
+    let passkey_finish_missing = client
+        .post(format!(
+            "http://{addr2}/api/auth/setup/passkey/register/finish"
+        ))
+        .header("Content-Type", "application/json")
+        .body(json_passkey_finish_body(None))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(passkey_finish_missing.status(), 403);
+
+    let passkey_finish_wrong = client
+        .post(format!(
+            "http://{addr2}/api/auth/setup/passkey/register/finish"
+        ))
+        .header("Content-Type", "application/json")
+        .body(json_passkey_finish_body(Some(&wrong_code)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(passkey_finish_wrong.status(), 403);
+
+    let passkey_finish_valid = client
+        .post(format!(
+            "http://{addr2}/api/auth/setup/passkey/register/finish"
+        ))
+        .header("Content-Type", "application/json")
+        .body(json_passkey_finish_body(Some(&new_code)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        passkey_finish_valid.status(),
+        501,
+        "valid setup code on passkey finish should pass setup-code gate and reach WebAuthn check"
+    );
 
     // 6. Remote setup WITH the post-restart setup code succeeds.
     let operator_password = generated_password();
@@ -351,7 +411,7 @@ pub(super) async fn remote_setup_refused_when_no_setup_code_is_active() {
     assert_eq!(resp_guessed.status(), 403);
     assert!(!store2.is_setup_complete());
 
-    // Remote passkey setup begin is also refused.
+    // Remote passkey setup begin and finish are also refused when no code is active.
     let resp_passkey = client
         .post(format!(
             "http://{addr2}/api/auth/setup/passkey/register/begin"
@@ -362,6 +422,28 @@ pub(super) async fn remote_setup_refused_when_no_setup_code_is_active() {
         .await
         .unwrap();
     assert_eq!(resp_passkey.status(), 403);
+
+    let resp_passkey_finish_missing = client
+        .post(format!(
+            "http://{addr2}/api/auth/setup/passkey/register/finish"
+        ))
+        .header("Content-Type", "application/json")
+        .body(json_passkey_finish_body(None))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_passkey_finish_missing.status(), 403);
+
+    let resp_passkey_finish_guessed = client
+        .post(format!(
+            "http://{addr2}/api/auth/setup/passkey/register/finish"
+        ))
+        .header("Content-Type", "application/json")
+        .body(json_passkey_finish_body(Some("12345678")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_passkey_finish_guessed.status(), 403);
 
     std::mem::forget(tmp);
 }
@@ -457,6 +539,17 @@ pub(super) async fn expired_setup_code_rejected_with_410_on_password_and_passkey
         .await
         .unwrap();
     assert_eq!(pk_resp.status(), 410);
+
+    let pk_finish_resp = client
+        .post(format!(
+            "http://{addr}/api/auth/setup/passkey/register/finish"
+        ))
+        .header("Content-Type", "application/json")
+        .body(json_passkey_finish_body(Some(&code)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pk_finish_resp.status(), 410);
 }
 
 /// Non-regression: on a localhost-only server after reset + restart, direct
