@@ -165,7 +165,8 @@ impl OpenAiProvider {
         let mut body = serde_json::json!({
             "model": self.model,
             "input": input,
-            "max_output_tokens": 1,
+            // OpenAI's Responses API enforces a minimum of 16 for max_output_tokens.
+            "max_output_tokens": 16,
         });
 
         if let Some(instructions) = instructions {
@@ -295,14 +296,20 @@ impl OpenAiProvider {
         self.timed_probe_chat_completions().await
     }
 
-    /// Run `probe_chat_completions()` with the configured `probe_timeout()`.
+    /// Run the configured wire API probe with the configured `probe_timeout()`.
     async fn timed_probe_chat_completions(&self) -> anyhow::Result<()> {
         let timeout = self.probe_timeout_duration();
-        tokio::time::timeout(timeout, self.probe_chat_completions())
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!("Connection timed out after {} seconds", timeout.as_secs())
-            })?
+        let fut = async {
+            match self.wire_api {
+                moltis_config::schema::WireApi::Responses => self.probe_responses().await,
+                moltis_config::schema::WireApi::ChatCompletions => {
+                    self.probe_chat_completions().await
+                },
+            }
+        };
+        tokio::time::timeout(timeout, fut).await.map_err(|_| {
+            anyhow::anyhow!("Connection timed out after {} seconds", timeout.as_secs())
+        })?
     }
 
     pub(crate) fn probe_timeout_duration(&self) -> Duration {

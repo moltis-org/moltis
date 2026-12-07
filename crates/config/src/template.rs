@@ -171,9 +171,10 @@ loopback_http = true                # Plain HTTP on loopback binds: http://local
 # [providers.openai]
 # enabled = true
 # api_key = "sk-..."                          # Or set OPENAI_API_KEY env var
-# models = ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"]  # Preferred models shown first
+# models = ["gpt-6.2-sol", "gpt-6-luna", "gpt-5.6-sol"]  # Preferred models shown first
 # fetch_models = true
 # stream_transport = "sse"                     # "sse" | "websocket" | "auto"
+# wire_api = "chat-completions"                # "chat-completions" | "responses"
 # base_url = "https://api.openai.com/v1"     # API endpoint (change for Azure, etc.)
 # alias = "openai"
 

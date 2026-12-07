@@ -17,7 +17,8 @@ use {
             ResponsesStreamState, SseLineResult, StreamingToolState, finalize_responses_stream,
             finalize_stream, parse_openai_compat_usage_from_payload, parse_responses_completion,
             parse_tool_calls, process_openai_sse_line, process_responses_sse_line,
-            split_responses_instructions_and_input, to_openai_tools, to_responses_api_tools,
+            split_responses_instructions_and_input_for_model, to_openai_tools,
+            to_responses_api_tools,
         },
         diagnostics::{
             CopilotTokenResponse, completion_to_stream_events, is_responses_api_required_error,
@@ -626,7 +627,8 @@ async fn collect_streamed_responses_completion(
     messages: &[ChatMessage],
     tools: &[serde_json::Value],
 ) -> anyhow::Result<CompletionResponse> {
-    let (instructions, input) = split_responses_instructions_and_input(messages.to_vec());
+    let (instructions, input) =
+        split_responses_instructions_and_input_for_model(model, messages.to_vec());
 
     let mut body = serde_json::json!({
         "model": model,
@@ -986,7 +988,8 @@ impl GitHubCopilotProvider {
             .await;
         }
 
-        let (instructions, input) = split_responses_instructions_and_input(messages.to_vec());
+        let (instructions, input) =
+            split_responses_instructions_and_input_for_model(&self.model, messages.to_vec());
 
         let mut body = serde_json::json!({
             "model": self.model,
@@ -1081,7 +1084,8 @@ impl GitHubCopilotProvider {
             };
 
             let original_messages = messages.clone();
-            let (instructions, input) = split_responses_instructions_and_input(messages);
+            let (instructions, input) =
+                split_responses_instructions_and_input_for_model(&self.model, messages);
 
             let mut body = serde_json::json!({
                 "model": self.model,

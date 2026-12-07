@@ -1095,3 +1095,102 @@ fn sanitize_draft07_schema_strips_unsupported_keywords() {
     // The root `type: object` must survive.
     assert_eq!(schema["type"], "object");
 }
+
+#[test]
+fn derive_prompt_cache_key_is_stable_bounded_and_hides_raw_session_key() {
+    use super::derive_prompt_cache_key;
+
+    assert!(derive_prompt_cache_key("").is_none());
+    assert!(derive_prompt_cache_key("   \t\n  ").is_none());
+
+    let Some(k1) = derive_prompt_cache_key("telegram:bot1:dm:+15551234567") else {
+        panic!("expected key for non-empty session");
+    };
+    let Some(k2) = derive_prompt_cache_key("  telegram:bot1:dm:+15551234567  ") else {
+        panic!("expected key for trimmed session");
+    };
+    let Some(other) = derive_prompt_cache_key("telegram:bot1:dm:+15559876543") else {
+        panic!("expected key for second session");
+    };
+
+    assert_eq!(k1, k2, "prompt_cache_key must be stable across calls");
+    assert_ne!(k1, other, "distinct sessions must produce distinct keys");
+    assert_eq!(
+        k1.len(),
+        64,
+        "SHA-256 hex digest fits OpenAI's 64-char limit"
+    );
+    assert!(k1.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(!k1.contains("5551234567"));
+
+    let very_long = "session:".to_string() + &"a".repeat(500);
+    let Some(long_key) = derive_prompt_cache_key(&very_long) else {
+        panic!("expected key for long session");
+    };
+    assert_eq!(long_key.len(), 64);
+}
+
+#[test]
+fn to_responses_api_tools_sorts_deterministically_by_name() {
+    let tool_z = serde_json::json!({
+        "name": "zeta_tool",
+        "description": "Zeta",
+        "parameters": { "type": "object", "properties": { "b": { "type": "string" }, "a": { "type": "string" } } }
+    });
+    let tool_a = serde_json::json!({
+        "name": "alpha_tool",
+        "description": "Alpha",
+        "parameters": { "type": "object", "properties": {} }
+    });
+    let tool_m = serde_json::json!({
+        "name": "middle_tool",
+        "description": "Middle",
+        "parameters": { "type": "object", "properties": {} }
+    });
+
+    let first = to_responses_api_tools(&[tool_z.clone(), tool_a.clone(), tool_m.clone()]);
+    let second = to_responses_api_tools(&[tool_m, tool_z, tool_a]);
+
+    let first_json = serde_json::to_string(&first).unwrap_or_default();
+    let second_json = serde_json::to_string(&second).unwrap_or_default();
+    assert_eq!(
+        first_json, second_json,
+        "tool serialization must be byte-identical regardless of input order"
+    );
+    let names: Vec<&str> = first.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(names, vec!["alpha_tool", "middle_tool", "zeta_tool"]);
+}
+
+#[test]
+fn split_responses_instructions_for_gpt6_2_uses_leading_developer_message() {
+    use {
+        super::split_responses_instructions_and_input_for_model, moltis_agents::model::ChatMessage,
+    };
+
+    let messages = vec![
+        ChatMessage::system("System part 1"),
+        ChatMessage::system("System part 2"),
+        ChatMessage::user("Hello"),
+    ];
+
+    let (instructions, input) =
+        split_responses_instructions_and_input_for_model("gpt-6.2-sol", messages.clone());
+    assert!(instructions.is_none());
+    assert_eq!(input.len(), 2);
+    assert_eq!(input[0]["role"], "developer");
+    assert_eq!(input[0]["content"][0]["type"], "input_text");
+    assert_eq!(
+        input[0]["content"][0]["text"],
+        "System part 1\n\nSystem part 2"
+    );
+    assert_eq!(input[1]["role"], "user");
+
+    let (legacy_instructions, legacy_input) =
+        split_responses_instructions_and_input_for_model("gpt-5.6-sol", messages);
+    assert_eq!(
+        legacy_instructions.as_deref(),
+        Some("System part 1\n\nSystem part 2")
+    );
+    assert_eq!(legacy_input.len(), 1);
+    assert_eq!(legacy_input[0]["role"], "user");
+}

@@ -43,7 +43,8 @@ pub enum ToolChoice {
     Tool { name: String },
 }
 
-/// Per-agent-run controls for tool visibility and provider tool selection.
+/// Per-agent-run controls for tool visibility, provider tool selection, and
+/// request-scoped session affinity (e.g. prompt cache routing).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentToolControls {
@@ -51,6 +52,10 @@ pub struct AgentToolControls {
     pub active_tools: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<ToolChoice>,
+    /// Runtime session identifier used by providers for stable per-session
+    /// prompt cache routing (never persisted to config files).
+    #[serde(skip)]
+    pub session_key: Option<String>,
 }
 
 impl AgentToolControls {
@@ -83,9 +88,17 @@ impl AgentToolControls {
                 }
             });
 
+        let session_key = context
+            .get("_session_key")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_string);
+
         Self {
             active_tools,
             tool_choice,
+            session_key,
         }
     }
 
@@ -661,5 +674,20 @@ mod tests {
     fn tool_controls_none_context_returns_default() {
         let controls = AgentToolControls::from_tool_context(None);
         assert!(controls.is_empty());
+        assert!(controls.session_key.is_none());
+    }
+
+    #[test]
+    fn tool_controls_extracts_session_key_and_skips_serialization() {
+        let context = serde_json::json!({
+            "_session_key": "  session:abc-123  "
+        });
+        let controls = AgentToolControls::from_tool_context(Some(&context));
+        assert_eq!(controls.session_key.as_deref(), Some("session:abc-123"));
+        assert!(controls.is_empty());
+
+        let serialized = serde_json::to_string(&controls).unwrap_or_default();
+        assert!(!serialized.contains("session_key"));
+        assert!(!serialized.contains("session:abc-123"));
     }
 }

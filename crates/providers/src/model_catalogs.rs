@@ -442,11 +442,18 @@ mod tests {
     }
 
     #[test]
-    fn openai_catalog_includes_gpt_5_6_models() {
+    fn openai_catalog_includes_gpt_5_6_and_gpt_6_models() {
         let models = crate::openai::default_model_catalog();
         let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
 
-        for model_id in ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"] {
+        for model_id in [
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6-luna",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
+        ] {
             assert!(
                 ids.contains(&model_id),
                 "missing {model_id} in OpenAI defaults"
