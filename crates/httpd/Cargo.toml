@@ -122,7 +122,7 @@ web-ui = ["moltis-gateway/web-ui"]
 moltis-client               = { workspace = true }
 moltis-code-index.workspace = true
 moltis-providers            = { workspace = true }
-moltis-web                  = { workspace = true }
+moltis-web                  = { features = ["cloudflare-tunnel", "netbird", "ngrok", "tailscale"], workspace = true }
 serial_test                 = { workspace = true }
 sqlx                        = { workspace = true }
 tower                       = { workspace = true }

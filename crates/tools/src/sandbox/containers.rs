@@ -222,10 +222,22 @@ pub fn sandbox_image_tag(repo: &str, base: &str, packages: &[String]) -> String 
 }
 
 pub(crate) fn is_sandbox_image_tag(tag: &str) -> bool {
-    let Some((repo, _)) = tag.split_once(':') else {
+    let Some((repo, image_tag)) = tag.split_once(':') else {
         return false;
     };
-    repo.ends_with("-sandbox")
+    if repo.is_empty()
+        || image_tag.is_empty()
+        || repo.starts_with('-')
+        || image_tag.starts_with('-')
+        || !repo.ends_with("-sandbox")
+    {
+        return false;
+    }
+    repo.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+        && image_tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 /// Return the deterministic image tag for the current sandbox config when the
@@ -411,6 +423,20 @@ pub async fn remove_sandbox_image(tag: &str) -> Result<()> {
             "refusing to remove non-sandbox image: {tag}"
         )));
     }
+    // Resolve against locally installed sandbox images reported by the runtime
+    // instead of forwarding caller-supplied strings directly to container CLIs.
+    let normalized_tag = tag.strip_prefix("localhost/").unwrap_or(tag);
+    let Some(installed) = list_sandbox_images()
+        .await?
+        .into_iter()
+        .find(|img| img.tag == normalized_tag)
+    else {
+        return Ok(());
+    };
+    remove_verified_sandbox_image(&installed.tag).await
+}
+
+async fn remove_verified_sandbox_image(tag: &str) -> Result<()> {
     // OCI-compatible CLIs (docker, podman) + Apple Container.
     let all_clis: Vec<&str> = OCI_COMPATIBLE_CLIS
         .iter()
@@ -449,7 +475,7 @@ pub async fn clean_sandbox_images() -> Result<usize> {
     let images = list_sandbox_images().await?;
     let count = images.len();
     for img in &images {
-        remove_sandbox_image(&img.tag).await?;
+        remove_verified_sandbox_image(&img.tag).await?;
     }
     Ok(count)
 }

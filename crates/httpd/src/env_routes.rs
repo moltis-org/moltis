@@ -1,6 +1,6 @@
 use {
     axum::{
-        Json,
+        Extension, Json,
         extract::{Path, State},
         http::StatusCode,
         response::{IntoResponse, Response},
@@ -8,7 +8,7 @@ use {
     serde::Serialize,
 };
 
-use moltis_gateway::auth::EnvVarEntry;
+use moltis_gateway::auth::{AuthIdentity, EnvVarEntry};
 
 // ── Typed responses ──────────────────────────────────────────────────────────
 
@@ -18,6 +18,7 @@ const ENV_KEY_INVALID: &str = "ENV_KEY_INVALID";
 const ENV_LIST_FAILED: &str = "ENV_LIST_FAILED";
 const ENV_SET_FAILED: &str = "ENV_SET_FAILED";
 const ENV_DELETE_FAILED: &str = "ENV_DELETE_FAILED";
+const INSUFFICIENT_SCOPE: &str = "INSUFFICIENT_SCOPE";
 
 /// Successful mutation response (`{"ok": true}`).
 #[derive(Serialize)]
@@ -56,6 +57,14 @@ impl ApiError {
     fn bad_request(code: &'static str, msg: &str) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
+            code,
+            message: msg.into(),
+        }
+    }
+
+    fn forbidden(code: &'static str, msg: &str) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
             code,
             message: msg.into(),
         }
@@ -102,10 +111,23 @@ impl IntoResponse for EnvListResponse {
 
 // ── Route handlers ───────────────────────────────────────────────────────────
 
+fn require_env_admin(identity: Option<&AuthIdentity>) -> Result<(), ApiError> {
+    if crate::auth_middleware::require_admin_scope(identity).is_ok() {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(
+            INSUFFICIENT_SCOPE,
+            "operator.admin scope required",
+        ))
+    }
+}
+
 /// List all environment variables (names only, no values).
 pub async fn env_list(
+    identity: Option<Extension<AuthIdentity>>,
     State(state): State<crate::server::AppState>,
 ) -> Result<EnvListResponse, ApiError> {
+    require_env_admin(identity.as_deref())?;
     let store = state.gateway.credential_store.as_ref().ok_or_else(|| {
         ApiError::service_unavailable(ENV_STORE_UNAVAILABLE, "no credential store")
     })?;
@@ -119,9 +141,11 @@ pub async fn env_list(
 
 /// Set (upsert) an environment variable.
 pub async fn env_set(
+    identity: Option<Extension<AuthIdentity>>,
     State(state): State<crate::server::AppState>,
     Json(body): Json<serde_json::Value>,
 ) -> Result<OkResponse, ApiError> {
+    require_env_admin(identity.as_deref())?;
     let store = state.gateway.credential_store.as_ref().ok_or_else(|| {
         ApiError::service_unavailable(ENV_STORE_UNAVAILABLE, "no credential store")
     })?;
@@ -159,9 +183,11 @@ pub async fn env_set(
 
 /// Delete an environment variable by id.
 pub async fn env_delete(
+    identity: Option<Extension<AuthIdentity>>,
     State(state): State<crate::server::AppState>,
     Path(id): Path<i64>,
 ) -> Result<OkResponse, ApiError> {
+    require_env_admin(identity.as_deref())?;
     let store = state.gateway.credential_store.as_ref().ok_or_else(|| {
         ApiError::service_unavailable(ENV_STORE_UNAVAILABLE, "no credential store")
     })?;

@@ -6,20 +6,25 @@
 
 use {
     axum::{
-        Json, Router,
+        Extension, Json, Router,
         body::Bytes,
         extract::Query,
         http::{StatusCode, header},
+        middleware::from_fn,
         response::IntoResponse,
         routing::{get, post},
     },
+    moltis_gateway::auth::AuthIdentity,
     moltis_portable::{ConflictStrategy, ExportOptions, ImportOptions},
     serde::Deserialize,
     tokio_util::io::ReaderStream,
     tracing::warn,
 };
 
-use crate::AppState;
+use crate::{
+    AppState,
+    auth_middleware::{require_admin_middleware, require_admin_scope},
+};
 
 /// Maximum import archive size: 2 GB.
 const MAX_IMPORT_SIZE: usize = 2 * 1024 * 1024 * 1024;
@@ -56,14 +61,24 @@ pub fn data_router() -> Router<AppState> {
             post(import_preview_handler)
                 .layer(axum::extract::DefaultBodyLimit::max(MAX_IMPORT_SIZE)),
         )
+        .route_layer(from_fn(require_admin_middleware))
 }
 
 /// `GET /api/data/export`
 ///
+/// Requires `operator.admin` scope because the archive may include
+/// `provider_keys.json`, configuration, databases, and private workspace data.
+///
 /// Writes the archive to a temporary file, then streams it to the client.
 /// This avoids buffering the entire archive in memory while still allowing
 /// the synchronous `tar`/`flate2` writers to work naturally.
-async fn export_handler(Query(query): Query<ExportQuery>) -> impl IntoResponse {
+async fn export_handler(
+    identity: Option<Extension<AuthIdentity>>,
+    Query(query): Query<ExportQuery>,
+) -> impl IntoResponse {
+    if let Err(resp) = require_admin_scope(identity.as_deref()) {
+        return resp.into_response();
+    }
     let config_dir = match moltis_config::config_dir() {
         Some(d) => d,
         None => {
@@ -159,16 +174,32 @@ async fn export_handler(Query(query): Query<ExportQuery>) -> impl IntoResponse {
 }
 
 /// `POST /api/data/import`
-async fn import_handler(Query(query): Query<ImportQuery>, body: Bytes) -> impl IntoResponse {
-    run_import(query, body, false).await
-}
-
-/// `POST /api/data/import/preview`
-async fn import_preview_handler(
+///
+/// Requires `operator.admin` scope because importing can overwrite config,
+/// credentials, databases, and workspace files.
+async fn import_handler(
+    identity: Option<Extension<AuthIdentity>>,
     Query(query): Query<ImportQuery>,
     body: Bytes,
 ) -> impl IntoResponse {
-    run_import(query, body, true).await
+    if let Err(resp) = require_admin_scope(identity.as_deref()) {
+        return resp.into_response();
+    }
+    run_import(query, body, false).await.into_response()
+}
+
+/// `POST /api/data/import/preview`
+///
+/// Requires `operator.admin` scope.
+async fn import_preview_handler(
+    identity: Option<Extension<AuthIdentity>>,
+    Query(query): Query<ImportQuery>,
+    body: Bytes,
+) -> impl IntoResponse {
+    if let Err(resp) = require_admin_scope(identity.as_deref()) {
+        return resp.into_response();
+    }
+    run_import(query, body, true).await.into_response()
 }
 
 async fn run_import(query: ImportQuery, body: Bytes, dry_run: bool) -> impl IntoResponse {

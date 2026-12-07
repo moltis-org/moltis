@@ -861,6 +861,18 @@ fn test_rebuildable_sandbox_image_tag_returns_deterministic_tag() {
     );
 }
 
+#[test]
+fn test_is_sandbox_image_tag_rejects_flags_and_invalid_chars() {
+    assert!(is_sandbox_image_tag("moltis-main-sandbox:abc123"));
+    assert!(is_sandbox_image_tag("localhost/moltis-sandbox:v1.2_3"));
+    assert!(!is_sandbox_image_tag("ubuntu:25.10"));
+    assert!(!is_sandbox_image_tag("moltis-sandbox:"));
+    assert!(!is_sandbox_image_tag("--force-sandbox:abc"));
+    assert!(!is_sandbox_image_tag("moltis-sandbox:-force"));
+    assert!(!is_sandbox_image_tag("moltis-sandbox:abc;rm"));
+    assert!(!is_sandbox_image_tag("moltis-sandbox:abc def"));
+}
+
 #[tokio::test]
 async fn test_no_sandbox_build_image_is_noop() {
     let sandbox = NoSandbox;

@@ -6,7 +6,7 @@
 use async_graphql::{Context, Object, Result};
 
 use crate::{
-    context::{require_admin, require_read},
+    context::{require_admin, require_read, require_scope, require_write, scopes},
     error::{from_service, from_service_json},
     scalars::Json,
     services,
@@ -234,6 +234,7 @@ impl NodeQuery {
 
     /// List pending pairing requests.
     async fn pair_requests(&self, ctx: &Context<'_>) -> Result<Json> {
+        require_scope(ctx, scopes::PAIRING)?;
         // Pairing request shape varies by transport.
         let s = services!(ctx);
         from_service_json(
@@ -327,6 +328,7 @@ impl SessionQuery {
 
     /// Resolve or auto-create a session.
     async fn resolve(&self, ctx: &Context<'_>, key: String) -> Result<SessionEntry> {
+        require_write(ctx)?;
         let s = services!(ctx);
         from_service(s.session.resolve(serde_json::json!({ "key": key })).await)
     }
@@ -583,6 +585,7 @@ impl SkillsQuery {
 
     /// Get skills binaries.
     async fn bins(&self, ctx: &Context<'_>) -> Result<Json> {
+        require_admin(ctx)?;
         let s = services!(ctx);
         // Binary dependency info varies by platform.
         from_service_json(s.skills.bins().await)
@@ -752,12 +755,14 @@ pub struct ExecApprovalQuery;
 impl ExecApprovalQuery {
     /// Get execution approval settings.
     async fn get(&self, ctx: &Context<'_>) -> Result<ExecApprovalConfig> {
+        require_admin(ctx)?;
         let s = services!(ctx);
         from_service(s.exec_approval.get().await)
     }
 
     /// Get node-specific approval settings.
     async fn node_config(&self, ctx: &Context<'_>) -> Result<ExecNodeConfig> {
+        require_admin(ctx)?;
         let s = services!(ctx);
         from_service(s.exec_approval.node_get(serde_json::json!({})).await)
     }
@@ -879,7 +884,8 @@ pub struct DeviceQuery;
 #[Object]
 impl DeviceQuery {
     /// List paired devices.
-    async fn pair_requests(&self, _ctx: &Context<'_>) -> Result<Json> {
+    async fn pair_requests(&self, ctx: &Context<'_>) -> Result<Json> {
+        require_scope(ctx, scopes::PAIRING)?;
         // Device pairing info varies by transport type.
         from_service_json(Ok(serde_json::json!([])))
     }

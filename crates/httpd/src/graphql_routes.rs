@@ -4,14 +4,14 @@
 //! GraphiQL on GET `/graphql`, query/mutation execution on POST `/graphql`,
 //! and WebSocket subscriptions on GET `/graphql`.
 
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
 use {
     async_graphql::http::{GraphiQLPlugin, GraphiQLSource},
     async_trait::async_trait,
     axum::{
         Extension, Json,
-        extract::{FromRequestParts, Request, State, WebSocketUpgrade},
+        extract::{ConnectInfo, FromRequestParts, Request, State, WebSocketUpgrade},
         http::{HeaderMap, StatusCode, header},
         response::{Html, IntoResponse, Response},
     },
@@ -24,7 +24,10 @@ use moltis_gateway::{
     state::GatewayState,
 };
 
-use crate::server::AppState;
+use crate::{
+    auth_middleware,
+    server::{AppState, is_same_origin, websocket_origin_host},
+};
 
 /// `SystemInfoService` implementation backed by the gateway's live state.
 ///
@@ -250,11 +253,21 @@ impl moltis_service_traits::SystemInfoService for GatewaySystemInfoService {
     }
 }
 
-fn resolve_graphql_auth(
+async fn resolve_graphql_auth(
     state: &AppState,
     identity: Option<&AuthIdentity>,
+    headers: &HeaderMap,
+    remote_addr: Option<SocketAddr>,
 ) -> Result<moltis_graphql::GqlAuth, Box<Response>> {
-    resolve_graphql_auth_inner(state.gateway.credential_store.is_some(), identity)
+    match auth_middleware::resolve_request_identity(&state.gateway, identity, headers, remote_addr)
+        .await
+    {
+        Ok(Some(id)) => {
+            resolve_graphql_auth_inner(state.gateway.credential_store.is_some(), Some(&id))
+        },
+        Ok(None) => Ok(moltis_graphql::GqlAuth::unrestricted()),
+        Err(()) => resolve_graphql_auth_inner(true, None),
+    }
 }
 
 fn resolve_graphql_auth_inner(
@@ -277,6 +290,16 @@ fn resolve_graphql_auth_inner(
     }
 }
 
+fn is_valid_graphql_ws_origin(headers: &HeaderMap, behind_proxy: bool) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let Some(host) = websocket_origin_host(headers, behind_proxy) else {
+        return false;
+    };
+    is_same_origin(origin, &host)
+}
+
 /// Handle GET `/graphql`:
 ///
 /// - Standard HTTP GET: returns GraphiQL.
@@ -289,7 +312,26 @@ pub async fn graphql_get_handler(State(state): State<AppState>, req: Request) ->
     let (mut parts, _body) = req.into_parts();
 
     if is_websocket_upgrade_request(&parts.headers) {
-        let gql_auth = match resolve_graphql_auth(&state, parts.extensions.get::<AuthIdentity>()) {
+        if !is_valid_graphql_ws_origin(&parts.headers, state.gateway.behind_proxy) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "cross-origin WebSocket upgrade rejected" })),
+            )
+                .into_response();
+        }
+
+        let remote_addr = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(addr)| *addr);
+        let gql_auth = match resolve_graphql_auth(
+            &state,
+            parts.extensions.get::<AuthIdentity>(),
+            &parts.headers,
+            remote_addr,
+        )
+        .await
+        {
             Ok(auth) => auth,
             Err(resp) => return *resp,
         };
@@ -314,6 +356,8 @@ pub async fn graphql_get_handler(State(state): State<AppState>, req: Request) ->
 /// Handle GraphQL queries and mutations.
 pub async fn graphql_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     identity: Option<Extension<AuthIdentity>>,
     req: async_graphql_axum::GraphQLRequest,
 ) -> impl IntoResponse {
@@ -321,7 +365,15 @@ pub async fn graphql_handler(
         return graphql_disabled_response();
     }
 
-    let gql_auth = match resolve_graphql_auth(&state, identity.as_ref().map(|Extension(id)| id)) {
+    let remote_addr = connect_info.map(|Extension(ConnectInfo(addr))| addr);
+    let gql_auth = match resolve_graphql_auth(
+        &state,
+        identity.as_ref().map(|Extension(id)| id),
+        &headers,
+        remote_addr,
+    )
+    .await
+    {
         Ok(auth) => auth,
         Err(resp) => return *resp,
     };
@@ -497,5 +549,113 @@ mod tests {
     fn missing_identity_fails_closed_when_credential_store_is_enabled() {
         let err = resolve_graphql_auth_inner(true, None).unwrap_err();
         assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn headless_graphql_auth_fallback_authenticates_headers_and_preserves_scopes() {
+        use {
+            crate::server::build_gateway_base,
+            moltis_gateway::{
+                auth::{self, CredentialStore},
+                methods::MethodRegistry,
+                services::GatewayServices,
+            },
+            std::net::{IpAddr, Ipv4Addr},
+        };
+
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let store = Arc::new(
+            CredentialStore::with_config(pool, &moltis_config::AuthConfig::default())
+                .await
+                .unwrap(),
+        );
+        let test_password = format!("test-{}", uuid::Uuid::new_v4());
+        store.set_initial_password(&test_password).await.unwrap();
+        let (_, read_key) = store
+            .create_api_key("readonly", Some(&["operator.read".to_string()]))
+            .await
+            .unwrap();
+        let (_, admin_key) = store
+            .create_api_key("admin", Some(&["operator.admin".to_string()]))
+            .await
+            .unwrap();
+        let session = store.create_session().await.unwrap();
+
+        let gateway = GatewayState::with_options(
+            auth::resolve_auth(None, None),
+            GatewayServices::noop(),
+            moltis_config::MoltisConfig::default(),
+            None,
+            Some(Arc::clone(&store)),
+            None,
+            false,
+            true,
+            false,
+            false,
+            None,
+            None,
+            Arc::new(moltis_code_index::CodeIndex::config_only(
+                moltis_code_index::CodeIndexConfig::default(),
+            )),
+            18789,
+            false,
+            None,
+            None,
+            #[cfg(feature = "metrics")]
+            None,
+            #[cfg(feature = "metrics")]
+            None,
+            #[cfg(feature = "vault")]
+            None,
+        );
+        let methods = Arc::new(MethodRegistry::new());
+        #[cfg(feature = "push-notifications")]
+        let (_router, app_state) = build_gateway_base(gateway, methods, None, None);
+        #[cfg(not(feature = "push-notifications"))]
+        let (_router, app_state) = build_gateway_base(gateway, methods, None);
+
+        let remote = Some(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+            44321,
+        ));
+
+        // Missing credentials with no AuthIdentity extension still fails closed.
+        let unauthed = resolve_graphql_auth(&app_state, None, &HeaderMap::new(), remote).await;
+        assert_eq!(unauthed.unwrap_err().status(), StatusCode::UNAUTHORIZED);
+
+        // Bearer read-only API key authenticates via check_auth and preserves scopes.
+        let mut read_headers = HeaderMap::new();
+        read_headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {read_key}").parse().unwrap(),
+        );
+        let read_ctx = resolve_graphql_auth(&app_state, None, &read_headers, remote)
+            .await
+            .expect("valid read API key should authenticate in headless mode");
+        assert!(read_ctx.can_read());
+        assert!(!read_ctx.can_write());
+        assert!(!read_ctx.is_admin());
+
+        // Bearer admin API key preserves admin scope.
+        let mut admin_headers = HeaderMap::new();
+        admin_headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {admin_key}").parse().unwrap(),
+        );
+        let admin_ctx = resolve_graphql_auth(&app_state, None, &admin_headers, remote)
+            .await
+            .expect("valid admin API key should authenticate in headless mode");
+        assert!(admin_ctx.is_admin());
+
+        // Session cookie authenticates as unrestricted interactive session.
+        let mut cookie_headers = HeaderMap::new();
+        cookie_headers.insert(
+            header::COOKIE,
+            format!("moltis_session={session}").parse().unwrap(),
+        );
+        let session_ctx = resolve_graphql_auth(&app_state, None, &cookie_headers, remote)
+            .await
+            .expect("valid session cookie should authenticate in headless mode");
+        assert!(session_ctx.is_admin());
     }
 }

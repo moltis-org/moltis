@@ -112,6 +112,7 @@ impl SubscriptionRoot {
 
     /// Config change events.
     async fn config_changed(&self, ctx: &Context<'_>) -> Result<impl Stream<Item = GenericEvent>> {
+        require_admin(ctx)?;
         event_stream(ctx, "config").await
     }
 

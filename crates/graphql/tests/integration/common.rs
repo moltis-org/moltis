@@ -933,3 +933,7 @@ pub(crate) fn build_test_schema(
     let schema = moltis_graphql::build_schema(services, tx.clone());
     (schema, tx)
 }
+
+pub(crate) fn authed_request(query: impl Into<async_graphql::Request>) -> async_graphql::Request {
+    query.into().data(moltis_graphql::GqlAuth::unrestricted())
+}

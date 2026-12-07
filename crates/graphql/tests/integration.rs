@@ -9,5 +9,7 @@ mod mutation_tests;
 mod query_tests;
 #[path = "integration/schema_tests.rs"]
 mod schema_tests;
+#[path = "integration/scope_tests.rs"]
+mod scope_tests;
 #[path = "integration/subscription_tests.rs"]
 mod subscription_tests;
