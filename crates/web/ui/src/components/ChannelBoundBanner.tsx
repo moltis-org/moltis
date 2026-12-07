@@ -6,6 +6,7 @@
 
 import type { VNode } from "preact";
 import { useCallback, useEffect, useState } from "preact/hooks";
+import { updateCommandInputUI } from "../chat-ui";
 import { sendRpc } from "../helpers";
 import {
 	channelBindingLabel,
@@ -15,11 +16,8 @@ import {
 	parseChannelBinding,
 	startNewSession,
 } from "../sessions";
-import * as S from "../state";
 import { sessionStore } from "../stores/session-store";
 import { ConfirmDialog, showToast } from "../ui";
-
-const DEFAULT_CHAT_PLACEHOLDER = "Type a message...";
 
 export function ChannelBoundBanner(): VNode {
 	const session = sessionStore.activeSession.value;
@@ -35,18 +33,9 @@ export function ChannelBoundBanner(): VNode {
 	const canUnbind = meta ? isChannelUnbindableSession(meta) : false;
 
 	useEffect(() => {
-		const input = S.chatInput as HTMLTextAreaElement | null;
-		if (!input) return;
-		if (binding && isActive) {
-			input.placeholder = label
-				? `Message ${label} (replies delivered to channel)...`
-				: "Message channel-bound session (replies delivered to channel)...";
-		} else {
-			input.placeholder = DEFAULT_CHAT_PLACEHOLDER;
-		}
+		updateCommandInputUI();
 		return () => {
-			const el = S.chatInput as HTMLTextAreaElement | null;
-			if (el) el.placeholder = DEFAULT_CHAT_PLACEHOLDER;
+			updateCommandInputUI();
 		};
 	}, [binding, isActive, label, _dataVersion]);
 

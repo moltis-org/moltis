@@ -1,7 +1,9 @@
 // ── Chat UI ─────────────────────────────────────────────────
 
 import { formatTokens, parseErrorMessage, renderDocument, sendRpc, updateCountdown } from "./helpers";
+import { defaultChatInputPlaceholder } from "./sessions/channel-binding";
 import * as S from "./state";
+import { sessionStore } from "./stores/session-store";
 
 interface ErrorCardData {
 	icon?: string;
@@ -447,7 +449,10 @@ export function updateCommandInputUI(): void {
 		(S.chatInput as HTMLTextAreaElement).placeholder = "Run shell command\u2026";
 		S.chatInput.setAttribute("aria-label", "Command input");
 	} else {
-		(S.chatInput as HTMLTextAreaElement).placeholder = "Type a message...";
+		const activeSession = sessionStore.activeSession.value;
+		(S.chatInput as HTMLTextAreaElement).placeholder = defaultChatInputPlaceholder(
+			activeSession ? activeSession.toMeta() : null,
+		);
 		S.chatInput.setAttribute("aria-label", "Chat input");
 	}
 	updateTokenBar();

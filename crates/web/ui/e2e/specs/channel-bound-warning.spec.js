@@ -39,35 +39,120 @@ async function captureChatSendRpc(page) {
 	});
 }
 
+const syntheticBindingState = new WeakMap();
+
+async function ensureSessionsRoutePatched(page) {
+	if (syntheticBindingState.has(page)) return;
+	syntheticBindingState.set(page, {
+		originalKey: null,
+		overrideKey: null,
+		binding: null,
+		activeChannel: undefined,
+	});
+	await page.route("**/api/sessions*", async (route) => {
+		const response = await route.fetch();
+		const state = syntheticBindingState.get(page);
+		if (!(state?.originalKey && state.binding)) {
+			await route.fulfill({ response });
+			return;
+		}
+		let payload;
+		try {
+			payload = await response.json();
+		} catch {
+			await route.fulfill({ response });
+			return;
+		}
+		const patchEntry = (entry) => {
+			if (!entry || entry.key !== state.originalKey) return entry;
+			const next = {
+				...entry,
+				key: state.overrideKey || entry.key,
+				channelBinding: state.binding,
+			};
+			if (state.activeChannel !== undefined) {
+				next.activeChannel = state.activeChannel;
+			}
+			return next;
+		};
+		if (Array.isArray(payload)) {
+			payload = payload.map(patchEntry);
+		} else if (payload && Array.isArray(payload.sessions)) {
+			payload = { ...payload, sessions: payload.sessions.map(patchEntry) };
+		}
+		await route.fulfill({
+			response,
+			contentType: "application/json",
+			body: JSON.stringify(payload),
+		});
+	});
+}
+
+function applySyntheticBindingInBrowser({ targetBinding, activeChannel, overrideKey }) {
+	const store = window.__moltis_stores?.sessionStore;
+	const session = store?.activeSession?.value;
+	if (!session) return "";
+	if (!session.__syntheticOriginalKey) {
+		session.__syntheticOriginalKey = session.key;
+	}
+	const resolvedOverrideKey = overrideKey || session.__syntheticBinding?.overrideKey || null;
+	session.__syntheticBinding = {
+		binding: targetBinding,
+		activeChannel,
+		overrideKey: resolvedOverrideKey,
+	};
+	if (!session.__syntheticUpdateWrapped) {
+		const originalUpdate = session.update.bind(session);
+		session.update = (serverData) => {
+			const synthetic = session.__syntheticBinding;
+			const merged = synthetic ? { ...serverData, channelBinding: synthetic.binding } : serverData;
+			if (synthetic && synthetic.activeChannel !== undefined) {
+				merged.activeChannel = synthetic.activeChannel;
+			}
+			const updated = originalUpdate(merged);
+			if (synthetic?.overrideKey) session.key = synthetic.overrideKey;
+			return updated;
+		};
+		session.__syntheticUpdateWrapped = true;
+	}
+	session.channelBinding = targetBinding;
+	if (activeChannel !== undefined) {
+		session.activeChannel = activeChannel;
+	}
+	if (resolvedOverrideKey) {
+		session.key = resolvedOverrideKey;
+		store.activeSessionKey.value = resolvedOverrideKey;
+	}
+	session.dataVersion.value++;
+	return session.__syntheticOriginalKey;
+}
+
 async function bindActiveSession(page, binding, options = {}) {
+	await ensureSessionsRoutePatched(page);
 	await expect
 		.poll(
 			() =>
-				page.evaluate(
-					({ targetBinding, activeChannel, overrideKey }) => {
-						const store = window.__moltis_stores?.sessionStore;
-						const session = store?.activeSession?.value;
-						if (!session) return false;
-						session.channelBinding = targetBinding;
-						if (activeChannel !== undefined) {
-							session.activeChannel = activeChannel;
-						}
-						if (overrideKey) {
-							session.key = overrideKey;
-							store.activeSessionKey.value = overrideKey;
-						}
-						session.dataVersion.value++;
-						return true;
-					},
-					{
-						targetBinding: binding,
-						activeChannel: options.activeChannel,
-						overrideKey: options.overrideKey,
-					},
-				),
+				page.evaluate(applySyntheticBindingInBrowser, {
+					targetBinding: binding,
+					activeChannel: options.activeChannel,
+					overrideKey: options.overrideKey,
+				}),
 			{ timeout: 10_000 },
 		)
-		.toBe(true);
+		.not.toBe("");
+	const meta = await page.evaluate(() => {
+		const session = window.__moltis_stores?.sessionStore?.activeSession?.value;
+		return {
+			originalKey: session?.__syntheticOriginalKey || null,
+			overrideKey: session?.__syntheticBinding?.overrideKey || null,
+		};
+	});
+	syntheticBindingState.set(page, {
+		originalKey: meta.originalKey,
+		overrideKey: meta.overrideKey,
+		binding,
+		activeChannel: options.activeChannel,
+	});
 }
 
 test.describe("Channel-bound session warning and send confirmation", () => {
@@ -77,7 +162,7 @@ test.describe("Channel-bound session warning and send confirmation", () => {
 		await createSession(page);
 
 		const banner = page.getByRole("status", { name: "Channel-bound session warning" });
-		const chatInput = page.getByRole("textbox", { name: "Chat message", exact: true });
+		const chatInput = page.getByRole("textbox", { name: "Chat input", exact: true });
 		await expect(banner).toHaveCount(0);
 		await expect(chatInput).toHaveAttribute("placeholder", "Type a message...");
 
@@ -137,7 +222,7 @@ test.describe("Channel-bound session warning and send confirmation", () => {
 
 		await captureChatSendRpc(page);
 
-		const chatInput = page.getByRole("textbox", { name: "Chat message", exact: true });
+		const chatInput = page.getByRole("textbox", { name: "Chat input", exact: true });
 		const sendBtn = page.getByRole("button", { name: "Send", exact: true });
 		await chatInput.fill("Do not leak this accidentally");
 		await sendBtn.click();
@@ -170,7 +255,9 @@ test.describe("Channel-bound session warning and send confirmation", () => {
 		await expect(banner).toContainText("Channel-bound session (whatsapp · wa-main · 88888@g.us)");
 
 		await chatInput.fill("Message after destination change");
-		await sendBtn.click();
+		// While the stubbed first run is active the Send button is in Stop mode,
+		// so submitting via Enter exercises queueing a second message after rebind.
+		await chatInput.press("Enter");
 		await expect(confirmBtn).toBeVisible({ timeout: 10_000 });
 		await page.getByRole("button", { name: "Cancel", exact: true }).click();
 		expect(await page.evaluate(() => window.__capturedChatSends.length)).toBe(1);

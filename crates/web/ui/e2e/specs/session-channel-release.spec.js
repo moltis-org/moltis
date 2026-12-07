@@ -51,25 +51,66 @@ function releaseControl(page) {
 
 // Mark the active session as attached to a Telegram chat whose own default
 // session key differs from this session's key — the shape `/attach` produces.
+// Keep the synthetic binding intact across background `fetchSessions()` or WS
+// `session` refreshes (for example, ACP auto-bind on hosts with local CLIs).
 async function markSessionAttached(page) {
+	const syntheticBinding = {
+		channel_type: "telegram",
+		account_id: "bot1",
+		chat_id: "123",
+	};
+	let boundSessionKey = null;
+	await page.route("**/api/sessions*", async (route) => {
+		const response = await route.fetch();
+		if (!boundSessionKey) {
+			await route.fulfill({ response });
+			return;
+		}
+		let payload;
+		try {
+			payload = await response.json();
+		} catch {
+			await route.fulfill({ response });
+			return;
+		}
+		const patchEntry = (entry) =>
+			entry && entry.key === boundSessionKey ? { ...entry, channelBinding: syntheticBinding } : entry;
+		if (Array.isArray(payload)) {
+			payload = payload.map(patchEntry);
+		} else if (payload && Array.isArray(payload.sessions)) {
+			payload = { ...payload, sessions: payload.sessions.map(patchEntry) };
+		}
+		await route.fulfill({
+			response,
+			contentType: "application/json",
+			body: JSON.stringify(payload),
+		});
+	});
+
 	await expect
 		.poll(
 			() =>
-				page.evaluate(() => {
+				page.evaluate((binding) => {
 					const store = window.__moltis_stores?.sessionStore;
 					const session = store?.activeSession?.value;
-					if (!session) return false;
-					session.channelBinding = {
-						channel_type: "telegram",
-						account_id: "bot1",
-						chat_id: "123",
-					};
+					if (!session) return "";
+					if (!session.__syntheticUpdateWrapped) {
+						const originalUpdate = session.update.bind(session);
+						session.update = (serverData) =>
+							originalUpdate({
+								...serverData,
+								channelBinding: binding,
+							});
+						session.__syntheticUpdateWrapped = true;
+					}
+					session.channelBinding = binding;
 					session.dataVersion.value++;
-					return true;
-				}),
+					return session.key;
+				}, syntheticBinding),
 			{ timeout: 10_000 },
 		)
-		.toBe(true);
+		.not.toBe("");
+	boundSessionKey = await page.evaluate(() => window.__moltis_stores?.sessionStore?.activeSessionKey?.value || null);
 }
 
 test.describe("Releasing a session from its channel", () => {
