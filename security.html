@@ -211,16 +211,22 @@ channel policy. Untrusted turns also omit private prompt and memory context.</p>
 <strong>Settings → Channels → Edit → Operators</strong>, or see
 <a href="/channels.html#operators-privileged-senders">Channels → Operators</a>.</p>
 <aside class="admonition admonition-danger"><div class="admonition-title">Public channels</div><div class="admonition-body"><p>On a public Discord guild or any shared group chat, every member may clear the<br>access gate. Every turn therefore runs without tools or owner-private context,<br>even when an operator sends it. <code>/sh</code> and privileged commands are also denied;<br>move privileged work to an operator DM or the authenticated web UI. Adapters<br>that cannot prove a chat is direct treat it as shared.</p></div></aside>
-<p>Microsoft Teams and Matrix currently fall into that conservative category
-even for actual DMs. Their normal chat remains available, but tools,
-private context, <code>/sh</code>, location updates, and privileged commands are denied.</p>
+<p>Microsoft Teams currently falls into that conservative category even for actual
+DMs. Its normal chat remains available, but tools, private context, <code>/sh</code>,
+location updates, and privileged commands are denied. Discord and Matrix forward
+1:1 DM topology from their adapters while keeping guilds, group rooms, and
+ambiguous rooms fail-closed as shared.</p>
 <p>Telephony is in that category permanently: a call’s only identifier is the
 caller number, and caller ID is spoofable, so it can never authenticate an
 operator. Adding a phone number to <code>operators</code> grants nothing.</p>
 <p>Sessions bound to a chat — including a working session an operator moved there
-with <code>/attach</code> — are untrusted for <em>every</em> non-gateway caller, so cron jobs,
-webhooks, and <code>sessions_send</code> also run tool-free against them. Release the
-binding to restore full access; see
+with <code>/attach</code> — are untrusted for <em>every</em> non-gateway caller, so web UI turns,
+cron jobs, webhooks, and <code>sessions_send</code> also run tool-free against them.
+Before delivering a non-gateway turn’s reply back to the bound channel, Moltis
+also checks the target channel account’s chat access policy (<code>dm_policy</code> /
+<code>allowlist</code> or <code>group_policy</code> / <code>group_allowlist</code>) and suppresses outbound
+delivery fail-closed if the chat is not permitted. Release the binding to
+restore full access; see
 <a href="/channels.html#channel-bound-sessions">Channels → Channel-bound sessions</a>.</p>
 <h3 id="channel-isolation">Channel Isolation</h3>
 <p>Channels run in isolated sessions by default. A malicious message from one
