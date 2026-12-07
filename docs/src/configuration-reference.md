@@ -402,7 +402,7 @@ not create chat agents, change memory, or affect `spawn_agent` presets.
 | `allowlist` | array | `[]` | List of command globs permitted without sandboxing. |
 | `strict_allowlist` | bool | `false` | Opt-in strict allowlist mode (alias: `disable_safe_bin_bypass`): disables the built-in `SAFE_BINS` auto-approval bypass and fails closed in `approval_mode = "off"` when `allowlist` is empty. |
 | `fs_deny_paths` | array | `[]` | Glob patterns for host paths denied to container-less `exec` commands (e.g. `["/data/secrets/**", "**/.env*"]`). Evaluated pre-spawn after path normalization and symlink canonicalization. |
-| `on_opaque` | enum: `"allow"`, `"warn"`, `"deny"` | `"allow"` | How to handle opaque shell constructs (`$(...)`, backticks, `<(...)`, `$VAR`, `${VAR}`, `eval`, `base64 -d`) when `fs_deny_paths` is non-empty. |
+| `on_opaque` | enum: `"allow"`, `"warn"`, `"deny"` | `"deny"` | How to handle opaque shell constructs (`$(...)`, backticks, `<(...)`, `$VAR`, `${VAR}`, `base64 -d`) and delegated shells/interpreters (`sh`, `bash`, `python3`, `node`, `perl`, `ruby`, `xargs`, `env`, `eval`, `find -exec`) when `fs_deny_paths` is non-empty. |
 | `host` | string | `"local"` | Where to run commands: `"local"`, `"node"`, or `"ssh"`. |
 | `node` | optional string | `null` | Default node id or display name for remote execution (when `host = "node"`). |
 | `ssh_target` | optional string | `null` | Default SSH target for remote execution (when `host = "ssh"`). |

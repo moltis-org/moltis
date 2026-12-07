@@ -424,23 +424,73 @@ fn detect_opaque_construct(command: &str, tokens: &[ShellToken]) -> Option<&'sta
         i += 1;
     }
 
-    // Check for `eval` or `base64 -d` / `--decode` / `-D` obfuscation pipelines.
-    let mut in_base64_cmd = false;
+    // Check for indirect/delegated execution (`eval`, shells, script interpreters,
+    // `env`, `xargs`, `base64 -d` / `--decode` / `-D`, `find -exec`) that can
+    // read or write arbitrary paths inside quoted payloads or stdin.
+    let mut active_bin: Option<&str> = None;
     for tok in tokens {
         if tok.is_command_pos {
             let bin = Path::new(&tok.value)
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or(&tok.value);
-            if bin == "eval" {
-                return Some("eval execution");
+            if let Some(reason) = opaque_command_reason(bin) {
+                return Some(reason);
             }
-            in_base64_cmd = bin == "base64";
-        } else if in_base64_cmd && matches!(tok.value.as_str(), "-d" | "-D" | "--decode") {
+            active_bin = Some(bin);
+        } else if active_bin == Some("base64")
+            && matches!(tok.value.as_str(), "-d" | "-D" | "--decode")
+        {
             return Some("base64 decoding");
+        } else if active_bin == Some("find")
+            && matches!(tok.value.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
+        {
+            return Some("find -exec delegation");
         }
     }
 
+    None
+}
+
+/// Classify commands in command position that can delegate execution or evaluate
+/// opaque code/path strings invisible to static argv inspection.
+fn opaque_command_reason(bin: &str) -> Option<&'static str> {
+    if matches!(
+        bin,
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish" | "csh" | "tcsh"
+    ) {
+        return Some("shell delegation");
+    }
+    if matches!(bin, "eval" | "exec" | "source" | "." | "env" | "xargs") {
+        return Some("indirect command execution");
+    }
+    if matches!(
+        bin,
+        "python"
+            | "python2"
+            | "python3"
+            | "perl"
+            | "ruby"
+            | "node"
+            | "nodejs"
+            | "deno"
+            | "bun"
+            | "php"
+            | "lua"
+            | "awk"
+            | "gawk"
+            | "mawk"
+            | "nawk"
+            | "tclsh"
+            | "wish"
+            | "osascript"
+            | "pwsh"
+            | "powershell"
+    ) || bin.starts_with("python3.")
+        || bin.starts_with("python2.")
+    {
+        return Some("script interpreter execution");
+    }
     None
 }
 
@@ -481,16 +531,25 @@ fn extract_path_candidates(token: &ShellToken, working_dir: Option<&Path>) -> Ve
     raw_values
 }
 
+/// Maximum number of leading short-option flag characters to split when
+/// extracting attached path arguments.
+const MAX_SHORT_OPTION_PREFIX_LEN: usize = 8;
+
+/// Maximum byte length for an attached option value to split as a candidate path
+/// (matches POSIX/Linux `PATH_MAX` = 4096, bounding worst-case memory to O(1)
+/// even on multi-megabyte generated arguments).
+const MAX_OPTION_PATH_BYTES: usize = 4096;
+
 /// Extract path values attached directly to CLI options (e.g. `-f/etc/shadow`,
 /// `-nf/data/secrets/key`, `-nfsecrets/key`, `-nf.env`, `-fsecret.key`,
 /// `-f../secrets/key`, `-f~/.ssh/id_rsa`).
 fn extract_attached_option_paths(val: &str, working_dir: Option<&Path>, out: &mut Vec<PathBuf>) {
     // POSIX/GNU short options can bundle flags and attach a path value directly
-    // with no whitespace or `=`. Walk every split point across the leading
-    // alphanumeric flag prefix so bundled flags, relative paths, dotfiles, and
-    // bare filenames are all checked against `fs_deny_paths`.
-    if val.starts_with('-') && !val.starts_with("--") {
-        for (idx, ch) in val.char_indices().skip(1) {
+    // with no whitespace or `=`. Walk up to `MAX_SHORT_OPTION_PREFIX_LEN` split
+    // points across the leading alphanumeric flag prefix when the token is
+    // within path-length bounds.
+    if val.len() <= MAX_OPTION_PATH_BYTES && val.starts_with('-') && !val.starts_with("--") {
+        for (idx, ch) in val.char_indices().skip(1).take(MAX_SHORT_OPTION_PREFIX_LEN) {
             if !ch.is_ascii_alphanumeric() {
                 break;
             }
@@ -508,7 +567,7 @@ fn extract_attached_option_paths(val: &str, working_dir: Option<&Path>, out: &mu
     }
 
     // Also inspect any `-...` token containing `/` starting from `/`, `./`,
-    // `../`, or `~/`.
+    // `../`, or `~/`, bounded by `MAX_OPTION_PATH_BYTES`.
     if let Some(slash_idx) = val.find('/') {
         let candidate_slice = if slash_idx >= 2 && val[..slash_idx].ends_with("..") {
             &val[slash_idx - 2..]
@@ -519,7 +578,8 @@ fn extract_attached_option_paths(val: &str, working_dir: Option<&Path>, out: &mu
         } else {
             &val[slash_idx..]
         };
-        if let Some(p) = resolve_candidate_path(candidate_slice, working_dir, true)
+        if candidate_slice.len() <= MAX_OPTION_PATH_BYTES
+            && let Some(p) = resolve_candidate_path(candidate_slice, working_dir, true)
             && !out.contains(&p)
         {
             out.push(p);
@@ -853,6 +913,14 @@ mod tests {
             "cat <(echo hi)",
             "echo L2V0Yy9zaGFkb3c= | base64 -d",
             "eval 'cat /data/secrets/key'",
+            "sh -c 'cat /data/secrets/key'",
+            "bash -c 'cat /data/secrets/key'",
+            "python3 -c 'print(open(\"/data/secrets/key\").read())'",
+            "perl -e 'open(F, \"/data/secrets/key\")'",
+            "node -e 'require(\"fs\").readFileSync(\"/data/secrets/key\")'",
+            "cat /tmp/list | xargs cat",
+            "env cat /tmp/safe.txt",
+            "find /tmp -exec cat {} +",
         ];
 
         for cmd in opaque_cmds {
@@ -866,9 +934,20 @@ mod tests {
             );
         }
 
+        // Default ExecOpaquePolicy is Deny (fail-closed when fs_deny_paths is configured).
+        assert_eq!(ExecOpaquePolicy::default(), ExecOpaquePolicy::Deny);
+
         // Single-quoted literal `$HOME` is NOT expanded by the shell.
         assert!(deny.check("echo '$HOME'", None).is_ok());
         assert!(warn_p.check("echo $HOME", None).is_ok());
+    }
+
+    #[test]
+    fn huge_single_dash_argument_stays_bounded() {
+        let p = policy(&["/data/secrets/**"], ExecOpaquePolicy::Deny);
+        let huge_arg = format!("-{}", "a".repeat(65_536));
+        let cmd = format!("echo {huge_arg}");
+        assert!(p.check(&cmd, Some(Path::new("/tmp"))).is_ok());
     }
 
     #[tokio::test]

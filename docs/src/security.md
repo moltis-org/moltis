@@ -110,14 +110,18 @@ you can add pre-spawn argv path deny checks mirroring `[tools.fs].deny_paths`:
 ```toml
 [tools.exec]
 fs_deny_paths = ["/data/secrets/**", "**/.env*", "**/.ssh/**", "/etc/shadow"]
-on_opaque = "deny" # "allow" (default) | "warn" | "deny"
+on_opaque = "deny" # "deny" (default) | "warn" | "allow"
 ```
 
-Moltis inspects `working_dir`, shell arguments, and redirection targets (after
-`~` expansion, `..` normalization, and symlink canonicalization) before spawning
-host commands. Set `on_opaque = "deny"` to reject commands containing opaque
-shell constructs (`$(...)`, backticks, `<(...)`, `$VAR`, `${VAR}`, `eval`,
-`base64 -d`) that static argv scanning cannot resolve.
+Moltis inspects `working_dir`, shell arguments (including attached short-option
+paths such as `grep -f/data/secrets/patterns`), and redirection targets (after
+`~` expansion, symlink-aware `..` resolution, and canonicalization) before
+spawning host commands. By default (`on_opaque = "deny"`), Moltis also rejects
+opaque constructs (`$(...)`, backticks, `<(...)`, `$VAR`, `${VAR}`, `base64 -d`)
+and delegated shells/interpreters (`sh`, `bash`, `python3`, `node`, `perl`,
+`ruby`, `xargs`, `env`, `eval`, `find -exec`) that static argv scanning cannot
+resolve. Set `on_opaque = "warn"` or `"allow"` only if you intentionally need
+those constructs alongside `fs_deny_paths`.
 
 **Caveat:** Static argv scanning is defense-in-depth, not a kernel isolation
 boundary against adversarial obfuscation. On Linux without containers, pair it

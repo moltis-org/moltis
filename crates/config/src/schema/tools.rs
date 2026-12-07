@@ -558,19 +558,19 @@ impl Default for BrowserConfig {
 }
 
 /// Policy for handling opaque shell constructs (command substitution `$(...)`,
-/// backticks, process substitution, variable expansion, or `base64 -d`/`eval`)
+/// backticks, process substitution, variable expansion, `base64 -d`/`eval`, or
+/// shell/interpreter delegation such as `sh -c`, `python3 -c`, `xargs`, `env`)
 /// when `[tools.exec].fs_deny_paths` is configured.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ExecOpaquePolicy {
-    /// Proceed after checking statically extracted path tokens (default for
-    /// backward compatibility).
-    #[default]
+    /// Proceed after checking statically extracted path tokens.
     Allow,
     /// Log a warning and proceed after checking statically extracted tokens.
     Warn,
     /// Reject commands containing opaque constructs that static scanning cannot
-    /// resolve.
+    /// resolve (default when `fs_deny_paths` is configured).
+    #[default]
     Deny,
 }
 

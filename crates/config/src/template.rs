@@ -464,7 +464,7 @@ loopback_http = true                # Plain HTTP on loopback binds: http://local
 # allowlist = []                    # Command patterns to allow. Example: ["git *", "npm *"]
 # strict_allowlist = false          # Disable built-in SAFE_BINS auto-approval bypass
 # fs_deny_paths = []                # Host path globs blocked for container-less exec (e.g. ["/data/secrets/**", "**/.env*"])
-# on_opaque = "allow"               # "allow" | "warn" | "deny" — handling of $(...), backticks, $VAR when fs_deny_paths is set
+# on_opaque = "deny"                # "deny" (default) | "warn" | "allow" — handling of $(...), $VAR, sh -c, interpreters when fs_deny_paths is set
 # host = "local"                    # "local" | "node" | "ssh"
 # node = "mac-mini"                 # Default node when host = "node"
 # ssh_target = "deploy@box"         # SSH target when host = "ssh"
