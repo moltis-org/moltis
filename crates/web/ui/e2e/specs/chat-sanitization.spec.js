@@ -87,4 +87,90 @@ test.describe("Chat HTML sanitization", () => {
 		expect(result.tableCells).toContain("1 < 2");
 		expect(pageErrors).toEqual([]);
 	});
+
+	test("preserves safe markdown images, task checkboxes, ordered list starts, and full HTML entities", async ({
+		page,
+	}) => {
+		const pageErrors = await navigateAndWait(page, "/");
+		await waitForWsConnected(page);
+
+		const result = await page.evaluate(async () => {
+			var appScript = document.querySelector('script[type="module"][src*="js/app.js"]');
+			if (!appScript) throw new Error("app module script not found");
+			var appUrl = new URL(appScript.src, window.location.origin);
+			var prefix = appUrl.href.slice(0, appUrl.href.length - "js/app.js".length);
+			var chatUi = await import(`${prefix}js/chat-ui.js`);
+			var helpers = await import(`${prefix}js/helpers.js`);
+
+			var md = [
+				'![Chart](https://example.com/chart.png "Quarterly &mdash; Report")',
+				"![Local](/api/sessions/main/media/plot.png)",
+				"![BadSvg](data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=)",
+				"",
+				"- [x] Done task",
+				"- [ ] Open task",
+				"",
+				"3. Third item",
+				"4. Fourth item",
+				"",
+				"Caf&eacute; &mdash; &copy; 2026 &lt;b&gt;not bold&lt;/b&gt;",
+			].join("\n");
+
+			var msgEl = chatUi.chatAddMsg("assistant", helpers.renderMarkdown(md), true);
+			var linkEl = chatUi.chatAddMsg(
+				"assistant",
+				'<a href="https://example.com/?a=1&amp;copy=2" title="Caf&eacute; &mdash; &copy;" target="_blank">link</a><input type="text" value="nope">',
+				true,
+			);
+
+			var imgs = Array.from(msgEl.querySelectorAll("img")).map((img) => ({
+				src: img.getAttribute("src"),
+				alt: img.getAttribute("alt"),
+				title: img.getAttribute("title"),
+			}));
+			var checkboxes = Array.from(msgEl.querySelectorAll("input[type='checkbox']")).map((box) => ({
+				disabled: box.disabled,
+				checked: box.checked,
+			}));
+			var ol = msgEl.querySelector("ol");
+			var anchor = linkEl.querySelector("a");
+
+			return {
+				imgs,
+				checkboxes,
+				olStart: ol?.getAttribute("start"),
+				textContent: msgEl.textContent || "",
+				boldCount: msgEl.querySelectorAll("b").length,
+				anchorHref: anchor?.getAttribute("href"),
+				anchorTitle: anchor?.getAttribute("title"),
+				anchorRel: anchor?.getAttribute("rel"),
+				textInputCount: linkEl.querySelectorAll("input").length,
+			};
+		});
+
+		expect(result.imgs).toEqual([
+			{
+				src: "https://example.com/chart.png",
+				alt: "Chart",
+				title: "Quarterly \u2014 Report",
+			},
+			{
+				src: "/api/sessions/main/media/plot.png",
+				alt: "Local",
+				title: null,
+			},
+		]);
+		expect(result.checkboxes).toEqual([
+			{ disabled: true, checked: true },
+			{ disabled: true, checked: false },
+		]);
+		expect(result.olStart).toBe("3");
+		expect(result.textContent).toContain("Caf\u00e9 \u2014 \u00a9 2026 <b>not bold</b>");
+		expect(result.boldCount).toBe(0);
+		expect(result.anchorHref).toBe("https://example.com/?a=1&copy=2");
+		expect(result.anchorTitle).toBe("Caf\u00e9 \u2014 \u00a9");
+		expect(result.anchorRel).toBe("noopener noreferrer");
+		expect(result.textInputCount).toBe(0);
+		expect(pageErrors).toEqual([]);
+	});
 });

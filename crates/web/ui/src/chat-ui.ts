@@ -1,5 +1,6 @@
 // ── Chat UI ─────────────────────────────────────────────────
 
+import { decodeHTML, decodeHTMLAttribute } from "entities/lib/decode.js";
 import { formatTokens, parseErrorMessage, renderDocument, sendRpc, updateCountdown } from "./helpers";
 import { defaultChatInputPlaceholder } from "./sessions/channel-binding";
 import * as S from "./state";
@@ -41,6 +42,8 @@ const ALLOWED_MARKDOWN_TAGS = new Set([
 	"h5",
 	"h6",
 	"hr",
+	"img",
+	"input",
 	"li",
 	"ol",
 	"p",
@@ -56,38 +59,26 @@ const ALLOWED_MARKDOWN_TAGS = new Set([
 	"tr",
 	"ul",
 ]);
-const VOID_MARKDOWN_TAGS = new Set(["br", "hr"]);
+const VOID_MARKDOWN_TAGS = new Set(["br", "hr", "img", "input"]);
 const DROP_CONTENT_TAGS = new Set(["embed", "iframe", "object", "script", "style", "template"]);
-const ALLOWED_MARKDOWN_ATTRS = new Set(["align", "class", "colspan", "data-lang", "href", "rel", "rowspan", "target"]);
+const ALLOWED_MARKDOWN_ATTRS = new Set([
+	"align",
+	"alt",
+	"checked",
+	"class",
+	"colspan",
+	"data-lang",
+	"disabled",
+	"href",
+	"rel",
+	"rowspan",
+	"src",
+	"start",
+	"target",
+	"title",
+	"type",
+]);
 const MAX_HTML_NESTING_DEPTH = 64;
-
-const NAMED_HTML_ENTITIES: Record<string, string> = {
-	"&amp;": "&",
-	"&apos;": "'",
-	"&gt;": ">",
-	"&lt;": "<",
-	"&nbsp;": "\u00a0",
-	"&quot;": '"',
-};
-
-function decodeNumericEntity(lower: string, fallback: string): string {
-	const code = lower.startsWith("&#x")
-		? Number.parseInt(lower.slice(3, -1), 16)
-		: Number.parseInt(lower.slice(2, -1), 10);
-	if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) return fallback;
-	try {
-		return String.fromCodePoint(code);
-	} catch {
-		return fallback;
-	}
-}
-
-function decodeHtmlEntities(input: string): string {
-	return input.replace(/&(?:amp|lt|gt|quot|apos|nbsp|#\d+|#x[0-9a-fA-F]+);/gi, (entity) => {
-		const lower = entity.toLowerCase();
-		return NAMED_HTML_ENTITIES[lower] ?? decodeNumericEntity(lower, entity);
-	});
-}
 
 function findTagEnd(html: string, start: number): number {
 	let quote: string | null = null;
@@ -118,12 +109,12 @@ function readAttrValue(raw: string, start: number): { value: string; next: numbe
 		const quote = raw[i++];
 		const valStart = i;
 		while (i < raw.length && raw[i] !== quote) i++;
-		const value = decodeHtmlEntities(raw.slice(valStart, i));
+		const value = decodeHTMLAttribute(raw.slice(valStart, i));
 		return { value, next: i < raw.length ? i + 1 : i };
 	}
 	const valStart = i;
 	while (i < raw.length && !/\s/.test(raw[i])) i++;
-	return { value: decodeHtmlEntities(raw.slice(valStart, i)), next: i };
+	return { value: decodeHTMLAttribute(raw.slice(valStart, i)), next: i };
 }
 
 function parseTagAttributes(raw: string): Array<[string, string]> {
@@ -151,15 +142,28 @@ function parseTagAttributes(raw: string): Array<[string, string]> {
 	return attrs;
 }
 
+function stripAsciiControlAndWhitespace(input: string): string {
+	let normalized = "";
+	for (let i = 0; i < input.length; i++) {
+		const code = input.charCodeAt(i);
+		if (code > 0x20 && code !== 0x7f) normalized += input[i];
+	}
+	return normalized;
+}
+
 function isSafeLinkHref(href: string): boolean {
 	// Strip ASCII control characters and whitespace before checking the scheme so
 	// obfuscated protocols (e.g. control-char-prefixed javascript:) are rejected.
-	let normalized = "";
-	for (let i = 0; i < href.length; i++) {
-		const code = href.charCodeAt(i);
-		if (code > 0x20 && code !== 0x7f) normalized += href[i];
-	}
+	const normalized = stripAsciiControlAndWhitespace(href);
 	return /^(https?:|mailto:|#)/i.test(normalized);
+}
+
+function isSafeImageSrc(src: string): boolean {
+	const normalized = stripAsciiControlAndWhitespace(src);
+	if (/^https?:\/\//i.test(normalized)) return true;
+	if (normalized.startsWith("/") && !normalized.startsWith("//")) return true;
+	if (/^data:image\//i.test(normalized) && !/^data:image\/svg/i.test(normalized)) return true;
+	return false;
 }
 
 function applyAnchorAttribute(el: HTMLElement, name: string, value: string): void {
@@ -168,8 +172,8 @@ function applyAnchorAttribute(el: HTMLElement, name: string, value: string): voi
 		if (isSafeLinkHref(trimmed)) el.setAttribute("href", trimmed);
 	} else if (name === "target" && value === "_blank") {
 		el.setAttribute("target", "_blank");
-	} else if (name === "rel") {
-		el.setAttribute("rel", value);
+	} else if (name === "rel" || name === "title") {
+		el.setAttribute(name, value);
 	}
 }
 
@@ -187,6 +191,8 @@ function applySingleAttribute(el: HTMLElement, tag: string, name: string, value:
 		el.setAttribute("class", value);
 	} else if (name === "data-lang" && tag === "code") {
 		el.setAttribute("data-lang", value);
+	} else if (name === "start" && tag === "ol" && /^-?\d+$/.test(value)) {
+		el.setAttribute("start", value);
 	} else if (tag === "a") {
 		applyAnchorAttribute(el, name, value);
 	} else if (tag === "td" || tag === "th") {
@@ -194,9 +200,56 @@ function applySingleAttribute(el: HTMLElement, tag: string, name: string, value:
 	}
 }
 
-function applyAllowedAttributes(el: HTMLElement, tag: string, rawAttrs: string): void {
-	if (!rawAttrs.trim()) return;
-	for (const [name, value] of parseTagAttributes(rawAttrs)) {
+function createSafeImageElement(attrs: Array<[string, string]>): HTMLElement | null {
+	let safeSrc: string | null = null;
+	let alt = "";
+	let title: string | null = null;
+	let className: string | null = null;
+	for (const [name, value] of attrs) {
+		if (name === "src") {
+			const trimmed = value.trim();
+			if (isSafeImageSrc(trimmed)) safeSrc = trimmed;
+		} else if (name === "alt") {
+			alt = value;
+		} else if (name === "title") {
+			title = value;
+		} else if (name === "class") {
+			className = value;
+		}
+	}
+	if (!safeSrc) return null;
+	const img = document.createElement("img");
+	img.setAttribute("src", safeSrc);
+	img.setAttribute("alt", alt);
+	if (title !== null) img.setAttribute("title", title);
+	if (className !== null) img.setAttribute("class", className);
+	return img;
+}
+
+function createSafeTaskCheckbox(attrs: Array<[string, string]>): HTMLElement | null {
+	let isCheckbox = false;
+	let checked = false;
+	let className: string | null = null;
+	for (const [name, value] of attrs) {
+		if (name === "type" && value.trim().toLowerCase() === "checkbox") {
+			isCheckbox = true;
+		} else if (name === "checked") {
+			checked = true;
+		} else if (name === "class") {
+			className = value;
+		}
+	}
+	if (!isCheckbox) return null;
+	const input = document.createElement("input");
+	input.setAttribute("type", "checkbox");
+	input.setAttribute("disabled", "");
+	if (checked) input.setAttribute("checked", "");
+	if (className !== null) input.setAttribute("class", className);
+	return input;
+}
+
+function applyAllowedAttributes(el: HTMLElement, tag: string, attrs: Array<[string, string]>): void {
+	for (const [name, value] of attrs) {
 		applySingleAttribute(el, tag, name, value);
 	}
 	if (tag === "a" && el.getAttribute("target") === "_blank") {
@@ -206,7 +259,7 @@ function applyAllowedAttributes(el: HTMLElement, tag: string, rawAttrs: string):
 
 function appendText(stack: HTMLElement[], rawText: string): void {
 	if (!rawText) return;
-	stack[stack.length - 1].appendChild(document.createTextNode(decodeHtmlEntities(rawText)));
+	stack[stack.length - 1].appendChild(document.createTextNode(decodeHTML(rawText)));
 }
 
 function popTagFromStack(stack: HTMLElement[], tag: string): void {
@@ -226,6 +279,15 @@ function skipDroppedTagBody(html: string, cursor: number, dropTag: string): { ne
 	return { next: match.index + match[0].length, closed: true };
 }
 
+function createAllowedElement(tag: string, rawAttrs: string): HTMLElement | null {
+	const attrs = rawAttrs.trim() ? parseTagAttributes(rawAttrs) : [];
+	if (tag === "img") return createSafeImageElement(attrs);
+	if (tag === "input") return createSafeTaskCheckbox(attrs);
+	const el = document.createElement(tag);
+	applyAllowedAttributes(el, tag, attrs);
+	return el;
+}
+
 function handleOpenTag(stack: HTMLElement[], inner: string): { matched: boolean; dropTag: string | null } {
 	const openMatch = /^([a-zA-Z][a-zA-Z0-9-]*)([\s/][\s\S]*)?$/.exec(inner);
 	if (!openMatch) return { matched: false, dropTag: null };
@@ -239,8 +301,8 @@ function handleOpenTag(stack: HTMLElement[], inner: string): { matched: boolean;
 	}
 	if (!ALLOWED_MARKDOWN_TAGS.has(tag)) return { matched: true, dropTag: null };
 
-	const el = document.createElement(tag);
-	applyAllowedAttributes(el, tag, attrChunk);
+	const el = createAllowedElement(tag, attrChunk);
+	if (!el) return { matched: true, dropTag: null };
 	stack[stack.length - 1].appendChild(el);
 	if (!(selfClosing || VOID_MARKDOWN_TAGS.has(tag)) && stack.length < MAX_HTML_NESTING_DEPTH) {
 		stack.push(el);
