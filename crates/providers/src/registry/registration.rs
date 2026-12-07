@@ -33,7 +33,8 @@ use crate::{
     model_capabilities::*, model_catalogs::*, model_id::*, ollama::*, openai, opencode_zen,
 };
 
-const CUSTOM_REASONING_CONTENT_MODEL_PREFIXES: &[&str] = &["kimi-", "deepseek-v4"];
+pub(super) const CUSTOM_REASONING_CONTENT_MODEL_PREFIXES: &[&str] =
+    &["kimi-", "deepseek-v4", "deepseek-flash"];
 const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 
 fn resolve_openai_base_url(

@@ -939,11 +939,7 @@ impl Daemon {
                 }
                 if let Ok(models) = models {
                     if this.model.is_none() {
-                        this.model = models
-                            .iter()
-                            .find(|m| m.preferred)
-                            .or_else(|| models.first())
-                            .map(|m| m.id.clone());
+                        this.model = crate::models::default_model_id(&models);
                     }
                     this.models = models;
                     cx.emit(DaemonEvent::Models);
@@ -1133,8 +1129,42 @@ impl Daemon {
         cx.notify();
     }
 
-    pub fn set_model(&mut self, model: &str, cx: &mut Context<Self>) {
-        self.model = Some(model.to_string());
+    /// Select a base model while preserving the current reasoning effort if
+    /// the target model supports it.
+    pub fn set_base_model(&mut self, base_id: &str, cx: &mut Context<Self>) {
+        let current_effort = self
+            .model
+            .as_deref()
+            .and_then(|id| crate::models::split_reasoning_suffix(id).1);
+        let groups = crate::models::group_models(&self.models);
+        let next = groups.iter().find(|group| group.id == base_id).map_or_else(
+            || base_id.to_string(),
+            |group| group.select_model_id(current_effort),
+        );
+        self.model = Some(next);
+        cx.emit(DaemonEvent::Models);
+        cx.notify();
+    }
+
+    /// Change the reasoning effort on the currently selected base model.
+    /// `None` disables reasoning effort (selects the plain base model ID).
+    pub fn set_reasoning_effort(&mut self, effort: Option<&str>, cx: &mut Context<Self>) {
+        let Some(current) = self.model.as_deref() else {
+            return;
+        };
+        let (base_id, _) = crate::models::split_reasoning_suffix(current);
+        let groups = crate::models::group_models(&self.models);
+        let next = match groups.iter().find(|group| group.id == base_id) {
+            Some(group) => match effort.filter(|tag| !tag.is_empty()) {
+                Some(tag) if group.supports_effort(tag) => {
+                    crate::models::with_reasoning_effort(&group.id, Some(tag))
+                },
+                None if group.has_base => group.id.clone(),
+                _ => return,
+            },
+            None => crate::models::with_reasoning_effort(base_id, effort),
+        };
+        self.model = Some(next);
         cx.emit(DaemonEvent::Models);
         cx.notify();
     }

@@ -423,3 +423,50 @@ async fn builtin_openai_honors_wire_api_responses_and_registers_gpt6_reasoning()
     );
     Ok(())
 }
+
+#[test]
+fn deepseek_flash_and_v4_1_variants_expose_reasoning_capabilities() {
+    let mut config = ProvidersConfig::default();
+    config.providers.insert("deepseek".into(), ProviderEntry {
+        enabled: true,
+        api_key: Some(Secret::new("sk-deepseek-test".into())),
+        fetch_models: false,
+        models: vec![
+            "deepseek-flash".into(),
+            "deepseek-flash-preview".into(),
+            "DeepSeek-V4.1-Flash".into(),
+        ],
+        ..Default::default()
+    });
+
+    let registry = ProviderRegistry::from_env_with_config_and_overrides(
+        &config,
+        &HashMap::new(),
+        HashMap::new(),
+    );
+    let listed = registry.list_models_with_reasoning_variants();
+
+    for model in [
+        "deepseek::deepseek-flash",
+        "deepseek::deepseek-flash-preview",
+        "deepseek::DeepSeek-V4.1-Flash",
+    ] {
+        assert!(
+            listed
+                .iter()
+                .any(|m| m.id == model && m.capabilities.reasoning),
+            "{model} must be registered with reasoning capability"
+        );
+        assert!(
+            listed
+                .iter()
+                .any(|m| m.id == format!("{model}@reasoning-max")),
+            "{model} must expose @reasoning-max variant"
+        );
+    }
+
+    assert!(
+        super::registration::CUSTOM_REASONING_CONTENT_MODEL_PREFIXES.contains(&"deepseek-flash"),
+        "custom OpenAI-compatible providers must also replay reasoning_content for deepseek-flash"
+    );
+}

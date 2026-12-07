@@ -96,7 +96,7 @@ const GENERIC_CONTEXT_WINDOW_FALLBACKS: &[ContextWindowFallback] = &[
     ContextWindowFallback::Prefix("kimi-k2.7-code", 256_000),
     ContextWindowFallback::Exact("kimi-k2.6", 256_000),
     ContextWindowFallback::Prefix("kimi-", 128_000),
-    ContextWindowFallback::Exact("deepseek-flash", 1_000_000),
+    ContextWindowFallback::Prefix("deepseek-flash", 1_000_000),
     ContextWindowFallback::Prefix("deepseek-v4", 1_000_000),
     ContextWindowFallback::Prefix("glm-5.3", 1_000_000),
     ContextWindowFallback::Exact("glm-5.2", 1_000_000),
@@ -333,7 +333,7 @@ pub fn supports_reasoning_for_model(model_id: &str) -> bool {
     if id == "MiniMax-M3.1-Flash" {
         return true;
     }
-    if id == "deepseek-flash" || id.starts_with("glm-5.3") || id == "glm-5.2" {
+    if id.starts_with("glm-5.3") || id == "glm-5.2" {
         return true;
     }
     // Anthropic Claude Opus 4.5+ and Sonnet 4.5+
@@ -361,9 +361,13 @@ pub fn supports_reasoning_for_model(model_id: &str) -> bool {
         return true;
     }
     // DeepSeek reasoning models and V4 thinking mode.
-    if id.contains("deepseek-r1")
-        || id.contains("deepseek-reasoner")
-        || id.starts_with("deepseek-v4")
+    // `deepseek-flash` is the current API id for DeepSeek-V4.1-Flash; the
+    // legacy alias `deepseek-v4-flash` still resolves to the same model.
+    let id_lower = id.to_ascii_lowercase();
+    if id_lower.contains("deepseek-r1")
+        || id_lower.contains("deepseek-reasoner")
+        || id_lower.starts_with("deepseek-v4")
+        || id_lower.starts_with("deepseek-flash")
     {
         return true;
     }
@@ -771,9 +775,25 @@ mod tests {
         assert!(supports_reasoning_for_model("gemini-3-flash-preview"));
         assert!(supports_reasoning_for_model("gemini-3.1-pro-preview"));
         assert!(supports_reasoning_for_model("deepseek-r1"));
+        assert!(supports_reasoning_for_model("deepseek-ai/DeepSeek-R1"));
         assert!(supports_reasoning_for_model("deepseek-reasoner"));
         assert!(supports_reasoning_for_model("deepseek-v4-flash"));
         assert!(supports_reasoning_for_model("deepseek-v4-pro"));
+        // Current API id for DeepSeek-V4.1-Flash (see GET /models) and variants.
+        assert!(supports_reasoning_for_model("deepseek-flash"));
+        assert!(supports_reasoning_for_model("deepseek::deepseek-flash"));
+        assert!(supports_reasoning_for_model("deepseek-flash-preview"));
+        assert!(supports_reasoning_for_model("deepseek-v4.1-flash"));
+        assert!(supports_reasoning_for_model("DeepSeek-V4.1-Flash"));
+        assert!(supports_reasoning_for_model(
+            "deepseek-ai/DeepSeek-V4.1-Flash"
+        ));
+        assert_eq!(
+            context_window_for_model("deepseek-flash-preview"),
+            1_000_000
+        );
+        assert!(!supports_reasoning_for_model("deepseek-chat"));
+        assert!(!supports_reasoning_for_model("deepseek-v3"));
         assert!(supports_reasoning_for_model("gpt-5.4"));
         assert!(supports_reasoning_for_model("gpt-5.4-mini"));
         assert!(supports_reasoning_for_model("gpt-5"));

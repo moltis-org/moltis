@@ -4,6 +4,7 @@ use tracing::warn;
 
 use {
     crate::{
+        model_id::capability_model_id,
         openai_compat::{
             derive_prompt_cache_key, split_responses_instructions_and_input_for_model,
         },
@@ -16,6 +17,14 @@ use {
     super::OpenAiProvider,
     crate::openai::{CacheControlPolicy, SystemMessageRewriteStrategy},
 };
+
+fn matches_model_prefix(model: &str, prefixes: &[&str]) -> bool {
+    let raw = raw_model_id(model).to_ascii_lowercase();
+    let capability = capability_model_id(model).to_ascii_lowercase();
+    prefixes
+        .iter()
+        .any(|prefix| raw.starts_with(prefix) || capability.starts_with(prefix))
+}
 
 impl OpenAiProvider {
     pub(super) fn prepare_responses_sse_body(
@@ -151,11 +160,10 @@ impl OpenAiProvider {
         if self.capabilities.default_reasoning_content_on_tool_messages {
             return true;
         }
-        let raw_model = raw_model_id(&self.model).to_ascii_lowercase();
-        self.capabilities
-            .reasoning_content_model_prefixes
-            .iter()
-            .any(|prefix| raw_model.starts_with(prefix))
+        matches_model_prefix(
+            &self.model,
+            self.capabilities.reasoning_content_model_prefixes,
+        )
     }
 
     fn requires_gemini_tool_call_extra_content(&self) -> bool {
@@ -325,13 +333,11 @@ impl OpenAiProvider {
         messages: &[ChatMessage],
     ) -> Vec<serde_json::Value> {
         let needs_reasoning_content = self.requires_reasoning_content_on_tool_messages();
-        let raw_model = raw_model_id(&self.model).to_ascii_lowercase();
         let replays_optional_reasoning = self.reasoning_content_override != Some(false)
-            && self
-                .capabilities
-                .optional_reasoning_content_model_prefixes
-                .iter()
-                .any(|prefix| raw_model.starts_with(prefix));
+            && matches_model_prefix(
+                &self.model,
+                self.capabilities.optional_reasoning_content_model_prefixes,
+            );
         let needs_gemini_tool_call_extra_content = self.requires_gemini_tool_call_extra_content();
         let strip_name = !self.capabilities.supports_user_name;
         let mut remapped_tool_call_ids = HashMap::new();
@@ -1001,28 +1007,37 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_v4_auto_detects_reasoning_content() {
-        let p = provider("deepseek-v4-flash", "deepseek", "https://api.deepseek.com")
-            .with_capabilities(OpenAiProviderCapabilities {
-                reasoning_content_model_prefixes: &["deepseek-v4"],
-                ..OpenAiProviderCapabilities::DEFAULT
-            });
-        assert!(
-            p.requires_reasoning_content_on_tool_messages(),
-            "DeepSeek V4 thinking-mode tool calls require reasoning_content replay (issue #959)"
-        );
+    fn deepseek_v4_and_flash_auto_detect_reasoning_content() {
+        let caps = OpenAiProviderCapabilities {
+            reasoning_content_model_prefixes: &["deepseek-v4", "deepseek-flash"],
+            ..OpenAiProviderCapabilities::DEFAULT
+        };
+        for model in [
+            "deepseek-v4-flash",
+            "deepseek-flash",
+            "deepseek-flash-preview",
+            "DeepSeek-V4.1-Flash",
+            "deepseek-ai/DeepSeek-V4.1-Flash",
+            "deepseek-ai/deepseek-flash",
+        ] {
+            let p = provider(model, "deepseek", "https://api.deepseek.com").with_capabilities(caps);
+            assert!(
+                p.requires_reasoning_content_on_tool_messages(),
+                "DeepSeek thinking model `{model}` requires reasoning_content replay"
+            );
+        }
     }
 
     #[test]
     fn deepseek_non_v4_does_not_auto_detect_reasoning_content() {
         let p = provider("deepseek-chat", "deepseek", "https://api.deepseek.com")
             .with_capabilities(OpenAiProviderCapabilities {
-                reasoning_content_model_prefixes: &["deepseek-v4"],
+                reasoning_content_model_prefixes: &["deepseek-v4", "deepseek-flash"],
                 ..OpenAiProviderCapabilities::DEFAULT
             });
         assert!(
             !p.requires_reasoning_content_on_tool_messages(),
-            "DeepSeek reasoning_content replay should stay scoped to V4 thinking models"
+            "DeepSeek reasoning_content replay should stay scoped to V4/Flash thinking models"
         );
     }
 
