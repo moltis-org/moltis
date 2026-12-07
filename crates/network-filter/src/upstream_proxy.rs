@@ -1,6 +1,6 @@
 //! Upstream corporate proxy chaining for [`crate::proxy::NetworkProxyServer`].
 //!
-//! When Moltis runs behind a corporate HTTP/HTTPS proxy (e.g. Zscaler or an
+//! When Moltis runs behind a corporate HTTP proxy (e.g. Zscaler or an
 //! authenticated enterprise proxy), the host's `HTTP_PROXY` / `HTTPS_PROXY` /
 //! `NO_PROXY` environment variables are read here on the host side. The
 //! filtering proxy enforces Moltis's domain allowlist/approval rules first, and
@@ -17,7 +17,7 @@ use {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
     },
-    tracing::debug,
+    tracing::{debug, warn},
     url::Url,
 };
 
@@ -44,26 +44,54 @@ impl fmt::Debug for UpstreamProxyEndpoint {
     }
 }
 
+/// Resolution result for a configured upstream proxy environment variable.
+#[derive(Debug, Clone)]
+pub enum UpstreamProxyTarget {
+    /// No upstream proxy configured.
+    Direct,
+    /// Valid `http://` upstream proxy endpoint.
+    Http(UpstreamProxyEndpoint),
+    /// Configured proxy uses an unsupported scheme (e.g. `https://`); refused
+    /// rather than silently downgrading proxy credentials over plaintext TCP.
+    UnsupportedScheme(String),
+}
+
 impl UpstreamProxyEndpoint {
-    /// Parse a proxy URL (e.g. `http://user:pass@proxy.corp:8080` or `proxy.corp:8080`).
+    /// Parse an upstream proxy URL (e.g. `http://user:pass@proxy.corp:8080` or
+    /// `proxy.corp:8080`).
+    ///
+    /// Rejects `https://` and other non-HTTP schemes explicitly via
+    /// [`UpstreamProxyTarget::UnsupportedScheme`] so TLS proxy credentials are
+    /// never silently sent over a plaintext TCP connection.
     #[must_use]
-    pub fn parse(raw: &str) -> Option<Self> {
+    pub fn parse_target(raw: &str) -> UpstreamProxyTarget {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return None;
+            return UpstreamProxyTarget::Direct;
         }
         let with_scheme = if trimmed.contains("://") {
             trimmed.to_string()
         } else {
             format!("http://{trimmed}")
         };
-        let parsed = Url::parse(&with_scheme).ok()?;
+        let Ok(parsed) = Url::parse(&with_scheme) else {
+            warn!("ignoring unparseable upstream proxy URL");
+            return UpstreamProxyTarget::Direct;
+        };
         let scheme = parsed.scheme();
-        if !matches!(scheme, "http" | "https") {
-            return None;
+        if scheme != "http" {
+            warn!(
+                scheme,
+                "upstream proxy scheme is not supported; refusing plaintext downgrade"
+            );
+            return UpstreamProxyTarget::UnsupportedScheme(scheme.to_string());
         }
-        let host = parsed.host_str()?.to_string();
-        let port = parsed.port_or_known_default()?;
+        let Some(host) = parsed.host_str() else {
+            return UpstreamProxyTarget::Direct;
+        };
+        let Some(port) = parsed.port_or_known_default() else {
+            return UpstreamProxyTarget::Direct;
+        };
         let proxy_auth_header = if !parsed.username().is_empty() || parsed.password().is_some() {
             let user = percent_decode(parsed.username());
             let pass = parsed.password().map(percent_decode).unwrap_or_default();
@@ -72,8 +100,8 @@ impl UpstreamProxyEndpoint {
         } else {
             None
         };
-        Some(Self {
-            host,
+        UpstreamProxyTarget::Http(Self {
+            host: host.to_string(),
             port,
             proxy_auth_header,
         })
@@ -94,11 +122,21 @@ impl UpstreamProxyEndpoint {
 }
 
 /// Host upstream proxy configuration derived from standard proxy env vars.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct UpstreamProxyConfig {
-    http_proxy: Option<UpstreamProxyEndpoint>,
-    https_proxy: Option<UpstreamProxyEndpoint>,
+    http_proxy: UpstreamProxyTarget,
+    https_proxy: UpstreamProxyTarget,
     no_proxy: Vec<String>,
+}
+
+impl Default for UpstreamProxyConfig {
+    fn default() -> Self {
+        Self {
+            http_proxy: UpstreamProxyTarget::Direct,
+            https_proxy: UpstreamProxyTarget::Direct,
+            no_proxy: Vec::new(),
+        }
+    }
 }
 
 impl UpstreamProxyConfig {
@@ -116,12 +154,16 @@ impl UpstreamProxyConfig {
                 .find_map(|k| lookup(k).filter(|v| !v.trim().is_empty()))
         };
 
-        let http_proxy = first(&["http_proxy", "HTTP_PROXY"])
-            .as_deref()
-            .and_then(UpstreamProxyEndpoint::parse);
+        let http_proxy = first(&["http_proxy", "HTTP_PROXY"]).as_deref().map_or(
+            UpstreamProxyTarget::Direct,
+            UpstreamProxyEndpoint::parse_target,
+        );
         let https_proxy = first(&["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"])
             .as_deref()
-            .and_then(UpstreamProxyEndpoint::parse);
+            .map_or(
+                UpstreamProxyTarget::Direct,
+                UpstreamProxyEndpoint::parse_target,
+            );
         let no_proxy = first(&["no_proxy", "NO_PROXY"])
             .map(|raw| {
                 raw.split(',')
@@ -138,24 +180,22 @@ impl UpstreamProxyConfig {
         }
     }
 
-    /// Select the upstream proxy for a CONNECT (HTTPS) request to `domain:port`,
-    /// returning `None` if no proxy is configured or `NO_PROXY` matches.
+    /// Select the upstream proxy route for a CONNECT (HTTPS) request to `domain:port`.
     #[must_use]
-    pub fn proxy_for_connect(&self, domain: &str, port: u16) -> Option<&UpstreamProxyEndpoint> {
+    pub fn route_for_connect(&self, domain: &str, port: u16) -> &UpstreamProxyTarget {
         if self.matches_no_proxy(domain, port) {
-            return None;
+            return &UpstreamProxyTarget::Direct;
         }
-        self.https_proxy.as_ref()
+        &self.https_proxy
     }
 
-    /// Select the upstream proxy for a plain HTTP request to `domain:port`,
-    /// returning `None` if no proxy is configured or `NO_PROXY` matches.
+    /// Select the upstream proxy route for a plain HTTP request to `domain:port`.
     #[must_use]
-    pub fn proxy_for_http(&self, domain: &str, port: u16) -> Option<&UpstreamProxyEndpoint> {
+    pub fn route_for_http(&self, domain: &str, port: u16) -> &UpstreamProxyTarget {
         if self.matches_no_proxy(domain, port) {
-            return None;
+            return &UpstreamProxyTarget::Direct;
         }
-        self.http_proxy.as_ref()
+        &self.http_proxy
     }
 
     #[must_use]
@@ -228,15 +268,108 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// Establish a TCP tunnel to `domain:port`, chaining through `upstream_proxy`
+/// Request body framing extracted from HTTP headers to prevent request
+/// smuggling or pipelining additional unfiltered requests over an upstream
+/// proxy connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestBodyFraming {
+    /// Request has no body (no `Content-Length` or `Content-Length: 0`).
+    Empty,
+    /// Request has an explicit `Content-Length` body of `N` bytes.
+    ContentLength(u64),
+}
+
+/// Inspect client HTTP headers to determine single-request body framing.
+///
+/// Rejects conflicting `Content-Length` headers and `Transfer-Encoding`
+/// smuggling combinations so the proxy only ever forwards one approved request
+/// per connection.
+pub fn parse_single_request_body_framing(headers: &str) -> Result<RequestBodyFraming> {
+    let mut content_length: Option<u64> = None;
+    for line in headers.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(Error::message(
+                "Transfer-Encoding is not supported on plain HTTP proxy forward requests",
+            ));
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            let parsed = value
+                .parse::<u64>()
+                .map_err(|_| Error::message("invalid Content-Length header"))?;
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                return Err(Error::message("conflicting Content-Length headers"));
+            }
+            content_length = Some(parsed);
+        }
+    }
+    match content_length {
+        Some(n) if n > 0 => Ok(RequestBodyFraming::ContentLength(n)),
+        _ => Ok(RequestBodyFraming::Empty),
+    }
+}
+
+/// Sanitize client HTTP headers before forwarding: strip hop-by-hop connection
+/// and auth headers plus any client `Host` header, then inject the canonical
+/// `Host` header and force `Connection: close` / `Proxy-Connection: close` so
+/// persistent connections cannot be abused to pipeline unfiltered requests.
+fn build_sanitized_headers(domain: &str, port: u16, headers: &str, via_proxy: bool) -> String {
+    let host_value = if port == 80 {
+        domain.to_string()
+    } else {
+        format!("{domain}:{port}")
+    };
+    let mut out = String::with_capacity(headers.len() + 96);
+    out.push_str(&format!("Host: {host_value}\r\n"));
+    for line in headers.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((name, _)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = name.trim();
+        if key.eq_ignore_ascii_case("host")
+            || key.eq_ignore_ascii_case("connection")
+            || key.eq_ignore_ascii_case("proxy-connection")
+            || key.eq_ignore_ascii_case("keep-alive")
+            || key.eq_ignore_ascii_case("proxy-authorization")
+        {
+            continue;
+        }
+        out.push_str(trimmed);
+        out.push_str("\r\n");
+    }
+    out.push_str("Connection: close\r\n");
+    if via_proxy {
+        out.push_str("Proxy-Connection: close\r\n");
+    }
+    out
+}
+
+/// Establish a TCP tunnel to `domain:port`, chaining through `upstream_cfg`
 /// via HTTP `CONNECT` when configured and not bypassed by `NO_PROXY`.
+#[tracing::instrument(skip(upstream_cfg), fields(domain = %domain, port))]
 pub async fn connect_tunnel(
     domain: &str,
     port: u16,
     upstream_cfg: &UpstreamProxyConfig,
 ) -> Result<TcpStream> {
-    let Some(proxy) = upstream_cfg.proxy_for_connect(domain, port) else {
-        return Ok(TcpStream::connect((domain, port)).await?);
+    let proxy = match upstream_cfg.route_for_connect(domain, port) {
+        UpstreamProxyTarget::Direct => return Ok(TcpStream::connect((domain, port)).await?),
+        UpstreamProxyTarget::UnsupportedScheme(scheme) => {
+            return Err(Error::message(format!(
+                "{scheme}:// upstream proxy transport is not supported (refusing plaintext downgrade); configure an http:// proxy URL"
+            )));
+        },
+        UpstreamProxyTarget::Http(ep) => ep,
     };
 
     let proxy_addr = proxy.addr();
@@ -289,45 +422,54 @@ pub async fn connect_tunnel(
     Ok(stream)
 }
 
-/// Connect for a plain HTTP request and write the request line + headers.
+/// Connect for a plain HTTP request and write the sanitized request line and headers.
 ///
-/// When an upstream proxy applies, connects to the proxy and preserves the
-/// absolute-form target URI along with any host `Proxy-Authorization` header.
-/// Otherwise connects directly to `domain:port` with the relative request path.
+/// `canonical_absolute_target` MUST be reconstructed from the parsed,
+/// domain-approved `(scheme, domain, port, relative_path)` — never a raw
+/// client URL that could contain userinfo (`allowed:1@evil`).
+#[tracing::instrument(skip(headers, upstream_cfg), fields(domain = %domain, port, method = %method))]
 pub async fn connect_and_write_http_request(
     domain: &str,
     port: u16,
     method: &str,
-    target: &str,
+    canonical_absolute_target: &str,
     relative_path: &str,
     headers: &str,
     upstream_cfg: &UpstreamProxyConfig,
 ) -> Result<TcpStream> {
-    if let Some(proxy) = upstream_cfg.proxy_for_http(domain, port) {
-        let proxy_addr = proxy.addr();
-        debug!(
-            proxy = %proxy_addr,
-            method,
-            domain,
-            "forwarding HTTP request through upstream proxy"
-        );
-        let mut stream = TcpStream::connect(&proxy_addr).await?;
-        let mut head = format!("{method} {target} HTTP/1.1\r\n");
-        if let Some(auth) = proxy.auth_header() {
-            head.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
-        }
-        stream.write_all(head.as_bytes()).await?;
-        stream.write_all(headers.as_bytes()).await?;
-        stream.write_all(b"\r\n").await?;
-        return Ok(stream);
+    match upstream_cfg.route_for_http(domain, port) {
+        UpstreamProxyTarget::Http(proxy) => {
+            let proxy_addr = proxy.addr();
+            debug!(
+                proxy = %proxy_addr,
+                method,
+                domain,
+                "forwarding HTTP request through upstream proxy"
+            );
+            let mut stream = TcpStream::connect(&proxy_addr).await?;
+            let mut head = format!("{method} {canonical_absolute_target} HTTP/1.1\r\n");
+            if let Some(auth) = proxy.auth_header() {
+                head.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+            }
+            let sanitized_headers = build_sanitized_headers(domain, port, headers, true);
+            stream.write_all(head.as_bytes()).await?;
+            stream.write_all(sanitized_headers.as_bytes()).await?;
+            stream.write_all(b"\r\n").await?;
+            Ok(stream)
+        },
+        UpstreamProxyTarget::UnsupportedScheme(scheme) => Err(Error::message(format!(
+            "{scheme}:// upstream proxy transport is not supported (refusing plaintext downgrade); configure an http:// proxy URL"
+        ))),
+        UpstreamProxyTarget::Direct => {
+            let mut stream = TcpStream::connect((domain, port)).await?;
+            let request_line = format!("{method} {relative_path} HTTP/1.1\r\n");
+            let sanitized_headers = build_sanitized_headers(domain, port, headers, false);
+            stream.write_all(request_line.as_bytes()).await?;
+            stream.write_all(sanitized_headers.as_bytes()).await?;
+            stream.write_all(b"\r\n").await?;
+            Ok(stream)
+        },
     }
-
-    let mut stream = TcpStream::connect((domain, port)).await?;
-    let request_line = format!("{method} {relative_path} HTTP/1.1\r\n");
-    stream.write_all(request_line.as_bytes()).await?;
-    stream.write_all(headers.as_bytes()).await?;
-    stream.write_all(b"\r\n").await?;
-    Ok(stream)
 }
 
 #[cfg(test)]
@@ -344,14 +486,37 @@ mod tests {
 
     #[test]
     fn parse_endpoint_extracts_host_port_and_redacts_debug() {
-        let ep = UpstreamProxyEndpoint::parse("http://alice:s3cr3t@proxy.corp.local:8080")
-            .expect("valid proxy URL");
+        let UpstreamProxyTarget::Http(ep) =
+            UpstreamProxyEndpoint::parse_target("http://alice:s3cr3t@proxy.corp.local:8080")
+        else {
+            panic!("expected Http upstream proxy");
+        };
         assert_eq!(ep.addr(), "proxy.corp.local:8080");
         assert_eq!(ep.auth_header(), Some("Basic YWxpY2U6czNjcjN0"));
         let debug = format!("{ep:?}");
         assert!(debug.contains("[REDACTED]"));
         assert!(!debug.contains("s3cr3t"));
         assert!(!debug.contains("YWxpY2U"));
+    }
+
+    #[tokio::test]
+    async fn https_proxy_scheme_is_rejected_instead_of_plaintext_downgrade() {
+        let env = HashMap::from([(
+            "HTTPS_PROXY",
+            "https://alice:s3cr3t@127.0.0.1:1".to_string(),
+        )]);
+        let cfg = UpstreamProxyConfig::from_lookup(|k| env.get(k).cloned());
+
+        assert!(matches!(
+            cfg.route_for_connect("github.com", 443),
+            UpstreamProxyTarget::UnsupportedScheme(s) if s == "https"
+        ));
+
+        let err = connect_tunnel("github.com", 443, &cfg).await.unwrap_err();
+        assert!(
+            err.to_string().contains("not supported"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -365,18 +530,56 @@ mod tests {
         ]);
         let cfg = UpstreamProxyConfig::from_lookup(|k| env.get(k).map(|v| (*v).to_string()));
 
-        assert!(cfg.proxy_for_connect("localhost", 443).is_none());
-        assert!(cfg.proxy_for_connect("api.corp.local", 443).is_none());
-        assert!(cfg.proxy_for_connect("corp.local", 443).is_none());
-        assert!(cfg.proxy_for_connect("internal.example", 8443).is_none());
-        assert!(cfg.proxy_for_connect("internal.example", 443).is_some());
-        assert!(cfg.proxy_for_connect("github.com", 443).is_some());
+        assert!(matches!(
+            cfg.route_for_connect("localhost", 443),
+            UpstreamProxyTarget::Direct
+        ));
+        assert!(matches!(
+            cfg.route_for_connect("api.corp.local", 443),
+            UpstreamProxyTarget::Direct
+        ));
+        assert!(matches!(
+            cfg.route_for_connect("corp.local", 443),
+            UpstreamProxyTarget::Direct
+        ));
+        assert!(matches!(
+            cfg.route_for_connect("internal.example", 8443),
+            UpstreamProxyTarget::Direct
+        ));
+        assert!(matches!(
+            cfg.route_for_connect("internal.example", 443),
+            UpstreamProxyTarget::Http(_)
+        ));
+        assert!(matches!(
+            cfg.route_for_connect("github.com", 443),
+            UpstreamProxyTarget::Http(_)
+        ));
 
         let wildcard_env =
             HashMap::from([("HTTPS_PROXY", "http://corp-proxy:8080"), ("NO_PROXY", "*")]);
         let wildcard_cfg =
             UpstreamProxyConfig::from_lookup(|k| wildcard_env.get(k).map(|v| (*v).to_string()));
-        assert!(wildcard_cfg.proxy_for_connect("github.com", 443).is_none());
+        assert!(matches!(
+            wildcard_cfg.route_for_connect("github.com", 443),
+            UpstreamProxyTarget::Direct
+        ));
+    }
+
+    #[test]
+    fn single_request_framing_detects_smuggling_and_lengths() {
+        assert_eq!(
+            parse_single_request_body_framing("Host: example.com\r\n").unwrap(),
+            RequestBodyFraming::Empty
+        );
+        assert_eq!(
+            parse_single_request_body_framing("Content-Length: 42\r\n").unwrap(),
+            RequestBodyFraming::ContentLength(42)
+        );
+        assert!(
+            parse_single_request_body_framing("Content-Length: 5\r\nContent-Length: 10\r\n")
+                .is_err()
+        );
+        assert!(parse_single_request_body_framing("Transfer-Encoding: chunked\r\n").is_err());
     }
 
     #[tokio::test]
@@ -420,7 +623,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_forward_chains_absolute_uri_through_upstream_proxy() {
+    async fn http_forward_chains_canonical_uri_with_close_headers() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -443,6 +646,15 @@ mod tests {
                     .any(|l| l.trim() == "Proxy-Authorization: Basic dXNlcjpwYXNz"),
                 "missing Proxy-Authorization header in {lines:?}"
             );
+            assert!(lines.iter().any(|l| l.trim() == "Host: example.com"));
+            assert!(lines.iter().any(|l| l.trim() == "Connection: close"));
+            assert!(lines.iter().any(|l| l.trim() == "Proxy-Connection: close"));
+            assert!(
+                !lines
+                    .iter()
+                    .any(|l| l.to_ascii_lowercase().contains("keep-alive")),
+                "keep-alive must be stripped: {lines:?}"
+            );
             sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
                 .await
                 .unwrap();
@@ -457,7 +669,7 @@ mod tests {
             "GET",
             "http://example.com/hello",
             "/hello",
-            "Host: example.com\r\n",
+            "Host: spoofed.evil\r\nConnection: keep-alive\r\nProxy-Connection: keep-alive\r\n",
             &cfg,
         )
         .await

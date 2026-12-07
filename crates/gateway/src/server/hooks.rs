@@ -29,17 +29,22 @@ pub(crate) fn seed_example_hook() {
 /// Marker string that must be present in an up-to-date seeded `handler.sh`.
 pub(crate) const DCG_GUARD_HANDLER_FINGERPRINT: &str = "export PATH=";
 
-/// Marker string that must be present in an up-to-date seeded `HOOK.md`.
-pub(crate) const DCG_GUARD_HOOK_MD_FINGERPRINT: &str = "uv tool install destructive-command-guard";
+/// Legacy stale-seed marker that triggers a full refresh of `dcg-guard/HOOK.md`.
+const DCG_GUARD_LEGACY_SEED_MARKER: &str = "cargo install dcg";
 
-/// Ensure an existing `dcg-guard/HOOK.md` declares a `[requires].os` constraint
-/// without overwriting any user-customized fields (`timeout`, `command`, `env`,
-/// body, etc.). Returns `Some(updated)` only when `requires.os` was absent.
+/// Ensure an existing `dcg-guard/HOOK.md` that still runs the default bash
+/// `./handler.sh` declares a `[requires].os` constraint without overwriting
+/// any user-customized fields (`timeout`, `command`, `env`, body, etc.).
+/// Returns `Some(updated)` only when `command == "./handler.sh"` and
+/// `requires.os` was absent.
 pub(crate) fn ensure_dcg_guard_os_requirement(existing: &str) -> Option<String> {
-    if let Ok(parsed) =
+    let parsed =
         moltis_plugins::hook_metadata::parse_hook_md(existing, std::path::Path::new("HOOK.md"))
-        && !parsed.metadata.requires.os.is_empty()
-    {
+            .ok()?;
+    if !parsed.metadata.requires.os.is_empty() {
+        return None;
+    }
+    if parsed.metadata.command.as_deref() != Some("./handler.sh") {
         return None;
     }
 
@@ -135,7 +140,7 @@ pub(crate) async fn seed_dcg_guard_hook() {
         } else {
             let mut hook_md_needs_write = false;
             match std::fs::read_to_string(&hook_md) {
-                Ok(existing) if !existing.contains(DCG_GUARD_HOOK_MD_FINGERPRINT) => {
+                Ok(existing) if existing.contains(DCG_GUARD_LEGACY_SEED_MARKER) => {
                     hook_md_needs_write = true;
                     if let Err(e) = std::fs::write(&hook_md, DCG_GUARD_HOOK_MD) {
                         tracing::debug!("could not write dcg-guard HOOK.md: {e}");

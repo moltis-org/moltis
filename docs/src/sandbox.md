@@ -77,8 +77,11 @@ Moltis supports corporate proxy environments safely:
 
 - In `trusted` network mode (the default), Moltis's host-side filtering proxy
   enforces your domain allowlist first and then transparently chains allowed
-  connections through the host's `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY`
-  settings (keeping any proxy credentials strictly on the host).
+  connections through the host's `http://` `HTTP_PROXY`, `HTTPS_PROXY`, and
+  `NO_PROXY` settings (keeping any proxy credentials strictly on the host;
+  `https://` proxy transport is rejected rather than downgraded to plaintext).
+  Package provisioning inside Apple Container also routes through this host
+  filtering proxy.
 - For container image builds and `bypass`-mode Apple Container runs, Moltis
   forwards host proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, and
   lowercase variants) after stripping any embedded `user:pass@` credentials.

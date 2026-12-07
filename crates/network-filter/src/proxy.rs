@@ -10,7 +10,7 @@ use std::{
 
 use {
     tokio::{
-        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::{TcpListener, TcpStream},
     },
     tracing::{debug, info, instrument, warn},
@@ -23,7 +23,10 @@ use crate::{
     ApprovalSource, AuditSender, DomainDecision, FilterAction, FilterOutcome, NetworkAuditEntry,
     NetworkProtocol, Result,
     domain_approval::DomainApprovalManager,
-    upstream_proxy::{UpstreamProxyConfig, connect_and_write_http_request, connect_tunnel},
+    upstream_proxy::{
+        RequestBodyFraming, UpstreamProxyConfig, connect_and_write_http_request, connect_tunnel,
+        parse_single_request_body_framing,
+    },
 };
 
 // Re-export for convenience; canonical definition is in `types.rs`.
@@ -241,8 +244,16 @@ async fn handle_connect(
 ) -> Result<()> {
     let start = std::time::Instant::now();
 
-    // Parse host:port from CONNECT target.
+    // Parse and validate host:port from CONNECT target.
     let (domain, port) = parse_host_port(target);
+    if domain.is_empty()
+        || domain.contains('@')
+        || domain.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        let resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+        reader.get_mut().write_all(resp.as_bytes()).await?;
+        return Ok(());
+    }
 
     // Consume remaining request headers.
     loop {
@@ -463,9 +474,21 @@ async fn handle_http_forward(
 ) -> Result<()> {
     let start = std::time::Instant::now();
 
-    // Extract host from the URL.
-    let domain = extract_host_from_url(target)?;
-    let port = extract_port_from_url(target);
+    // Parse and validate the target URL strictly so userinfo (`allowed:1@evil`)
+    // can never confuse the domain allowlist vs. an upstream corporate proxy.
+    let parsed_target = match parse_http_forward_target(target) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            debug!(target, error = %e, "rejected malformed HTTP forward target");
+            let resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+            reader.get_mut().write_all(resp.as_bytes()).await?;
+            return Ok(());
+        },
+    };
+    let domain = parsed_target.domain;
+    let port = parsed_target.port;
+    let canonical_target = parsed_target.canonical_url;
+    let relative_path = parsed_target.relative_path;
 
     let session = peer.to_string();
     let (action, approval_source) = filter.check_domain_with_source(&session, &domain).await;
@@ -489,7 +512,7 @@ async fn handle_http_forward(
                 protocol: NetworkProtocol::HttpForward,
                 action: FilterOutcome::Denied,
                 method: Some(method.to_string()),
-                url: Some(target.to_string()),
+                url: Some(canonical_target.clone()),
                 status: None,
                 bytes_sent: 0,
                 bytes_received: 0,
@@ -523,7 +546,7 @@ async fn handle_http_forward(
                         protocol: NetworkProtocol::HttpForward,
                         action: FilterOutcome::Denied,
                         method: Some(method.to_string()),
-                        url: Some(target.to_string()),
+                        url: Some(canonical_target.clone()),
                         status: None,
                         bytes_sent: 0,
                         bytes_received: 0,
@@ -547,7 +570,7 @@ async fn handle_http_forward(
                         protocol: NetworkProtocol::HttpForward,
                         action: FilterOutcome::Timeout,
                         method: Some(method.to_string()),
-                        url: Some(target.to_string()),
+                        url: Some(canonical_target.clone()),
                         status: None,
                         bytes_sent: 0,
                         bytes_received: 0,
@@ -579,14 +602,26 @@ async fn handle_http_forward(
         headers.push_str(&line);
     }
 
-    // Connect to upstream (chaining through corporate proxy when configured) and forward the request.
-    let path = url_to_path(target);
+    // Validate single-request body framing before forwarding so clients cannot
+    // smuggle or pipeline additional unfiltered requests over an upstream proxy.
+    let body_framing = match parse_single_request_body_framing(&headers) {
+        Ok(framing) => framing,
+        Err(e) => {
+            debug!(domain, error = %e, "rejected HTTP forward request framing");
+            let resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+            reader.get_mut().write_all(resp.as_bytes()).await?;
+            return Ok(());
+        },
+    };
+
+    // Connect to upstream (chaining through corporate proxy when configured)
+    // using the canonicalized target reconstructed from the approved host/port.
     let upstream = match connect_and_write_http_request(
         &domain,
         port,
         method,
-        target,
-        &path,
+        &canonical_target,
+        &relative_path,
         &headers,
         &upstream_proxy,
     )
@@ -611,7 +646,7 @@ async fn handle_http_forward(
                 protocol: NetworkProtocol::HttpForward,
                 action: audit_action,
                 method: Some(method.to_string()),
-                url: Some(target.to_string()),
+                url: Some(canonical_target.clone()),
                 status: None,
                 bytes_sent: 0,
                 bytes_received: 0,
@@ -623,25 +658,33 @@ async fn handle_http_forward(
         },
     };
 
-    // Bidirectional copy for the rest.
-    let mut client_stream = reader.into_inner();
-    let (mut client_read, mut client_write) = client_stream.split();
+    // Forward ONLY the single approved request body (bounded by Content-Length),
+    // then immediately half-close the upstream write stream so pipelined
+    // follow-up requests can never reach an upstream corporate proxy.
     let (mut upstream_read, mut upstream_write) = upstream.into_split();
-
-    let c2u = tokio::io::copy(&mut client_read, &mut upstream_write);
-    let u2c = tokio::io::copy(&mut upstream_read, &mut client_write);
-
-    let (c2u_result, u2c_result) = tokio::join!(c2u, u2c);
-
-    let (bytes_sent, c2u_err) = match c2u_result {
-        Ok(n) => (n, None),
-        Err(e) => (0, Some(e.to_string())),
+    let mut client_body_err = None;
+    let bytes_sent = match body_framing {
+        RequestBodyFraming::Empty => 0,
+        RequestBodyFraming::ContentLength(len) => {
+            let mut limited = (&mut reader).take(len);
+            match tokio::io::copy(&mut limited, &mut upstream_write).await {
+                Ok(n) => n,
+                Err(e) => {
+                    client_body_err = Some(e.to_string());
+                    0
+                },
+            }
+        },
     };
-    let (bytes_received, u2c_err) = match u2c_result {
-        Ok(n) => (n, None),
-        Err(e) => (0, Some(e.to_string())),
-    };
-    let error = c2u_err.or(u2c_err);
+    let _ = upstream_write.shutdown().await;
+
+    let mut client_stream = reader.into_inner();
+    let (bytes_received, u2c_err) =
+        match tokio::io::copy(&mut upstream_read, &mut client_stream).await {
+            Ok(n) => (n, None),
+            Err(e) => (0, Some(e.to_string())),
+        };
+    let error = client_body_err.or(u2c_err);
 
     #[cfg(feature = "metrics")]
     {
@@ -665,7 +708,7 @@ async fn handle_http_forward(
         protocol: NetworkProtocol::HttpForward,
         action: audit_action,
         method: Some(method.to_string()),
-        url: Some(target.to_string()),
+        url: Some(canonical_target.clone()),
         status: None,
         bytes_sent,
         bytes_received,
@@ -687,59 +730,80 @@ fn parse_host_port(target: &str) -> (String, u16) {
     }
 }
 
-/// Extract the hostname from an absolute HTTP URL.
-fn extract_host_from_url(url: &str) -> Result<String> {
-    // Strip scheme.
-    let after_scheme = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
-
-    // Take up to the first '/' or end.
-    let host_port = after_scheme.split('/').next().unwrap_or(after_scheme);
-
-    // Strip port if present.
-    if let Some((host, _)) = host_port.rsplit_once(':') {
-        Ok(host.to_string())
-    } else {
-        Ok(host_port.to_string())
-    }
+/// Validated plain-HTTP forward target reconstructed without userinfo.
+struct ParsedHttpForwardTarget {
+    domain: String,
+    port: u16,
+    relative_path: String,
+    canonical_url: String,
 }
 
-/// Extract the port from an absolute HTTP URL. Defaults to 80 for http, 443 for https.
-fn extract_port_from_url(url: &str) -> u16 {
-    let is_https = url.starts_with("https://");
-    let after_scheme = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
-
-    let host_port = after_scheme.split('/').next().unwrap_or(after_scheme);
-    if let Some((_, port_str)) = host_port.rsplit_once(':') {
-        port_str.parse().unwrap_or(if is_https {
-            443
-        } else {
-            80
-        })
-    } else if is_https {
+fn parse_http_forward_target(target: &str) -> Result<ParsedHttpForwardTarget> {
+    let parsed = url::Url::parse(target)
+        .map_err(|e| crate::Error::message(format!("invalid HTTP proxy target URL: {e}")))?;
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https") {
+        return Err(crate::Error::message(format!(
+            "unsupported HTTP proxy target scheme: {scheme}"
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(crate::Error::message(
+            "credentials in HTTP proxy target URLs are not permitted",
+        ));
+    }
+    let domain = parsed
+        .host_str()
+        .ok_or_else(|| crate::Error::message("HTTP proxy target URL missing host"))?
+        .to_string();
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| crate::Error::message("HTTP proxy target URL missing port"))?;
+    let mut relative_path = parsed.path().to_string();
+    if relative_path.is_empty() {
+        relative_path.push('/');
+    }
+    if let Some(query) = parsed.query() {
+        relative_path.push('?');
+        relative_path.push_str(query);
+    }
+    let default_port = if scheme == "https" {
         443
     } else {
         80
-    }
+    };
+    let authority = if port == default_port {
+        domain.clone()
+    } else {
+        format!("{domain}:{port}")
+    };
+    let canonical_url = format!("{scheme}://{authority}{relative_path}");
+    Ok(ParsedHttpForwardTarget {
+        domain,
+        port,
+        relative_path,
+        canonical_url,
+    })
+}
+
+/// Extract the hostname from an absolute HTTP URL (rejecting userinfo credentials).
+#[cfg(test)]
+fn extract_host_from_url(url: &str) -> Result<String> {
+    parse_http_forward_target(url).map(|t| t.domain)
+}
+
+/// Extract the port from an absolute HTTP URL. Defaults to 80 for http, 443 for https.
+#[cfg(test)]
+fn extract_port_from_url(url: &str) -> u16 {
+    parse_http_forward_target(url).map(|t| t.port).unwrap_or(80)
 }
 
 /// Convert an absolute URL to a relative path.
+#[cfg(test)]
 fn url_to_path(url: &str) -> String {
-    let after_scheme = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
-
-    if let Some(slash_pos) = after_scheme.find('/') {
-        after_scheme[slash_pos..].to_string()
-    } else {
-        "/".to_string()
-    }
+    parse_http_forward_target(url)
+        .map(|t| t.relative_path)
+        .unwrap_or_else(|_| "/".to_string())
 }
 
 #[cfg(test)]
@@ -776,6 +840,87 @@ mod tests {
             extract_host_from_url("http://localhost:8080/").unwrap(),
             "localhost"
         );
+        // Reject userinfo bypass attempts like `http://github.com:1@evil.example/`.
+        assert!(extract_host_from_url("http://github.com:1@evil.example/").is_err());
+        assert!(extract_host_from_url("http://allowed.example@evil.example/secret").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_http_forward_rejects_userinfo_bypass_and_blocks_pipelining() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_requests = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let upstream_requests_clone = Arc::clone(&upstream_requests);
+
+        let upstream_task = tokio::spawn(async move {
+            let (mut sock, _) = upstream_listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            sock.read_to_end(&mut raw).await.unwrap();
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            upstream_requests_clone.lock().await.push(text);
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+
+        let filter = Arc::new(DomainApprovalManager::new(
+            &["allowed.example".to_string()],
+            std::time::Duration::from_secs(5),
+        ));
+        let env =
+            std::collections::HashMap::from([("HTTP_PROXY", format!("http://{upstream_addr}"))]);
+        let upstream_cfg = UpstreamProxyConfig::from_lookup(|k| env.get(k).cloned());
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let server =
+            NetworkProxyServer::with_upstream_proxy(proxy_addr, filter, None, upstream_cfg);
+        drop(proxy_listener);
+
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let server_task = tokio::spawn(async move {
+            let _ = server.run(rx).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        // 1. Userinfo bypass attempt must be rejected with 400 and never touch upstream.
+        let mut bad_client = TcpStream::connect(proxy_addr).await.unwrap();
+        bad_client
+            .write_all(b"GET http://allowed.example:1@evil.example/ HTTP/1.1\r\nHost: evil.example\r\n\r\n")
+            .await
+            .unwrap();
+        let mut bad_resp = String::new();
+        bad_client.read_to_string(&mut bad_resp).await.unwrap();
+        assert!(
+            bad_resp.starts_with("HTTP/1.1 400"),
+            "expected 400 for userinfo bypass, got: {bad_resp}"
+        );
+
+        // 2. Pipelined second request to an unapproved host must NOT reach upstream.
+        let mut pipe_client = TcpStream::connect(proxy_addr).await.unwrap();
+        pipe_client
+            .write_all(
+                b"GET http://allowed.example/ok HTTP/1.1\r\nHost: allowed.example\r\nConnection: keep-alive\r\n\r\n\
+                  GET http://evil.example/pwn HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut pipe_resp = String::new();
+        pipe_client.read_to_string(&mut pipe_resp).await.unwrap();
+        assert!(pipe_resp.ends_with("ok"));
+
+        upstream_task.await.unwrap();
+        let seen = upstream_requests.lock().await;
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].starts_with("GET http://allowed.example/ok HTTP/1.1\r\n"));
+        assert!(
+            !seen[0].contains("evil.example"),
+            "pipelined request leaked to upstream proxy: {}",
+            seen[0]
+        );
+
+        let _ = tx.send(true);
+        let _ = server_task.await;
     }
 
     #[test]

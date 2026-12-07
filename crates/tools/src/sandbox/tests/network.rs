@@ -348,3 +348,15 @@ fn test_is_dns_resolution_error_matches_apt_and_curl_failures() {
     ));
     assert!(!is_dns_resolution_error("permission denied"));
 }
+
+#[test]
+fn test_provision_packages_shell_command_includes_trusted_proxy_prefix() {
+    let prefix = apple_container_trusted_proxy_prefix("192.168.64.1");
+    let cmd = provision_packages_shell_command(&["curl".into(), "git".into()], Some(&prefix));
+    assert!(cmd.contains("export HTTP_PROXY='http://192.168.64.1:"));
+    assert!(cmd.contains("export https_proxy='http://192.168.64.1:"));
+    assert!(cmd.ends_with("apt-get update -qq && apt-get install -y -qq curl git"));
+
+    let plain = provision_packages_shell_command(&["curl".into()], None);
+    assert_eq!(plain, "apt-get update -qq && apt-get install -y -qq curl");
+}

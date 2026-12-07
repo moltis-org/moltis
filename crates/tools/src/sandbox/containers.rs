@@ -349,6 +349,26 @@ pub(crate) fn host_podman_export_build_args(
     )
 }
 
+/// Build shell `export` prefix routing traffic inside an Apple Container VM
+/// through Moltis's host-side filtering proxy.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn apple_container_trusted_proxy_prefix(gateway: &str) -> String {
+    let proxy_url = format!(
+        "http://{gateway}:{}",
+        moltis_network_filter::DEFAULT_PROXY_PORT
+    );
+    let escaped_proxy = proxy_url.replace('\'', "'\\''");
+    let mut prefix = String::new();
+    for key in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"] {
+        prefix.push_str(&format!("export {key}='{escaped_proxy}'; "));
+    }
+    let no_proxy = "localhost,127.0.0.1,::1";
+    for key in ["NO_PROXY", "no_proxy"] {
+        prefix.push_str(&format!("export {key}='{no_proxy}'; "));
+    }
+    prefix
+}
+
 #[cfg(any(target_os = "macos", test))]
 const APPLE_CONTAINER_FALLBACK_SLEEP_SECONDS: u64 = 2_147_483_647;
 
