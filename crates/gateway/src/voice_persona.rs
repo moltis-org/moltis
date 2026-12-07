@@ -382,7 +382,65 @@ impl VoicePersonaStore {
 
             seeded += 1;
         }
+        self.upgrade_expiring_default_bindings().await?;
         Ok(seeded)
+    }
+
+    /// Targeted upgrade for existing installations whose built-in `casual`
+    /// persona was seeded with the retiring ElevenLabs Default voice ID
+    /// (`EXAVITQu4vr4xnSDxMaL`, retiring December 31, 2026).
+    ///
+    /// Replaces only that expiring ElevenLabs `voice_id` with its official
+    /// Infinity replacement (`OZ0L6eISlOejga3XjDFt`, Talia), leaving all other
+    /// saved fields, bindings, and custom voice choices untouched.
+    async fn upgrade_expiring_default_bindings(&self) -> Result<()> {
+        const RETIRED_CASUAL_VOICE_ID: &str = "EXAVITQu4vr4xnSDxMaL";
+        const REPLACEMENT_CASUAL_VOICE_ID: &str = "OZ0L6eISlOejga3XjDFt";
+
+        let Some(row): Option<PersonaRow> =
+            sqlx::query_as("SELECT * FROM voice_personas WHERE id = 'casual'")
+                .fetch_optional(&self.pool)
+                .await?
+        else {
+            return Ok(());
+        };
+
+        let Ok(mut bindings) =
+            serde_json::from_str::<Vec<VoicePersonaProviderBinding>>(&row.bindings_json)
+        else {
+            return Ok(());
+        };
+
+        let mut changed = false;
+        for binding in &mut bindings {
+            if binding.provider == TtsProviderId::ElevenLabs
+                && binding.voice_id.as_deref() == Some(RETIRED_CASUAL_VOICE_ID)
+            {
+                binding.voice_id = Some(REPLACEMENT_CASUAL_VOICE_ID.to_string());
+                changed = true;
+            }
+        }
+
+        if !changed {
+            return Ok(());
+        }
+
+        let updated_bindings_json = serde_json::to_string(&bindings)?;
+        let now = now_ms();
+        sqlx::query("UPDATE voice_personas SET bindings_json = ?, updated_at = ? WHERE id = ?")
+            .bind(&updated_bindings_json)
+            .bind(now)
+            .bind(&row.id)
+            .execute(&self.pool)
+            .await?;
+
+        tracing::info!(
+            persona_id = %row.id,
+            old_voice_id = RETIRED_CASUAL_VOICE_ID,
+            new_voice_id = REPLACEMENT_CASUAL_VOICE_ID,
+            "upgraded expiring ElevenLabs Default voice binding on saved persona"
+        );
+        Ok(())
     }
 }
 
@@ -1003,5 +1061,129 @@ mod tests {
             .find(|p| p.id == "casual")
             .expect("casual default persona should exist");
         assert_eq!(casual.elevenlabs_voice, "OZ0L6eISlOejga3XjDFt");
+    }
+
+    #[tokio::test]
+    async fn test_seed_defaults_upgrades_existing_casual_expiring_voice() {
+        let pool = test_pool().await;
+        let store = VoicePersonaStore::new(pool);
+
+        // Simulate an existing installation whose `casual` persona was seeded
+        // with the retiring Sarah voice ID and later customized by the user.
+        store
+            .create(CreateVoicePersonaParams {
+                id: "casual".into(),
+                label: "My Casual".into(),
+                description: Some("Customized casual persona".into()),
+                provider: Some("elevenlabs".into()),
+                fallback_policy: None,
+                prompt: Some(VoicePersonaPrompt {
+                    profile: Some("Custom profile".into()),
+                    ..Default::default()
+                }),
+                provider_bindings: Some(vec![
+                    VoicePersonaProviderBinding {
+                        provider: TtsProviderId::OpenAi,
+                        voice_id: Some("shimmer".into()),
+                        model: Some("gpt-4o-mini-tts".into()),
+                        speed: Some(1.1),
+                        stability: None,
+                        similarity_boost: None,
+                        speaking_rate: None,
+                        pitch: None,
+                    },
+                    VoicePersonaProviderBinding {
+                        provider: TtsProviderId::ElevenLabs,
+                        voice_id: Some("EXAVITQu4vr4xnSDxMaL".into()),
+                        model: Some("eleven_flash_v2_5".into()),
+                        speed: None,
+                        stability: Some(0.8),
+                        similarity_boost: Some(0.9),
+                        speaking_rate: None,
+                        pitch: None,
+                    },
+                ]),
+            })
+            .await
+            .unwrap();
+        store.set_active(Some("casual")).await.unwrap();
+
+        let seeded = store.seed_defaults().await.unwrap();
+        assert_eq!(seeded, DEFAULT_PERSONAS.len() - 1);
+
+        let casual = store.get("casual").await.unwrap().unwrap();
+        assert!(casual.is_active);
+        assert_eq!(casual.persona.label, "My Casual");
+        assert_eq!(
+            casual.persona.description.as_deref(),
+            Some("Customized casual persona")
+        );
+        assert_eq!(
+            casual.persona.prompt.profile.as_deref(),
+            Some("Custom profile")
+        );
+
+        let openai = casual
+            .persona
+            .provider_bindings
+            .iter()
+            .find(|b| b.provider == TtsProviderId::OpenAi)
+            .expect("openai binding should be preserved");
+        assert_eq!(openai.voice_id.as_deref(), Some("shimmer"));
+        assert_eq!(openai.speed, Some(1.1));
+
+        let eleven = casual
+            .persona
+            .provider_bindings
+            .iter()
+            .find(|b| b.provider == TtsProviderId::ElevenLabs)
+            .expect("elevenlabs binding should be preserved");
+        assert_eq!(eleven.voice_id.as_deref(), Some("OZ0L6eISlOejga3XjDFt"));
+        assert_eq!(eleven.model.as_deref(), Some("eleven_flash_v2_5"));
+        assert_eq!(eleven.stability, Some(0.8));
+        assert_eq!(eleven.similarity_boost, Some(0.9));
+
+        // Second run is idempotent.
+        assert_eq!(store.seed_defaults().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_seed_defaults_preserves_custom_casual_elevenlabs_voice() {
+        let pool = test_pool().await;
+        let store = VoicePersonaStore::new(pool);
+
+        store
+            .create(CreateVoicePersonaParams {
+                id: "casual".into(),
+                label: "Custom Casual".into(),
+                description: None,
+                provider: Some("elevenlabs".into()),
+                fallback_policy: None,
+                prompt: None,
+                provider_bindings: Some(vec![VoicePersonaProviderBinding {
+                    provider: TtsProviderId::ElevenLabs,
+                    voice_id: Some("custom-user-voice-id".into()),
+                    model: None,
+                    speed: None,
+                    stability: Some(0.6),
+                    similarity_boost: None,
+                    speaking_rate: None,
+                    pitch: None,
+                }]),
+            })
+            .await
+            .unwrap();
+
+        store.seed_defaults().await.unwrap();
+
+        let casual = store.get("casual").await.unwrap().unwrap();
+        let eleven = casual
+            .persona
+            .provider_bindings
+            .iter()
+            .find(|b| b.provider == TtsProviderId::ElevenLabs)
+            .expect("elevenlabs binding should exist");
+        assert_eq!(eleven.voice_id.as_deref(), Some("custom-user-voice-id"));
+        assert_eq!(eleven.stability, Some(0.6));
     }
 }
