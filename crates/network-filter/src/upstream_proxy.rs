@@ -325,16 +325,23 @@ pub enum RequestBodyFraming {
     Chunked,
 }
 
-/// Validate raw `\n`-delimited HTTP header lines and extract single-request
-/// body framing.
-///
-/// Rejects:
-/// - Mid-line bare `CR` (`\r`), `NUL`, or any other control character besides `HTAB`
-/// - Malformed header names (not valid RFC 9110 tokens, or obs-fold whitespace)
-/// - Conflicting `Content-Length` headers
-/// - Simultaneous `Transfer-Encoding` + `Content-Length` (CL.TE / TE.CL smuggling)
-/// - Unsupported or duplicate `Transfer-Encoding` values (only exact `chunked` allowed)
-pub fn parse_single_request_body_framing(headers: &str) -> Result<RequestBodyFraming> {
+struct ParsedRequestFraming {
+    content_length: Option<u64>,
+    chunked: bool,
+}
+
+fn parse_strict_content_length(value: &str) -> Result<u64> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::message(
+            "Content-Length must contain only ASCII digits",
+        ));
+    }
+    value
+        .parse::<u64>()
+        .map_err(|_| Error::message("invalid Content-Length header"))
+}
+
+fn parse_validated_framing(headers: &str) -> Result<ParsedRequestFraming> {
     let mut content_length: Option<u64> = None;
     let mut chunked = false;
 
@@ -348,13 +355,13 @@ pub fn parse_single_request_body_framing(headers: &str) -> Result<RequestBodyFra
                 "forbidden control character in HTTP header line",
             ));
         }
-        let Some((name, value)) = line.split_once(':') else {
+        let Some((name, raw_value)) = line.split_once(':') else {
             return Err(Error::message("malformed HTTP header line missing ':'"));
         };
         if !is_valid_http_token(name) {
             return Err(Error::message("invalid HTTP header name"));
         }
-        let value = value.trim();
+        let value = raw_value.trim_matches(|c| c == ' ' || c == '\t');
         if name.eq_ignore_ascii_case("transfer-encoding") {
             if chunked || !value.eq_ignore_ascii_case("chunked") {
                 return Err(Error::message(
@@ -363,15 +370,10 @@ pub fn parse_single_request_body_framing(headers: &str) -> Result<RequestBodyFra
             }
             chunked = true;
         } else if name.eq_ignore_ascii_case("content-length") {
-            let parsed = value
-                .parse::<u64>()
-                .map_err(|_| Error::message("invalid Content-Length header"))?;
-            if let Some(prev) = content_length
-                && prev != parsed
-            {
-                return Err(Error::message("conflicting Content-Length headers"));
+            if content_length.is_some() {
+                return Err(Error::message("duplicate Content-Length header"));
             }
-            content_length = Some(parsed);
+            content_length = Some(parse_strict_content_length(value)?);
         }
     }
 
@@ -381,9 +383,27 @@ pub fn parse_single_request_body_framing(headers: &str) -> Result<RequestBodyFra
         ));
     }
 
-    if chunked {
+    Ok(ParsedRequestFraming {
+        content_length,
+        chunked,
+    })
+}
+
+/// Validate raw `\n`-delimited HTTP header lines and extract single-request
+/// body framing.
+///
+/// Rejects:
+/// - Mid-line bare `CR` (`\r`), `NUL`, or any other control character besides `HTAB`
+/// - Malformed header names (not valid RFC 9110 tokens, or obs-fold whitespace)
+/// - Non-digit `Content-Length` values (e.g. `+7`, `-1`, comma-separated lists)
+/// - Duplicate `Content-Length` headers (both identical and conflicting)
+/// - Simultaneous `Transfer-Encoding` + `Content-Length` (CL.TE / TE.CL smuggling)
+/// - Unsupported or duplicate `Transfer-Encoding` values (only exact `chunked` allowed)
+pub fn parse_single_request_body_framing(headers: &str) -> Result<RequestBodyFraming> {
+    let framing = parse_validated_framing(headers)?;
+    if framing.chunked {
         Ok(RequestBodyFraming::Chunked)
-    } else if let Some(n) = content_length
+    } else if let Some(n) = framing.content_length
         && n > 0
     {
         Ok(RequestBodyFraming::ContentLength(n))
@@ -393,48 +413,51 @@ pub fn parse_single_request_body_framing(headers: &str) -> Result<RequestBodyFra
 }
 
 /// Sanitize validated client HTTP headers before forwarding: strip hop-by-hop
-/// connection and auth headers plus any client `Host` header, then inject the
-/// canonical `Host` header and force `Connection: close` / `Proxy-Connection: close`
-/// so persistent connections cannot be abused to pipeline unfiltered requests.
+/// connection/auth headers, client `Host`, and raw framing headers
+/// (`Content-Length`, `Transfer-Encoding`), then emit canonical `Host`,
+/// canonical framing headers (`Content-Length: <n>` or
+/// `Transfer-Encoding: chunked`), and `Connection: close` /
+/// `Proxy-Connection: close` so persistent connections or non-canonical
+/// framing values cannot be abused to smuggle unfiltered requests.
 fn build_sanitized_headers(
     domain: &str,
     port: u16,
     headers: &str,
     via_proxy: bool,
 ) -> Result<String> {
+    let framing = parse_validated_framing(headers)?;
     let host_value = if port == 80 {
         domain.to_string()
     } else {
         format!("{domain}:{port}")
     };
-    let mut out = String::with_capacity(headers.len() + 96);
+    let mut out = String::with_capacity(headers.len() + 128);
     out.push_str(&format!("Host: {host_value}\r\n"));
     for raw_line in headers.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if line.is_empty() {
             continue;
         }
-        if has_forbidden_header_control_chars(line) {
-            return Err(Error::message(
-                "forbidden control character in HTTP header line",
-            ));
-        }
         let Some((name, _)) = line.split_once(':') else {
             return Err(Error::message("malformed HTTP header line missing ':'"));
         };
-        if !is_valid_http_token(name) {
-            return Err(Error::message("invalid HTTP header name"));
-        }
         if name.eq_ignore_ascii_case("host")
             || name.eq_ignore_ascii_case("connection")
             || name.eq_ignore_ascii_case("proxy-connection")
             || name.eq_ignore_ascii_case("keep-alive")
             || name.eq_ignore_ascii_case("proxy-authorization")
+            || name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("transfer-encoding")
         {
             continue;
         }
         out.push_str(line);
         out.push_str("\r\n");
+    }
+    if framing.chunked {
+        out.push_str("Transfer-Encoding: chunked\r\n");
+    } else if let Some(len) = framing.content_length {
+        out.push_str(&format!("Content-Length: {len}\r\n"));
     }
     out.push_str("Connection: close\r\n");
     if via_proxy {
@@ -852,6 +875,53 @@ mod tests {
             parse_single_request_body_framing("Content-Length: 5\r\nContent-Length: 10\r\n")
                 .is_err()
         );
+        // Reject duplicate identical Content-Length headers.
+        assert!(
+            parse_single_request_body_framing("Content-Length: 7\r\nContent-Length: 7\r\n")
+                .is_err()
+        );
+        // Reject non-digit Content-Length values (signs, lists, empty).
+        for bad in [
+            "Content-Length: +7\r\n",
+            "Content-Length: -7\r\n",
+            "Content-Length: 7, 7\r\n",
+            "Content-Length: \r\n",
+        ] {
+            assert!(
+                parse_single_request_body_framing(bad).is_err(),
+                "expected error for {bad:?}"
+            );
+            assert!(
+                build_sanitized_headers("example.com", 80, bad, true).is_err(),
+                "expected build_sanitized_headers error for {bad:?}"
+            );
+        }
+        // Leading zeros parse to numeric length and are re-emitted canonically.
+        assert_eq!(
+            parse_single_request_body_framing("Content-Length: 0007\r\n").unwrap(),
+            RequestBodyFraming::ContentLength(7)
+        );
+        assert_eq!(
+            parse_single_request_body_framing("Content-Length: 000\r\n").unwrap(),
+            RequestBodyFraming::Empty
+        );
+        let sanitized = build_sanitized_headers(
+            "example.com",
+            80,
+            "Host: spoof.evil\r\nContent-Length: 0007\r\nX-Custom: ok\r\n",
+            true,
+        )
+        .unwrap();
+        assert!(sanitized.contains("Content-Length: 7\r\n"));
+        assert!(!sanitized.contains("Content-Length: 0007"));
+        assert_eq!(sanitized.matches("Content-Length:").count(), 1);
+        let sanitized_zero =
+            build_sanitized_headers("example.com", 80, "Content-Length: 000\r\n", false).unwrap();
+        assert!(sanitized_zero.contains("Content-Length: 0\r\n"));
+        assert!(!sanitized_zero.contains("Content-Length: 000"));
+        let sanitized_none =
+            build_sanitized_headers("example.com", 80, "X-Only: 1\r\n", false).unwrap();
+        assert!(!sanitized_none.contains("Content-Length:"));
         // Reject non-chunked Transfer-Encoding.
         assert!(parse_single_request_body_framing("Transfer-Encoding: gzip, chunked\r\n").is_err());
     }
