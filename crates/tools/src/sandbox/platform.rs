@@ -424,12 +424,27 @@ async fn list_restricted_host_files(
 /// `fs_allow_paths` so native file operations can open the allowed root fd and
 /// traverse every descendant component with `O_NOFOLLOW`, closing TOCTOU
 /// symlink-swap races.
+///
+/// Parent traversal (`..`) components are rejected outright when
+/// `fs_allow_paths` is configured so lexical folding cannot redirect
+/// `/allowed/link/../file` to `/allowed/file` instead of the symlink's real
+/// parent.
 fn resolve_fs_allow_root_and_relative(
     path: &str,
     fs_allow_paths: &[std::path::PathBuf],
 ) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let raw = std::path::Path::new(path);
+    if raw
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(Error::message(format!(
+            "restricted-host sandbox: path '{path}' must not contain '..' components when \
+             tools.exec.sandbox.fs_allow_paths is configured"
+        )));
+    }
     check_restricted_host_path_with_extra(path, fs_allow_paths)?;
-    let target = normalize_path(std::path::Path::new(path));
+    let target = normalize_path(raw);
     let mut best_match: Option<(usize, std::path::PathBuf, std::path::PathBuf)> = None;
 
     for dir in fs_allow_paths {

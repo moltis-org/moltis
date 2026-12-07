@@ -892,6 +892,42 @@ fn is_url_like(s: &str) -> bool {
         || s.starts_with("ftp://")
 }
 
+fn strip_file_url_prefix(s: &str) -> Option<&str> {
+    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("file://") {
+        Some(&s[7..])
+    } else {
+        None
+    }
+}
+
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn resolve_candidate_path(
     raw: &str,
     working_dir: Option<&Path>,
@@ -899,6 +935,33 @@ fn resolve_candidate_path(
 ) -> Option<PathBuf> {
     if raw.is_empty() || is_url_like(raw) {
         return None;
+    }
+
+    // Extract and normalize local filesystem paths from `file://` URLs
+    // (including `file:///...`, `file://localhost/...`, and percent-encoded
+    // characters) so tools like `curl`, `wget`, and `git clone` cannot bypass
+    // `fs_deny_paths` via a file URL scheme.
+    if let Some(rest) = strip_file_url_prefix(raw) {
+        let without_query = rest.split(['?', '#']).next().unwrap_or(rest);
+        let path_part = if without_query.starts_with('/') {
+            without_query
+        } else if let Some(after_local) = without_query
+            .strip_prefix("localhost")
+            .or_else(|| without_query.strip_prefix("LOCALHOST"))
+            && after_local.starts_with('/')
+        {
+            after_local
+        } else if let Some((_, after_host)) = without_query.split_once('/') {
+            // Strip arbitrary host authority (`file://127.0.0.1/data/secrets/key`)
+            // and inspect the rooted path component.
+            return Some(PathBuf::from(format!(
+                "/{}",
+                percent_decode_path(after_host)
+            )));
+        } else {
+            without_query
+        };
+        return Some(PathBuf::from(percent_decode_path(path_part)));
     }
 
     // Expand `~` and `~/...` against the configured home directory.
@@ -1052,6 +1115,28 @@ mod tests {
         assert!(p.check("cat /tmp/../etc/shadow", None).is_err());
         assert!(p.check("cat \"/data/secrets/my key\"", None).is_err());
         assert!(p.check("touch /data/secrets/new_secret.txt", None).is_err());
+        // `file://` URLs must be unpacked and checked like local paths.
+        assert!(p.check("curl file:///data/secrets/api_key", None).is_err());
+        assert!(
+            p.check("curl file://localhost/data/secrets/api_key", None)
+                .is_err()
+        );
+        assert!(p.check("curl FILE:///data/secrets/api_key", None).is_err());
+        assert!(
+            p.check("curl file:///data/sec%72ets/api_key", None)
+                .is_err()
+        );
+        assert!(p.check("wget -i file:///data/secrets/list", None).is_err());
+        assert!(p.check("git clone file:///data/secrets", None).is_err());
+        assert!(
+            p.check("curl --url=file:///data/secrets/api_key", None)
+                .is_err()
+        );
+        assert!(
+            p.check("curl file://127.0.0.1/data/secrets/api_key", None)
+                .is_err()
+        );
+        assert!(p.check("curl file:///tmp/public.txt", None).is_ok());
 
         // Benign commands pass.
         assert!(p.check("git status", Some(Path::new("/tmp"))).is_ok());

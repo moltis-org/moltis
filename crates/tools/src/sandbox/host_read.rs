@@ -316,71 +316,107 @@ fn list_files_within_root_blocking(
         }
     }
 
-    let mut stack = vec![(current_fd, PathBuf::from(display_root))];
-    let mut files = Vec::new();
+    struct DirFrame {
+        dir_fd: rustix::fd::OwnedFd,
+        dir_display: PathBuf,
+        pending_children: Vec<std::ffi::OsString>,
+    }
 
-    while let Some((dir_fd, dir_display)) = stack.pop() {
+    let collect_dir_entries = |dir_fd: &rustix::fd::OwnedFd,
+                               dir_display: &Path,
+                               files: &mut Vec<String>|
+     -> Result<Vec<std::ffi::OsString>> {
         let mut child_dirs: Vec<std::ffi::OsString> = Vec::new();
-        {
-            let dir = Dir::read_from(&dir_fd).map_err(|error| {
+        let dir = Dir::read_from(dir_fd).map_err(|error| {
+            Error::message(format!(
+                "sandbox list_files '{}' failed: {error}",
+                dir_display.display()
+            ))
+        })?;
+        for entry_res in dir {
+            let entry = entry_res.map_err(|error| {
                 Error::message(format!(
                     "sandbox list_files '{}' failed: {error}",
                     dir_display.display()
                 ))
             })?;
-            for entry_res in dir {
-                let entry = entry_res.map_err(|error| {
-                    Error::message(format!(
-                        "sandbox list_files '{}' failed: {error}",
-                        dir_display.display()
-                    ))
-                })?;
-                let name_bytes = entry.file_name().to_bytes();
-                if name_bytes == b"." || name_bytes == b".." {
-                    continue;
-                }
-                let name_os = std::ffi::OsStr::from_bytes(name_bytes).to_os_string();
-                let mut ftype = entry.file_type();
-                if ftype == FileType::Unknown {
-                    match statat(&dir_fd, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW) {
-                        Ok(st) => ftype = FileType::from_raw_mode(st.st_mode),
-                        Err(Errno::NOENT) => continue,
-                        Err(other) => {
-                            return Err(Error::message(format!(
-                                "sandbox list_files '{}' failed: {other}",
-                                dir_display.join(&name_os).display()
-                            )));
-                        },
-                    }
-                }
-                match ftype {
-                    FileType::Symlink => continue,
-                    FileType::Directory => child_dirs.push(name_os),
-                    FileType::RegularFile => {
-                        files.push(dir_display.join(&name_os).display().to_string());
+            let name_bytes = entry.file_name().to_bytes();
+            if name_bytes == b"." || name_bytes == b".." {
+                continue;
+            }
+            let name_os = std::ffi::OsStr::from_bytes(name_bytes).to_os_string();
+            let mut ftype = entry.file_type();
+            if ftype == FileType::Unknown {
+                match statat(dir_fd, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(st) => ftype = FileType::from_raw_mode(st.st_mode),
+                    Err(Errno::NOENT) => continue,
+                    Err(other) => {
+                        return Err(Error::message(format!(
+                            "sandbox list_files '{}' failed: {other}",
+                            dir_display.join(&name_os).display()
+                        )));
                     },
-                    _ => {},
                 }
+            }
+            match ftype {
+                FileType::Symlink => continue,
+                FileType::Directory => child_dirs.push(name_os),
+                FileType::RegularFile => {
+                    files.push(dir_display.join(&name_os).display().to_string());
+                },
+                _ => {},
             }
         }
+        Ok(child_dirs)
+    };
 
-        for child_name in child_dirs {
-            match openat(
-                &dir_fd,
-                child_name.as_os_str(),
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            ) {
-                Ok(child_fd) => stack.push((child_fd, dir_display.join(&child_name))),
-                // Skip entries concurrently deleted or swapped for a symlink/file.
-                Err(Errno::LOOP | Errno::NOTDIR | Errno::NOENT) => continue,
-                Err(other) => {
-                    return Err(Error::message(format!(
-                        "sandbox list_files '{}' failed: {other}",
-                        dir_display.join(&child_name).display()
-                    )));
-                },
-            }
+    // Depth-first walk holding at most one open directory fd per ancestor
+    // level (O(depth) instead of O(width)), so wide workspaces never exhaust
+    // process file descriptors while still opening every child strictly via
+    // `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`.
+    let mut files = Vec::new();
+    let root_display = PathBuf::from(display_root);
+    let root_children = collect_dir_entries(&current_fd, &root_display, &mut files)?;
+    let mut stack: Vec<DirFrame> = if root_children.is_empty() {
+        Vec::new()
+    } else {
+        vec![DirFrame {
+            dir_fd: current_fd,
+            dir_display: root_display,
+            pending_children: root_children,
+        }]
+    };
+
+    while let Some(frame) = stack.last_mut() {
+        let Some(child_name) = frame.pending_children.pop() else {
+            stack.pop();
+            continue;
+        };
+        let child_display = frame.dir_display.join(&child_name);
+        match openat(
+            &frame.dir_fd,
+            child_name.as_os_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(child_fd) => {
+                let grandchildren = collect_dir_entries(&child_fd, &child_display, &mut files)?;
+                if !grandchildren.is_empty() {
+                    stack.push(DirFrame {
+                        dir_fd: child_fd,
+                        dir_display: child_display,
+                        pending_children: grandchildren,
+                    });
+                }
+            },
+            // Skip entries concurrently deleted or swapped for a symlink/file.
+            Err(Errno::LOOP | Errno::NOTDIR | Errno::NOENT) => continue,
+            Err(other) => {
+                return Err(Error::message(format!(
+                    "sandbox list_files '{}' failed: {other}",
+                    child_display.display()
+                )));
+            },
         }
     }
 

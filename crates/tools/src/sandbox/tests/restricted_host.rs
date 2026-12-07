@@ -606,4 +606,49 @@ async fn test_fs_allow_paths_native_ops_are_rooted_and_reject_symlinks() {
         "path_denied"
     );
     assert!(!secret_dir.path().join("pwned.txt").exists());
+
+    // Regression: `..` components under fs_allow_paths must be rejected rather
+    // than lexically folded (which would misdirect `/allowed/link/../note.txt`
+    // to `/allowed/note.txt` when `link` points to `/allowed/sub/nested`).
+    let sub_nested = allowed_dir.path().join("sub").join("nested");
+    std::fs::create_dir_all(&sub_nested).unwrap();
+    let intra_link = allowed_dir.path().join("link");
+    std::os::unix::fs::symlink(&sub_nested, &intra_link).unwrap();
+    let parent_traversal = format!("{}/../note.txt", intra_link.display());
+    assert!(
+        sandbox
+            .write_file(&id, &parent_traversal, b"wrong-target")
+            .await
+            .is_err(),
+        "write_file must reject '..' components under fs_allow_paths"
+    );
+    assert!(
+        sandbox
+            .read_file(&id, &parent_traversal, 1024)
+            .await
+            .is_err(),
+        "read_file must reject '..' components under fs_allow_paths"
+    );
+    assert!(
+        !allowed_dir.path().join("note.txt").exists(),
+        "lexical folding must not create /allowed/note.txt"
+    );
+    assert!(
+        !allowed_dir.path().join("sub").join("note.txt").exists(),
+        "parent traversal must not write /allowed/sub/note.txt"
+    );
+
+    // Wide sibling directory listing must succeed using O(depth) open fds.
+    let wide_dir = allowed_dir.path().join("wide");
+    std::fs::create_dir(&wide_dir).unwrap();
+    for idx in 0..128 {
+        let child = wide_dir.join(format!("d{idx:03}"));
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(child.join("item.txt"), "x").unwrap();
+    }
+    let wide_listed = sandbox
+        .list_files(&id, &wide_dir.display().to_string())
+        .await
+        .unwrap();
+    assert_eq!(wide_listed.files.len(), 128);
 }
