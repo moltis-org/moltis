@@ -257,11 +257,17 @@ mod tests {
     fn wasi_path_open_truncate_and_link_respect_readonly_perms() {
         // Regression coverage for wasmtime-wasi < 36.0.10 (GHSA-2r75-cxrj-cmph,
         // path_open(TRUNCATE) bypassing FilePerms::READ) and < 36.0.12
-        // (hard link bypassing FilePerms).
-        let dir = tempfile::tempdir().unwrap();
-        let file_path = dir.path().join("readonly.txt");
+        // (hard link bypassing FilePerms when linking from a FilePerms::READ
+        // preopen into a FilePerms::all() preopen). Both preopens grant
+        // DirPerms::all() so directory permissions cannot mask FilePerms checks.
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let file_path = src_dir.path().join("readonly.txt");
         let original_contents = b"moltis-immutable-data";
         std::fs::write(&file_path, original_contents).unwrap();
+
+        // WASI preview1 errno::PERM = 63 (ErrorCode::NotPermitted).
+        const WASI_ERRNO_PERM: i32 = 63;
 
         let wat = r#"
 (module
@@ -279,10 +285,10 @@ mod tests {
   ;; "linked.txt" at offset 32 (len 10)
   (data (i32.const 32) "linked.txt")
 
-  ;; Attempt path_open(OFLAGS_TRUNC=8) on preopen fd 3 -> must fail.
+  ;; Attempt path_open(OFLAGS_TRUNC=8) on preopen fd 3 (DirPerms::all, FilePerms::READ).
   (func (export "try_truncate") (result i32)
     (call $path_open
-      (i32.const 3)    ;; preopen dir fd
+      (i32.const 3)    ;; src preopen dir fd (DirPerms::all, FilePerms::READ)
       (i32.const 0)    ;; dirflags
       (i32.const 0)    ;; path ptr ("readonly.txt")
       (i32.const 12)   ;; path len
@@ -292,18 +298,19 @@ mod tests {
       (i32.const 0)    ;; fdflags
       (i32.const 64))) ;; opened_fd out ptr
 
-  ;; Attempt path_link on preopen fd 3 -> must fail on read-only dir/file perms.
+  ;; Attempt path_link from fd 3 (DirPerms::all, FilePerms::READ) into
+  ;; fd 4 (DirPerms::all, FilePerms::all) -> must fail with EPERM.
   (func (export "try_hard_link") (result i32)
     (call $path_link
-      (i32.const 3)    ;; old_fd
+      (i32.const 3)    ;; old_fd (DirPerms::all, FilePerms::READ)
       (i32.const 0)    ;; old_flags
       (i32.const 0)    ;; old_path ("readonly.txt")
       (i32.const 12)   ;; old_path_len
-      (i32.const 3)    ;; new_fd
+      (i32.const 4)    ;; new_fd (DirPerms::all, FilePerms::all)
       (i32.const 32)   ;; new_path ("linked.txt")
       (i32.const 10))) ;; new_path_len
 
-  ;; Non-regression: normal read-only open + fd_read succeeds and returns bytes read.
+  ;; Non-regression: normal read-only open + fd_read on fd 3 succeeds.
   (func (export "try_read") (result i32)
     (local $err i32)
     (local $fd i32)
@@ -337,12 +344,22 @@ mod tests {
         let module = engine.compile_module(wat.as_bytes()).unwrap();
 
         let mut wasi_builder = wasmtime_wasi::WasiCtxBuilder::new();
+        // fd 3: mutable directory, read-only files.
         wasi_builder
             .preopened_dir(
-                dir.path(),
-                ".",
-                wasmtime_wasi::DirPerms::READ,
+                src_dir.path(),
+                "src",
+                wasmtime_wasi::DirPerms::all(),
                 wasmtime_wasi::FilePerms::READ,
+            )
+            .unwrap();
+        // fd 4: mutable directory, read-write files.
+        wasi_builder
+            .preopened_dir(
+                dst_dir.path(),
+                "dst",
+                wasmtime_wasi::DirPerms::all(),
+                wasmtime_wasi::FilePerms::all(),
             )
             .unwrap();
         let wasi_p1 = wasi_builder.build_p1();
@@ -358,9 +375,9 @@ mod tests {
             .get_typed_func::<(), i32>(&mut store, "try_truncate")
             .unwrap();
         let trunc_errno = try_truncate.call(&mut store, ()).unwrap();
-        assert_ne!(
-            trunc_errno, 0,
-            "path_open(TRUNCATE) must be rejected on FilePerms::READ"
+        assert_eq!(
+            trunc_errno, WASI_ERRNO_PERM,
+            "path_open(TRUNCATE) must fail with EPERM on FilePerms::READ even with DirPerms::all()"
         );
         assert_eq!(
             std::fs::read(&file_path).unwrap(),
@@ -372,11 +389,11 @@ mod tests {
             .get_typed_func::<(), i32>(&mut store, "try_hard_link")
             .unwrap();
         let link_errno = try_hard_link.call(&mut store, ()).unwrap();
-        assert_ne!(
-            link_errno, 0,
-            "path_link must be rejected on read-only preopen"
+        assert_eq!(
+            link_errno, WASI_ERRNO_PERM,
+            "path_link must fail with EPERM when source and destination FilePerms differ"
         );
-        assert!(!dir.path().join("linked.txt").exists());
+        assert!(!dst_dir.path().join("linked.txt").exists());
 
         let try_read = instance
             .get_typed_func::<(), i32>(&mut store, "try_read")

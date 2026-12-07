@@ -153,8 +153,17 @@ pub(crate) async fn read_pdf(file_path: &str, pages: Option<&str>) -> Result<Val
 mod tests {
     use super::read_pdf;
 
-    fn minimal_valid_pdf(text: &str) -> Vec<u8> {
+    fn minimal_valid_pdf_with_catalog_nesting(text: &str, array_depth: usize) -> Vec<u8> {
         let stream = format!("BT /F1 12 Tf 72 720 Td ({text}) Tj ET");
+        let nested_entry = if array_depth == 0 {
+            String::new()
+        } else {
+            let mut s = String::with_capacity(array_depth * 2 + 8);
+            s.push_str(" /Extra ");
+            s.extend(std::iter::repeat_n('[', array_depth));
+            s.extend(std::iter::repeat_n(']', array_depth));
+            s
+        };
         let objects = [
             "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
             "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
@@ -181,7 +190,7 @@ mod tests {
         }
         out.extend_from_slice(
             format!(
-                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                "trailer\n<< /Size {}{nested_entry} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
                 objects.len() + 1
             )
             .as_bytes(),
@@ -193,7 +202,12 @@ mod tests {
     async fn read_pdf_extracts_text_from_valid_pdf() {
         let dir = tempfile::tempdir().unwrap();
         let pdf_path = dir.path().join("valid.pdf");
-        std::fs::write(&pdf_path, minimal_valid_pdf("Hello Moltis Security")).unwrap();
+        // Verify structurally valid PDF including modest array nesting within lopdf's limit.
+        std::fs::write(
+            &pdf_path,
+            minimal_valid_pdf_with_catalog_nesting("Hello Moltis Security", 10),
+        )
+        .unwrap();
 
         let result = read_pdf(pdf_path.to_str().unwrap(), None).await.unwrap();
         assert_eq!(result["kind"], "pdf");
@@ -210,16 +224,23 @@ mod tests {
     #[tokio::test]
     async fn read_pdf_handles_deeply_nested_pdf_without_stack_overflow() {
         // Regression coverage for lopdf < 0.42.0 stack overflow on deeply nested
-        // PDF objects (Dependabot alert #158).
+        // PDF objects (Dependabot alert #158). Uses the exact same structurally
+        // valid PDF (with valid xref/trailer/startxref) as the passing control
+        // test above, differing only in exceeding lopdf's MAX_NESTING_DEPTH (100).
         let dir = tempfile::tempdir().unwrap();
         let pdf_path = dir.path().join("nested.pdf");
-        let mut payload = b"%PDF-1.4\n1 0 obj\n".to_vec();
-        payload.extend(std::iter::repeat_n(b'[', 8_000));
-        payload.extend(std::iter::repeat_n(b']', 8_000));
-        payload.extend_from_slice(b"\nendobj\n%%EOF\n");
-        std::fs::write(&pdf_path, payload).unwrap();
+        std::fs::write(
+            &pdf_path,
+            minimal_valid_pdf_with_catalog_nesting("Hello Moltis Security", 8_000),
+        )
+        .unwrap();
 
         let result = read_pdf(pdf_path.to_str().unwrap(), None).await.unwrap();
         assert_eq!(result["kind"], "pdf_error");
+        let err = result["error"].as_str().unwrap();
+        assert!(
+            err.contains("failed to extract text from PDF"),
+            "unexpected error payload: {err}"
+        );
     }
 }
