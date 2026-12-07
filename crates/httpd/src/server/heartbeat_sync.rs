@@ -22,6 +22,7 @@ pub(crate) const HEARTBEAT_JOB_ID: &str = "__heartbeat__";
 ///
 /// Uses a fixed job ID (`__heartbeat__`) so run history persists across
 /// restarts.
+#[tracing::instrument(skip(cron_service, hb, heartbeat_md), fields(enabled = hb.enabled, every = %hb.every))]
 pub(crate) async fn sync_heartbeat_job(
     cron_service: &CronService,
     hb: &HeartbeatConfig,

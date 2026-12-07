@@ -385,6 +385,12 @@ pub(super) fn register(reg: &mut MethodRegistry) {
                                     format!("invalid heartbeat config: {e}"),
                                 )
                             })?;
+                        if let Err((_, msg)) = patch.tool_controls.validate() {
+                            return Err(ErrorShape::new(
+                                error_codes::INVALID_REQUEST,
+                                format!("invalid heartbeat tool_controls: {msg}"),
+                            ));
+                        }
                         state.heartbeat_config = patch.clone();
                         patch
                     };
@@ -435,13 +441,12 @@ pub(super) fn register(reg: &mut MethodRegistry) {
                     let effective_enabled = patch.enabled && has_prompt;
 
                     // Propagate updated active hours to the live cron scheduler.
-                    if let Ok(hours_val) = serde_json::to_value(&patch.active_hours)
-                        && let Err(e) = ctx
-                            .state
-                            .services
-                            .cron
-                            .set_heartbeat_active_hours(Some(hours_val))
-                            .await
+                    if let Err(e) = ctx
+                        .state
+                        .services
+                        .cron
+                        .set_heartbeat_active_hours(Some(patch.active_hours.clone()))
+                        .await
                     {
                         tracing::warn!(error = %e, "failed to update live heartbeat active_hours");
                     }

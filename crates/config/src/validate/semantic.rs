@@ -1,6 +1,6 @@
 use {
     super::*,
-    crate::schema::{KNOWN_PROVIDER_NAMES, MoltisConfig, ToolChoice},
+    crate::schema::{KNOWN_PROVIDER_NAMES, MoltisConfig},
     secrecy::ExposeSecret,
     std::path::Path,
 };
@@ -1331,26 +1331,12 @@ fn validate_tool_controls(
     controls: &crate::schema::AgentToolControls,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    if let Some(ToolChoice::Tool { name: tool_name }) = &controls.tool_choice {
-        if tool_name.trim().is_empty() {
-            diagnostics.push(Diagnostic {
-                severity: Severity::Error,
-                category: "invalid-value",
-                path: format!("{path_prefix}.tool_choice.name"),
-                message: "forced tool_choice requires a non-empty name".into(),
-            });
-        }
-        if let Some(active_tools) = &controls.active_tools
-            && !active_tools.iter().any(|active| active == tool_name)
-        {
-            diagnostics.push(Diagnostic {
-                severity: Severity::Error,
-                category: "invalid-value",
-                path: path_prefix.to_string(),
-                message: format!(
-                    "forced tool_choice `{tool_name}` must be included in active_tools"
-                ),
-            });
-        }
+    if let Err((subpath, message)) = controls.validate() {
+        diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            category: "invalid-value",
+            path: format!("{path_prefix}{subpath}"),
+            message,
+        });
     }
 }

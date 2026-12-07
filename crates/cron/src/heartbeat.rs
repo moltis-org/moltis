@@ -1,6 +1,9 @@
 //! Heartbeat logic: token stripping, empty-content detection, active-hours check.
 
-use chrono::{DateTime, Days, Local, LocalResult, NaiveTime, TimeZone, Timelike, Utc};
+use chrono::{
+    DateTime, Days, Local, LocalResult, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Timelike,
+    Utc,
+};
 
 /// The sentinel token an LLM returns when nothing noteworthy is happening.
 pub const HEARTBEAT_OK: &str = "HEARTBEAT_OK";
@@ -155,14 +158,7 @@ pub fn is_within_active_hours_at(
     };
 
     let now_minutes = current_minutes_at(timezone, now);
-
-    if start_minutes <= end_minutes {
-        // Normal window (e.g. 08:00–24:00, 09:00–17:00) or empty window (12:00–12:00).
-        now_minutes >= start_minutes && now_minutes < end_minutes
-    } else {
-        // Overnight window (e.g. 22:00–06:00).
-        now_minutes >= start_minutes || now_minutes < end_minutes
-    }
+    is_minute_in_window(now_minutes, start_minutes, end_minutes)
 }
 
 /// Milliseconds until the active-hours window next opens.
@@ -198,20 +194,12 @@ pub fn ms_until_active_hours_at(
     }
 
     if timezone.is_empty() || timezone == "local" {
-        if let Some(ms) = next_occurrence_ms(&Local, start_time, now) {
-            return Some(ms);
-        }
+        next_occurrence_ms(&Local, start_time, start_minutes, end_minutes, now)
     } else if let Ok(tz) = timezone.parse::<chrono_tz::Tz>() {
-        if let Some(ms) = next_occurrence_ms(&tz, start_time, now) {
-            return Some(ms);
-        }
-    } else if let Some(ms) = next_occurrence_ms(&Local, start_time, now) {
-        return Some(ms);
+        next_occurrence_ms(&tz, start_time, start_minutes, end_minutes, now)
+    } else {
+        next_occurrence_ms(&Local, start_time, start_minutes, end_minutes, now)
     }
-
-    // Fallback (e.g. start time fell inside a DST spring-forward gap today):
-    // use wall-clock millisecond delta so we wake right after the gap.
-    Some(wall_clock_ms_until(start_minutes, timezone, now))
 }
 
 /// Build the [`crate::types::CronPayload::AgentTurn`] for the built-in
@@ -359,19 +347,64 @@ fn current_minutes_at(timezone: &str, now: &DateTime<Utc>) -> u32 {
     }
 }
 
-/// Exact milliseconds from `now` to the next wall-clock occurrence of
-/// `start_time` in `tz`, handling DST transitions. Returns `None` if today's
-/// `start_time` falls inside a nonexistent spring-forward gap so the caller
-/// can fall back to wall-clock delta rather than skipping a full day.
+fn is_minute_in_window(now_minutes: u32, start_minutes: u32, end_minutes: u32) -> bool {
+    if start_minutes <= end_minutes {
+        // Normal window (e.g. 08:00–24:00, 09:00–17:00) or empty window (12:00–12:00).
+        now_minutes >= start_minutes && now_minutes < end_minutes
+    } else {
+        // Overnight window (e.g. 22:00–06:00).
+        now_minutes >= start_minutes || now_minutes < end_minutes
+    }
+}
+
+/// Find the earliest real UTC instant after `now` at which `tz`'s local wall
+/// clock reaches or passes `target_naive` across a DST spring-forward gap.
+fn find_dst_gap_end<Tz: TimeZone>(
+    tz: &Tz,
+    target_naive: NaiveDateTime,
+    now: &DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    // DST transitions occur on whole-second boundaries, so binary search whole
+    // seconds using `TimeDelta` to land on the exact transition instant.
+    let base = now.with_nanosecond(0)?;
+    let mut lo = 0i64;
+    let mut hi = TimeDelta::days(1).num_seconds();
+    if (base + TimeDelta::seconds(hi))
+        .with_timezone(tz)
+        .naive_local()
+        < target_naive
+    {
+        return None;
+    }
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if (base + TimeDelta::seconds(mid))
+            .with_timezone(tz)
+            .naive_local()
+            >= target_naive
+        {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    Some(base + TimeDelta::seconds(hi))
+}
+
+/// Exact milliseconds from `now` to the next real instant when the active-hours
+/// window opens in `tz`, handling DST fall-back ambiguities and spring-forward
+/// gaps without manual epoch math.
 fn next_occurrence_ms<Tz: TimeZone>(
     tz: &Tz,
     start_time: NaiveTime,
+    start_minutes: u32,
+    end_minutes: u32,
     now: &DateTime<Utc>,
 ) -> Option<u64> {
     let local_now = now.with_timezone(tz);
     let today = local_now.date_naive();
 
-    for offset_days in 0..=1u64 {
+    for offset_days in 0..=2u64 {
         let date = today.checked_add_days(Days::new(offset_days))?;
         let naive = date.and_time(start_time);
         let candidate = match tz.from_local_datetime(&naive) {
@@ -391,13 +424,19 @@ fn next_occurrence_ms<Tz: TimeZone>(
                 }
             },
             LocalResult::None => {
-                // Today's opening time was skipped by a spring-forward gap and
-                // we haven't passed it yet: fall back to wall-clock delta so
-                // the heartbeat wakes shortly after the gap instead of tomorrow.
+                // `start_time` fell inside a spring-forward gap on `date`.
+                // Locate the exact first real instant after the gap; use it if
+                // it still lands inside `[start, end)`, otherwise the entire
+                // window was skipped today and we advance to the next day.
                 if offset_days == 0 && local_now.time() < start_time {
-                    return None;
+                    find_dst_gap_end(tz, naive, now).filter(|utc| {
+                        let local = utc.with_timezone(tz);
+                        let minute = local.hour() * 60 + local.minute();
+                        is_minute_in_window(minute, start_minutes, end_minutes)
+                    })
+                } else {
+                    None
                 }
-                None
             },
         };
         if let Some(target_utc) = candidate {
@@ -411,30 +450,6 @@ fn next_occurrence_ms<Tz: TimeZone>(
     }
 
     None
-}
-
-fn wall_clock_ms_until(target_minutes: u32, timezone: &str, now: &DateTime<Utc>) -> u64 {
-    const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
-    let (hour, minute, second) = if timezone.is_empty() || timezone == "local" {
-        let local = now.with_timezone(&Local);
-        (local.hour(), local.minute(), local.second().min(59))
-    } else if let Ok(tz) = timezone.parse::<chrono_tz::Tz>() {
-        let dt = now.with_timezone(&tz);
-        (dt.hour(), dt.minute(), dt.second().min(59))
-    } else {
-        let local = now.with_timezone(&Local);
-        (local.hour(), local.minute(), local.second().min(59))
-    };
-    let subsec_ms = u64::from(now.timestamp_subsec_millis().min(999));
-    let now_ms_of_day =
-        (u64::from(hour) * 3_600 + u64::from(minute) * 60 + u64::from(second)) * 1_000 + subsec_ms;
-    let target_ms_of_day = u64::from(target_minutes) * 60_000;
-    let delta = (target_ms_of_day + DAY_MS - (now_ms_of_day % DAY_MS)) % DAY_MS;
-    if delta == 0 {
-        DAY_MS
-    } else {
-        delta
-    }
 }
 
 #[cfg(test)]
@@ -788,21 +803,29 @@ mod tests {
             Some(5 * 3_600_000 + 30 * 60_000)
         );
 
-        // If start = 02:30 falls inside the nonexistent spring-forward gap on 2026-03-29,
-        // fallback wakes shortly after the gap (1h) rather than skipping to tomorrow.
+        // If start = 02:30 falls inside the nonexistent spring-forward gap on 2026-03-29
+        // for window 02:30–03:15, the first real instant inside the window is 03:00 CEST
+        // (01:00 UTC), 30 minutes after 01:30 CET (00:30 UTC).
         let Some(gap_ms) =
-            ms_until_active_hours_at("02:30", "23:00", "Europe/Berlin", &before_spring)
+            ms_until_active_hours_at("02:30", "03:15", "Europe/Berlin", &before_spring)
         else {
-            panic!("expected fallback deferral across spring-forward gap");
+            panic!("expected opening at 03:00 CEST across spring-forward gap");
         };
-        assert_eq!(gap_ms, 3_600_000);
-        let after_gap = before_spring + chrono::Duration::milliseconds(gap_ms as i64);
+        assert_eq!(gap_ms, 30 * 60_000);
+        let after_gap = before_spring + TimeDelta::milliseconds(gap_ms as i64);
         assert!(is_within_active_hours_at(
             "02:30",
-            "23:00",
+            "03:15",
             "Europe/Berlin",
             &after_gap
         ));
+
+        // If the entire window (02:30–02:50) is swallowed by the spring-forward gap,
+        // defer to tomorrow's opening at 2026-03-30 02:30 CEST (00:30 UTC = 24h away).
+        assert_eq!(
+            ms_until_active_hours_at("02:30", "02:50", "Europe/Berlin", &before_spring),
+            Some(24 * 3_600_000)
+        );
 
         // Europe/Berlin fall back on 2026-10-25 (03:00 CEST -> 02:00 CET).
         // At 01:30 CEST (23:30 UTC on Oct 24), 08:00 CET (07:00 UTC) is 7.5 hours away.

@@ -267,6 +267,7 @@ impl CronService {
     }
 
     /// Update the active-hours window enforced on scheduled heartbeat runs.
+    #[tracing::instrument(skip(self))]
     pub async fn set_heartbeat_active_hours(&self, active_hours: Option<ActiveHoursConfig>) {
         *self.heartbeat_active_hours.write().await = active_hours;
         self.wake_notify.notify_one();
@@ -449,14 +450,16 @@ impl CronService {
 
         validate_job_spec(job)?;
 
-        // Recompute next run.
+        // Recompute next run. Replacing the heartbeat's due time also clears
+        // any unclaimed pending wake so it cannot leak onto a later scheduled
+        // tick outside active hours.
         if job.enabled {
             job.state.next_run_at_ms = compute_next_run(&job.schedule, now)?;
         } else {
             job.state.next_run_at_ms = None;
-            if job.id == "__heartbeat__" {
-                self.heartbeat_wake_pending.store(false, Ordering::Release);
-            }
+        }
+        if job.id == "__heartbeat__" {
+            self.heartbeat_wake_pending.store(false, Ordering::Release);
         }
 
         let updated = job.clone();
@@ -591,6 +594,7 @@ impl CronService {
         self.process_due_jobs_at(now_ms()).await;
     }
 
+    #[tracing::instrument(skip(self))]
     async fn process_due_jobs_at(self: &Arc<Self>, now: u64) {
         let now_utc = DateTime::from_timestamp_millis(i64::try_from(now).unwrap_or(i64::MAX))
             .unwrap_or_else(Utc::now);

@@ -29,7 +29,7 @@ use moltis_cron::types::{CronJob, CronJobCreate, CronJobPatch};
 /// A mock cron service that stores jobs in memory for testing.
 struct MockCronService {
     jobs: Arc<Mutex<HashMap<String, CronJob>>>,
-    active_hours: Arc<Mutex<Option<Value>>>,
+    active_hours: Arc<Mutex<Option<moltis_config::schema::ActiveHoursConfig>>>,
 }
 
 impl MockCronService {
@@ -40,7 +40,7 @@ impl MockCronService {
         }
     }
 
-    fn get_active_hours(&self) -> Option<Value> {
+    fn get_active_hours(&self) -> Option<moltis_config::schema::ActiveHoursConfig> {
         self.active_hours.lock().unwrap().clone()
     }
 
@@ -170,7 +170,10 @@ impl CronService for MockCronService {
         Ok(serde_json::json!([]))
     }
 
-    async fn set_heartbeat_active_hours(&self, active_hours: Option<Value>) -> ServiceResult {
+    async fn set_heartbeat_active_hours(
+        &self,
+        active_hours: Option<moltis_config::schema::ActiveHoursConfig>,
+    ) -> ServiceResult {
         *self.active_hours.lock().unwrap() = active_hours;
         Ok(serde_json::json!({ "updated": true }))
     }
@@ -675,9 +678,9 @@ async fn heartbeat_update_propagates_tool_controls_and_active_hours() {
     let synced_hours = mock_cron
         .get_active_hours()
         .expect("active_hours should be synced to cron service");
-    assert_eq!(synced_hours["start"], "07:00");
-    assert_eq!(synced_hours["end"], "23:00");
-    assert_eq!(synced_hours["timezone"], "Europe/Berlin");
+    assert_eq!(synced_hours.start, "07:00");
+    assert_eq!(synced_hours.end, "23:00");
+    assert_eq!(synced_hours.timezone, "Europe/Berlin");
 
     // Subsequent update omitting tool_controls preserves it on the job payload.
     let update_req = serde_json::json!({
@@ -702,6 +705,45 @@ async fn heartbeat_update_propagates_tool_controls_and_active_hours() {
 
     let updated = mock_cron.get_job("__heartbeat__").unwrap();
     match &updated.payload {
+        moltis_cron::types::CronPayload::AgentTurn { tool_controls, .. } => {
+            assert_eq!(
+                tool_controls.active_tools.as_deref(),
+                Some(
+                    &[
+                        "check_notifications".to_string(),
+                        "send_message".to_string()
+                    ][..]
+                )
+            );
+        },
+        other => panic!("expected AgentTurn payload, got {other:?}"),
+    }
+
+    // Narrowing active_tools so the saved forced tool_choice is excluded must be
+    // rejected without mutating the existing job.
+    let invalid_req = serde_json::json!({
+        "type": "req",
+        "id": "hb-tc-invalid",
+        "method": "heartbeat.update",
+        "params": {
+            "tool_controls": {
+                "active_tools": ["send_message"]
+            }
+        }
+    });
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        invalid_req.to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let msg = ws.next().await.unwrap().unwrap();
+    let frame: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+    assert_eq!(
+        frame["ok"], false,
+        "invalid merged tool_controls should be rejected: {frame:?}"
+    );
+    let unchanged = mock_cron.get_job("__heartbeat__").unwrap();
+    match &unchanged.payload {
         moltis_cron::types::CronPayload::AgentTurn { tool_controls, .. } => {
             assert_eq!(
                 tool_controls.active_tools.as_deref(),

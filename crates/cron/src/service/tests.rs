@@ -1428,6 +1428,33 @@ async fn heartbeat_active_hours_live_update_and_non_heartbeat_unaffected() {
 }
 
 #[tokio::test]
+async fn heartbeat_update_clears_stale_pending_wake() {
+    let svc = make_svc_with_active_hours("08:00", "24:00", "UTC");
+    let at_0300 = utc_ms(2026, 1, 15, 3, 0);
+    add_heartbeat_due_at(&svc, 30 * 60_000, at_0300).await;
+
+    // Wake raises heartbeat_wake_pending, then update() replaces next_run_at_ms
+    // before the timer claims the wake.
+    svc.wake(WAKE_REASON_CRON_EVENT).await;
+    svc.update("__heartbeat__", CronJobPatch {
+        enabled: Some(true),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // The next scheduled tick outside active_hours must still be gated.
+    svc.update_job_state("__heartbeat__", |s| s.next_run_at_ms = Some(at_0300))
+        .await;
+    svc.process_due_jobs_at(at_0300).await;
+    let jobs = svc.jobs.read().await;
+    assert!(
+        jobs[0].state.running_at_ms.is_none(),
+        "stale wake flag survived update() and bypassed active_hours"
+    );
+}
+
+#[tokio::test]
 async fn heartbeat_without_configured_active_hours_runs_unrestricted() {
     let svc = CronService::new(
         Arc::new(InMemoryStore::new()),
