@@ -40,12 +40,11 @@ fn distrusted_ca_keys_rejected_even_when_resigned_as_leaves() {
     let ca = ca_params.self_signed(&ca_key).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(ca.der().clone()).unwrap();
-    let verifier = WebPkiServerVerifier::builder_with_provider(
-        Arc::new(roots),
-        Arc::new(rustls::crypto::ring::default_provider()),
-    )
-    .build()
-    .unwrap();
+    #[allow(deprecated)]
+    let crypto_provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), crypto_provider)
+        .build()
+        .unwrap();
     let server_name = ServerName::try_from("localhost").unwrap();
     let now = UnixTime::now();
 

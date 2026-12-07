@@ -143,6 +143,7 @@ pub async fn prepare_gateway(
     // setup path where `install_default()` previously lived, causing a panic
     // the first time an outbound HTTPS request is made (see #329).
     #[cfg(feature = "tls")]
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     #[cfg(feature = "tailscale")]

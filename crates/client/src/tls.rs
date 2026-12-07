@@ -45,6 +45,7 @@ pub enum TlsTrust {
     CaPem { pem: String },
 }
 
+#[allow(deprecated)]
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

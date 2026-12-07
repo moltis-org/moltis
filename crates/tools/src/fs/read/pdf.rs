@@ -147,3 +147,79 @@ pub(crate) async fn read_pdf(file_path: &str, pages: Option<&str>) -> Result<Val
     .await
     .map_err(|e| Error::message(format!("PDF extraction task failed: {e}")))?
 }
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[cfg(test)]
+mod tests {
+    use super::read_pdf;
+
+    fn minimal_valid_pdf(text: &str) -> Vec<u8> {
+        let stream = format!("BT /F1 12 Tf 72 720 Td ({text}) Tj ET");
+        let objects = [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n".to_string(),
+            format!(
+                "4 0 obj\n<< /Length {} >>\nstream\n{stream}\nendstream\nendobj\n",
+                stream.len()
+            ),
+            "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+        ];
+
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::with_capacity(objects.len());
+        for obj in &objects {
+            offsets.push(out.len());
+            out.extend_from_slice(obj.as_bytes());
+        }
+        let xref_offset = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for offset in offsets {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[tokio::test]
+    async fn read_pdf_extracts_text_from_valid_pdf() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf_path = dir.path().join("valid.pdf");
+        std::fs::write(&pdf_path, minimal_valid_pdf("Hello Moltis Security")).unwrap();
+
+        let result = read_pdf(pdf_path.to_str().unwrap(), None).await.unwrap();
+        assert_eq!(result["kind"], "pdf");
+        assert_eq!(result["total_pages"], 1);
+        assert_eq!(result["pages_returned"], 1);
+        assert!(
+            result["content"]
+                .as_str()
+                .unwrap()
+                .contains("Hello Moltis Security")
+        );
+    }
+
+    #[tokio::test]
+    async fn read_pdf_handles_deeply_nested_pdf_without_stack_overflow() {
+        // Regression coverage for lopdf < 0.42.0 stack overflow on deeply nested
+        // PDF objects (Dependabot alert #158).
+        let dir = tempfile::tempdir().unwrap();
+        let pdf_path = dir.path().join("nested.pdf");
+        let mut payload = b"%PDF-1.4\n1 0 obj\n".to_vec();
+        payload.extend(std::iter::repeat_n(b'[', 8_000));
+        payload.extend(std::iter::repeat_n(b']', 8_000));
+        payload.extend_from_slice(b"\nendobj\n%%EOF\n");
+        std::fs::write(&pdf_path, payload).unwrap();
+
+        let result = read_pdf(pdf_path.to_str().unwrap(), None).await.unwrap();
+        assert_eq!(result["kind"], "pdf_error");
+    }
+}
