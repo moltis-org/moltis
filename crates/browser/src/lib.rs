@@ -36,6 +36,7 @@ pub mod manager;
 pub mod pool;
 pub mod request_guard;
 pub mod snapshot;
+pub mod ssrf_proxy;
 pub mod types;
 
 mod browserless;

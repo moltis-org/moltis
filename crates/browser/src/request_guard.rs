@@ -169,32 +169,22 @@ pub async fn validate_browser_request_url(
 /// subresources — is validated against the URL/SSRF policy *before* Chromium
 /// transmits it on the wire.
 ///
-/// When `require_interception` is `true` (Chromium-family browsers), failure to
-/// enable CDP `Fetch` interception fails closed so navigation cannot proceed
-/// unprotected. Renderless CDP engines that do not implement the `Fetch` domain
-/// pass `require_interception = false` and rely on action-level URL checks.
+/// Always fails closed if CDP `Fetch` interception cannot be enabled so no
+/// browser engine can follow redirects or load URLs without pre-request
+/// validation.
 pub(crate) async fn install_request_interceptor(
     page: &Page,
     allowed_domains: Vec<String>,
     session_id: &str,
-    require_interception: bool,
 ) -> Result<(), Error> {
-    let mut paused_events = match page.event_listener::<EventRequestPaused>().await {
-        Ok(stream) => stream,
-        Err(e) => {
-            if require_interception {
-                return Err(Error::LaunchFailed(format!(
-                    "failed to subscribe to CDP Fetch.requestPaused events for SSRF guard: {e}"
-                )));
-            }
-            warn!(
-                session_id,
-                error = %e,
-                "failed to subscribe to CDP Fetch.requestPaused events; relying on action-level URL validation"
-            );
-            return Ok(());
-        },
-    };
+    let mut paused_events = page
+        .event_listener::<EventRequestPaused>()
+        .await
+        .map_err(|e| {
+            Error::LaunchFailed(format!(
+                "failed to subscribe to CDP Fetch.requestPaused events for SSRF guard: {e}"
+            ))
+        })?;
 
     let enable = FetchEnableParams::builder()
         .pattern(
@@ -205,19 +195,11 @@ pub(crate) async fn install_request_interceptor(
         )
         .build();
 
-    if let Err(e) = page.execute(enable).await {
-        if require_interception {
-            return Err(Error::LaunchFailed(format!(
-                "failed to enable CDP Fetch request interception for SSRF guard: {e}"
-            )));
-        }
-        warn!(
-            session_id,
-            error = %e,
-            "CDP Fetch.enable unsupported by browser engine; relying on action-level URL validation"
-        );
-        return Ok(());
-    }
+    page.execute(enable).await.map_err(|e| {
+        Error::LaunchFailed(format!(
+            "failed to enable CDP Fetch request interception for SSRF guard: {e}"
+        ))
+    })?;
 
     let page_clone = page.clone();
     let sid = session_id.to_string();

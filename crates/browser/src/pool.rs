@@ -116,6 +116,10 @@ struct BrowserInstance {
 pub struct BrowserPool {
     config: BrowserConfig,
     instances: RwLock<HashMap<String, Arc<Mutex<BrowserInstance>>>>,
+    /// Localhost SSRF-enforcing HTTP/CONNECT proxy that resolves DNS once,
+    /// validates every target IP, and connects directly to validated
+    /// `SocketAddr`s so host browsers cannot suffer DNS-rebinding TOCTOU races.
+    ssrf_proxy: tokio::sync::OnceCell<crate::ssrf_proxy::BrowserSsrfProxy>,
     #[cfg(feature = "metrics")]
     active_count: std::sync::atomic::AtomicUsize,
 }
@@ -126,9 +130,20 @@ impl BrowserPool {
         Self {
             config,
             instances: RwLock::new(HashMap::new()),
+            ssrf_proxy: tokio::sync::OnceCell::new(),
             #[cfg(feature = "metrics")]
             active_count: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Lazily start and return the URL of the pool's localhost SSRF proxy.
+    async fn ssrf_proxy_url(&self) -> Result<String, Error> {
+        let allowed = self.config.allowed_domains.clone();
+        let proxy = self
+            .ssrf_proxy
+            .get_or_try_init(|| crate::ssrf_proxy::BrowserSsrfProxy::start(allowed))
+            .await?;
+        Ok(proxy.proxy_url())
     }
 
     /// Get or create a browser instance for the given session ID.
@@ -244,15 +259,13 @@ impl BrowserPool {
 
         // Install pre-request CDP Fetch interception before any navigation so
         // HTTP redirects, link clicks, JS navigations, and subresources are
-        // validated against the URL/SSRF policy before Chromium transmits them.
-        // Fail closed for Chromium-family engines; allow renderless CDP engines
-        // without Fetch support to fall back to action-level URL checks.
-        let require_interception = inst.kind.is_none_or(BrowserKind::supports_screenshots);
+        // validated against the URL/SSRF policy before transmission. Always
+        // fail closed so no browser engine can navigate without pre-request
+        // interception.
         crate::request_guard::install_request_interceptor(
             &page,
             self.config.allowed_domains.clone(),
             session_id,
-            require_interception,
         )
         .await?;
 
@@ -671,8 +684,22 @@ impl BrowserPool {
         }
         builder = builder.chrome_executable(selected.path.clone());
 
+        let mut has_custom_proxy = false;
         for arg in &self.config.chrome_args {
+            if arg.starts_with("--proxy-server") {
+                has_custom_proxy = true;
+            }
             builder = builder.arg(arg);
+        }
+
+        // Route all host browser connections through the local SSRF-enforcing
+        // proxy (including loopback via `<-loopback>`) so DNS is resolved and
+        // pinned once per connection, closing DNS-rebinding TOCTOU races.
+        if !has_custom_proxy {
+            let proxy_url = self.ssrf_proxy_url().await?;
+            builder = builder
+                .arg(format!("--proxy-server={proxy_url}"))
+                .arg("--proxy-bypass-list=<-loopback>");
         }
 
         // Set persistent profile directory if configured
@@ -826,9 +853,18 @@ impl BrowserPool {
         browser_path: &std::path::Path,
         port: u16,
     ) -> Result<BrowserInstance, Error> {
+        let proxy_url = self.ssrf_proxy_url().await?;
         let mut command = tokio::process::Command::new(browser_path);
         command
             .arg("serve")
+            .env("HTTP_PROXY", &proxy_url)
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .env("https_proxy", &proxy_url)
+            .env("all_proxy", &proxy_url)
+            .env("NO_PROXY", "")
+            .env("no_proxy", "")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
