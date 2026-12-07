@@ -95,7 +95,13 @@ HTTP headers.</p>
 
 
 
-<table><thead><tr><th>#</th><th>Condition</th><th>Result</th><th>Auth method</th></tr></thead><tbody><tr><td>1</td><td><code>auth_disabled</code> is true</td><td><strong>Allowed</strong></td><td>Loopback</td></tr><tr><td>2</td><td>Setup not complete + local connection</td><td><strong>Allowed</strong></td><td>Loopback</td></tr><tr><td>3</td><td>Setup not complete + remote connection</td><td><strong>SetupRequired</strong></td><td>—</td></tr><tr><td>4</td><td>Valid session cookie</td><td><strong>Allowed</strong></td><td>Password</td></tr><tr><td>5</td><td>Valid Bearer API key</td><td><strong>Allowed</strong></td><td>ApiKey</td></tr><tr><td>6</td><td>None of the above</td><td><strong>Unauthorized</strong></td><td>—</td></tr></tbody></table>
+
+
+
+
+
+
+<table><thead><tr><th>#</th><th>Condition</th><th>Result</th><th>Auth method</th></tr></thead><tbody><tr><td>1</td><td><code>auth_disabled</code> is true + local connection</td><td><strong>Allowed</strong></td><td>Loopback</td></tr><tr><td>2</td><td><code>auth_disabled</code> is true + remote connection</td><td><strong>SetupRequired</strong></td><td>—</td></tr><tr><td>3</td><td>Setup not complete + local connection</td><td><strong>Allowed</strong></td><td>Loopback</td></tr><tr><td>4</td><td>Setup not complete + remote connection</td><td><strong>SetupRequired</strong></td><td>—</td></tr><tr><td>5</td><td>Valid session cookie</td><td><strong>Allowed</strong></td><td>Password</td></tr><tr><td>6</td><td>Valid Bearer API key</td><td><strong>Allowed</strong></td><td>ApiKey</td></tr><tr><td>7</td><td>None of the above</td><td><strong>Unauthorized</strong></td><td>—</td></tr></tbody></table>
 <aside class="admonition admonition-info"><div class="admonition-title">What is </div><div class="admonition-body"><p>Setup is complete when at least one credential (password or passkey) has<br>been registered. The <code>setup_complete</code> flag is recomputed whenever<br>credentials are added or removed, so it correctly reflects passkey-only<br>setups — not just password presence.</p></div></aside>
 <h2 id="three-tier-model">Three-Tier Model</h2>
 <p>The decision matrix above implements a three-tier authentication model:</p>
@@ -353,10 +359,16 @@ setup code is required to set a password or register a passkey</li>
 <p>The “Remove all auth” action in Settings:</p>
 <ol>
 <li>Deletes all passwords, passkeys, sessions, and API keys</li>
-<li>Sets <code>auth_disabled = true</code> in config</li>
+<li>Sets <code>auth_disabled = true</code> in config and SQLite</li>
 <li>Generates a new setup code for re-setup</li>
-<li>All subsequent requests are allowed through (Tier 1 check: <code>auth_disabled</code>)</li>
+<li>Allows direct local loopback requests through without credentials; remote
+connections still receive <code>SetupRequired</code> and must present an active setup
+code to configure credentials</li>
 </ol>
+<p>If the gateway restarts while setup is incomplete (including after an auth reset
+or <code>moltis auth reset-password</code>), startup prints a fresh setup code in the
+banner/logs. Remote setup always requires a valid active setup code and is
+refused if no setup code is active.</p>
 <p>To re-enable auth, complete the setup flow again with the new setup code.</p>
 <h2 id="websocket-authentication">WebSocket Authentication</h2>
 <p>WebSocket connections are authenticated at two levels:</p>
