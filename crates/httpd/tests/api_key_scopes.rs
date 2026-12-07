@@ -112,23 +112,6 @@ async fn start_scoped_test_server() -> TestCluster {
     let (router, app_state) = build_gateway_base(state, methods, None);
 
     let router = router.merge(moltis_web::web_routes());
-    #[cfg(feature = "ngrok")]
-    let router = router.nest("/api/ngrok", moltis_httpd::ngrok_routes::ngrok_router());
-    #[cfg(feature = "cloudflare-tunnel")]
-    let router = router.nest(
-        "/api/cloudflare-tunnel",
-        moltis_httpd::cloudflare_tunnel_routes::cloudflare_tunnel_router(),
-    );
-    #[cfg(feature = "tailscale")]
-    let router = router.nest(
-        "/api/tailscale",
-        moltis_httpd::tailscale_routes::tailscale_router(),
-    );
-    #[cfg(feature = "netbird")]
-    let router = router.nest(
-        "/api/netbird",
-        moltis_httpd::netbird_routes::netbird_router(),
-    );
     let app = finalize_gateway_app(router, app_state, false);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
