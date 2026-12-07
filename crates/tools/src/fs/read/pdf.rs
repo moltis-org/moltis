@@ -1132,6 +1132,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_pdf_allows_stream_dict_string_literal_containing_double_lt() {
+        // `<< /Length N /Note (<< hello) >>` contains `<<` inside a literal
+        // string; dictionary discovery must select the outer `<< ... >>`.
+        let raw_stream = b"BT /F1 12 Tf 72 720 Td (Note with double lt ok) Tj ET";
+        let pdf_bytes = build_single_stream_pdf(raw_stream, " /Note (<< hello)", 0);
+
+        let outcome = extract_pdf_from_bytes(
+            "/tmp/dict-string-lt.pdf",
+            pdf_bytes,
+            None,
+            1,
+            MAX_READ_OUTPUT_BYTES,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, PdfExtractOutcome::Extracted { .. }));
+        let result = into_payload(outcome);
+        assert_eq!(result["kind"], "pdf");
+        assert!(
+            result["content"]
+                .as_str()
+                .unwrap()
+                .contains("Note with double lt ok")
+        );
+    }
+
+    #[tokio::test]
+    async fn read_pdf_rejects_padded_stream_exceeding_dict_window() {
+        // More than 64 KiB of whitespace or a >64 KiB `%` comment separating
+        // `>>` from `stream` must fail closed rather than skipping validation.
+        let space_pad = " ".repeat(70 * 1024);
+        let comment_pad = format!("%{}\n", "a".repeat(70 * 1024));
+        for gap in [space_pad, comment_pad] {
+            let mut pdf = b"%PDF-1.4\n1 0 obj\n<< /Length 4 /Filter /FlateDecode >>".to_vec();
+            pdf.extend_from_slice(gap.as_bytes());
+            pdf.extend_from_slice(b"stream\n789c\nendstream\nendobj\n");
+
+            let outcome = extract_pdf_from_bytes(
+                "/tmp/padded-stream.pdf",
+                pdf,
+                None,
+                1,
+                MAX_READ_OUTPUT_BYTES,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(outcome, PdfExtractOutcome::Error { .. }));
+            let result = into_payload(outcome);
+            assert_eq!(result["kind"], "pdf_error");
+            assert!(
+                result["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("whitespace/comment gap"),
+                "expected gap-limit rejection, got: {result}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_pdf_rejects_malformed_ascii85_mid_group_z_and_overflow() {
+        // Mid-group `z` (`abz`) and u32 overflow (`uuuuu`) in an ASCII85
+        // stream must fail closed instead of returning empty bytes.
+        for bad_ascii85 in [b"abz~>".as_slice(), b"uuuuu~>".as_slice()] {
+            let pdf_bytes =
+                build_single_stream_pdf(bad_ascii85, " /Filter [/ASCII85Decode /FlateDecode]", 0);
+            let outcome = extract_pdf_from_bytes(
+                "/tmp/bad-ascii85.pdf",
+                pdf_bytes,
+                None,
+                1,
+                MAX_READ_OUTPUT_BYTES,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(outcome, PdfExtractOutcome::Error { .. }));
+            let result = into_payload(outcome);
+            assert_eq!(result["kind"], "pdf_error");
+            assert!(
+                result["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("invalid ASCII85"),
+                "expected fail-closed ASCII85 error, got: {result}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn read_pdf_rejects_chained_flate_filters() {
         let mut inner = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         inner.write_all(b"BT /F1 12 Tf (nested) Tj ET").unwrap();

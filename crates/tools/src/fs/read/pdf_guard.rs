@@ -221,8 +221,9 @@ fn parse_pdf_name(buf: &[u8], mut i: usize) -> Option<(Vec<u8>, usize)> {
 
 /// Scan forward from `start` (where `&bytes[start..start+2] == b"<<"`) to find
 /// the matching `>>`, properly skipping literal strings `(...)`, hex strings
-/// `<...>`, `%` comments, and nested `<< ... >>`. Returns the byte offset
-/// immediately after the matching `>>`.
+/// `<...>`, `%` comments, and nested `<< ... >>`. Returns `None` on unmatched
+/// `)` (which cannot occur outside strings/comments in a valid PDF dictionary
+/// and catches `<<` tokens embedded inside a preceding string literal).
 fn scan_balanced_dict_end(bytes: &[u8], start: usize, limit_end: usize) -> Option<usize> {
     if bytes.get(start..start + 2) != Some(b"<<") {
         return None;
@@ -238,6 +239,9 @@ fn scan_balanced_dict_end(bytes: &[u8], start: usize, limit_end: usize) -> Optio
             },
             b'(' => {
                 i = skip_literal_string(&bytes[..limit_end], i)?;
+            },
+            b')' => {
+                return None;
             },
             b'<' if bytes.get(i + 1) == Some(&b'<') && i + 2 <= limit_end => {
                 depth += 1;
@@ -259,10 +263,23 @@ fn scan_balanced_dict_end(bytes: &[u8], start: usize, limit_end: usize) -> Optio
     None
 }
 
+enum DictBeforeStream {
+    /// Found closing `>>` ending at this byte offset immediately before `stream`.
+    Found(usize),
+    /// Hit a non-whitespace, non-comment, non-`>>` byte (e.g. ordinary page text
+    /// containing `stream\n`).
+    NotPrecededByDict,
+    /// Exhausted `MAX_STREAM_DICT_BYTES` while still scanning whitespace/comments
+    /// (e.g. >64 KiB of spaces padding `>>` away from `stream`); fail closed.
+    WindowExhausted,
+}
+
 /// Walk backwards from `stream_pos` over PDF whitespace and `%` comment lines
 /// to verify whether `stream` is immediately preceded by a closing `>>`
-/// (as required by `lopdf::parser::stream`).
-fn dict_end_before_stream(bytes: &[u8], stream_pos: usize) -> Option<usize> {
+/// (as required by `lopdf::parser::stream`). Fails closed via
+/// [`DictBeforeStream::WindowExhausted`] if the 64 KiB scan window fills with
+/// whitespace/comments before finding a non-whitespace token.
+fn dict_end_before_stream(bytes: &[u8], stream_pos: usize) -> DictBeforeStream {
     let floor = stream_pos.saturating_sub(MAX_STREAM_DICT_BYTES);
     let mut end = stream_pos;
     loop {
@@ -270,37 +287,43 @@ fn dict_end_before_stream(bytes: &[u8], stream_pos: usize) -> Option<usize> {
             end -= 1;
         }
         if end >= 2 && &bytes[end - 2..end] == b">>" {
-            return Some(end);
+            return DictBeforeStream::Found(end);
         }
-        let line_start = bytes[floor..end]
+        if end <= floor && floor > 0 {
+            return DictBeforeStream::WindowExhausted;
+        }
+        // Check the full current line (not clamped to `floor`) for a `%`
+        // comment marker so a >64 KiB single comment line still triggers
+        // `WindowExhausted` instead of looking like ordinary text.
+        let line_start = bytes[..end]
             .iter()
             .rposition(|&b| b == b'\n' || b == b'\r')
-            .map_or(floor, |rel| floor + rel + 1);
+            .map_or(0, |idx| idx + 1);
         if let Some(pct_rel) = bytes[line_start..end].iter().position(|&b| b == b'%') {
             end = line_start + pct_rel;
+            if end <= floor && floor > 0 {
+                return DictBeforeStream::WindowExhausted;
+            }
             continue;
         }
-        return None;
+        return DictBeforeStream::NotPrecededByDict;
     }
 }
 
 /// Find the exact `<< ... >>` stream dictionary ending at `dict_end`.
-/// Tests candidate `<<` positions right-to-left within `MAX_STREAM_DICT_BYTES`
-/// using forward balanced scanning so string literals containing `( obj )` or
-/// `( >> )` can never spoof or hide the dictionary.
+/// Scans candidate `<<` positions left-to-right (outermost-first) within
+/// `MAX_STREAM_DICT_BYTES` using forward balanced scanning (rejecting
+/// unmatched `)`), so string literals containing `(<< hello)`, `( obj )`, or
+/// `( >> )` can neither hide nor split the enclosing dictionary.
 fn find_balanced_dict_ending_at(bytes: &[u8], dict_end: usize) -> Option<&[u8]> {
     let floor = dict_end.saturating_sub(MAX_STREAM_DICT_BYTES);
-    let mut idx = dict_end.saturating_sub(2);
-    while idx >= floor {
+    let last_start = dict_end.checked_sub(2)?;
+    for idx in floor..=last_start {
         if bytes.get(idx..idx + 2) == Some(b"<<")
             && scan_balanced_dict_end(bytes, idx, dict_end) == Some(dict_end)
         {
             return Some(&bytes[idx..dict_end]);
         }
-        if idx == 0 {
-            break;
-        }
-        idx -= 1;
     }
     None
 }
@@ -505,7 +528,10 @@ fn decode_ascii85_bounded(
 
         if ch == b'z' {
             if count != 0 {
-                return Ok(Vec::new());
+                return Err(
+                    "invalid ASCII85 stream: 'z' is not allowed inside a 5-character group"
+                        .to_string(),
+                );
             }
             if output.len().saturating_add(4) > effective_limit {
                 return Err(format!(
@@ -521,12 +547,12 @@ fn decode_ascii85_bounded(
         if !(b'!'..=b'u').contains(&ch) {
             break;
         }
-        let Some(mul) = buffer.checked_mul(85) else {
-            return Ok(Vec::new());
-        };
-        let Some(next) = mul.checked_add(u32::from(ch - b'!')) else {
-            return Ok(Vec::new());
-        };
+        let mul = buffer
+            .checked_mul(85)
+            .ok_or_else(|| "invalid ASCII85 stream: group overflow".to_string())?;
+        let next = mul
+            .checked_add(u32::from(ch - b'!'))
+            .ok_or_else(|| "invalid ASCII85 stream: group overflow".to_string())?;
         buffer = next;
         count += 1;
         if count == 5 {
@@ -543,12 +569,12 @@ fn decode_ascii85_bounded(
 
     if count > 0 {
         for _ in count..5 {
-            let Some(mul) = buffer.checked_mul(85) else {
-                return Ok(Vec::new());
-            };
-            let Some(next) = mul.checked_add(84) else {
-                return Ok(Vec::new());
-            };
+            let mul = buffer
+                .checked_mul(85)
+                .ok_or_else(|| "invalid ASCII85 stream: trailing group overflow".to_string())?;
+            let next = mul
+                .checked_add(84)
+                .ok_or_else(|| "invalid ASCII85 stream: trailing group overflow".to_string())?;
             buffer = next;
         }
         let bytes = buffer.to_be_bytes();
@@ -688,10 +714,20 @@ pub(crate) fn validate_raw_pdf_streams(bytes: &[u8]) -> Result<(), String> {
 
         // Only tokens immediately preceded by a closing `>>` (modulo PDF
         // whitespace/comments) can be parsed as streams by `lopdf::parser::stream`.
-        // Page text containing `stream\n` is skipped without counting as a stream.
-        let Some(dict_end) = dict_end_before_stream(bytes, pos) else {
-            cursor = data_start;
-            continue;
+        // Page text containing `stream\n` is skipped, whereas >64 KiB of
+        // whitespace/comment padding before `stream` fails closed so padded
+        // /XRef bombs cannot hide past the scan window.
+        let dict_end = match dict_end_before_stream(bytes, pos) {
+            DictBeforeStream::Found(end) => end,
+            DictBeforeStream::NotPrecededByDict => {
+                cursor = data_start;
+                continue;
+            },
+            DictBeforeStream::WindowExhausted => {
+                return Err(
+                    "PDF whitespace/comment gap before stream exceeds safety limit".to_string(),
+                );
+            },
         };
 
         stream_count += 1;
