@@ -49,5 +49,5 @@ pub use {
     registry::{ChannelRegistry, RegistryOutboundRouter},
     slack_api_url::{normalize_slack_api_base_url, validate_slack_api_base_url},
     trace_link::{TraceLink, TraceLinkStore, WEB_CHANNEL},
-    webhook_json::extract_top_level_json_string_field,
+    webhook_json::{extract_top_level_json_string_field, webhook_body_digest_key},
 };

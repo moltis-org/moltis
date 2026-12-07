@@ -47,6 +47,11 @@ test.describe("Chat HTML sanitization", () => {
 			].join("\n");
 			var tableEl = chatUi.chatAddMsg("assistant", helpers.renderMarkdown(asciiTableMd), true);
 
+			var linkLabelPayload = helpers.renderMarkdown(
+				'[<img src=x onerror=window.__sanitizerTriggered=true>](https://example.com) and ![a" onerror="window.__sanitizerTriggered=true](https://example.com/i.png)',
+			);
+			var linkLabelEl = chatUi.chatAddMsg("assistant", linkLabelPayload, true);
+
 			var anchors = Array.from(hostileEl.querySelectorAll("a"));
 			return {
 				triggered: window.__sanitizerTriggered,
@@ -64,6 +69,9 @@ test.describe("Chat HTML sanitization", () => {
 				extRel: anchors[2]?.getAttribute("rel"),
 				tableImgs: tableEl.querySelectorAll("img").length,
 				tableCells: Array.from(tableEl.querySelectorAll("th, td")).map((el) => el.textContent),
+				linkLabelRawHtml: linkLabelPayload,
+				linkLabelAnchorImgs: linkLabelEl.querySelectorAll("a img").length,
+				linkLabelImgOnerror: linkLabelEl.querySelector("img")?.getAttribute("onerror") ?? null,
 			};
 		});
 
@@ -85,6 +93,10 @@ test.describe("Chat HTML sanitization", () => {
 		expect(result.tableImgs).toBe(0);
 		expect(result.tableCells).toContain("<img src=x onerror=window.__sanitizerTriggered=true>");
 		expect(result.tableCells).toContain("1 < 2");
+		expect(result.linkLabelRawHtml).not.toContain("<img src=x");
+		expect(result.linkLabelRawHtml).not.toContain('onerror="window');
+		expect(result.linkLabelAnchorImgs).toBe(0);
+		expect(result.linkLabelImgOnerror).toBeNull();
 		expect(pageErrors).toEqual([]);
 	});
 

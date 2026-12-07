@@ -636,8 +636,33 @@ pub async fn list_running_containers(container_prefix: &str) -> Result<Vec<Runni
 pub async fn list_running_containers_for_prefixes(
     prefixes: &[String],
 ) -> Result<Vec<RunningContainer>> {
+    list_running_containers_inner(prefixes, false).await
+}
+
+/// Look up a managed container name across available container runtimes.
+///
+/// Unlike [`list_running_containers_for_prefixes`], this returns an error when
+/// no container runtime could be queried successfully, so callers never mistake
+/// an unavailable daemon for a confirmed absence.
+pub async fn find_managed_container_name(
+    prefixes: &[String],
+    name: &str,
+) -> Result<Option<String>> {
+    let containers = list_running_containers_inner(prefixes, true).await?;
+    Ok(containers
+        .into_iter()
+        .find(|container| container.name == name)
+        .map(|container| container.name))
+}
+
+async fn list_running_containers_inner(
+    prefixes: &[String],
+    require_runtime: bool,
+) -> Result<Vec<RunningContainer>> {
     let mut containers = Vec::new();
     let mut seen = HashSet::new();
+    let mut queried_any = false;
+    let mut last_error: Option<String> = None;
 
     // Apple Container: `container list --all --format json` outputs a JSON array.
     // Each element has nested fields: configuration.id, status,
@@ -647,70 +672,80 @@ pub async fn list_running_containers_for_prefixes(
             .args(["list", "--all", "--format", "json"])
             .output()
             .await;
-        if let Ok(output) = output
-            && output.status.success()
-        {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let entries: Vec<serde_json::Value> = serde_json::from_str(&stdout).unwrap_or_default();
-            for entry in entries {
-                let name = entry
-                    .pointer("/configuration/id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                if !prefixes.iter().any(|prefix| {
-                    super::container_name::has_apple_container_prefix(name, prefix)
-                        || name.starts_with(prefix)
-                }) || !seen.insert(name.to_string())
-                {
-                    continue;
-                }
-                let state = apple_container_run_state(&entry).unwrap_or(ContainerRunState::Unknown);
-                let image = entry
-                    .pointer("/configuration/image/reference")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let cpus = entry
-                    .pointer("/configuration/resources/cpus")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as u32);
-                let memory_mb = entry
-                    .pointer("/configuration/resources/memoryInBytes")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v / (1024 * 1024));
-                // startedDate is a Core Foundation absolute time (seconds since 2001-01-01).
-                // Store as unix timestamp string; the frontend formats for display.
-                let started = entry
-                    .pointer("/status/startedDate")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .or_else(|| {
-                        entry
-                            .get("startedDate")
-                            .and_then(|v| v.as_f64())
-                            .map(|cf_timestamp| {
-                                // Legacy CF absolute time epoch: 2001-01-01T00:00:00Z = 978307200 unix seconds.
-                                let unix_secs = cf_timestamp as i64 + 978_307_200;
-                                unix_secs.to_string()
-                            })
-                    });
-                let addr = entry
-                    .pointer("/status/networks/0/ipv4Address")
-                    .or_else(|| entry.pointer("/networks/0/ipv4Address"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
+        match output {
+            Ok(output) if output.status.success() => {
+                queried_any = true;
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let entries: Vec<serde_json::Value> =
+                    serde_json::from_str(&stdout).unwrap_or_default();
+                for entry in entries {
+                    let name = entry
+                        .pointer("/configuration/id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    if !prefixes.iter().any(|prefix| {
+                        super::container_name::has_apple_container_prefix(name, prefix)
+                            || name.starts_with(prefix)
+                    }) || !seen.insert(name.to_string())
+                    {
+                        continue;
+                    }
+                    let state =
+                        apple_container_run_state(&entry).unwrap_or(ContainerRunState::Unknown);
+                    let image = entry
+                        .pointer("/configuration/image/reference")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let cpus = entry
+                        .pointer("/configuration/resources/cpus")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as u32);
+                    let memory_mb = entry
+                        .pointer("/configuration/resources/memoryInBytes")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v / (1024 * 1024));
+                    // startedDate is a Core Foundation absolute time (seconds since 2001-01-01).
+                    // Store as unix timestamp string; the frontend formats for display.
+                    let started = entry
+                        .pointer("/status/startedDate")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                        .or_else(|| {
+                            entry
+                                .get("startedDate")
+                                .and_then(|v| v.as_f64())
+                                .map(|cf_timestamp| {
+                                    // Legacy CF absolute time epoch: 2001-01-01T00:00:00Z = 978307200 unix seconds.
+                                    let unix_secs = cf_timestamp as i64 + 978_307_200;
+                                    unix_secs.to_string()
+                                })
+                        });
+                    let addr = entry
+                        .pointer("/status/networks/0/ipv4Address")
+                        .or_else(|| entry.pointer("/networks/0/ipv4Address"))
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
 
-                containers.push(RunningContainer {
-                    name: name.to_string(),
-                    image,
-                    state,
-                    backend: ContainerBackend::AppleContainer,
-                    cpus,
-                    memory_mb,
-                    started,
-                    addr,
-                });
-            }
+                    containers.push(RunningContainer {
+                        name: name.to_string(),
+                        image,
+                        state,
+                        backend: ContainerBackend::AppleContainer,
+                        cpus,
+                        memory_mb,
+                        started,
+                        addr,
+                    });
+                }
+            },
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                last_error = Some(format!("container list failed: {}", stderr.trim()));
+            },
+            Err(e) => {
+                last_error = Some(format!("container list failed: {e}"));
+            },
         }
     }
 
@@ -726,60 +761,74 @@ pub async fn list_running_containers_for_prefixes(
             .args(["ps", "-a", "--format", "{{json .}}"])
             .output()
             .await;
-        if let Ok(output) = output
-            && output.status.success()
-        {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            for line in stdout.lines() {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                let Ok(json): std::result::Result<serde_json::Value, _> =
-                    serde_json::from_str(line)
-                else {
-                    continue;
-                };
-                let name = json
-                    .get("Names")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                if !prefixes.iter().any(|prefix| name.starts_with(prefix))
-                    || !seen.insert(name.to_string())
-                {
-                    continue;
-                }
-                let state_str = json
-                    .get("State")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                let state = match state_str {
-                    "running" => ContainerRunState::Running,
-                    "exited" => ContainerRunState::Exited,
-                    _ => ContainerRunState::Stopped,
-                };
-                let image = json
-                    .get("Image")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let started = json
-                    .get("CreatedAt")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
+        match output {
+            Ok(output) if output.status.success() => {
+                queried_any = true;
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                for line in stdout.lines() {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let Ok(json): std::result::Result<serde_json::Value, _> =
+                        serde_json::from_str(line)
+                    else {
+                        continue;
+                    };
+                    let name = json
+                        .get("Names")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    if !prefixes.iter().any(|prefix| name.starts_with(prefix))
+                        || !seen.insert(name.to_string())
+                    {
+                        continue;
+                    }
+                    let state_str = json
+                        .get("State")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let state = match state_str {
+                        "running" => ContainerRunState::Running,
+                        "exited" => ContainerRunState::Exited,
+                        _ => ContainerRunState::Stopped,
+                    };
+                    let image = json
+                        .get("Image")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let started = json
+                        .get("CreatedAt")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
 
-                containers.push(RunningContainer {
-                    name: name.to_string(),
-                    image,
-                    state,
-                    backend,
-                    cpus: None,
-                    memory_mb: None,
-                    started,
-                    addr: None,
-                });
-            }
+                    containers.push(RunningContainer {
+                        name: name.to_string(),
+                        image,
+                        state,
+                        backend,
+                        cpus: None,
+                        memory_mb: None,
+                        started,
+                        addr: None,
+                    });
+                }
+            },
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                last_error = Some(format!("{cli} ps failed: {}", stderr.trim()));
+            },
+            Err(e) => {
+                last_error = Some(format!("{cli} ps failed: {e}"));
+            },
         }
+    }
+
+    if require_runtime && !queried_any {
+        return Err(Error::message(last_error.unwrap_or_else(|| {
+            "no container runtime available to list containers".to_string()
+        })));
     }
 
     containers.retain(|c| !is_zombie(&c.name));

@@ -9,6 +9,24 @@
 
 const MAX_JSON_DEPTH: usize = 64;
 
+/// Compute a deterministic SHA-256 fallback deduplication key for oversized
+/// webhook bodies that exceed the JSON field scan size cap, ensuring large
+/// deliveries are still deduplicated rather than bypassing the dedup gate.
+#[must_use]
+pub fn webhook_body_digest_key(body: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(body);
+    let mut out = String::with_capacity(7 + digest.len() * 2);
+    out.push_str("sha256:");
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for byte in digest {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
 enum ParsedString {
     Ok(String),
     TooLong,
@@ -411,5 +429,16 @@ mod tests {
             "]".repeat(MAX_JSON_DEPTH + 5)
         );
         assert!(extract_top_level_json_string_field(deep.as_bytes(), "id", 4096, 256).is_none());
+    }
+
+    #[test]
+    fn webhook_body_digest_key_is_deterministic_and_distinct() {
+        let a1 = webhook_body_digest_key(b"payload-a");
+        let a2 = webhook_body_digest_key(b"payload-a");
+        let b = webhook_body_digest_key(b"payload-b");
+        assert!(a1.starts_with("sha256:"));
+        assert_eq!(a1.len(), 7 + 64);
+        assert_eq!(a1, a2);
+        assert_ne!(a1, b);
     }
 }

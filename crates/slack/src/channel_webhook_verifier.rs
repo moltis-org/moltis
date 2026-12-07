@@ -56,8 +56,10 @@ fn is_trigger_id(value: &str) -> bool {
     !value.is_empty() && !value.contains(['%', char::REPLACEMENT_CHARACTER])
 }
 
-/// Maximum webhook body size inspected when extracting a deduplication key.
-const MAX_IDEMPOTENCY_BODY_BYTES: usize = 1024 * 1024;
+/// Maximum webhook body size scanned for JSON idempotency fields (matches the
+/// global 2 MiB HTTP request limit). Larger bodies fall back to a SHA-256
+/// digest key so oversized deliveries are still deduplicated.
+const MAX_IDEMPOTENCY_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum accepted deduplication key length.
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 256;
 
@@ -72,11 +74,12 @@ fn is_valid_idempotency_key(value: &str) -> bool {
 /// Each endpoint carries its own unique id, in decreasing order of specificity:
 /// Events API envelopes have `event_id` (JSON), slash commands have a top-level
 /// `trigger_id` (form), and interactions nest `trigger_id` inside the JSON
-/// `payload` field (form). Returning `None` means the callback cannot be
-/// deduplicated and will be admitted on every delivery.
+/// `payload` field (form). Bodies exceeding `MAX_IDEMPOTENCY_BODY_BYTES` fall
+/// back to a deterministic SHA-256 body digest so large deliveries cannot bypass
+/// deduplication.
 fn idempotency_key(body: &[u8]) -> Option<String> {
     if body.len() > MAX_IDEMPOTENCY_BODY_BYTES {
-        return None;
+        return Some(moltis_channels::webhook_body_digest_key(body));
     }
 
     if let Some(event_id) = moltis_channels::extract_top_level_json_string_field(
@@ -320,7 +323,9 @@ mod tests {
         assert!(envelope.idempotency_key.is_none());
 
         let huge = vec![b' '; MAX_IDEMPOTENCY_BODY_BYTES + 1];
-        assert!(idempotency_key(&huge).is_none());
+        let digest_key = idempotency_key(&huge).unwrap();
+        assert!(digest_key.starts_with("sha256:"));
+        assert_eq!(idempotency_key(&huge).as_deref(), Some(digest_key.as_str()));
     }
 
     #[test]

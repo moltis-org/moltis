@@ -17,12 +17,17 @@ use {
     subtle::ConstantTimeEq,
 };
 
-/// Maximum webhook body size inspected when extracting a deduplication key.
-const MAX_IDEMPOTENCY_BODY_BYTES: usize = 1024 * 1024;
+/// Maximum webhook body size scanned for JSON idempotency fields (matches the
+/// global 2 MiB HTTP request limit). Larger bodies fall back to a SHA-256
+/// digest key so oversized deliveries are still deduplicated.
+const MAX_IDEMPOTENCY_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum accepted deduplication key length.
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 256;
 
 fn extract_idempotency_key(body: &[u8]) -> Option<String> {
+    if body.len() > MAX_IDEMPOTENCY_BODY_BYTES {
+        return Some(moltis_channels::webhook_body_digest_key(body));
+    }
     moltis_channels::extract_top_level_json_string_field(
         body,
         "id",
@@ -207,7 +212,12 @@ mod tests {
         assert!(envelope.idempotency_key.is_none());
 
         let huge = vec![b' '; MAX_IDEMPOTENCY_BODY_BYTES + 1];
-        assert!(extract_idempotency_key(&huge).is_none());
+        let digest_key = extract_idempotency_key(&huge).unwrap();
+        assert!(digest_key.starts_with("sha256:"));
+        assert_eq!(
+            extract_idempotency_key(&huge).as_deref(),
+            Some(digest_key.as_str())
+        );
     }
 
     #[test]

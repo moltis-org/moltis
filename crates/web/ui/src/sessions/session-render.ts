@@ -3,6 +3,7 @@
 import {
 	appendChannelFooter,
 	appendReasoningDisclosure,
+	appendSanitizedHtml,
 	chatAddMsg,
 	chatAddMsgWithImages,
 	highlightAndScroll,
@@ -184,8 +185,7 @@ function renderHistoryUserMessage(msg: UserMsg): HTMLElement | null {
 			if (text) {
 				const textWrap = document.createElement("div");
 				textWrap.className = "mt-2";
-				// Safe: renderMarkdown escapes user input before formatting tags.
-				textWrap.insertAdjacentHTML("beforeend", renderMarkdown(text));
+				appendSanitizedHtml(textWrap, renderMarkdown(text));
 				el.appendChild(textWrap);
 			}
 			if (images.length > 0) {
@@ -252,7 +252,7 @@ function renderHistoryAssistantMessage(msg: AssistantMsg): HTMLElement | null {
 			if (msg.content) {
 				const textWrap = document.createElement("div");
 				textWrap.className = "mt-2";
-				textWrap.insertAdjacentHTML("beforeend", renderMarkdown(msg.content));
+				appendSanitizedHtml(textWrap, renderMarkdown(msg.content));
 				el.appendChild(textWrap);
 			}
 			if (msg.reasoning) {

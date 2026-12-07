@@ -45,9 +45,10 @@ pub use {
     containers::{
         ContainerBackend, ContainerDiskUsage, ContainerRunState, RunningContainer, SandboxImage,
         clean_all_containers, clean_sandbox_images, container_cli, container_disk_usage,
-        is_cli_available, is_valid_container_name, list_moltis_images, list_running_containers,
-        list_running_containers_for_prefixes, list_sandbox_images, remove_container,
-        remove_sandbox_image, restart_container_daemon, sandbox_image_tag, stop_container,
+        find_managed_container_name, is_cli_available, is_valid_container_name, list_moltis_images,
+        list_running_containers, list_running_containers_for_prefixes, list_sandbox_images,
+        remove_container, remove_sandbox_image, restart_container_daemon, sandbox_image_tag,
+        stop_container,
     },
     daytona::{DaytonaSandbox, DaytonaSandboxConfig},
     docker::{DockerSandbox, NoSandbox},

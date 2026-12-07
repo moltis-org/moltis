@@ -59,13 +59,9 @@ async fn resolve_managed_container_name(
     name: &str,
 ) -> Result<Option<String>, ManagedContainerError> {
     let prefixes = managed_container_prefixes(config, router);
-    let containers = moltis_tools::sandbox::list_running_containers_for_prefixes(&prefixes)
+    moltis_tools::sandbox::find_managed_container_name(&prefixes, name)
         .await
-        .map_err(|e| ManagedContainerError::Runtime(e.to_string()))?;
-    Ok(containers
-        .into_iter()
-        .find(|container| container.name == name)
-        .map(|container| container.name))
+        .map_err(|e| ManagedContainerError::Runtime(e.to_string()))
 }
 
 pub(crate) async fn stop_managed_container(
