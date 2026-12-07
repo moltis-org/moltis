@@ -6,6 +6,7 @@
 
 pub mod activity;
 pub mod channel_webhook_middleware;
+pub mod chat_access;
 mod chat_classification;
 pub mod commands;
 pub mod config_view;
@@ -30,6 +31,7 @@ pub use {
         ChannelWebhookDedupeResult, ChannelWebhookRatePolicy, ChannelWebhookRejection,
         ChannelWebhookVerifier, TimestampGuard, VerifiedChannelWebhook,
     },
+    chat_access::{ChannelChatAccessDenial, check_channel_chat_access},
     config_view::ChannelConfigView,
     error::{Error, Result},
     feedback::{FeedbackOutcome, FeedbackService},

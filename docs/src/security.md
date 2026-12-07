@@ -207,18 +207,24 @@ move privileged work to an operator DM or the authenticated web UI. Adapters
 that cannot prove a chat is direct treat it as shared.
 ```
 
-Microsoft Teams and Matrix currently fall into that conservative category
-even for actual DMs. Their normal chat remains available, but tools,
-private context, `/sh`, location updates, and privileged commands are denied.
+Microsoft Teams currently falls into that conservative category even for actual
+DMs. Its normal chat remains available, but tools, private context, `/sh`,
+location updates, and privileged commands are denied. Discord and Matrix forward
+1:1 DM topology from their adapters while keeping guilds, group rooms, and
+ambiguous rooms fail-closed as shared.
 
 Telephony is in that category permanently: a call's only identifier is the
 caller number, and caller ID is spoofable, so it can never authenticate an
 operator. Adding a phone number to `operators` grants nothing.
 
 Sessions bound to a chat — including a working session an operator moved there
-with `/attach` — are untrusted for *every* non-gateway caller, so cron jobs,
-webhooks, and `sessions_send` also run tool-free against them. Release the
-binding to restore full access; see
+with `/attach` — are untrusted for *every* non-gateway caller, so web UI turns,
+cron jobs, webhooks, and `sessions_send` also run tool-free against them.
+Before delivering a non-gateway turn's reply back to the bound channel, Moltis
+also checks the target channel account's chat access policy (`dm_policy` /
+`allowlist` or `group_policy` / `group_allowlist`) and suppresses outbound
+delivery fail-closed if the chat is not permitted. Release the binding to
+restore full access; see
 [Channels → Channel-bound sessions](./channels.md#channel-bound-sessions).
 
 ### Channel Isolation

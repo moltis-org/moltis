@@ -16,14 +16,18 @@ import {
 	addSessionSendError,
 	bumpSessionCount,
 	cacheOutgoingUserMessage,
+	channelBindingLabel,
 	clearSessionSendErrors,
+	isActiveChannelBoundSession,
 	seedSessionPreviewFromUserText,
 	setSessionActiveRunId,
 	setSessionReplying,
 } from "../../sessions";
 import * as S from "../../state";
 import { modelStore } from "../../stores/model-store";
+import { sessionStore } from "../../stores/session-store";
 import type { RpcResponse } from "../../types/rpc";
+import { requestConfirm } from "../../ui";
 import { handleSlashCommand, parseSlashCommand, shouldHandleSlashLocally, slashHideMenu } from "./slash-commands";
 
 // ── Types ────────────────────────────────────────────────────
@@ -227,9 +231,27 @@ export function setMaybeRefreshFullContextFn(fn: () => void): void {
 }
 
 let sendInProgress = false;
+const confirmedChannelSendSessions = new Set<string>();
 
 export function sendChat(): void {
 	void sendChatAsync();
+}
+
+async function confirmActiveChannelSend(sessionKey: string): Promise<boolean> {
+	const session = sessionStore.getByKey(sessionKey);
+	if (!session) return true;
+	const meta = session.toMeta();
+	if (!isActiveChannelBoundSession(meta) || confirmedChannelSendSessions.has(sessionKey)) {
+		return true;
+	}
+	const label = channelBindingLabel(meta);
+	const targetDescription = label ? `${label}` : "a channel chat";
+	const confirmed = await requestConfirm(
+		`This session is bound to ${targetDescription}. The assistant's reply will be delivered to that chat (if permitted by the channel account's access policy), and this turn runs without tools or private context. Send anyway?`,
+		{ confirmLabel: "Send to channel", danger: false },
+	);
+	if (confirmed) confirmedChannelSendSessions.add(sessionKey);
+	return confirmed;
 }
 
 async function sendChatAsync(): Promise<void> {
@@ -242,6 +264,7 @@ async function sendChatAsync(): Promise<void> {
 	warmAudioPlayback();
 	try {
 		if (tryHandleLocalSlashCommand(text, hasAttachments)) return;
+		if (!(await confirmActiveChannelSend(sessionKey))) return;
 		const outgoingText = normalizeOutgoingText(text, hasAttachments);
 		S.setChatSeq(S.chatSeq + 1);
 		const msg = await buildChatMessage(outgoingText, S.chatSeq, text, sessionKey);

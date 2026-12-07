@@ -34,7 +34,7 @@ export class Session {
 	externalSessionId: string | null;
 	mcpDisabled: boolean | undefined;
 	archived: boolean | undefined;
-	activeChannel: string | undefined;
+	activeChannel: boolean | string | undefined;
 	version: number;
 
 	// Client signals (reactive, per-session)

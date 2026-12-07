@@ -200,6 +200,16 @@ impl ChatRuntime for GatewayChatRuntime {
         self.state.services.channel_stream_outbound_arc()
     }
 
+    async fn check_channel_chat_access(
+        &self,
+        target: &ChannelReplyTarget,
+    ) -> Result<(), moltis_channels::ChannelChatAccessDenial> {
+        let Some(ref registry) = self.state.services.channel_registry else {
+            return Err(moltis_channels::ChannelChatAccessDenial::RegistryUnavailable);
+        };
+        registry.check_chat_access(target).await
+    }
+
     fn tts_service(&self) -> &dyn moltis_service_traits::TtsService {
         &*self.state.services.tts
     }
@@ -381,6 +391,24 @@ mod tests {
                 .await
                 .unwrap(),
             0
+        );
+    }
+
+    #[tokio::test]
+    async fn check_channel_chat_access_fails_closed_without_registry() {
+        let runtime = runtime();
+        let target = ChannelReplyTarget {
+            channel_type: moltis_channels::ChannelType::Whatsapp,
+            account_id: "acct".into(),
+            chat_id: "unlisted@g.us".into(),
+            message_id: None,
+            thread_id: None,
+            ack_message_id: None,
+            direct_chat: false,
+        };
+        assert_eq!(
+            runtime.check_channel_chat_access(&target).await,
+            Err(moltis_channels::ChannelChatAccessDenial::RegistryUnavailable)
         );
     }
 }

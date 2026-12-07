@@ -500,7 +500,16 @@ export function parseChannelBinding(session: SessionMeta): ParsedChannelBinding 
 export function channelBindingLabel(session: SessionMeta): string {
 	const binding = parseChannelBinding(session);
 	if (!binding) return "";
-	return [binding.channel_type, binding.account_id, binding.chat_id].filter(Boolean).join(" · ");
+	return [binding.channel_type, binding.account_id, binding.chat_id, binding.thread_id].filter(Boolean).join(" · ");
+}
+
+/**
+ * Whether this session is currently bound to a channel AND is the active
+ * session that would deliver web replies back to that chat.
+ */
+export function isActiveChannelBoundSession(session: SessionMeta): boolean {
+	if (!parseChannelBinding(session)) return false;
+	return session.activeChannel !== false;
 }
 
 /**

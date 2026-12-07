@@ -1,0 +1,629 @@
+//! Outbound chat access-policy evaluation for channel-bound turns.
+//!
+//! Inbound channel messages pass through each adapter's own access gate
+//! (`dm_policy`/`allowlist`, `group_policy`/`group_allowlist`, mention mode).
+//! Non-gateway turns (web UI, cron, webhooks, `sessions_send`) running on a
+//! channel-bound session bypass those inbound adapters, so before delivering
+//! their replies back to the bound chat we evaluate the account's chat access
+//! policy here, failing closed whenever permission cannot be verified.
+
+use std::fmt;
+
+use crate::{
+    config_view::ChannelConfigView,
+    gating::{self, DmPolicy, GroupPolicy},
+    plugin::{ChannelReplyTarget, ChannelType},
+};
+
+/// Reason outbound delivery to a channel chat was refused by policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChannelChatAccessDenial {
+    /// Channel registry is unavailable in this runtime.
+    RegistryUnavailable,
+    /// Target channel account is not active, unknown, or mismatches channel type.
+    AccountNotConfigured,
+    /// Direct messages are disabled for this channel account.
+    DmsDisabled,
+    /// Direct chat is not permitted by the account's DM allowlist.
+    DmNotOnAllowlist,
+    /// Group/shared chats are disabled for this channel account.
+    GroupsDisabled,
+    /// Group/shared chat is not permitted by the account's group allowlist.
+    GroupNotOnAllowlist,
+}
+
+impl fmt::Display for ChannelChatAccessDenial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RegistryUnavailable => write!(f, "channel registry unavailable"),
+            Self::AccountNotConfigured => write!(f, "channel account is not configured or active"),
+            Self::DmsDisabled => write!(f, "DMs are disabled for this channel account"),
+            Self::DmNotOnAllowlist => {
+                write!(f, "DM chat is not permitted by the account allowlist")
+            },
+            Self::GroupsDisabled => write!(f, "group chats are disabled for this channel account"),
+            Self::GroupNotOnAllowlist => {
+                write!(f, "group chat is not permitted by the account allowlist")
+            },
+        }
+    }
+}
+
+impl std::error::Error for ChannelChatAccessDenial {}
+
+/// Check whether `target` is permitted by `config`'s chat access policy.
+///
+/// Fails closed when:
+/// - The chat's policy is `Disabled`.
+/// - The policy is `Allowlist` and the allowlist is empty.
+/// - The policy is `Allowlist` and `target.chat_id` is not on the allowlist, or
+///   the platform's allowlist is keyed by a different identifier space (e.g.
+///   Discord guild IDs vs channel IDs, or Slack/Discord/Matrix user IDs vs
+///   room/DM channel IDs) so membership cannot be verified from the reply
+///   target alone.
+pub fn check_channel_chat_access(
+    target: &ChannelReplyTarget,
+    config: &dyn ChannelConfigView,
+) -> Result<(), ChannelChatAccessDenial> {
+    let is_group = target.is_shared_chat()
+        || (target.channel_type == ChannelType::Nostr && target.chat_id.starts_with("group:"));
+
+    if is_group {
+        check_group_chat_access(target, config)
+    } else {
+        check_dm_chat_access(target, config)
+    }
+}
+
+fn check_group_chat_access(
+    target: &ChannelReplyTarget,
+    config: &dyn ChannelConfigView,
+) -> Result<(), ChannelChatAccessDenial> {
+    match config.group_policy() {
+        GroupPolicy::Disabled => Err(ChannelChatAccessDenial::GroupsDisabled),
+        GroupPolicy::Open => Ok(()),
+        GroupPolicy::Allowlist => {
+            let allowlist = config.group_allowlist();
+            if allowlist.is_empty() {
+                return Err(ChannelChatAccessDenial::GroupNotOnAllowlist);
+            }
+            let allowed = match target.channel_type {
+                // Signal and Nostr store group targets as `group:<id>`, while
+                // `group_allowlist` / `groups` stores bare `<id>` (accept either).
+                ChannelType::Signal | ChannelType::Nostr => {
+                    let bare = target
+                        .chat_id
+                        .strip_prefix("group:")
+                        .unwrap_or(&target.chat_id);
+                    gating::is_allowed(bare, allowlist)
+                        || gating::is_allowed(&target.chat_id, allowlist)
+                },
+                // Discord's `group_allowlist` holds guild IDs, whereas
+                // `target.chat_id` is a channel snowflake. Without a verified
+                // guild ID we cannot prove membership, so fail closed.
+                ChannelType::Discord => false,
+                _ => gating::is_allowed(&target.chat_id, allowlist),
+            };
+            if allowed {
+                Ok(())
+            } else {
+                Err(ChannelChatAccessDenial::GroupNotOnAllowlist)
+            }
+        },
+    }
+}
+
+fn check_dm_chat_access(
+    target: &ChannelReplyTarget,
+    config: &dyn ChannelConfigView,
+) -> Result<(), ChannelChatAccessDenial> {
+    match config.dm_policy() {
+        DmPolicy::Disabled => Err(ChannelChatAccessDenial::DmsDisabled),
+        DmPolicy::Open => Ok(()),
+        DmPolicy::Allowlist => {
+            let allowlist = config.allowlist();
+            if allowlist.is_empty() {
+                return Err(ChannelChatAccessDenial::DmNotOnAllowlist);
+            }
+            let allowed = match target.channel_type {
+                // Slack DM `chat_id` is a DM channel ID (`D...`), Discord DM
+                // `chat_id` is a DM channel snowflake, and Matrix DM `chat_id`
+                // is a room ID (`!room:server`), whereas their DM allowlists
+                // contain user IDs. Fail closed since peer membership cannot be
+                // proved from `chat_id` alone.
+                ChannelType::Slack | ChannelType::Discord | ChannelType::Matrix => false,
+                _ => config.sender_on_allowlist(&target.chat_id),
+            };
+            if allowed {
+                Ok(())
+            } else {
+                Err(ChannelChatAccessDenial::DmNotOnAllowlist)
+            }
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct MockConfig {
+        dm_policy: DmPolicy,
+        allowlist: Vec<String>,
+        group_policy: GroupPolicy,
+        group_allowlist: Vec<String>,
+    }
+
+    impl Default for MockConfig {
+        fn default() -> Self {
+            Self {
+                dm_policy: DmPolicy::Disabled,
+                allowlist: Vec::new(),
+                group_policy: GroupPolicy::Disabled,
+                group_allowlist: Vec::new(),
+            }
+        }
+    }
+
+    impl ChannelConfigView for MockConfig {
+        fn allowlist(&self) -> &[String] {
+            &self.allowlist
+        }
+
+        fn group_allowlist(&self) -> &[String] {
+            &self.group_allowlist
+        }
+
+        fn dm_policy(&self) -> DmPolicy {
+            self.dm_policy.clone()
+        }
+
+        fn group_policy(&self) -> GroupPolicy {
+            self.group_policy.clone()
+        }
+
+        fn model(&self) -> Option<&str> {
+            None
+        }
+
+        fn model_provider(&self) -> Option<&str> {
+            None
+        }
+    }
+
+    fn target(channel_type: ChannelType, chat_id: &str, direct_chat: bool) -> ChannelReplyTarget {
+        ChannelReplyTarget {
+            channel_type,
+            account_id: "acct".into(),
+            chat_id: chat_id.into(),
+            message_id: None,
+            thread_id: None,
+            ack_message_id: None,
+            direct_chat,
+        }
+    }
+
+    #[test]
+    fn whatsapp_group_allowlist_blocks_unlisted_and_allows_listed() {
+        let cfg = MockConfig {
+            dm_policy: DmPolicy::Disabled,
+            group_policy: GroupPolicy::Allowlist,
+            group_allowlist: vec!["allowed-group@g.us".into()],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            check_channel_chat_access(
+                &target(ChannelType::Whatsapp, "unlisted-group@g.us", false),
+                &cfg,
+            ),
+            Err(ChannelChatAccessDenial::GroupNotOnAllowlist)
+        );
+        assert_eq!(
+            check_channel_chat_access(
+                &target(ChannelType::Whatsapp, "allowed-group@g.us", false),
+                &cfg,
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn whatsapp_dm_policy_checks_phone_and_jid() {
+        let disabled = MockConfig {
+            dm_policy: DmPolicy::Disabled,
+            ..Default::default()
+        };
+        assert_eq!(
+            check_channel_chat_access(
+                &target(ChannelType::Whatsapp, "15551234567@s.whatsapp.net", false),
+                &disabled,
+            ),
+            Err(ChannelChatAccessDenial::DmsDisabled)
+        );
+
+        let allowlisted = MockConfig {
+            dm_policy: DmPolicy::Allowlist,
+            allowlist: vec!["15551234567".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            check_channel_chat_access(
+                &target(ChannelType::Whatsapp, "15551234567@s.whatsapp.net", false),
+                &allowlisted,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_channel_chat_access(
+                &target(ChannelType::Whatsapp, "15559999999@s.whatsapp.net", false),
+                &allowlisted,
+            ),
+            Err(ChannelChatAccessDenial::DmNotOnAllowlist)
+        );
+    }
+
+    #[test]
+    fn empty_allowlists_fail_closed() {
+        let cfg = MockConfig {
+            dm_policy: DmPolicy::Allowlist,
+            allowlist: vec![],
+            group_policy: GroupPolicy::Allowlist,
+            group_allowlist: vec![],
+        };
+        assert_eq!(
+            check_channel_chat_access(&target(ChannelType::Telegram, "12345", false), &cfg),
+            Err(ChannelChatAccessDenial::DmNotOnAllowlist)
+        );
+        assert_eq!(
+            check_channel_chat_access(&target(ChannelType::Telegram, "-100123", false), &cfg),
+            Err(ChannelChatAccessDenial::GroupNotOnAllowlist)
+        );
+    }
+
+    #[test]
+    fn telegram_dm_and_group_policies_enforced() {
+        let cfg = MockConfig {
+            dm_policy: DmPolicy::Allowlist,
+            allowlist: vec!["12345".into()],
+            group_policy: GroupPolicy::Allowlist,
+            group_allowlist: vec!["-100999".into()],
+        };
+        assert_eq!(
+            check_channel_chat_access(&target(ChannelType::Telegram, "12345", false), &cfg),
+            Ok(())
+        );
+        assert_eq!(
+            check_channel_chat_access(&target(ChannelType::Telegram, "99999", false), &cfg),
+            Err(ChannelChatAccessDenial::DmNotOnAllowlist)
+        );
+        assert_eq!(
+            check_channel_chat_access(&target(ChannelType::Telegram, "-100999", false), &cfg),
+            Ok(())
+        );
+        assert_eq!(
+            check_channel_chat_access(&target(ChannelType::Telegram, "-100111", false), &cfg),
+            Err(ChannelChatAccessDenial::GroupNotOnAllowlist)
+        );
+    }
+
+    #[test]
+    fn signal_and_nostr_groups_strip_group_prefix() {
+        let cfg = MockConfig {
+            dm_policy: DmPolicy::Disabled,
+            group_policy: GroupPolicy::Allowlist,
+            group_allowlist: vec!["ops-room".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            check_channel_chat_access(&target(ChannelType::Signal, "group:ops-room", false), &cfg),
+            Ok(())
+        );
+        assert_eq!(
+            check_channel_chat_access(&target(ChannelType::Signal, "group:other", false), &cfg),
+            Err(ChannelChatAccessDenial::GroupNotOnAllowlist)
+        );
+        assert_eq!(
+            check_channel_chat_access(&target(ChannelType::Nostr, "group:ops-room", false), &cfg),
+            Ok(())
+        );
+        assert_eq!(
+            check_channel_chat_access(&target(ChannelType::Nostr, "group:other", false), &cfg),
+            Err(ChannelChatAccessDenial::GroupNotOnAllowlist)
+        );
+    }
+
+    #[test]
+    fn matrix_and_slack_rooms_check_allowlist_and_dms_fail_closed_on_user_allowlist() {
+        let cfg = MockConfig {
+            dm_policy: DmPolicy::Allowlist,
+            allowlist: vec!["@alice:example.org".into(), "U123".into()],
+            group_policy: GroupPolicy::Allowlist,
+            group_allowlist: vec!["!allowed:example.org".into(), "C123".into()],
+        };
+        assert_eq!(
+            check_channel_chat_access(
+                &target(ChannelType::Matrix, "!allowed:example.org", false),
+                &cfg,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_channel_chat_access(
+                &target(ChannelType::Matrix, "!denied:example.org", false),
+                &cfg,
+            ),
+            Err(ChannelChatAccessDenial::GroupNotOnAllowlist)
+        );
+        assert_eq!(
+            check_channel_chat_access(&target(ChannelType::Matrix, "!dm:example.org", true), &cfg,),
+            Err(ChannelChatAccessDenial::DmNotOnAllowlist)
+        );
+        assert_eq!(
+            check_channel_chat_access(&target(ChannelType::Slack, "C123", false), &cfg),
+            Ok(())
+        );
+        assert_eq!(
+            check_channel_chat_access(&target(ChannelType::Slack, "C999", false), &cfg),
+            Err(ChannelChatAccessDenial::GroupNotOnAllowlist)
+        );
+        assert_eq!(
+            check_channel_chat_access(&target(ChannelType::Slack, "D123", false), &cfg),
+            Err(ChannelChatAccessDenial::DmNotOnAllowlist)
+        );
+    }
+
+    #[test]
+    fn discord_allowlist_policies_fail_closed_while_open_and_disabled_apply() {
+        let allowlist_cfg = MockConfig {
+            dm_policy: DmPolicy::Allowlist,
+            allowlist: vec!["12345".into()],
+            group_policy: GroupPolicy::Allowlist,
+            group_allowlist: vec!["12345".into()],
+        };
+        // Even if the snowflake happens to match a string, Discord's allowlists
+        // are user/guild IDs rather than channel IDs — must fail closed.
+        assert_eq!(
+            check_channel_chat_access(&target(ChannelType::Discord, "12345", true), &allowlist_cfg),
+            Err(ChannelChatAccessDenial::DmNotOnAllowlist)
+        );
+        assert_eq!(
+            check_channel_chat_access(
+                &target(ChannelType::Discord, "12345", false),
+                &allowlist_cfg,
+            ),
+            Err(ChannelChatAccessDenial::GroupNotOnAllowlist)
+        );
+
+        let open_cfg = MockConfig {
+            dm_policy: DmPolicy::Open,
+            group_policy: GroupPolicy::Open,
+            ..Default::default()
+        };
+        assert_eq!(
+            check_channel_chat_access(&target(ChannelType::Discord, "12345", true), &open_cfg),
+            Ok(())
+        );
+        assert_eq!(
+            check_channel_chat_access(&target(ChannelType::Discord, "12345", false), &open_cfg),
+            Ok(())
+        );
+
+        let disabled_cfg = MockConfig::default();
+        assert_eq!(
+            check_channel_chat_access(&target(ChannelType::Discord, "12345", true), &disabled_cfg),
+            Err(ChannelChatAccessDenial::DmsDisabled)
+        );
+        assert_eq!(
+            check_channel_chat_access(&target(ChannelType::Discord, "12345", false), &disabled_cfg,),
+            Err(ChannelChatAccessDenial::GroupsDisabled)
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_check_chat_access_enforces_account_policy_and_fails_closed() {
+        use {
+            crate::{
+                Result,
+                plugin::{
+                    ChannelOutbound, ChannelPlugin, ChannelStatus, ChannelStreamOutbound,
+                    StreamReceiver,
+                },
+                registry::ChannelRegistry,
+            },
+            async_trait::async_trait,
+            moltis_common::types::ReplyPayload,
+            std::{
+                collections::HashMap,
+                sync::{Arc, Mutex},
+            },
+            tokio::sync::RwLock,
+        };
+
+        struct NoopOutbound;
+
+        #[async_trait]
+        impl ChannelOutbound for NoopOutbound {
+            async fn send_text(&self, _: &str, _: &str, _: &str, _: Option<&str>) -> Result<()> {
+                Ok(())
+            }
+
+            async fn send_media(
+                &self,
+                _: &str,
+                _: &str,
+                _: &ReplyPayload,
+                _: Option<&str>,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct NoopStream;
+
+        #[async_trait]
+        impl ChannelStreamOutbound for NoopStream {
+            async fn send_stream(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<&str>,
+                _: StreamReceiver,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct PolicyPlugin {
+            id: String,
+            configs: Mutex<HashMap<String, MockConfig>>,
+        }
+
+        #[async_trait]
+        impl ChannelPlugin for PolicyPlugin {
+            fn id(&self) -> &str {
+                &self.id
+            }
+
+            fn name(&self) -> &str {
+                &self.id
+            }
+
+            async fn start_account(
+                &mut self,
+                account_id: &str,
+                _config: serde_json::Value,
+            ) -> Result<()> {
+                self.configs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(account_id.to_string())
+                    .or_default();
+                Ok(())
+            }
+
+            async fn stop_account(&mut self, account_id: &str) -> Result<()> {
+                self.configs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(account_id);
+                Ok(())
+            }
+
+            fn outbound(&self) -> Option<&dyn ChannelOutbound> {
+                None
+            }
+
+            fn status(&self) -> Option<&dyn ChannelStatus> {
+                None
+            }
+
+            fn has_account(&self, account_id: &str) -> bool {
+                self.configs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(account_id)
+            }
+
+            fn account_ids(&self) -> Vec<String> {
+                self.configs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .keys()
+                    .cloned()
+                    .collect()
+            }
+
+            async fn account_config(&self, account_id: &str) -> Option<Box<dyn ChannelConfigView>> {
+                let guard = self.configs.lock().unwrap_or_else(|e| e.into_inner());
+                let cfg = guard.get(account_id)?;
+                Some(Box::new(MockConfig {
+                    dm_policy: cfg.dm_policy.clone(),
+                    allowlist: cfg.allowlist.clone(),
+                    group_policy: cfg.group_policy.clone(),
+                    group_allowlist: cfg.group_allowlist.clone(),
+                }))
+            }
+
+            async fn update_account_config(
+                &self,
+                _account_id: &str,
+                _config: serde_json::Value,
+            ) -> Result<()> {
+                Ok(())
+            }
+
+            fn shared_outbound(&self) -> Arc<dyn ChannelOutbound> {
+                Arc::new(NoopOutbound)
+            }
+
+            fn shared_stream_outbound(&self) -> Arc<dyn ChannelStreamOutbound> {
+                Arc::new(NoopStream)
+            }
+        }
+
+        let mut registry = ChannelRegistry::new();
+        let plugin = Arc::new(RwLock::new(PolicyPlugin {
+            id: "whatsapp".into(),
+            configs: Mutex::new(HashMap::new()),
+        }));
+        registry.register(plugin.clone()).await;
+        assert!(
+            registry
+                .start_account("whatsapp", "wa-main", serde_json::json!({}))
+                .await
+                .is_ok()
+        );
+        plugin
+            .read()
+            .await
+            .configs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("wa-main".into(), MockConfig {
+                dm_policy: DmPolicy::Disabled,
+                allowlist: vec![],
+                group_policy: GroupPolicy::Allowlist,
+                group_allowlist: vec!["allowed-group@g.us".into()],
+            });
+
+        let unlisted = ChannelReplyTarget {
+            channel_type: ChannelType::Whatsapp,
+            account_id: "wa-main".into(),
+            chat_id: "unlisted-group@g.us".into(),
+            message_id: None,
+            thread_id: None,
+            ack_message_id: None,
+            direct_chat: false,
+        };
+        assert_eq!(
+            registry.check_chat_access(&unlisted).await,
+            Err(ChannelChatAccessDenial::GroupNotOnAllowlist)
+        );
+
+        let allowed = ChannelReplyTarget {
+            chat_id: "allowed-group@g.us".into(),
+            ..unlisted.clone()
+        };
+        assert_eq!(registry.check_chat_access(&allowed).await, Ok(()));
+
+        let mismatched_channel = ChannelReplyTarget {
+            channel_type: ChannelType::Telegram,
+            ..allowed.clone()
+        };
+        assert_eq!(
+            registry.check_chat_access(&mismatched_channel).await,
+            Err(ChannelChatAccessDenial::AccountNotConfigured)
+        );
+
+        let unknown_account = ChannelReplyTarget {
+            account_id: "wa-missing".into(),
+            ..allowed
+        };
+        assert_eq!(
+            registry.check_chat_access(&unknown_account).await,
+            Err(ChannelChatAccessDenial::AccountNotConfigured)
+        );
+    }
+}
