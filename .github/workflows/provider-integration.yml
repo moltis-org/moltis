@@ -337,7 +337,7 @@ jobs:
 
   cloud-sandbox-live-e2e:
     name: Cloud Sandbox Live E2E
-    # Playwright 1.50.x does not support ubuntu-26.04 (ubuntu-latest).
+    # Pinned Playwright (1.58.2) does not support ubuntu-26.04 (ubuntu-latest).
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -420,7 +420,7 @@ jobs:
 
   openai-live-e2e:
     name: OpenAI Live E2E
-    # Playwright 1.50.x does not support ubuntu-26.04 (ubuntu-latest).
+    # Pinned Playwright (1.58.2) does not support ubuntu-26.04 (ubuntu-latest).
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -512,7 +512,7 @@ jobs:
 
   ollama-qwen-live-e2e:
     name: Ollama Qwen Live E2E
-    # Playwright 1.50.x does not support ubuntu-26.04 (ubuntu-latest).
+    # Pinned Playwright (1.58.2) does not support ubuntu-26.04 (ubuntu-latest).
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:

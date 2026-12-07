@@ -386,7 +386,7 @@ jobs:
     name: E2E Tests
     if: ${{ github.event_name != 'pull_request' }}
     needs: [fmt, biome]
-    # Playwright 1.50.x does not support ubuntu-26.04 (ubuntu-latest).
+    # Pinned Playwright (1.58.2) does not support ubuntu-26.04 (ubuntu-latest).
     runs-on: ubuntu-24.04
     permissions:
       contents: read
