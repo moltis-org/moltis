@@ -463,7 +463,7 @@ const DEFAULT_PERSONAS: &[DefaultPersona] = &[
         accent: None,
         pacing: Some("Quick and natural, like everyday conversation"),
         openai_voice: "nova",
-        elevenlabs_voice: "EXAVITQu4vr4xnSDxMaL", // Bella
+        elevenlabs_voice: "OZ0L6eISlOejga3XjDFt", // Talia
     },
     DefaultPersona {
         id: "professional",
@@ -955,5 +955,53 @@ mod tests {
         // Verify the custom one wasn't overwritten.
         let assistant = store.get("assistant").await.unwrap().unwrap();
         assert_eq!(assistant.persona.label, "My Custom Assistant");
+    }
+
+    #[test]
+    fn test_default_personas_exclude_expiring_elevenlabs_voices() {
+        // The 19 ElevenLabs Default voices expiring on December 31, 2026:
+        // https://elevenlabs.io/docs/help-center/product/voices/my-voices/what-are-default-voices
+        const EXPIRING_ELEVENLABS_DEFAULT_VOICES: &[(&str, &str)] = &[
+            ("CwhRBWXzGAHq8TQ4Fs17", "Roger"),
+            ("EXAVITQu4vr4xnSDxMaL", "Sarah"),
+            ("FGY2WhTYpPnrIDTdsKH5", "Laura"),
+            ("IKne3meq5aSn9XLyUdCD", "Charlie"),
+            ("JBFqnCBsd6RMkjVDRZzb", "George"),
+            ("N2lVS1w4EtoT3dr4eOWO", "Callum"),
+            ("SAz9YHcvj6GT2YYXdXww", "River"),
+            ("SOYHLrjzK2X1ezoPC6cr", "Harry"),
+            ("TX3LPaxmHKxFdv7VOQHJ", "Liam"),
+            ("Xb7hH8MSUJpSbSDYk0k2", "Alice"),
+            ("XrExE9yKIg1WjnnlVkGX", "Matilda"),
+            ("bIHbv24MWmeRgasZH58o", "Will"),
+            ("cgSgspJ2msm6clMCkdW9", "Jessica"),
+            ("cjVigY5qzO86Huf0OWal", "Eric"),
+            ("iP95p4xoKVk53GoZ742B", "Chris"),
+            ("nPczCjzI2devNBz1zQrb", "Brian"),
+            ("onwK4e9ZLuTAKqWW03F9", "Daniel"),
+            ("pFZP5JQG7iQjIQuC4Bku", "Lily"),
+            ("pqHfZKP75CvOlQylNhV4", "Bill"),
+        ];
+
+        for persona in DEFAULT_PERSONAS {
+            assert!(
+                !persona.elevenlabs_voice.is_empty(),
+                "default persona '{}' must configure an ElevenLabs voice ID",
+                persona.id
+            );
+            for &(expired_id, voice_name) in EXPIRING_ELEVENLABS_DEFAULT_VOICES {
+                assert_ne!(
+                    persona.elevenlabs_voice, expired_id,
+                    "default persona '{}' uses expiring ElevenLabs Default voice {} ({}) which expires Dec 31, 2026",
+                    persona.id, voice_name, expired_id
+                );
+            }
+        }
+
+        let casual = DEFAULT_PERSONAS
+            .iter()
+            .find(|p| p.id == "casual")
+            .expect("casual default persona should exist");
+        assert_eq!(casual.elevenlabs_voice, "OZ0L6eISlOejga3XjDFt");
     }
 }
