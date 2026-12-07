@@ -535,13 +535,15 @@ impl BrowserContainer {
         let profile_mount_dir =
             profile_dir.map(|dir| profile_mount_dir_for_backend(backend, dir, host_data_dir));
         let container_profile_dir = profile_mount_dir.as_ref().map(|_| CONTAINER_PROFILE_PATH);
-        let proxy_endpoint = ssrf_proxy_port.and_then(|p| {
-            crate::ssrf_proxy::resolve_container_proxy_endpoint(
-                backend,
-                p,
-                is_running_in_container(),
-            )
-        });
+        let proxy_endpoint = ssrf_proxy_port
+            .map(|p| {
+                crate::ssrf_proxy::resolve_container_proxy_endpoint(
+                    backend,
+                    p,
+                    is_running_in_container(),
+                )
+            })
+            .transpose()?;
         let launch_args = build_container_launch_args(
             viewport_width,
             viewport_height,

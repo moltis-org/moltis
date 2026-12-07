@@ -276,18 +276,25 @@ pub(crate) fn host_container_proxy_endpoint(
 ///     network (`--network <net>`) and point `--proxy-server` at Moltis's
 ///     container IP.
 ///   - Otherwise (e.g. remote daemon where no shared network can be resolved),
-///     return `None` so we never inject an unreachable proxy URL; CDP
-///     `Fetch.requestPaused` interception still enforces fail-closed SSRF checks.
+///     fail closed with [`Error::LaunchFailed`] so a sandboxed browser container
+///     never starts without its DNS-pinning SSRF proxy.
 pub(crate) fn resolve_container_proxy_endpoint(
     backend: crate::container::ContainerBackend,
     port: u16,
     in_container: bool,
-) -> Option<ContainerProxyEndpoint> {
+) -> Result<ContainerProxyEndpoint, Error> {
     if !in_container {
-        return Some(host_container_proxy_endpoint(backend, port));
+        return Ok(host_container_proxy_endpoint(backend, port));
     }
 
-    let self_id = discover_self_container_id()?;
+    let self_id = discover_self_container_id().ok_or_else(|| {
+        Error::LaunchFailed(
+            "cannot launch sandboxed browser container: failed to determine Moltis container ID \
+             for SSRF proxy routing (run Moltis on the host, with --network=host, or on a shared \
+             Docker/Podman network inspectable by the container daemon)"
+                .to_string(),
+        )
+    })?;
     let output = std::process::Command::new(backend.cli())
         .args([
             "inspect",
@@ -296,39 +303,51 @@ pub(crate) fn resolve_container_proxy_endpoint(
             &self_id,
         ])
         .output()
-        .ok()?;
+        .map_err(|e| {
+            Error::LaunchFailed(format!(
+                "cannot launch sandboxed browser container: failed to inspect Moltis container \
+                 network via `{}` for SSRF proxy routing: {e}",
+                backend.cli()
+            ))
+        })?;
     if !output.status.success() {
-        warn!(
-            backend = backend.cli(),
-            container = %self_id,
-            "failed to inspect Moltis container network for sibling browser SSRF proxy; \
-             falling back to CDP Fetch interception"
-        );
-        return None;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(Error::LaunchFailed(format!(
+            "cannot launch sandboxed browser container: `{} inspect {self_id}` failed while \
+             resolving a reachable SSRF proxy network ({}); run Moltis on the host, with \
+             --network=host, or on a shared network inspectable by the container daemon",
+            backend.cli(),
+            stderr.trim()
+        )));
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    match parse_self_container_network(&stdout) {
-        Some(SelfContainerNetwork::Host) => Some(host_container_proxy_endpoint(backend, port)),
+    resolve_endpoint_from_inspect_output(backend, port, &self_id, &stdout)
+}
+
+fn resolve_endpoint_from_inspect_output(
+    backend: crate::container::ContainerBackend,
+    port: u16,
+    self_id: &str,
+    inspect_output: &str,
+) -> Result<ContainerProxyEndpoint, Error> {
+    match parse_self_container_network(inspect_output) {
+        Some(SelfContainerNetwork::Host) => Ok(host_container_proxy_endpoint(backend, port)),
         Some(SelfContainerNetwork::Attached { network, ip }) => {
             let formatted_ip = match ip {
                 IpAddr::V6(v6) => format!("[{v6}]"),
                 IpAddr::V4(v4) => v4.to_string(),
             };
-            Some(ContainerProxyEndpoint {
+            Ok(ContainerProxyEndpoint {
                 proxy_url: format!("http://{formatted_ip}:{port}"),
                 extra_run_args: vec!["--network".to_string(), network],
             })
         },
-        None => {
-            warn!(
-                backend = backend.cli(),
-                container = %self_id,
-                "could not resolve shared container network for sibling browser SSRF proxy; \
-                 falling back to CDP Fetch interception"
-            );
-            None
-        },
+        None => Err(Error::LaunchFailed(format!(
+            "cannot launch sandboxed browser container: could not resolve a shared container \
+             network/IP for Moltis container '{self_id}' to reach the SSRF proxy (refusing to \
+             launch browser without SSRF proxy protection)"
+        ))),
     }
 }
 
@@ -1067,6 +1086,21 @@ mod tests {
         assert_eq!(
             parse_self_container_network("default|bridge=127.0.0.1;"),
             None
+        );
+
+        // Fail closed when no shared container network can be resolved.
+        let Err(err) = resolve_endpoint_from_inspect_output(
+            crate::container::ContainerBackend::Docker,
+            45678,
+            "moltis-test",
+            "none|",
+        ) else {
+            panic!("expected fail-closed error when no shared network exists");
+        };
+        assert!(
+            err.to_string()
+                .contains("refusing to launch browser without SSRF proxy"),
+            "expected fail-closed error, got: {err}"
         );
     }
 

@@ -879,6 +879,7 @@ impl BrowserPool {
     }
 
     /// Single attempt to spawn a sidecar browser on a given port and connect via CDP.
+    #[tracing::instrument(level = "debug", skip(self, browser_path))]
     async fn try_launch_sidecar(
         &self,
         session_id: &str,
@@ -887,6 +888,7 @@ impl BrowserPool {
         port: u16,
     ) -> Result<BrowserInstance, Error> {
         let proxy_url = self.ssrf_proxy_url().await?;
+        let serve_args = spec.serve_args(&self.config, port, &proxy_url)?;
         let mut command = tokio::process::Command::new(browser_path);
         command
             .arg("serve")
@@ -896,12 +898,13 @@ impl BrowserPool {
             .env("http_proxy", &proxy_url)
             .env("https_proxy", &proxy_url)
             .env("all_proxy", &proxy_url)
+            .env("OBSCURA_PROXY", &proxy_url)
             .env("NO_PROXY", "")
             .env("no_proxy", "")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        for arg in spec.serve_args(&self.config, port) {
+        for arg in serve_args {
             command.arg(arg);
         }
         let mut child = command.spawn().map_err(|e| {
@@ -1049,23 +1052,37 @@ impl SidecarBrowserSpec {
         }
     }
 
-    fn serve_args(self, config: &BrowserConfig, port: u16) -> Vec<String> {
+    fn serve_args(
+        self,
+        config: &BrowserConfig,
+        port: u16,
+        proxy_url: &str,
+    ) -> Result<Vec<String>, Error> {
         match self.kind {
             BrowserKind::Obscura => {
-                let mut args = Vec::with_capacity(3);
+                let mut args = Vec::with_capacity(5);
                 if config.obscura_stealth {
                     args.push("--stealth".to_string());
                 }
-                args.extend(["--port".to_string(), port.to_string()]);
-                args
+                args.extend([
+                    "--port".to_string(),
+                    port.to_string(),
+                    "--proxy".to_string(),
+                    proxy_url.to_string(),
+                ]);
+                Ok(args)
             },
-            BrowserKind::Lightpanda => vec![
+            BrowserKind::Lightpanda => Ok(vec![
                 "--host".to_string(),
                 "127.0.0.1".to_string(),
                 "--port".to_string(),
                 port.to_string(),
-            ],
-            _ => Vec::new(),
+                "--http_proxy".to_string(),
+                proxy_url.to_string(),
+            ]),
+            other => Err(Error::LaunchFailed(format!(
+                "sidecar browser {other} does not support process-level SSRF proxy enforcement"
+            ))),
         }
     }
 
@@ -1316,29 +1333,41 @@ mod tests {
     }
 
     #[test]
-    fn lightpanda_sidecar_uses_host_port_args_and_root_ws_endpoint() {
+    fn lightpanda_sidecar_uses_host_port_proxy_args_and_root_ws_endpoint() {
         let spec = sidecar_browser_spec(BrowserPreference::Lightpanda)
             .unwrap_or_else(|| panic!("expected Lightpanda sidecar spec"));
 
-        assert_eq!(spec.serve_args(&test_config(), 9222), vec![
-            "--host".to_string(),
-            "127.0.0.1".to_string(),
-            "--port".to_string(),
-            "9222".to_string(),
-        ]);
+        assert_eq!(
+            spec.serve_args(&test_config(), 9222, "http://127.0.0.1:45678")
+                .unwrap_or_else(|e| panic!("serve_args: {e}")),
+            vec![
+                "--host".to_string(),
+                "127.0.0.1".to_string(),
+                "--port".to_string(),
+                "9222".to_string(),
+                "--http_proxy".to_string(),
+                "http://127.0.0.1:45678".to_string(),
+            ]
+        );
         assert_eq!(spec.websocket_url(9222), "ws://127.0.0.1:9222");
     }
 
     #[test]
-    fn obscura_sidecar_enables_stealth_and_uses_browser_ws_endpoint() {
+    fn obscura_sidecar_enables_stealth_proxy_and_uses_browser_ws_endpoint() {
         let spec = sidecar_browser_spec(BrowserPreference::Obscura)
             .unwrap_or_else(|| panic!("expected Obscura sidecar spec"));
 
-        assert_eq!(spec.serve_args(&test_config(), 9222), vec![
-            "--stealth".to_string(),
-            "--port".to_string(),
-            "9222".to_string()
-        ]);
+        assert_eq!(
+            spec.serve_args(&test_config(), 9222, "http://127.0.0.1:45678")
+                .unwrap_or_else(|e| panic!("serve_args: {e}")),
+            vec![
+                "--stealth".to_string(),
+                "--port".to_string(),
+                "9222".to_string(),
+                "--proxy".to_string(),
+                "http://127.0.0.1:45678".to_string(),
+            ]
+        );
         assert_eq!(
             spec.websocket_url(9222),
             "ws://127.0.0.1:9222/devtools/browser"
@@ -1354,10 +1383,16 @@ mod tests {
             ..test_config()
         };
 
-        assert_eq!(spec.serve_args(&config, 9222), vec![
-            "--port".to_string(),
-            "9222".to_string()
-        ]);
+        assert_eq!(
+            spec.serve_args(&config, 9222, "http://127.0.0.1:45678")
+                .unwrap_or_else(|e| panic!("serve_args: {e}")),
+            vec![
+                "--port".to_string(),
+                "9222".to_string(),
+                "--proxy".to_string(),
+                "http://127.0.0.1:45678".to_string(),
+            ]
+        );
     }
 
     #[test]
