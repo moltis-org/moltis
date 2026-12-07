@@ -242,6 +242,16 @@ impl BrowserPool {
             .await
             .map_err(|e| Error::LaunchFailed(e.to_string()))?;
 
+        // Install pre-request CDP Fetch interception before any navigation so
+        // HTTP redirects, link clicks, JS navigations, and subresources are
+        // validated against the URL/SSRF policy before Chromium transmits them.
+        crate::request_guard::install_request_interceptor(
+            &page,
+            self.config.allowed_domains.clone(),
+            session_id,
+        )
+        .await;
+
         // Explicitly set viewport on page to ensure it matches config
         // (browser-level viewport may not always be applied to new pages)
         let viewport_cmd = SetDeviceMetricsOverrideParams::builder()

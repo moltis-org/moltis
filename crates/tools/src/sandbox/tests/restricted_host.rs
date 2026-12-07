@@ -391,6 +391,31 @@ async fn test_restricted_host_blocks_symlink_to_config_or_etc() {
         result.is_err(),
         "read_file must block symlink inside /tmp pointing to /etc/passwd"
     );
+
+    // Symlink + `..` traversal: `/tmp/.../root_link/../etc/passwd` where
+    // `root_link -> /` would collapse lexically to `/tmp/.../etc/passwd` if
+    // `..` were stripped before symlink resolution.
+    let root_link = tmp_dir.path().join("root_link");
+    std::os::unix::fs::symlink("/", &root_link).unwrap();
+    let escape_via_parent = format!("{}/../etc/passwd", root_link.display());
+    assert!(
+        check_restricted_host_path(&escape_via_parent).is_err(),
+        "must block symlink+.. escape to /etc/passwd"
+    );
+    assert!(
+        sandbox
+            .read_file(&id, &escape_via_parent, 4096)
+            .await
+            .is_err(),
+        "read_file must block symlink+.. escape to /etc/passwd"
+    );
+
+    // Same pattern targeting a non-existent credential path (write_file path).
+    let write_escape = format!("{}/../etc/nonexistent-evil.txt", root_link.display());
+    assert!(
+        check_restricted_host_path(&write_escape).is_err(),
+        "must block symlink+.. escape for non-existent target"
+    );
 }
 
 #[test]

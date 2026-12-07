@@ -143,8 +143,8 @@ impl Sandbox for CgroupSandbox {
         file_path: &str,
         max_bytes: u64,
     ) -> Result<SandboxReadResult> {
-        check_restricted_host_path(file_path)?;
-        native_host_read_file(file_path, max_bytes).await
+        let checked = check_restricted_host_path(file_path)?;
+        native_host_read_file(&checked.to_string_lossy(), max_bytes).await
     }
 
     async fn write_file(
@@ -153,21 +153,28 @@ impl Sandbox for CgroupSandbox {
         file_path: &str,
         content: &[u8],
     ) -> Result<Option<serde_json::Value>> {
-        check_restricted_host_write_path(file_path)?;
-        native_host_write_file(file_path, content).await
+        let checked = check_restricted_host_write_path(file_path)?;
+        let target = checked_write_target(file_path, &checked);
+        native_host_write_file(&target, content).await
     }
 
     async fn list_files(&self, _id: &SandboxId, root: &str) -> Result<SandboxListFilesResult> {
-        check_restricted_host_path(root)?;
-        let mut result = native_host_list_files(root).await?;
+        let checked = check_restricted_host_path(root)?;
+        let target = checked_list_target(root, &checked);
+        let mut result = native_host_list_files(&target).await?;
         result
             .files
             .retain(|path| check_restricted_host_path(path).is_ok());
         Ok(result)
     }
 
-    async fn grep(&self, id: &SandboxId, opts: SandboxGrepOptions) -> Result<serde_json::Value> {
-        check_restricted_host_path(&opts.path)?;
+    async fn grep(
+        &self,
+        id: &SandboxId,
+        mut opts: SandboxGrepOptions,
+    ) -> Result<serde_json::Value> {
+        let checked = check_restricted_host_path(&opts.path)?;
+        opts.path = checked.to_string_lossy().into_owned();
         let result = command_grep(self, id, opts).await?;
         Ok(filter_restricted_host_grep_result(result))
     }
@@ -325,8 +332,8 @@ impl Sandbox for RestrictedHostSandbox {
         file_path: &str,
         max_bytes: u64,
     ) -> Result<SandboxReadResult> {
-        check_restricted_host_path(file_path)?;
-        native_host_read_file(file_path, max_bytes).await
+        let checked = check_restricted_host_path(file_path)?;
+        native_host_read_file(&checked.to_string_lossy(), max_bytes).await
     }
 
     async fn write_file(
@@ -335,21 +342,28 @@ impl Sandbox for RestrictedHostSandbox {
         file_path: &str,
         content: &[u8],
     ) -> Result<Option<serde_json::Value>> {
-        check_restricted_host_write_path(file_path)?;
-        native_host_write_file(file_path, content).await
+        let checked = check_restricted_host_write_path(file_path)?;
+        let target = checked_write_target(file_path, &checked);
+        native_host_write_file(&target, content).await
     }
 
     async fn list_files(&self, _id: &SandboxId, root: &str) -> Result<SandboxListFilesResult> {
-        check_restricted_host_path(root)?;
-        let mut result = native_host_list_files(root).await?;
+        let checked = check_restricted_host_path(root)?;
+        let target = checked_list_target(root, &checked);
+        let mut result = native_host_list_files(&target).await?;
         result
             .files
             .retain(|path| check_restricted_host_path(path).is_ok());
         Ok(result)
     }
 
-    async fn grep(&self, id: &SandboxId, opts: SandboxGrepOptions) -> Result<serde_json::Value> {
-        check_restricted_host_path(&opts.path)?;
+    async fn grep(
+        &self,
+        id: &SandboxId,
+        mut opts: SandboxGrepOptions,
+    ) -> Result<serde_json::Value> {
+        let checked = check_restricted_host_path(&opts.path)?;
+        opts.path = checked.to_string_lossy().into_owned();
         let result = command_grep(self, id, opts).await?;
         Ok(filter_restricted_host_grep_result(result))
     }
@@ -361,9 +375,10 @@ impl Sandbox for RestrictedHostSandbox {
 
 /// Validate that a file path is permitted for host writes in the
 /// restricted-host / cgroup sandbox. In addition to the base directory
-/// allowlist, writes to Moltis hooks, configuration, and control-plane files
-/// are unconditionally blocked.
-pub(crate) fn check_restricted_host_write_path(path: &str) -> Result<()> {
+/// allowlist and credential denylist, writes to Moltis hooks, configuration,
+/// and control-plane files are unconditionally blocked (both before and after
+/// symlink resolution).
+pub(crate) fn check_restricted_host_write_path(path: &str) -> Result<std::path::PathBuf> {
     if let Some(reason) =
         crate::fs::protected_paths::protected_fs_mutation_reason(std::path::Path::new(path))
     {
@@ -371,9 +386,45 @@ pub(crate) fn check_restricted_host_write_path(path: &str) -> Result<()> {
             "restricted-host sandbox: {reason} ('{path}')"
         )));
     }
-    check_restricted_host_path(path)
+    let checked = check_restricted_host_path(path)?;
+    if let Some(reason) = crate::fs::protected_paths::protected_fs_mutation_reason(&checked) {
+        return Err(Error::message(format!(
+            "restricted-host sandbox: {reason} ('{path}')"
+        )));
+    }
+    Ok(checked)
 }
 
+/// Preserve leaf-symlink detection in `native_host_write_file` (which returns a
+/// typed `path_denied` payload rather than writing through a symlink), while
+/// otherwise writing directly to the symlink-resolved checked path.
+fn checked_write_target(raw_path: &str, checked: &std::path::Path) -> String {
+    if std::fs::symlink_metadata(raw_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        raw_path.to_string()
+    } else {
+        checked.to_string_lossy().into_owned()
+    }
+}
+
+/// Use the resolved checked path for `list_files`, except on macOS where
+/// `/var` and `/tmp` are system symlinks to `/private/var` and `/private/tmp`
+/// and callers expect listed entries to keep the caller's `/var` or `/tmp`
+/// prefix when no `..` traversal or user symlink was involved.
+fn checked_list_target(raw_root: &str, checked: &std::path::Path) -> String {
+    let raw = std::path::Path::new(raw_root);
+    let has_parent_dir = raw
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir));
+    if !has_parent_dir
+        && checked
+            .to_str()
+            .and_then(|s| s.strip_prefix("/private"))
+            .is_some_and(|stripped| stripped == raw_root)
+    {
+        return raw_root.to_string();
+    }
+    checked.to_string_lossy().into_owned()
+}
 /// Strip any entries referencing blocked credential/config paths from a
 /// restricted-host grep response.
 pub(crate) fn filter_restricted_host_grep_result(
@@ -540,40 +591,50 @@ fn is_allowed_host_prefix(target: &std::path::Path, data_dir: &std::path::Path) 
         || target.starts_with("/private/var/folders/")
 }
 
-/// Resolve symlinks on the nearest existing ancestor of `normalized` and
-/// re-append any non-existent trailing segments. Prevents symlinks inside
-/// `/tmp` or `data_dir()` from pointing to `~/.config/moltis/provider_keys.json`
-/// or `/etc/passwd`.
-fn canonicalize_with_existing_ancestor(normalized: &std::path::Path) -> Option<std::path::PathBuf> {
-    if let Ok(canon) = std::fs::canonicalize(normalized) {
-        return Some(canon);
+/// Resolve a host path component-by-component following symlinks on every
+/// existing prefix *before* applying `..` (matching OS path resolution).
+///
+/// Unlike lexical normalization followed by canonicalization, this prevents
+/// symlink + `..` bypasses such as `/tmp/link/../etc/passwd` (where `/tmp/link`
+/// points to `/`) from collapsing lexically to `/tmp/etc/passwd`.
+fn resolve_path_with_symlinks(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+
+    // Fast path: if the full raw path exists on disk, let the OS resolve all
+    // symlinks and `..` components in kernel order.
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
     }
 
-    let mut suffix = Vec::new();
-    let mut current = normalized;
-    while let Some(parent) = current.parent() {
-        if let Some(name) = current.file_name() {
-            suffix.push(name.to_os_string());
+    // Walk component-by-component from the raw path, canonicalizing any
+    // existing prefix before applying `..` so symlinks are resolved first.
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(p) => current.push(p.as_os_str()),
+            Component::RootDir => current.push(component.as_os_str()),
+            Component::CurDir => {},
+            Component::ParentDir => {
+                if let Ok(canon) = std::fs::canonicalize(&current) {
+                    current = canon;
+                }
+                current.pop();
+            },
+            Component::Normal(part) => {
+                current.push(part);
+                if let Ok(canon) = std::fs::canonicalize(&current) {
+                    current = canon;
+                }
+            },
         }
-        if parent.as_os_str().is_empty() {
-            break;
-        }
-        if let Ok(mut canon) = std::fs::canonicalize(parent) {
-            for part in suffix.into_iter().rev() {
-                canon.push(part);
-            }
-            return Some(canon);
-        }
-        current = parent;
     }
-    None
+    current
 }
 
 /// Validate that a file path is within the allowed set for the restricted-host
-/// sandbox. Without container-level filesystem isolation, we restrict access
-/// to non-sensitive paths under the Moltis data directory and temp directories
-/// to prevent sandbox escapes and credential leaks.
-pub(crate) fn check_restricted_host_path(path: &str) -> Result<()> {
+/// sandbox and return the symlink-resolved checked path so callers operate on
+/// the exact target that was validated.
+pub(crate) fn check_restricted_host_path(path: &str) -> Result<std::path::PathBuf> {
     let data_dir = moltis_config::data_dir();
     let config_dirs: Vec<std::path::PathBuf> = [
         moltis_config::config_dir(),
@@ -591,16 +652,17 @@ pub(crate) fn check_restricted_host_path_with_dirs(
     data_dir: &std::path::Path,
     config_dirs: &[std::path::PathBuf],
     home_dir: Option<&std::path::Path>,
-) -> Result<()> {
-    let normalized = normalize_path(std::path::Path::new(path));
-    let canonical = canonicalize_with_existing_ancestor(&normalized);
+) -> Result<std::path::PathBuf> {
+    let raw = std::path::Path::new(path);
+    // Resolve symlinks on the raw path BEFORE collapsing `..` components so
+    // `/tmp/link/../etc/passwd` (with `/tmp/link -> /`) resolves to `/etc/passwd`.
+    let resolved = resolve_path_with_symlinks(raw);
+    let lexical = normalize_path(raw);
 
-    // Check both the lexically normalized path and the symlink-resolved path
+    // Check both the symlink-resolved target and the lexically normalized path
     // against the credential/config denylist first.
-    if is_denied_moltis_credential_path(&normalized, data_dir, config_dirs, home_dir)
-        || canonical
-            .as_deref()
-            .is_some_and(|c| is_denied_moltis_credential_path(c, data_dir, config_dirs, home_dir))
+    if is_denied_moltis_credential_path(&resolved, data_dir, config_dirs, home_dir)
+        || is_denied_moltis_credential_path(&lexical, data_dir, config_dirs, home_dir)
     {
         return Err(Error::message(format!(
             "restricted-host sandbox: access to credential or configuration path '{}' is denied.",
@@ -608,13 +670,10 @@ pub(crate) fn check_restricted_host_path_with_dirs(
         )));
     }
 
-    // Both lexical and symlink-resolved targets must remain within allowed dirs.
-    let lexical_ok = is_allowed_host_prefix(&normalized, data_dir);
-    let canonical_ok = canonical
-        .as_deref()
-        .is_none_or(|c| is_allowed_host_prefix(c, data_dir));
-    if lexical_ok && canonical_ok {
-        return Ok(());
+    // The symlink-resolved target must stay within allowed directories, and
+    // lexically traversing outside allowed directories is also rejected.
+    if is_allowed_host_prefix(&resolved, data_dir) && is_allowed_host_prefix(&lexical, data_dir) {
+        return Ok(resolved);
     }
 
     Err(Error::message(format!(

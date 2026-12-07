@@ -21,7 +21,6 @@ gix                       = { workspace = true }
 hostname                  = { workspace = true }
 http                      = { workspace = true }
 include_dir               = { optional = true, workspace = true }
-ipnet                     = { workspace = true }
 isahc                     = { optional = true, workspace = true }
 mdns-sd                   = { optional = true, workspace = true }
 moltis-agents             = { workspace = true }

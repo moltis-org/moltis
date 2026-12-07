@@ -1403,21 +1403,44 @@ fn open_browser_parses_kebab_case_and_defaults_to_first_run() {
 fn trusted_proxies_parses_from_toml_and_env() {
     use std::net::IpAddr;
 
+    // Unset config & env uses DefaultLoopback.
+    assert_eq!(
+        ServerConfig::resolve_trusted_proxies(None, &[]),
+        TrustedProxyPolicy::DefaultLoopback
+    );
+
     let config: MoltisConfig = toml::from_str(
         "[server]\ntrusted_proxies = [\"127.0.0.1\", \"10.0.0.0/8\", \"invalid\", \"::1\"]\n",
     )
     .unwrap();
-    let from_cfg = ServerConfig::resolve_trusted_proxies(None, &config.server.trusted_proxies);
+    let TrustedProxyPolicy::Explicit(from_cfg) =
+        ServerConfig::resolve_trusted_proxies(None, &config.server.trusted_proxies)
+    else {
+        panic!("expected explicit trusted proxy policy");
+    };
     assert_eq!(from_cfg.len(), 3);
     assert!(from_cfg[0].contains(&"127.0.0.1".parse::<IpAddr>().unwrap()));
     assert!(from_cfg[1].contains(&"10.1.2.3".parse::<IpAddr>().unwrap()));
     assert!(from_cfg[2].contains(&"::1".parse::<IpAddr>().unwrap()));
 
-    let from_env = ServerConfig::resolve_trusted_proxies(
+    let TrustedProxyPolicy::Explicit(from_env) = ServerConfig::resolve_trusted_proxies(
         Some("172.16.0.0/12, 127.0.0.1"),
         &config.server.trusted_proxies,
-    );
+    ) else {
+        panic!("expected explicit trusted proxy policy from env");
+    };
     assert_eq!(from_env.len(), 2);
     assert!(from_env[0].contains(&"172.17.0.1".parse::<IpAddr>().unwrap()));
     assert!(from_env[1].contains(&"127.0.0.1".parse::<IpAddr>().unwrap()));
+
+    // All-invalid explicit configuration must fail closed to Explicit([]) rather
+    // than falling back to DefaultLoopback.
+    assert_eq!(
+        ServerConfig::resolve_trusted_proxies(Some("not-an-ip, bad/cidr"), &[]),
+        TrustedProxyPolicy::Explicit(Vec::new())
+    );
+    assert_eq!(
+        ServerConfig::resolve_trusted_proxies(None, &["typo".to_string()]),
+        TrustedProxyPolicy::Explicit(Vec::new())
+    );
 }

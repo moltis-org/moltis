@@ -31,6 +31,8 @@ use crate::{
     },
 };
 
+pub use crate::request_guard::validate_navigation_url;
+
 /// Extract session_id or return an error for actions that require an existing session.
 fn require_session(session_id: Option<&str>, action: &str) -> Result<String, Error> {
     session_id
@@ -264,6 +266,25 @@ impl BrowserManager {
         }
     }
 
+    /// Verify the active page URL still complies with the URL/SSRF policy.
+    ///
+    /// If the page navigated (e.g. via JS `location.href`, meta-refresh, link
+    /// click, or redirect on an engine without CDP Fetch support) to a blocked
+    /// URL, reset it to `about:blank` and return an error so no content or
+    /// screenshot from the disallowed destination can be read.
+    async fn enforce_page_url_policy(&self, page: &Page) -> Result<String, Error> {
+        let current_url = page.url().await.ok().flatten().unwrap_or_default();
+        if !current_url.is_empty()
+            && current_url != "about:blank"
+            && let Err(err) =
+                validate_navigation_url(&current_url, &self.config.allowed_domains).await
+        {
+            let _ = page.goto("about:blank").await;
+            return Err(err);
+        }
+        Ok(current_url)
+    }
+
     /// Navigate to a URL.
     async fn navigate(
         &self,
@@ -303,15 +324,7 @@ impl BrowserManager {
                     .map_err(|e| Error::NavigationFailed(e.to_string()))?;
                 // Continue with the new session
                 let _ = new_page.wait_for_navigation().await;
-                let current_url = new_page.url().await.ok().flatten().unwrap_or_default();
-                if !current_url.is_empty()
-                    && current_url != "about:blank"
-                    && let Err(err) =
-                        validate_navigation_url(&current_url, &self.config.allowed_domains).await
-                {
-                    let _ = new_page.goto("about:blank").await;
-                    return Err(err);
-                }
+                let current_url = self.enforce_page_url_policy(&new_page).await?;
                 info!(
                     session_id = new_sid,
                     url = current_url,
@@ -334,15 +347,7 @@ impl BrowserManager {
                 .record(nav_start.elapsed().as_secs_f64());
         }
 
-        let current_url = page.url().await.ok().flatten().unwrap_or_default();
-        if !current_url.is_empty()
-            && current_url != "about:blank"
-            && let Err(err) =
-                validate_navigation_url(&current_url, &self.config.allowed_domains).await
-        {
-            let _ = page.goto("about:blank").await;
-            return Err(err);
-        }
+        let current_url = self.enforce_page_url_policy(&page).await?;
 
         info!(session_id = sid, url = current_url, "navigated to URL");
 
@@ -380,6 +385,7 @@ impl BrowserManager {
         }
 
         let page = self.pool.get_page(&sid).await?;
+        self.enforce_page_url_policy(&page).await?;
 
         // Optionally highlight an element before screenshot
         if let Some(ref_) = highlight_ref {
@@ -457,6 +463,7 @@ impl BrowserManager {
             .get_or_create(session_id, sandbox, browser)
             .await?;
         let page = self.pool.get_page(&sid).await?;
+        self.enforce_page_url_policy(&page).await?;
 
         let snapshot = extract_snapshot(&page).await?;
 
@@ -482,6 +489,7 @@ impl BrowserManager {
         let sid = require_session(session_id, "click")?;
 
         let page = self.pool.get_page(&sid).await?;
+        self.enforce_page_url_policy(&page).await?;
 
         // Scroll element into view first
         scroll_element_into_view(&page, ref_).await?;
@@ -517,6 +525,9 @@ impl BrowserManager {
             .await
             .map_err(|e| Error::Cdp(e.to_string()))?;
 
+        // Re-check page URL in case the click navigated to a blocked destination.
+        self.enforce_page_url_policy(&page).await?;
+
         debug!(
             session_id = sid,
             ref_ = ref_,
@@ -539,6 +550,7 @@ impl BrowserManager {
         let sid = require_session(session_id, "type")?;
 
         let page = self.pool.get_page(&sid).await?;
+        self.enforce_page_url_policy(&page).await?;
 
         // Focus the element
         focus_element_by_ref(&page, ref_).await?;
@@ -564,6 +576,9 @@ impl BrowserManager {
                 .map_err(|e| Error::Cdp(e.to_string()))?;
         }
 
+        // Re-check page URL in case typing (e.g. Enter key) triggered navigation.
+        self.enforce_page_url_policy(&page).await?;
+
         debug!(
             session_id = sid,
             ref_ = ref_,
@@ -586,6 +601,7 @@ impl BrowserManager {
         let sid = require_session(session_id, "scroll")?;
 
         let page = self.pool.get_page(&sid).await?;
+        self.enforce_page_url_policy(&page).await?;
 
         let js = if let Some(ref_) = ref_ {
             let body = format!(
@@ -619,6 +635,7 @@ impl BrowserManager {
         let sid = require_session(session_id, "evaluate")?;
 
         let page = self.pool.get_page(&sid).await?;
+        self.enforce_page_url_policy(&page).await?;
 
         let result: serde_json::Value = page
             .evaluate(code)
@@ -626,6 +643,9 @@ impl BrowserManager {
             .map_err(|e| Error::JsEvalFailed(e.to_string()))?
             .into_value()
             .map_err(|e| Error::JsEvalFailed(format!("{e:?}")))?;
+
+        // Re-check page URL in case evaluated JS changed location.href.
+        self.enforce_page_url_policy(&page).await?;
 
         debug!(session_id = sid, "evaluated JavaScript");
 
@@ -647,6 +667,7 @@ impl BrowserManager {
         let sid = require_session(session_id, "wait")?;
 
         let page = self.pool.get_page(&sid).await?;
+        self.enforce_page_url_policy(&page).await?;
 
         let check_js = if let Some(ref selector) = selector {
             format!(
@@ -671,6 +692,7 @@ impl BrowserManager {
                 .unwrap_or(false);
 
             if found {
+                self.enforce_page_url_policy(&page).await?;
                 debug!(session_id = sid, "element found");
                 return Ok((sid.clone(), BrowserResponse::success(sid, 0, sandbox)));
             }
@@ -693,7 +715,7 @@ impl BrowserManager {
         let sid = require_session(session_id, "get_url")?;
 
         let page = self.pool.get_page(&sid).await?;
-        let url = page.url().await.ok().flatten().unwrap_or_default();
+        let url = self.enforce_page_url_policy(&page).await?;
 
         Ok((
             sid.clone(),
@@ -710,6 +732,7 @@ impl BrowserManager {
         let sid = require_session(session_id, "get_title")?;
 
         let page = self.pool.get_page(&sid).await?;
+        self.enforce_page_url_policy(&page).await?;
         let title = page.get_title().await.ok().flatten().unwrap_or_default();
 
         Ok((
@@ -735,7 +758,7 @@ impl BrowserManager {
         // Wait for navigation
         let _ = page.wait_for_navigation().await;
 
-        let url = page.url().await.ok().flatten().unwrap_or_default();
+        let url = self.enforce_page_url_policy(&page).await?;
 
         Ok((
             sid.clone(),
@@ -760,7 +783,7 @@ impl BrowserManager {
         // Wait for navigation
         let _ = page.wait_for_navigation().await;
 
-        let url = page.url().await.ok().flatten().unwrap_or_default();
+        let url = self.enforce_page_url_policy(&page).await?;
 
         Ok((
             sid.clone(),
@@ -777,13 +800,14 @@ impl BrowserManager {
         let sid = require_session(session_id, "refresh")?;
 
         let page = self.pool.get_page(&sid).await?;
+        self.enforce_page_url_policy(&page).await?;
 
         page.reload().await.map_err(|e| Error::Cdp(e.to_string()))?;
 
         // Wait for navigation
         let _ = page.wait_for_navigation().await;
 
-        let url = page.url().await.ok().flatten().unwrap_or_default();
+        let url = self.enforce_page_url_policy(&page).await?;
 
         Ok((
             sid.clone(),
@@ -865,115 +889,12 @@ impl BrowserManager {
     }
 }
 
-/// Full navigation URL policy check: validates syntax/scheme, checks
-/// `allowed_domains`, and when no explicit allowlist overrides it, enforces
-/// SSRF protection (blocking private, loopback, link-local, cloud-metadata,
-/// and IPv6-transition addresses — including DNS resolution checks).
-pub async fn validate_navigation_url(url: &str, allowed_domains: &[String]) -> Result<(), Error> {
-    validate_url(url)?;
-
-    if !crate::types::is_domain_allowed(url, allowed_domains) {
-        if allowed_domains.is_empty() {
-            return Err(Error::NavigationFailed(format!(
-                "SSRF blocked: navigation to private, loopback, link-local, or metadata URL '{}' \
-                 is blocked by default (configure tools.browser.allowed_domains to allow it)",
-                truncate_url(url)
-            )));
-        }
-        return Err(Error::NavigationFailed(format!(
-            "domain not in allowed list. Allowed domains: {:?}",
-            allowed_domains
-        )));
-    }
-
-    // When no explicit domain allowlist overrides it, resolve DNS and block any
-    // host that resolves to a non-global/private/metadata IP address.
-    if allowed_domains.is_empty() {
-        let parsed = url::Url::parse(url).map_err(|e| {
-            Error::InvalidAction(format!("invalid URL '{}': {}", truncate_url(url), e))
-        })?;
-        moltis_common::ssrf::ssrf_check(&parsed, &[])
-            .await
-            .map_err(|e| Error::NavigationFailed(e.to_string()))?;
-    }
-
-    Ok(())
-}
-
-/// Validate a URL before attempting navigation.
-///
-/// Checks for:
-/// - Valid URL structure (can be parsed)
-/// - Allowed schemes (http, https)
-/// - Host is present
-/// - Not obviously malformed (LLM garbage in path)
-fn validate_url(url: &str) -> Result<(), Error> {
-    // Check if URL is empty
-    if url.is_empty() {
-        return Err(Error::InvalidAction("URL cannot be empty".to_string()));
-    }
-
-    // Parse the URL
-    let parsed = url::Url::parse(url)
-        .map_err(|e| Error::InvalidAction(format!("invalid URL '{}': {}", truncate_url(url), e)))?;
-
-    // Check scheme
-    match parsed.scheme() {
-        "http" | "https" => {},
-        scheme => {
-            return Err(Error::InvalidAction(format!(
-                "unsupported URL scheme '{}', only http/https allowed",
-                scheme
-            )));
-        },
-    }
-
-    if parsed.host().is_none() {
-        return Err(Error::InvalidAction(format!(
-            "URL '{}' has no host",
-            truncate_url(url)
-        )));
-    }
-
-    // Check for obviously malformed URLs (LLM garbage)
-    // Check the original URL string (before normalization) to catch garbage
-    let suspicious_patterns = [
-        "}}}",           // JSON garbage
-        "]}",            // JSON array closing
-        "}<",            // Mixed JSON/XML
-        "assistant to=", // LLM prompt leakage
-        "functions.",    // LLM function call leakage (e.g., "functions.browser")
-    ];
-
-    for pattern in suspicious_patterns {
-        if url.contains(pattern) {
-            warn!(
-                url = %truncate_url(url),
-                pattern = pattern,
-                "rejecting URL with suspicious pattern (likely LLM garbage)"
-            );
-            return Err(Error::InvalidAction(format!(
-                "URL contains invalid characters or LLM garbage: '{}'",
-                truncate_url(url)
-            )));
-        }
-    }
-
-    Ok(())
-}
-
-/// Truncate a URL for error messages (to avoid huge garbage URLs in logs).
-fn truncate_url(url: &str) -> String {
-    if url.len() > 100 {
-        format!("{}...", &url[..url.floor_char_boundary(100)])
-    } else {
-        url.to_string()
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use {
+        super::*,
+        crate::request_guard::{truncate_url, validate_url},
+    };
 
     #[test]
     fn test_default_config() {

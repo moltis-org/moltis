@@ -7908,7 +7908,6 @@ dependencies = [
  "hostname 0.4.2",
  "http 1.4.2",
  "include_dir",
- "ipnet",
  "isahc",
  "mdns-sd",
  "moltis-agents",

@@ -337,25 +337,17 @@ pub fn canonical_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Returns `true` when `ip` is a local/private reverse-proxy address (loopback,
-/// RFC 1918 private, link-local, CGNAT, or IPv6 ULA/link-local).
+/// Returns `true` when `ip` is a loopback address (`127.0.0.0/8`, `::1`, or
+/// IPv4-mapped loopback `::ffff:127.x.x.x`).
 ///
 /// Used as the default proxy-peer guard when `MOLTIS_BEHIND_PROXY=true` and no
-/// explicit `trusted_proxies` list has been configured, preventing direct
-/// public-IP callers from spoofing `X-Forwarded-For` / `X-Real-IP`.
+/// explicit `server.trusted_proxies` / `MOLTIS_TRUSTED_PROXIES` list has been
+/// configured, preventing both public and arbitrary LAN/container-network peers
+/// from spoofing `X-Forwarded-For` / `X-Real-IP`.
 fn is_default_trusted_proxy_ip(ip: IpAddr) -> bool {
     match canonical_ip(ip) {
-        IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || (a == 100 && (64..=127).contains(&b))
-        },
-        IpAddr::V6(v6) => {
-            let first = v6.segments()[0];
-            v6.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
-        },
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback(),
     }
 }
 
@@ -364,19 +356,28 @@ fn is_ip_in_nets(ip: IpAddr, nets: &[ipnet::IpNet]) -> bool {
     nets.iter().any(|net| net.contains(&canonical))
 }
 
-fn is_trusted_proxy_peer(peer_ip: IpAddr, trusted_proxies: &[ipnet::IpNet]) -> bool {
-    if trusted_proxies.is_empty() {
-        is_default_trusted_proxy_ip(peer_ip)
-    } else {
-        is_ip_in_nets(peer_ip, trusted_proxies)
+fn is_trusted_proxy_peer(
+    peer_ip: IpAddr,
+    policy: &moltis_config::schema::TrustedProxyPolicy,
+) -> bool {
+    match policy {
+        moltis_config::schema::TrustedProxyPolicy::DefaultLoopback => {
+            is_default_trusted_proxy_ip(peer_ip)
+        },
+        moltis_config::schema::TrustedProxyPolicy::Explicit(nets) => is_ip_in_nets(peer_ip, nets),
     }
 }
 
 /// Resolve the effective client IP for rate limiting and webhook CIDR checks
-/// using default trusted-proxy peer validation (loopback/private proxy peers,
+/// using default loopback trusted-proxy peer validation (loopback proxy peers,
 /// single rightmost `X-Forwarded-For` hop).
 pub fn resolve_client_ip(headers: &HeaderMap, addr: SocketAddr, behind_proxy: bool) -> IpAddr {
-    resolve_client_ip_with_trusted_proxies(headers, addr, behind_proxy, &[])
+    resolve_client_ip_with_trusted_proxies(
+        headers,
+        addr,
+        behind_proxy,
+        &moltis_config::schema::TrustedProxyPolicy::DefaultLoopback,
+    )
 }
 
 /// Resolve the effective client IP while preventing `X-Forwarded-For` spoofing:
@@ -384,13 +385,16 @@ pub fn resolve_client_ip(headers: &HeaderMap, addr: SocketAddr, behind_proxy: bo
 /// - When `behind_proxy` is `false`, all forwarding headers are ignored and the
 ///   TCP peer IP is returned.
 /// - When `behind_proxy` is `true`, forwarding headers are honored **only** if
-///   the TCP peer is a trusted proxy (in `trusted_proxies` when configured, or
-///   a local/private proxy address by default).
+///   the TCP peer is a trusted proxy:
+///   - `TrustedProxyPolicy::DefaultLoopback`: only loopback peers (`127.0.0.0/8`,
+///     `::1`) are trusted by default (not arbitrary LAN or container peers).
+///   - `TrustedProxyPolicy::Explicit(nets)`: only peers matching `nets` are
+///     trusted (an empty list fails closed and trusts no proxy peers).
 /// - `X-Forwarded-For` (across all header instances) is parsed **right-to-left**:
-///   - When `trusted_proxies` is configured, trusted proxy hops are stripped
-///     from the right and the **rightmost untrusted IP** is returned.
-///   - When `trusted_proxies` is empty, only the single **rightmost** entry
-///     appended by the immediate reverse proxy is trusted.
+///   - Under `Explicit(nets)`, trusted proxy hops are stripped from the right
+///     and the **rightmost untrusted IP** is returned.
+///   - Under `DefaultLoopback`, only the single **rightmost** entry appended
+///     by the local reverse proxy is trusted.
 ///   - If a malformed entry is encountered before finding an untrusted IP, we
 ///     fail closed to the TCP peer IP (never walking into client-supplied
 ///     leftmost entries).
@@ -401,7 +405,7 @@ pub fn resolve_client_ip_with_trusted_proxies(
     headers: &HeaderMap,
     addr: SocketAddr,
     behind_proxy: bool,
-    trusted_proxies: &[ipnet::IpNet],
+    trusted_proxies: &moltis_config::schema::TrustedProxyPolicy,
 ) -> IpAddr {
     let peer_ip = canonical_ip(addr.ip());
     if !behind_proxy {
@@ -413,13 +417,14 @@ pub fn resolve_client_ip_with_trusted_proxies(
     extract_forwarded_ip(headers, trusted_proxies).unwrap_or(peer_ip)
 }
 
-fn extract_forwarded_ip(headers: &HeaderMap, trusted_proxies: &[ipnet::IpNet]) -> Option<IpAddr> {
+fn extract_forwarded_ip(
+    headers: &HeaderMap,
+    trusted_proxies: &moltis_config::schema::TrustedProxyPolicy,
+) -> Option<IpAddr> {
     // Collect all X-Forwarded-For tokens across every header instance in wire
     // order (an attacker may send one header while the proxy appends a second).
     let mut xff_tokens: Vec<&str> = Vec::new();
-    let mut saw_xff_header = false;
     for value in headers.get_all("x-forwarded-for") {
-        saw_xff_header = true;
         let Ok(raw) = value.to_str() else {
             // Non-ASCII / malformed XFF header: fail closed to peer IP.
             return None;
@@ -438,23 +443,23 @@ fn extract_forwarded_ip(headers: &HeaderMap, trusted_proxies: &[ipnet::IpNet]) -
             // Fail closed on unparseable entries rather than continuing left
             // into client-controlled values.
             let ip = canonical_ip(parse_ip(token)?);
-            if trusted_proxies.is_empty() {
-                // Single-proxy default: trust only the rightmost entry appended
-                // by the immediate trusted proxy.
-                return Some(ip);
+            match trusted_proxies {
+                moltis_config::schema::TrustedProxyPolicy::DefaultLoopback => {
+                    // Single-proxy loopback default: trust only the rightmost
+                    // entry appended by the local reverse proxy.
+                    return Some(ip);
+                },
+                moltis_config::schema::TrustedProxyPolicy::Explicit(nets) => {
+                    if is_ip_in_nets(ip, nets) {
+                        last_trusted = Some(ip);
+                        continue;
+                    }
+                    return Some(ip);
+                },
             }
-            if is_ip_in_nets(ip, trusted_proxies) {
-                last_trusted = Some(ip);
-                continue;
-            }
-            return Some(ip);
         }
         return last_trusted;
     }
-
-    // If X-Forwarded-For was present with only empty/invalid content, do not
-    // fall through to weaker single-value headers unless it was truly empty.
-    let _ = saw_xff_header;
 
     let xri = headers.get("x-real-ip").and_then(|v| v.to_str().ok());
     if let Some(xri) = xri
@@ -712,9 +717,10 @@ mod tests {
     }
 
     #[test]
-    fn forwarded_ip_ignores_headers_from_untrusted_public_peer() {
-        // Direct attacker connecting from a public IP with spoofed XFF / X-Real-IP
-        // cannot spoof their IP even when MOLTIS_BEHIND_PROXY=true.
+    fn forwarded_ip_ignores_headers_from_untrusted_public_and_lan_peers_by_default() {
+        // Direct attacker connecting from a public IP or arbitrary LAN/container
+        // peer with spoofed XFF / X-Real-IP cannot spoof their IP under the
+        // default loopback-only trusted-proxy policy.
         let mut headers = HeaderMap::new();
         headers.insert(
             "x-forwarded-for",
@@ -729,14 +735,20 @@ mod tests {
             resolve_client_ip(&headers, direct_attacker, true),
             IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 77))
         );
+
+        let lan_peer: SocketAddr = "172.17.0.5:55555".parse().unwrap();
+        assert_eq!(
+            resolve_client_ip(&headers, lan_peer, true),
+            IpAddr::V4(std::net::Ipv4Addr::new(172, 17, 0, 5))
+        );
     }
 
     #[test]
     fn forwarded_ip_walks_rightmost_untrusted_with_explicit_trusted_proxies() {
-        let trusted: Vec<ipnet::IpNet> = vec![
+        let trusted = moltis_config::schema::TrustedProxyPolicy::Explicit(vec![
             "127.0.0.1/32".parse().unwrap(),
             "10.0.0.0/8".parse().unwrap(),
-        ];
+        ]);
         let proxy_peer: SocketAddr = "127.0.0.1:41234".parse().unwrap();
 
         // Attacker prepends 192.0.2.1, edge proxy at 10.0.0.5 appends real client
@@ -757,6 +769,23 @@ mod tests {
         assert_eq!(
             resolve_client_ip_with_trusted_proxies(&headers, unlisted_peer, true, &trusted),
             IpAddr::V4(std::net::Ipv4Addr::new(172, 17, 0, 1))
+        );
+    }
+
+    #[test]
+    fn forwarded_ip_fails_closed_when_explicit_trusted_proxies_is_empty() {
+        // An explicit policy whose configured entries were all invalid resolves
+        // to `Explicit(vec![])` and must trust NO proxy peer (not even loopback).
+        let empty_explicit = moltis_config::schema::TrustedProxyPolicy::Explicit(Vec::new());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("192.0.2.1"),
+        );
+        let loopback_peer: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        assert_eq!(
+            resolve_client_ip_with_trusted_proxies(&headers, loopback_peer, true, &empty_explicit),
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
         );
     }
 
@@ -798,7 +827,9 @@ mod tests {
 
     #[test]
     fn forwarded_ip_normalizes_ipv4_mapped_ipv6_peer_for_trusted_proxies() {
-        let trusted: Vec<ipnet::IpNet> = vec!["127.0.0.1/32".parse().unwrap()];
+        let trusted = moltis_config::schema::TrustedProxyPolicy::Explicit(vec![
+            "127.0.0.1/32".parse().unwrap(),
+        ]);
         let mapped_peer: SocketAddr = "[::ffff:127.0.0.1]:41234".parse().unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(

@@ -137,6 +137,7 @@ Gateway server configuration.
 | `rpc_timeout_ms` | integer | `5000` | Milliseconds the web UI waits for a WebSocket RPC reply before failing with a `TIMEOUT` error. |
 | `shiki_cdn_url` | optional string | — | Base URL for the Shiki syntax-highlighting library loaded by the web UI. Defaults to `https://esm.sh/shiki@3.2.1?bundle` when unset. |
 | `terminal_enabled` | bool | `true` | Enable or disable the host terminal in the web UI. Set to `false` to prevent an unsandboxed shell. The `MOLTIS_TERMINAL_DISABLED` env var (`1` or `true`) takes precedence. |
+| `trusted_proxies` | array | `[]` | Trusted reverse-proxy IPs or CIDRs whose forwarding headers (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`) are honored when `MOLTIS_BEHIND_PROXY=true`. When unset, only loopback peers (`127.0.0.0/8`, `::1`) are trusted by default. The `MOLTIS_TRUSTED_PROXIES` env var (comma-separated IPs/CIDRs) takes precedence. |
 
 
 ### `auth` — AuthConfig
@@ -494,7 +495,7 @@ Default `tool_overrides` entries:
 | `user_agent` | optional string | `null` | Custom user agent string (uses Chrome default if not set). |
 | `chrome_args` | array | `[]` | Additional Chrome command-line arguments. |
 | `sandbox_image` | string | `"docker.io/browserless/chrome"` | Docker image for sandboxed browser instances. Must match `browserless_api_version`; use a pinned `ghcr.io/browserless/chromium:v2.x` image for v2. |
-| `allowed_domains` | array | `[]` | Allowed navigation domains (empty = all allowed). Supports wildcards (`"*.example.com"`). |
+| `allowed_domains` | array | `[]` | Allowed `http`/`https` navigation domains. When empty, public hosts are allowed while private, loopback, link-local, cloud-metadata, and IPv6-transition targets are blocked by default. Supports exact hosts (including explicit internal opt-ins such as `"localhost"` or `"127.0.0.1"`) and wildcards (`"*.example.com"`). |
 | `low_memory_threshold_mb` | integer | `2048` | System RAM threshold (MB) below which memory-saving Chrome flags are injected (0 to disable). |
 | `persist_profile` | bool | `true` | Persist Chrome user profile (cookies, auth, local storage) across sessions. |
 | `profile_dir` | optional string | `null` | Custom path for persistent Chrome profile directory. Implies `persist_profile = true`. |

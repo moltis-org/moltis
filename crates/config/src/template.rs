@@ -53,6 +53,7 @@ port = {port}                           # Port number (auto-generated for this i
 # open_browser = "first-run"             # Open the web UI on start: "first-run" | "always" | "never"
                                          # Interactive desktop sessions only (never over SSH/containers/CI).
 # trusted_proxies = []                   # Trusted reverse-proxy IPs/CIDRs honored when MOLTIS_BEHIND_PROXY=true.
+                                         # When unset, only loopback peers (127.0.0.0/8, ::1) are trusted by default.
                                          # Env var MOLTIS_TRUSTED_PROXIES (comma-separated) takes precedence.
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -551,7 +552,7 @@ loopback_http = true                # Plain HTTP on loopback binds: http://local
 # device_scale_factor = 2.0         # HiDPI/Retina scaling
 # max_instances = 3                 # Maximum concurrent browser instances
 # idle_timeout_secs = 300           # Close idle browsers after this many seconds
-# allowed_domains = []              # Domain restrictions (empty = all allowed)
+# allowed_domains = []              # Domain allowlist (empty = public http/https allowed; private/loopback/metadata blocked)
 # chrome_path = "/path/to/chrome"   # Custom Chrome binary path
 # obscura_path = "/path/to/obscura" # Custom Obscura binary path for browser = "obscura"
 # obscura_stealth = true             # Pass --stealth (full TLS mode needs a stealth build)

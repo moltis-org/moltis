@@ -1295,6 +1295,7 @@ mod webhook_cidr_tests {
         super::is_webhook_ip_allowed,
         crate::request_throttle::resolve_client_ip_with_trusted_proxies,
         axum::http::{HeaderMap, HeaderValue},
+        moltis_config::schema::TrustedProxyPolicy,
         std::net::SocketAddr,
     };
 
@@ -1309,7 +1310,12 @@ mod webhook_cidr_tests {
             "x-forwarded-for",
             HeaderValue::from_static("192.0.2.1, 203.0.113.50"),
         );
-        let ip = resolve_client_ip_with_trusted_proxies(&headers, proxy_peer, true, &[]);
+        let ip = resolve_client_ip_with_trusted_proxies(
+            &headers,
+            proxy_peer,
+            true,
+            &TrustedProxyPolicy::DefaultLoopback,
+        );
         assert!(
             !is_webhook_ip_allowed(ip, &allowed),
             "spoofed leftmost XFF must not bypass CIDR allowlist (resolved {ip})"
@@ -1317,25 +1323,31 @@ mod webhook_cidr_tests {
     }
 
     #[test]
-    fn webhook_cidr_blocks_direct_public_peer_with_spoofed_xff_and_xri() {
+    fn webhook_cidr_blocks_direct_public_and_lan_peers_with_spoofed_xff_and_xri() {
         let allowed = vec!["192.0.2.1/32".to_string()];
-        let direct_attacker: SocketAddr = "203.0.113.50:40000".parse().unwrap();
-
         let mut headers = HeaderMap::new();
         headers.insert("x-forwarded-for", HeaderValue::from_static("192.0.2.1"));
         headers.insert("x-real-ip", HeaderValue::from_static("192.0.2.1"));
 
-        let ip = resolve_client_ip_with_trusted_proxies(&headers, direct_attacker, true, &[]);
-        assert!(
-            !is_webhook_ip_allowed(ip, &allowed),
-            "direct public peer must not be allowed to spoof XFF/X-Real-IP (resolved {ip})"
-        );
+        for peer_str in ["203.0.113.50:40000", "172.17.0.5:40000", "10.0.0.42:40000"] {
+            let peer: SocketAddr = peer_str.parse().unwrap();
+            let ip = resolve_client_ip_with_trusted_proxies(
+                &headers,
+                peer,
+                true,
+                &TrustedProxyPolicy::DefaultLoopback,
+            );
+            assert!(
+                !is_webhook_ip_allowed(ip, &allowed),
+                "untrusted peer {peer_str} must not spoof XFF/X-Real-IP (resolved {ip})"
+            );
+        }
     }
 
     #[test]
     fn webhook_cidr_blocks_unlisted_proxy_when_trusted_proxies_configured() {
         let allowed = vec!["192.0.2.1/32".to_string()];
-        let trusted: Vec<ipnet::IpNet> = vec!["127.0.0.1/32".parse().unwrap()];
+        let trusted = TrustedProxyPolicy::Explicit(vec!["127.0.0.1/32".parse().unwrap()]);
         let docker_bridge_peer: SocketAddr = "172.17.0.1:40000".parse().unwrap();
 
         let mut headers = HeaderMap::new();
@@ -1352,10 +1364,10 @@ mod webhook_cidr_tests {
     #[test]
     fn webhook_cidr_allows_legitimate_client_via_trusted_proxy_chain() {
         let allowed = vec!["192.0.2.0/24".to_string()];
-        let trusted: Vec<ipnet::IpNet> = vec![
+        let trusted = TrustedProxyPolicy::Explicit(vec![
             "127.0.0.1/32".parse().unwrap(),
             "10.0.0.0/8".parse().unwrap(),
-        ];
+        ]);
         let proxy_peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
 
         let mut headers = HeaderMap::new();

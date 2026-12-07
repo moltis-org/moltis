@@ -498,9 +498,21 @@ allowed.
 
 ### Reverse Proxy Behavior
 
-When `MOLTIS_BEHIND_PROXY=true`, throttling is keyed by forwarded client IP
-headers (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`) instead of the
-direct socket address.
+When `MOLTIS_BEHIND_PROXY=true`, throttling, login rate limiting, and webhook
+CIDR allowlists resolve the client IP from forwarding headers
+(`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`) **only when the immediate
+TCP peer is a trusted proxy**:
+
+- By default (when `server.trusted_proxies` / `MOLTIS_TRUSTED_PROXIES` is
+  unset), only loopback peers (`127.0.0.0/8`, `::1`) are trusted for a single
+  rightmost `X-Forwarded-For` hop. Arbitrary LAN or container peers cannot
+  spoof forwarding headers.
+- For reverse proxies on another host, container network, or multi-hop proxy
+  chain, configure `server.trusted_proxies` in `moltis.toml` (e.g.
+  `trusted_proxies = ["127.0.0.1/32", "10.0.0.0/8"]`) or set
+  `MOLTIS_TRUSTED_PROXIES="127.0.0.1/32,10.0.0.0/8"`. Moltis walks
+  `X-Forwarded-For` right-to-left, stripping trusted proxy hops and using the
+  rightmost untrusted IP (failing closed to the TCP peer on invalid entries).
 
 ### Production Guidance
 
@@ -547,7 +559,11 @@ no loopback bypass, no exceptions.
 ### Deploying behind a proxy
 
 1. **Set `MOLTIS_BEHIND_PROXY=true`** if your proxy does not add
-   forwarding headers (safest option — eliminates any ambiguity).
+   forwarding headers (safest option — eliminates any ambiguity). If your
+   reverse proxy connects from a non-loopback address (such as a Docker bridge
+   or private load balancer) or traverses multiple proxy hops, also set
+   `server.trusted_proxies` (or `MOLTIS_TRUSTED_PROXIES`) to your proxy
+   IPs/CIDRs so forwarded client IPs are verified accurately.
 
 2. **Set a password or register a passkey** during initial setup.
    Once a password is configured (Tier 1), authentication is required

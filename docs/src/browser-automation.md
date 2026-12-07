@@ -87,22 +87,29 @@ By default, browser instances are limited by system memory rather than a fixed c
 This allows multiple chat sessions to each have their own browser without
 artificial limits, while protecting system stability when memory is constrained.
 
-### Domain Restrictions
+### Domain Restrictions & SSRF Protection
 
-For improved security, you can restrict which domains the browser can navigate to:
+By default (`allowed_domains = []`), the browser tool allows only `http://` and
+`https://` requests to public hosts and blocks private, loopback, link-local,
+cloud-metadata, and IPv6-transition addresses (as well as non-HTTP schemes such
+as `file://` and `chrome://`).
+
+For tighter control — or to explicitly opt in to internal hosts such as
+`localhost` or an intranet service — configure `allowed_domains`:
 
 ```toml
 [tools.browser]
 allowed_domains = [
     "docs.example.com",    # Exact match
     "*.github.com",        # Wildcard: matches any subdomain
-    "localhost",           # Allow localhost
+    "localhost",           # Explicitly allow localhost
 ]
 ```
 
-When `allowed_domains` is set, any navigation to a domain not in the list will
-be blocked with an error. Wildcards (`*.domain.com`) match any subdomain and
-also the base domain itself.
+When `allowed_domains` is set, only `http://`/`https://` navigations matching
+the list are permitted (explicit entries override the default private-host SSRF
+block). Wildcards (`*.domain.com`) match any subdomain and also the base domain
+itself.
 
 ## Tool Usage
 

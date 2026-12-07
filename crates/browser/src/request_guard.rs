@@ -1,0 +1,321 @@
+//! Pre-request CDP Fetch interception and URL policy enforcement for browser
+//! sessions.
+//!
+//! Enforces scheme restrictions and SSRF protection before Chromium transmits
+//! any outbound request — including HTTP redirects, link clicks, JS-initiated
+//! navigations (`location.href`), and subresource requests — and re-validates
+//! the active page URL on browser actions as defense-in-depth.
+
+use {
+    chromiumoxide::{
+        Page,
+        cdp::browser_protocol::{
+            fetch::{
+                ContinueRequestParams, EnableParams as FetchEnableParams, EventRequestPaused,
+                FailRequestParams, RequestPattern, RequestStage,
+            },
+            network::{ErrorReason, ResourceType},
+        },
+    },
+    futures::StreamExt,
+    tracing::{debug, warn},
+};
+
+use crate::error::Error;
+
+/// Truncate a URL for error messages (to avoid huge garbage URLs in logs).
+pub(crate) fn truncate_url(url: &str) -> String {
+    if url.len() > 100 {
+        format!("{}...", &url[..url.floor_char_boundary(100)])
+    } else {
+        url.to_string()
+    }
+}
+
+/// Validate a URL's syntax, scheme (`http`/`https` only), host presence, and
+/// absence of malformed LLM garbage.
+pub(crate) fn validate_url(url: &str) -> Result<(), Error> {
+    if url.is_empty() {
+        return Err(Error::InvalidAction("URL cannot be empty".to_string()));
+    }
+
+    let parsed = url::Url::parse(url)
+        .map_err(|e| Error::InvalidAction(format!("invalid URL '{}': {}", truncate_url(url), e)))?;
+
+    match parsed.scheme() {
+        "http" | "https" => {},
+        scheme => {
+            return Err(Error::InvalidAction(format!(
+                "unsupported URL scheme '{}', only http/https allowed",
+                scheme
+            )));
+        },
+    }
+
+    if parsed.host().is_none() {
+        return Err(Error::InvalidAction(format!(
+            "URL '{}' has no host",
+            truncate_url(url)
+        )));
+    }
+
+    let suspicious_patterns = [
+        "}}}",           // JSON garbage
+        "]}",            // JSON array closing
+        "}<",            // Mixed JSON/XML
+        "assistant to=", // LLM prompt leakage
+        "functions.",    // LLM function call leakage (e.g., "functions.browser")
+    ];
+
+    for pattern in suspicious_patterns {
+        if url.contains(pattern) {
+            warn!(
+                url = %truncate_url(url),
+                pattern = pattern,
+                "rejecting URL with suspicious pattern (likely LLM garbage)"
+            );
+            return Err(Error::InvalidAction(format!(
+                "URL contains invalid characters or LLM garbage: '{}'",
+                truncate_url(url)
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+/// Full navigation URL policy check: validates syntax/scheme, checks
+/// `allowed_domains`, and when no explicit allowlist overrides it, enforces
+/// SSRF protection (blocking private, loopback, link-local, cloud-metadata,
+/// and IPv6-transition addresses — including DNS resolution checks).
+pub async fn validate_navigation_url(url: &str, allowed_domains: &[String]) -> Result<(), Error> {
+    validate_url(url)?;
+
+    if !crate::types::is_domain_allowed(url, allowed_domains) {
+        if allowed_domains.is_empty() {
+            return Err(Error::NavigationFailed(format!(
+                "SSRF blocked: navigation to private, loopback, link-local, or metadata URL '{}' \
+                 is blocked by default (configure tools.browser.allowed_domains to allow it)",
+                truncate_url(url)
+            )));
+        }
+        return Err(Error::NavigationFailed(format!(
+            "domain not in allowed list. Allowed domains: {:?}",
+            allowed_domains
+        )));
+    }
+
+    if allowed_domains.is_empty() {
+        let parsed = url::Url::parse(url).map_err(|e| {
+            Error::InvalidAction(format!("invalid URL '{}': {}", truncate_url(url), e))
+        })?;
+        moltis_common::ssrf::ssrf_check(&parsed, &[])
+            .await
+            .map_err(|e| Error::NavigationFailed(e.to_string()))?;
+    }
+
+    Ok(())
+}
+
+/// Validate a paused CDP browser network request before Chromium sends it.
+///
+/// - Document navigations (including HTTP redirects and JS-triggered
+///   navigations) must satisfy [`validate_navigation_url`].
+/// - Non-document subresources allow `data:`/`blob:` URIs and explicitly
+///   allowlisted domains, while still blocking SSRF to private/loopback/
+///   link-local/metadata/IPv6-transition targets and dangerous schemes.
+pub async fn validate_browser_request_url(
+    url: &str,
+    is_document: bool,
+    allowed_domains: &[String],
+) -> Result<(), Error> {
+    if url == "about:blank" {
+        return Ok(());
+    }
+
+    if !is_document {
+        if url.starts_with("data:") || url.starts_with("blob:") {
+            return Ok(());
+        }
+        if !allowed_domains.is_empty() && crate::types::is_domain_allowed(url, allowed_domains) {
+            return Ok(());
+        }
+        return validate_navigation_url(url, &[]).await;
+    }
+
+    validate_navigation_url(url, allowed_domains).await
+}
+
+/// Install a CDP `Fetch.requestPaused` interceptor on `page` so every browser
+/// request — including HTTP redirects, link clicks, JS navigations, and
+/// subresources — is validated against the URL/SSRF policy *before* Chromium
+/// transmits it on the wire.
+///
+/// If the connected browser engine does not implement the CDP `Fetch` domain
+/// (e.g. minimal renderless CDP servers), logs a warning and falls back to
+/// action-level URL validation.
+pub(crate) async fn install_request_interceptor(
+    page: &Page,
+    allowed_domains: Vec<String>,
+    session_id: &str,
+) {
+    let mut paused_events = match page.event_listener::<EventRequestPaused>().await {
+        Ok(stream) => stream,
+        Err(e) => {
+            warn!(
+                session_id,
+                error = %e,
+                "failed to subscribe to CDP Fetch.requestPaused events; relying on action-level URL validation"
+            );
+            return;
+        },
+    };
+
+    let enable = FetchEnableParams::builder()
+        .pattern(
+            RequestPattern::builder()
+                .request_stage(RequestStage::Request)
+                .build(),
+        )
+        .build();
+
+    if let Err(e) = page.execute(enable).await {
+        warn!(
+            session_id,
+            error = %e,
+            "CDP Fetch.enable unsupported by browser engine; relying on action-level URL validation"
+        );
+        return;
+    }
+
+    let page_clone = page.clone();
+    let sid = session_id.to_string();
+    tokio::spawn(async move {
+        while let Some(event) = paused_events.next().await {
+            let page_for_req = page_clone.clone();
+            let domains = allowed_domains.clone();
+            let sid_for_req = sid.clone();
+            tokio::spawn(async move {
+                let req_url = &event.request.url;
+                let is_document = event.resource_type == ResourceType::Document;
+                match validate_browser_request_url(req_url, is_document, &domains).await {
+                    Ok(()) => {
+                        if let Err(e) = page_for_req
+                            .execute(ContinueRequestParams::new(event.request_id.clone()))
+                            .await
+                        {
+                            debug!(
+                                session_id = %sid_for_req,
+                                url = %truncate_url(req_url),
+                                error = %e,
+                                "failed to continue allowed browser request"
+                            );
+                        }
+                    },
+                    Err(err) => {
+                        warn!(
+                            session_id = %sid_for_req,
+                            url = %truncate_url(req_url),
+                            resource_type = ?event.resource_type,
+                            error = %err,
+                            "blocked browser request before transmission"
+                        );
+                        let _ = page_for_req
+                            .execute(FailRequestParams::new(
+                                event.request_id.clone(),
+                                ErrorReason::BlockedByClient,
+                            ))
+                            .await;
+                    },
+                }
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn browser_request_url_blocks_private_redirect_and_subresource_ssrf() {
+        for blocked in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:18080/probe",
+            "http://[::1]:8080/",
+            "http://[64:ff9b::a9fe:a9fe]/",
+            "file:///etc/passwd",
+            "chrome://settings",
+        ] {
+            assert!(
+                validate_browser_request_url(blocked, true, &[])
+                    .await
+                    .is_err(),
+                "document request to {blocked} must be blocked"
+            );
+            assert!(
+                validate_browser_request_url(blocked, false, &[])
+                    .await
+                    .is_err(),
+                "subresource request to {blocked} must be blocked"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_request_url_allows_data_blob_only_for_subresources() {
+        assert!(
+            validate_browser_request_url("about:blank", true, &[])
+                .await
+                .is_ok()
+        );
+        assert!(
+            validate_browser_request_url("data:image/png;base64,AAAA", false, &[])
+                .await
+                .is_ok()
+        );
+        assert!(
+            validate_browser_request_url("blob:https://example.com/123", false, &[])
+                .await
+                .is_ok()
+        );
+        assert!(
+            validate_browser_request_url("data:text/html,<script>alert(1)</script>", true, &[])
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_request_url_honors_explicit_allowlist_for_documents_and_subresources() {
+        let allowed = vec!["127.0.0.1".to_string()];
+        assert!(
+            validate_browser_request_url("http://127.0.0.1:8080/app", true, &allowed)
+                .await
+                .is_ok()
+        );
+        assert!(
+            validate_browser_request_url("http://127.0.0.1:8080/app.js", false, &allowed)
+                .await
+                .is_ok()
+        );
+        assert!(
+            validate_browser_request_url(
+                "http://169.254.169.254/latest/meta-data/",
+                true,
+                &allowed
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            validate_browser_request_url(
+                "http://169.254.169.254/latest/meta-data/",
+                false,
+                &allowed
+            )
+            .await
+            .is_err()
+        );
+    }
+}

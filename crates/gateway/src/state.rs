@@ -441,11 +441,11 @@ pub struct GatewayState {
     /// Set via `MOLTIS_BEHIND_PROXY=true`.  When true, loopback source IPs are
     /// never treated as proof of a direct local connection.
     pub behind_proxy: bool,
-    /// Trusted reverse-proxy CIDRs parsed from `MOLTIS_TRUSTED_PROXIES` or
+    /// Trusted reverse-proxy policy parsed from `MOLTIS_TRUSTED_PROXIES` or
     /// `server.trusted_proxies`. Used when `behind_proxy` is true to validate
     /// proxy peers and extract the rightmost untrusted IP from
     /// `X-Forwarded-For`.
-    pub trusted_proxies: Vec<ipnet::IpNet>,
+    pub trusted_proxies: moltis_config::schema::TrustedProxyPolicy,
     /// Whether a non-loopback TCP source that already passed every other
     /// locality check (no proxy headers, loopback `Host`) should still count
     /// as local. Set via `MOLTIS_TRUST_DOCKER_LOOPBACK=true` for Docker
