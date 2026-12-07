@@ -34,6 +34,9 @@ pub(crate) fn managed_container_name(
     router: Option<&SandboxRouter>,
     name: &str,
 ) -> bool {
+    if !moltis_tools::sandbox::is_valid_container_name(name) {
+        return false;
+    }
     managed_container_prefixes(config, router)
         .iter()
         .any(|prefix| {
@@ -79,5 +82,26 @@ mod tests {
         assert_eq!(managed_container_prefixes(&config, None), vec![
             "moltis-browser"
         ]);
+    }
+
+    #[test]
+    fn rejects_invalid_container_names_even_with_valid_prefix() {
+        let config = moltis_config::MoltisConfig::default();
+        assert!(managed_container_name(
+            &config,
+            None,
+            "moltis-sandbox-session-1"
+        ));
+        for bad in [
+            "-moltis-sandbox",
+            "moltis-sandbox --all",
+            "moltis-sandbox\n--force",
+            "moltis-sandbox;id",
+        ] {
+            assert!(
+                !managed_container_name(&config, None, bad),
+                "should reject {bad:?}"
+            );
+        }
     }
 }

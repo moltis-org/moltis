@@ -16,6 +16,28 @@ use crate::{
     types::{OAuthConfig, OAuthTokens, PkceChallenge},
 };
 
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+pub(crate) fn validate_oauth_endpoint_url(raw: &str, endpoint: &str) -> Result<Url> {
+    let url = Url::parse(raw).map_err(|source| {
+        Error::external(format!("invalid OAuth {endpoint} URL: {source}"), source)
+    })?;
+    match url.scheme() {
+        "https" => Ok(url),
+        "http" if is_loopback_host(&url) => Ok(url),
+        _ => Err(Error::message(format!(
+            "OAuth {endpoint} endpoint must use https (http is only allowed for loopback hosts)"
+        ))),
+    }
+}
+
 /// Manages the OAuth 2.0 authorization code flow with PKCE.
 pub struct OAuthFlow {
     config: OAuthConfig,
@@ -100,9 +122,10 @@ impl OAuthFlow {
             ));
         }
 
+        let token_url = validate_oauth_endpoint_url(&self.config.token_url, "token")?;
         let result = self
             .client
-            .post(&self.config.token_url)
+            .post(token_url)
             .form(&form)
             .send()
             .await?
@@ -144,9 +167,10 @@ impl OAuthFlow {
             ));
         }
 
+        let token_url = validate_oauth_endpoint_url(&self.config.token_url, "token")?;
         let result = self
             .client
-            .post(&self.config.token_url)
+            .post(token_url)
             .form(&form)
             .send()
             .await?
@@ -240,4 +264,25 @@ fn extract_account_id_from_claims(claims: &serde_json::Value) -> Option<String> 
                 .filter(|s| !s.trim().is_empty())
                 .map(ToString::to_string)
         })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_oauth_endpoint_url_allows_https_and_loopback_http() {
+        assert!(validate_oauth_endpoint_url("https://auth.example.com/token", "token").is_ok());
+        assert!(validate_oauth_endpoint_url("http://127.0.0.1:8080/token", "token").is_ok());
+        assert!(validate_oauth_endpoint_url("http://localhost:8080/token", "token").is_ok());
+        assert!(validate_oauth_endpoint_url("http://[::1]:8080/token", "token").is_ok());
+    }
+
+    #[test]
+    fn validate_oauth_endpoint_url_rejects_remote_cleartext_http() {
+        assert!(validate_oauth_endpoint_url("http://auth.example.com/token", "token").is_err());
+        assert!(validate_oauth_endpoint_url("http://10.0.0.1/token", "token").is_err());
+        assert!(validate_oauth_endpoint_url("ftp://auth.example.com/token", "token").is_err());
+    }
 }

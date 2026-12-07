@@ -17,6 +17,30 @@ use {
     subtle::ConstantTimeEq,
 };
 
+/// Maximum webhook body size inspected when extracting a deduplication key.
+const MAX_IDEMPOTENCY_BODY_BYTES: usize = 1024 * 1024;
+/// Maximum accepted deduplication key length.
+const MAX_IDEMPOTENCY_KEY_LEN: usize = 256;
+
+#[derive(serde::Deserialize)]
+struct TeamsActivityId {
+    id: Option<String>,
+}
+
+fn extract_idempotency_key(body: &[u8]) -> Option<String> {
+    if body.len() > MAX_IDEMPOTENCY_BODY_BYTES {
+        return None;
+    }
+    serde_json::from_slice::<TeamsActivityId>(body)
+        .ok()
+        .and_then(|activity| activity.id)
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= MAX_IDEMPOTENCY_KEY_LEN
+                && !id.bytes().any(|b| b.is_ascii_control())
+        })
+}
+
 /// Teams webhook verifier using shared-secret comparison.
 ///
 /// The gateway route handler extracts `?secret=<value>` from the query string
@@ -66,9 +90,7 @@ impl ChannelWebhookVerifier for TeamsChannelWebhookVerifier {
         }
 
         // Extract idempotency key from the JSON payload's `id` field.
-        let idempotency_key = serde_json::from_slice::<serde_json::Value>(body)
-            .ok()
-            .and_then(|v| v.get("id").and_then(|e| e.as_str()).map(String::from));
+        let idempotency_key = extract_idempotency_key(body);
 
         Ok(VerifiedChannelWebhook {
             idempotency_key,
@@ -175,6 +197,22 @@ mod tests {
 
         let envelope = verifier.verify(&HeaderMap::new(), body).unwrap();
         assert!(envelope.idempotency_key.is_none());
+    }
+
+    #[test]
+    fn oversized_or_invalid_id_yields_none_idempotency_key() {
+        let verifier = TeamsChannelWebhookVerifier::new(None, false);
+        let long_id = "a".repeat(MAX_IDEMPOTENCY_KEY_LEN + 1);
+        let body = format!(r#"{{"id":"{long_id}"}}"#);
+        let envelope = verifier.verify(&HeaderMap::new(), body.as_bytes()).unwrap();
+        assert!(envelope.idempotency_key.is_none());
+
+        let control_body = br#"{"id":"act\r\n123"}"#;
+        let envelope = verifier.verify(&HeaderMap::new(), control_body).unwrap();
+        assert!(envelope.idempotency_key.is_none());
+
+        let huge = vec![b' '; MAX_IDEMPOTENCY_BODY_BYTES + 1];
+        assert!(extract_idempotency_key(&huge).is_none());
     }
 
     #[test]

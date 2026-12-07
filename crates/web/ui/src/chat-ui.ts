@@ -26,6 +26,286 @@ export interface DocumentAttachment {
 	url?: string;
 }
 
+const ALLOWED_MARKDOWN_TAGS = new Set([
+	"a",
+	"blockquote",
+	"br",
+	"code",
+	"del",
+	"div",
+	"em",
+	"h1",
+	"h2",
+	"h3",
+	"h4",
+	"h5",
+	"h6",
+	"hr",
+	"li",
+	"ol",
+	"p",
+	"pre",
+	"s",
+	"span",
+	"strong",
+	"table",
+	"tbody",
+	"td",
+	"th",
+	"thead",
+	"tr",
+	"ul",
+]);
+const VOID_MARKDOWN_TAGS = new Set(["br", "hr"]);
+const DROP_CONTENT_TAGS = new Set(["embed", "iframe", "object", "script", "style", "template"]);
+const ALLOWED_MARKDOWN_ATTRS = new Set(["align", "class", "colspan", "data-lang", "href", "rel", "rowspan", "target"]);
+const MAX_HTML_NESTING_DEPTH = 64;
+
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+	"&amp;": "&",
+	"&apos;": "'",
+	"&gt;": ">",
+	"&lt;": "<",
+	"&nbsp;": "\u00a0",
+	"&quot;": '"',
+};
+
+function decodeNumericEntity(lower: string, fallback: string): string {
+	const code = lower.startsWith("&#x")
+		? Number.parseInt(lower.slice(3, -1), 16)
+		: Number.parseInt(lower.slice(2, -1), 10);
+	if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) return fallback;
+	try {
+		return String.fromCodePoint(code);
+	} catch {
+		return fallback;
+	}
+}
+
+function decodeHtmlEntities(input: string): string {
+	return input.replace(/&(?:amp|lt|gt|quot|apos|nbsp|#\d+|#x[0-9a-fA-F]+);/gi, (entity) => {
+		const lower = entity.toLowerCase();
+		return NAMED_HTML_ENTITIES[lower] ?? decodeNumericEntity(lower, entity);
+	});
+}
+
+function findTagEnd(html: string, start: number): number {
+	let quote: string | null = null;
+	for (let i = start + 1; i < html.length; i++) {
+		const ch = html[i];
+		if (quote !== null) {
+			if (ch === quote) quote = null;
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+		} else if (ch === ">") {
+			return i;
+		}
+	}
+	return -1;
+}
+
+function skipWhitespace(raw: string, start: number): number {
+	let i = start;
+	while (i < raw.length && /\s/.test(raw[i])) i++;
+	return i;
+}
+
+function readAttrValue(raw: string, start: number): { value: string; next: number } {
+	let i = skipWhitespace(raw, start);
+	if (raw[i] === '"' || raw[i] === "'") {
+		const quote = raw[i++];
+		const valStart = i;
+		while (i < raw.length && raw[i] !== quote) i++;
+		const value = decodeHtmlEntities(raw.slice(valStart, i));
+		return { value, next: i < raw.length ? i + 1 : i };
+	}
+	const valStart = i;
+	while (i < raw.length && !/\s/.test(raw[i])) i++;
+	return { value: decodeHtmlEntities(raw.slice(valStart, i)), next: i };
+}
+
+function parseTagAttributes(raw: string): Array<[string, string]> {
+	const attrs: Array<[string, string]> = [];
+	let i = 0;
+	while (i < raw.length) {
+		i = skipWhitespace(raw, i);
+		if (i >= raw.length) break;
+		const nameStart = i;
+		while (i < raw.length && !/[\s=/]/.test(raw[i])) i++;
+		const name = raw.slice(nameStart, i).toLowerCase();
+		if (!name) {
+			i++;
+			continue;
+		}
+		i = skipWhitespace(raw, i);
+		let value = "";
+		if (raw[i] === "=") {
+			const parsed = readAttrValue(raw, i + 1);
+			value = parsed.value;
+			i = parsed.next;
+		}
+		attrs.push([name, value]);
+	}
+	return attrs;
+}
+
+function isSafeLinkHref(href: string): boolean {
+	// Strip ASCII control characters and whitespace before checking the scheme so
+	// obfuscated protocols (e.g. control-char-prefixed javascript:) are rejected.
+	let normalized = "";
+	for (let i = 0; i < href.length; i++) {
+		const code = href.charCodeAt(i);
+		if (code > 0x20 && code !== 0x7f) normalized += href[i];
+	}
+	return /^(https?:|mailto:|#)/i.test(normalized);
+}
+
+function applyAnchorAttribute(el: HTMLElement, name: string, value: string): void {
+	if (name === "href") {
+		const trimmed = value.trim();
+		if (isSafeLinkHref(trimmed)) el.setAttribute("href", trimmed);
+	} else if (name === "target" && value === "_blank") {
+		el.setAttribute("target", "_blank");
+	} else if (name === "rel") {
+		el.setAttribute("rel", value);
+	}
+}
+
+function applyCellAttribute(el: HTMLElement, name: string, value: string): void {
+	if ((name === "colspan" || name === "rowspan") && /^\d+$/.test(value)) {
+		el.setAttribute(name, value);
+	} else if (name === "align" && (value === "left" || value === "center" || value === "right")) {
+		el.setAttribute("align", value);
+	}
+}
+
+function applySingleAttribute(el: HTMLElement, tag: string, name: string, value: string): void {
+	if (!ALLOWED_MARKDOWN_ATTRS.has(name)) return;
+	if (name === "class") {
+		el.setAttribute("class", value);
+	} else if (name === "data-lang" && tag === "code") {
+		el.setAttribute("data-lang", value);
+	} else if (tag === "a") {
+		applyAnchorAttribute(el, name, value);
+	} else if (tag === "td" || tag === "th") {
+		applyCellAttribute(el, name, value);
+	}
+}
+
+function applyAllowedAttributes(el: HTMLElement, tag: string, rawAttrs: string): void {
+	if (!rawAttrs.trim()) return;
+	for (const [name, value] of parseTagAttributes(rawAttrs)) {
+		applySingleAttribute(el, tag, name, value);
+	}
+	if (tag === "a" && el.getAttribute("target") === "_blank") {
+		el.setAttribute("rel", "noopener noreferrer");
+	}
+}
+
+function appendText(stack: HTMLElement[], rawText: string): void {
+	if (!rawText) return;
+	stack[stack.length - 1].appendChild(document.createTextNode(decodeHtmlEntities(rawText)));
+}
+
+function popTagFromStack(stack: HTMLElement[], tag: string): void {
+	for (let idx = stack.length - 1; idx >= 1; idx--) {
+		if (stack[idx].tagName.toLowerCase() === tag) {
+			stack.length = idx;
+			return;
+		}
+	}
+}
+
+function skipDroppedTagBody(html: string, cursor: number, dropTag: string): { next: number; closed: boolean } {
+	const closeRe = new RegExp(`<\\/\\s*${dropTag}\\s*>`, "gi");
+	closeRe.lastIndex = cursor;
+	const match = closeRe.exec(html);
+	if (!match) return { next: html.length, closed: false };
+	return { next: match.index + match[0].length, closed: true };
+}
+
+function handleOpenTag(stack: HTMLElement[], inner: string): { matched: boolean; dropTag: string | null } {
+	const openMatch = /^([a-zA-Z][a-zA-Z0-9-]*)([\s/][\s\S]*)?$/.exec(inner);
+	if (!openMatch) return { matched: false, dropTag: null };
+	const tag = openMatch[1].toLowerCase();
+	const trimmedRight = (openMatch[2] || "").trimEnd();
+	const selfClosing = trimmedRight.endsWith("/");
+	const attrChunk = selfClosing ? trimmedRight.slice(0, -1) : trimmedRight;
+
+	if (DROP_CONTENT_TAGS.has(tag)) {
+		return { matched: true, dropTag: selfClosing ? null : tag };
+	}
+	if (!ALLOWED_MARKDOWN_TAGS.has(tag)) return { matched: true, dropTag: null };
+
+	const el = document.createElement(tag);
+	applyAllowedAttributes(el, tag, attrChunk);
+	stack[stack.length - 1].appendChild(el);
+	if (!(selfClosing || VOID_MARKDOWN_TAGS.has(tag)) && stack.length < MAX_HTML_NESTING_DEPTH) {
+		stack.push(el);
+	}
+	return { matched: true, dropTag: null };
+}
+
+function processTagAt(html: string, lt: number, stack: HTMLElement[]): { next: number; dropTag: string | null } {
+	if (html.startsWith("<!--", lt)) {
+		const commentEnd = html.indexOf("-->", lt + 4);
+		return { next: commentEnd === -1 ? html.length : commentEnd + 3, dropTag: null };
+	}
+
+	const gt = findTagEnd(html, lt);
+	if (gt === -1) {
+		appendText(stack, html.slice(lt));
+		return { next: html.length, dropTag: null };
+	}
+
+	const inner = html.slice(lt + 1, gt);
+	const closeMatch = /^\/\s*([a-zA-Z][a-zA-Z0-9-]*)\s*$/.exec(inner);
+	if (closeMatch) {
+		popTagFromStack(stack, closeMatch[1].toLowerCase());
+		return { next: gt + 1, dropTag: null };
+	}
+
+	const opened = handleOpenTag(stack, inner);
+	if (!opened.matched) {
+		appendText(stack, "<");
+		return { next: lt + 1, dropTag: null };
+	}
+	return { next: gt + 1, dropTag: opened.dropTag };
+}
+
+/**
+ * Render allowlisted HTML markup into `target` using only safe DOM construction
+ * APIs (`createElement`, `createTextNode`, `setAttribute`) without `innerHTML`.
+ */
+export function appendSanitizedHtml(target: HTMLElement, html: string): void {
+	if (!html) return;
+	const stack: HTMLElement[] = [target];
+	let dropTag: string | null = null;
+	let cursor = 0;
+
+	while (cursor < html.length) {
+		if (dropTag !== null) {
+			const skipped = skipDroppedTagBody(html, cursor, dropTag);
+			cursor = skipped.next;
+			if (skipped.closed) dropTag = null;
+			continue;
+		}
+
+		const lt = html.indexOf("<", cursor);
+		if (lt === -1) {
+			appendText(stack, html.slice(cursor));
+			break;
+		}
+		appendText(stack, html.slice(cursor, lt));
+
+		const step = processTagAt(html, lt, stack);
+		cursor = step.next;
+		dropTag = step.dropTag;
+	}
+}
+
 function clearChatEmptyState(): void {
 	if (!S.chatMsgBox) return;
 	const welcome = S.chatMsgBox.querySelector("#welcomeCard");
@@ -120,9 +400,7 @@ export function chatAddMsg(cls: MessageRole, content: string, isHtml?: boolean):
 		el.setAttribute("role", "alert");
 	}
 	if (isHtml) {
-		// Safe: content is produced by renderMarkdown which escapes via esc() first,
-		// then only adds our own formatting tags (pre, code, strong).
-		el.innerHTML = content; // eslint-disable-line no-unsanitized/property
+		appendSanitizedHtml(el, content);
 	} else {
 		el.textContent = content;
 	}
@@ -148,10 +426,7 @@ export function chatAddMsgWithImages(
 function appendHtmlContent(el: HTMLElement, htmlContent: string): void {
 	if (!htmlContent) return;
 	const textDiv = document.createElement("div");
-	// Safe: htmlContent is produced by renderMarkdown which escapes user
-	// input via esc() first, then only adds our own formatting tags.
-	// This is the same pattern used in chatAddMsg above.
-	textDiv.innerHTML = htmlContent; // eslint-disable-line no-unsanitized/property
+	appendSanitizedHtml(textDiv, htmlContent);
 	el.appendChild(textDiv);
 }
 

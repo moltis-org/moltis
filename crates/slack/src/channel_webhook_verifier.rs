@@ -56,6 +56,27 @@ fn is_trigger_id(value: &str) -> bool {
     !value.is_empty() && !value.contains(['%', char::REPLACEMENT_CHARACTER])
 }
 
+/// Maximum webhook body size inspected when extracting a deduplication key.
+const MAX_IDEMPOTENCY_BODY_BYTES: usize = 1024 * 1024;
+/// Maximum accepted deduplication key length.
+const MAX_IDEMPOTENCY_KEY_LEN: usize = 256;
+
+#[derive(serde::Deserialize)]
+struct SlackEventEnvelope {
+    event_id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct SlackInteractionPayload {
+    trigger_id: Option<String>,
+}
+
+fn is_valid_idempotency_key(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_IDEMPOTENCY_KEY_LEN
+        && !value.bytes().any(|b| b.is_ascii_control())
+}
+
 /// Derive a dedupe key for a Slack callback.
 ///
 /// Each endpoint carries its own unique id, in decreasing order of specificity:
@@ -64,21 +85,29 @@ fn is_trigger_id(value: &str) -> bool {
 /// `payload` field (form). Returning `None` means the callback cannot be
 /// deduplicated and will be admitted on every delivery.
 fn idempotency_key(body: &[u8]) -> Option<String> {
-    if let Some(event_id) = serde_json::from_slice::<serde_json::Value>(body)
+    if body.len() > MAX_IDEMPOTENCY_BODY_BYTES {
+        return None;
+    }
+
+    if let Some(event_id) = serde_json::from_slice::<SlackEventEnvelope>(body)
         .ok()
-        .and_then(|value| value["event_id"].as_str().map(ToOwned::to_owned))
+        .and_then(|envelope| envelope.event_id)
+        .filter(|value| is_valid_idempotency_key(value))
     {
         return Some(event_id);
     }
 
-    if let Some(trigger_id) = form_value(body, "trigger_id").filter(|value| is_trigger_id(value)) {
+    if let Some(trigger_id) = form_value(body, "trigger_id")
+        .filter(|value| is_trigger_id(value) && is_valid_idempotency_key(value))
+    {
         return Some(trigger_id);
     }
 
     form_value(body, "payload")
-        .and_then(|payload| serde_json::from_str::<serde_json::Value>(&payload).ok())
-        .and_then(|value| value["trigger_id"].as_str().map(ToOwned::to_owned))
-        .filter(|value| is_trigger_id(value))
+        .filter(|payload| payload.len() <= MAX_IDEMPOTENCY_BODY_BYTES)
+        .and_then(|payload| serde_json::from_str::<SlackInteractionPayload>(&payload).ok())
+        .and_then(|payload| payload.trigger_id)
+        .filter(|value| is_trigger_id(value) && is_valid_idempotency_key(value))
 }
 
 impl ChannelWebhookVerifier for SlackChannelWebhookVerifier {
@@ -276,6 +305,24 @@ mod tests {
 
         let envelope = verifier.verify(&headers, body).unwrap();
         assert!(envelope.idempotency_key.is_none());
+    }
+
+    #[test]
+    fn oversized_or_invalid_idempotency_key_returns_none() {
+        let verifier = SlackChannelWebhookVerifier::new(Secret::new(TEST_SECRET.into()));
+        let long_id = "e".repeat(MAX_IDEMPOTENCY_KEY_LEN + 1);
+        let body = format!(r#"{{"type":"event_callback","event_id":"{long_id}"}}"#);
+        let headers = make_signed_headers(TEST_SECRET, "1700000000", body.as_bytes());
+        let envelope = verifier.verify(&headers, body.as_bytes()).unwrap();
+        assert!(envelope.idempotency_key.is_none());
+
+        let control_body = br#"{"type":"event_callback","event_id":"ev\n123"}"#;
+        let headers = make_signed_headers(TEST_SECRET, "1700000000", control_body);
+        let envelope = verifier.verify(&headers, control_body).unwrap();
+        assert!(envelope.idempotency_key.is_none());
+
+        let huge = vec![b' '; MAX_IDEMPOTENCY_BODY_BYTES + 1];
+        assert!(idempotency_key(&huge).is_none());
     }
 
     #[test]

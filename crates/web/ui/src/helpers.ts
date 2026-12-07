@@ -181,9 +181,9 @@ function buildTableHtml(headerCells: string[], bodyRows: string[][]): string {
 	const headerRow = normalizeTableRow(headerCells, columnCount);
 	const bodyHtml = bodyRows
 		.map((row) => normalizeTableRow(row, columnCount))
-		.map((row) => `<tr>${row.map((cell) => `<td>${cell}</td>`).join("")}</tr>`)
+		.map((row) => `<tr>${row.map((cell) => `<td>${esc(cell)}</td>`).join("")}</tr>`)
 		.join("");
-	const thead = `<thead><tr>${headerRow.map((cell) => `<th>${cell}</th>`).join("")}</tr></thead>`;
+	const thead = `<thead><tr>${headerRow.map((cell) => `<th>${esc(cell)}</th>`).join("")}</tr></thead>`;
 	const tbody = bodyRows.length > 0 ? `<tbody>${bodyHtml}</tbody>` : "";
 	return `<div class="msg-table-wrap"><table class="msg-table">${thead}${tbody}</table></div>`;
 }
@@ -265,7 +265,7 @@ mdRenderer.table = function (token) {
 	return `<div class="msg-table-wrap"><table class="msg-table"><thead><tr>${header}</tr></thead><tbody>${body}</tbody></table></div>\n`;
 };
 mdRenderer.link = ({ href, text }) => {
-	return `<a href="${sanitizeHref(href)}" target="_blank" rel="noopener noreferrer">${text}</a>`;
+	return `<a href="${esc(sanitizeHref(href))}" target="_blank" rel="noopener noreferrer">${text}</a>`;
 };
 
 mdRenderer.html = ({ text }) => esc(text);

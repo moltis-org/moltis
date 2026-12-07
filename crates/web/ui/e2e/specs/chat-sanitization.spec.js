@@ -1,0 +1,90 @@
+const { expect, test } = require("../base-test");
+const { navigateAndWait, waitForWsConnected } = require("../helpers");
+
+test.describe("Chat HTML sanitization", () => {
+	test("preserves safe markdown formatting and strips unsafe tags and attributes", async ({ page }) => {
+		const pageErrors = await navigateAndWait(page, "/");
+		await waitForWsConnected(page);
+
+		const result = await page.evaluate(async () => {
+			var appScript = document.querySelector('script[type="module"][src*="js/app.js"]');
+			if (!appScript) throw new Error("app module script not found");
+			var appUrl = new URL(appScript.src, window.location.origin);
+			var prefix = appUrl.href.slice(0, appUrl.href.length - "js/app.js".length);
+			var chatUi = await import(`${prefix}js/chat-ui.js`);
+			var helpers = await import(`${prefix}js/helpers.js`);
+
+			window.__sanitizerTriggered = false;
+
+			var mdEl = chatUi.chatAddMsg(
+				"assistant",
+				helpers.renderMarkdown("Hello **world** with [safe](https://example.com) and\n\n```rust\nlet x = 1 < 2;\n```"),
+				true,
+			);
+			var safeAnchor = mdEl.querySelector("a");
+			var codeEl = mdEl.querySelector("pre.code-block code[data-lang='rust']");
+
+			var hostileHtml = [
+				"<p>before</p>",
+				"<script>if (1 < 2) { window.__sanitizerTriggered = true; }</script>",
+				'<img src="x" onerror="window.__sanitizerTriggered = true">',
+				'<svg onload="window.__sanitizerTriggered = true"></svg>',
+				'<a href="javascript:window.__sanitizerTriggered=true">bad-js</a>',
+				'<a href="&#106;avascript:window.__sanitizerTriggered=true">bad-entity</a>',
+				'<a href="https://example.org" target="_blank">ext-link</a>',
+				"<p>after</p>",
+			].join("");
+
+			var hostileEl = chatUi.chatAddMsg("assistant", hostileHtml, true);
+			var attachEl = chatUi.chatAddMsgWithImages("user", hostileHtml, []);
+
+			var asciiTableMd = [
+				"+--------+--------+",
+				"| Header | <img src=x onerror=window.__sanitizerTriggered=true> |",
+				"+--------+--------+",
+				"| ok     | 1 < 2  |",
+				"+--------+--------+",
+			].join("\n");
+			var tableEl = chatUi.chatAddMsg("assistant", helpers.renderMarkdown(asciiTableMd), true);
+
+			var anchors = Array.from(hostileEl.querySelectorAll("a"));
+			return {
+				triggered: window.__sanitizerTriggered,
+				strongText: mdEl.querySelector("strong")?.textContent || "",
+				safeHref: safeAnchor?.getAttribute("href") || "",
+				safeRel: safeAnchor?.getAttribute("rel") || "",
+				codeText: codeEl?.textContent?.trim() || "",
+				hostileScripts: hostileEl.querySelectorAll("script, img, svg").length,
+				attachScripts: attachEl.querySelectorAll("script, img, svg").length,
+				hostileText: hostileEl.textContent || "",
+				badJsHref: anchors[0]?.getAttribute("href"),
+				badEntityHref: anchors[1]?.getAttribute("href"),
+				extHref: anchors[2]?.getAttribute("href"),
+				extTarget: anchors[2]?.getAttribute("target"),
+				extRel: anchors[2]?.getAttribute("rel"),
+				tableImgs: tableEl.querySelectorAll("img").length,
+				tableCells: Array.from(tableEl.querySelectorAll("th, td")).map((el) => el.textContent),
+			};
+		});
+
+		expect(result.triggered).toBe(false);
+		expect(result.strongText).toBe("world");
+		expect(result.safeHref).toBe("https://example.com");
+		expect(result.safeRel).toBe("noopener noreferrer");
+		expect(result.codeText).toBe("let x = 1 < 2;");
+		expect(result.hostileScripts).toBe(0);
+		expect(result.attachScripts).toBe(0);
+		expect(result.hostileText).toContain("before");
+		expect(result.hostileText).toContain("after");
+		expect(result.hostileText).not.toContain("__sanitizerTriggered");
+		expect(result.badJsHref).toBeNull();
+		expect(result.badEntityHref).toBeNull();
+		expect(result.extHref).toBe("https://example.org");
+		expect(result.extTarget).toBe("_blank");
+		expect(result.extRel).toBe("noopener noreferrer");
+		expect(result.tableImgs).toBe(0);
+		expect(result.tableCells).toContain("<img src=x onerror=window.__sanitizerTriggered=true>");
+		expect(result.tableCells).toContain("1 < 2");
+		expect(pageErrors).toEqual([]);
+	});
+});
