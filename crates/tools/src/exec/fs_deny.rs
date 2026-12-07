@@ -166,33 +166,59 @@ impl ExecFsDenyPolicy {
 
         let mut candidate_dirs: Vec<Option<PathBuf>> = vec![working_dir.map(Path::to_path_buf)];
         let mut candidate_homes: Vec<Option<PathBuf>> = vec![home_dir.map(Path::to_path_buf)];
+        let mut budget = MAX_CANDIDATE_CHECKS;
 
         for segment in split_command_segments(&tokens) {
-            // Record inline `HOME=...` assignments (e.g. `HOME=/tmp cat ~/creds/key`)
-            // before inspecting arguments in the same segment.
+            // Record `HOME=...` assignments (leading `HOME=... cmd` and
+            // `export`/`declare`/`typeset`/`readonly`/`local HOME=...`) before
+            // inspecting arguments in the same or subsequent segments.
             self.record_home_assignments(segment, &candidate_dirs, &mut candidate_homes)?;
             let is_recursive = segment_is_recursive_traversal(segment);
             for token in segment {
+                let uses_tilde = token.value.contains('~');
                 for dir in &candidate_dirs {
-                    for home in &candidate_homes {
-                        self.check_token(token, dir.as_deref(), home.as_deref(), is_recursive)?;
+                    if uses_tilde {
+                        for home in &candidate_homes {
+                            self.check_token(
+                                token,
+                                dir.as_deref(),
+                                home.as_deref(),
+                                is_recursive,
+                                &mut budget,
+                            )?;
+                        }
+                    } else {
+                        self.check_token(token, dir.as_deref(), None, is_recursive, &mut budget)?;
                     }
                 }
             }
             if is_recursive && segment_defaults_to_cwd(segment) {
                 for dir in candidate_dirs.iter().flatten() {
+                    self.consume_budget(&mut budget)?;
                     self.check_recursive_ancestor(dir)?;
                 }
             }
-            self.record_dir_change(segment, &mut candidate_dirs, &candidate_homes)?;
+            self.record_dir_change(segment, &mut candidate_dirs, &candidate_homes, &mut budget)?;
         }
 
         Ok(())
     }
 
-    /// Track inline `HOME=<path>` assignments so `~` / `~/...` and bare `cd`
-    /// in the same or later segments are also checked against the overridden
-    /// home directory.
+    fn consume_budget(&self, budget: &mut usize) -> Result<()> {
+        if *budget == 0 {
+            return Err(Error::message(
+                "exec denied: command exceeds path-inspection budget while \
+                 tools.exec.fs_deny_paths is configured",
+            ));
+        }
+        *budget -= 1;
+        Ok(())
+    }
+
+    /// Track `HOME=<path>` assignments (leading env prefixes and
+    /// `export`/`declare`/`typeset`/`readonly`/`local HOME=<path>`) so `~` /
+    /// `~/...` and bare `cd` in the same or later segments are also checked
+    /// against the overridden home directory.
     fn record_home_assignments(
         &self,
         segment: &[ShellToken],
@@ -200,16 +226,32 @@ impl ExecFsDenyPolicy {
         candidate_homes: &mut Vec<Option<PathBuf>>,
     ) -> Result<()> {
         let mut new_homes: Vec<Option<PathBuf>> = Vec::new();
+        let mut raw_home_values: Vec<&str> = Vec::new();
         for tok in segment {
             if !tok.is_command_pos {
                 break;
             }
-            let Some(rhs) = tok.value.strip_prefix("HOME=") else {
-                continue;
-            };
-            if rhs.is_empty() {
-                continue;
+            if let Some(rhs) = tok.value.strip_prefix("HOME=")
+                && !rhs.is_empty()
+            {
+                raw_home_values.push(rhs);
             }
+        }
+        if let Some((bin, args)) = resolve_effective_command(segment)
+            && matches!(bin, "export" | "declare" | "typeset" | "readonly" | "local")
+        {
+            for tok in args {
+                if tok.is_redirect_target {
+                    continue;
+                }
+                if let Some(rhs) = tok.value.strip_prefix("HOME=")
+                    && !rhs.is_empty()
+                {
+                    raw_home_values.push(rhs);
+                }
+            }
+        }
+        for rhs in raw_home_values {
             for dir in candidate_dirs {
                 for home in candidate_homes.iter() {
                     if let Some(resolved) =
@@ -247,6 +289,7 @@ impl ExecFsDenyPolicy {
         segment: &[ShellToken],
         candidate_dirs: &mut Vec<Option<PathBuf>>,
         candidate_homes: &[Option<PathBuf>],
+        budget: &mut usize,
     ) -> Result<()> {
         let Some((bin, args)) = resolve_effective_command(segment) else {
             return Ok(());
@@ -260,7 +303,7 @@ impl ExecFsDenyPolicy {
             CdTarget::Home => {
                 for home in candidate_homes {
                     if let Some(dir) = home {
-                        self.check_candidate(dir, false)?;
+                        self.check_candidate(dir, false, budget)?;
                         let entry = Some(dir.clone());
                         if !candidate_dirs.contains(&entry) && !new_dirs.contains(&entry) {
                             if candidate_dirs.len() + new_dirs.len() >= MAX_TRACKED_DIRS {
@@ -292,7 +335,7 @@ impl ExecFsDenyPolicy {
                                 resolve_real_path_components(&resolved),
                                 normalize_lexical(&resolved),
                             ] {
-                                self.check_candidate(&candidate, false)?;
+                                self.check_candidate(&candidate, false, budget)?;
                                 let entry = Some(candidate);
                                 if !candidate_dirs.contains(&entry) && !new_dirs.contains(&entry) {
                                     if candidate_dirs.len() + new_dirs.len() >= MAX_TRACKED_DIRS {
@@ -320,7 +363,13 @@ impl ExecFsDenyPolicy {
         Ok(())
     }
 
-    fn check_candidate(&self, candidate: &Path, is_recursive: bool) -> Result<()> {
+    fn check_candidate(
+        &self,
+        candidate: &Path,
+        is_recursive: bool,
+        budget: &mut usize,
+    ) -> Result<()> {
+        self.consume_budget(budget)?;
         if self.matches_path(candidate) {
             return Err(Error::message(format!(
                 "exec denied: path '{}' matches tools.exec.fs_deny_paths",
@@ -366,6 +415,7 @@ impl ExecFsDenyPolicy {
         working_dir: Option<&Path>,
         home_dir: Option<&Path>,
         is_recursive: bool,
+        budget: &mut usize,
     ) -> Result<()> {
         let val = token.value.as_str();
         if val.is_empty() {
@@ -378,7 +428,7 @@ impl ExecFsDenyPolicy {
         if let Some((_, rhs)) = val.split_once('=')
             && !rhs.is_empty()
         {
-            self.check_value_candidates(rhs, working_dir, home_dir, true, is_recursive)?;
+            self.check_value_candidates(rhs, working_dir, home_dir, true, is_recursive, budget)?;
         }
 
         // Command names like `cat` or `git` without `/` are executables, not paths.
@@ -391,7 +441,13 @@ impl ExecFsDenyPolicy {
         // (e.g. `grep -f/data/secrets/patterns`, `grep -nnnnnnnnf.env`,
         // `grep -f../secrets/key`, `tar -C/data/secrets`, `curl -d@/data/secrets/key`).
         if !token.is_redirect_target && val.starts_with('-') {
-            return self.check_attached_option_paths(val, working_dir, home_dir, is_recursive);
+            return self.check_attached_option_paths(
+                val,
+                working_dir,
+                home_dir,
+                is_recursive,
+                budget,
+            );
         }
 
         self.check_value_candidates(
@@ -400,6 +456,7 @@ impl ExecFsDenyPolicy {
             home_dir,
             token.is_redirect_target,
             is_recursive,
+            budget,
         )
     }
 
@@ -414,15 +471,16 @@ impl ExecFsDenyPolicy {
         home_dir: Option<&Path>,
         allow_bare_name: bool,
         is_recursive: bool,
+        budget: &mut usize,
     ) -> Result<()> {
         if let Some(p) = resolve_candidate_path(val, working_dir, home_dir, allow_bare_name)? {
-            self.check_candidate(&p, is_recursive)?;
+            self.check_candidate(&p, is_recursive, budget)?;
         }
         if let Some(stripped) = val.strip_prefix('@').or_else(|| val.strip_prefix('<'))
             && !stripped.is_empty()
             && let Some(p) = resolve_candidate_path(stripped, working_dir, home_dir, true)?
         {
-            self.check_candidate(&p, is_recursive)?;
+            self.check_candidate(&p, is_recursive, budget)?;
         }
         if !is_url_like(val) && strip_file_url_prefix(val).is_none() && val.contains(':') {
             for part in val.split(':') {
@@ -430,7 +488,7 @@ impl ExecFsDenyPolicy {
                 if looks_explicitly_path_like(part)
                     && let Some(p) = resolve_candidate_path(part, working_dir, home_dir, true)?
                 {
-                    self.check_candidate(&p, is_recursive)?;
+                    self.check_candidate(&p, is_recursive, budget)?;
                 }
             }
         }
@@ -446,6 +504,7 @@ impl ExecFsDenyPolicy {
         working_dir: Option<&Path>,
         home_dir: Option<&Path>,
         is_recursive: bool,
+        budget: &mut usize,
     ) -> Result<()> {
         if val.starts_with('-') && !val.starts_with("--") {
             if val.len() > MAX_OPTION_PATH_BYTES {
@@ -463,7 +522,14 @@ impl ExecFsDenyPolicy {
                 if rest.is_empty() {
                     break;
                 }
-                self.check_value_candidates(rest, working_dir, home_dir, true, is_recursive)?;
+                self.check_value_candidates(
+                    rest,
+                    working_dir,
+                    home_dir,
+                    true,
+                    is_recursive,
+                    budget,
+                )?;
             }
         }
 
@@ -486,7 +552,7 @@ impl ExecFsDenyPolicy {
                 ));
             }
             if let Some(p) = resolve_candidate_path(candidate_slice, working_dir, home_dir, true)? {
-                self.check_candidate(&p, is_recursive)?;
+                self.check_candidate(&p, is_recursive, budget)?;
             }
         }
 
@@ -535,6 +601,11 @@ const MAX_OPTION_PATH_BYTES: usize = 4096;
 /// Maximum number of distinct reachable working directories tracked across
 /// `cd` / `pushd` segments within a single command.
 const MAX_TRACKED_DIRS: usize = 32;
+
+/// Maximum number of candidate path evaluations per `ExecFsDenyPolicy::check`
+/// call so crafted commands with many tracked directories and tokens fail
+/// closed rapidly instead of saturating CPU/filesystem I/O.
+const MAX_CANDIDATE_CHECKS: usize = 2_048;
 
 fn looks_explicitly_path_like(s: &str) -> bool {
     s.starts_with('/')
@@ -698,7 +769,7 @@ fn segment_defaults_to_cwd(segment: &[ShellToken]) -> bool {
                             }
                             continue;
                         }
-                        if !flags.chars().all(is_known_search_bool_short_flag) {
+                        if short_flag_consumes_next_arg(flags, is_known_search_bool_short_flag) {
                             skip_next = true;
                         }
                         continue;
@@ -757,7 +828,7 @@ fn segment_defaults_to_cwd(segment: &[ShellToken]) -> bool {
                         continue;
                     }
                     if val.starts_with('-') && val.len() > 1 {
-                        if !val[1..].chars().all(is_known_fd_bool_short_flag) {
+                        if short_flag_consumes_next_arg(&val[1..], is_known_fd_bool_short_flag) {
                             skip_next = true;
                         }
                         continue;
@@ -793,7 +864,7 @@ fn segment_defaults_to_cwd(segment: &[ShellToken]) -> bool {
                         continue;
                     }
                     if val.starts_with('-') && val.len() > 1 {
-                        if !val[1..].chars().all(is_known_list_bool_short_flag) {
+                        if short_flag_consumes_next_arg(&val[1..], is_known_list_bool_short_flag) {
                             skip_next = true;
                         }
                         continue;
@@ -806,6 +877,19 @@ fn segment_defaults_to_cwd(segment: &[ShellToken]) -> bool {
         },
         _ => false,
     }
+}
+
+/// Returns `true` if a short-option cluster (`flags` after `-`) ends on a
+/// non-boolean option that will consume the next argv token (e.g. `-m 1`,
+/// `-L 2`). When a value is already attached in the same token (e.g. `-m1`,
+/// `-L2`), returns `false` so the following argument is not skipped.
+fn short_flag_consumes_next_arg(flags: &str, is_bool: fn(char) -> bool) -> bool {
+    for (idx, ch) in flags.char_indices() {
+        if !is_bool(ch) {
+            return idx + ch.len_utf8() == flags.len();
+        }
+    }
+    false
 }
 
 fn is_known_search_bool_short_flag(c: char) -> bool {

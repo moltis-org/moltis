@@ -691,7 +691,15 @@ impl AgentTool for ExecTool {
             moltis_config::home_dir()
         };
         if runs_on_host && let Some(ref policy) = self.fs_deny_policy {
-            policy.check_with_home(command, working_dir.as_deref(), child_home.as_deref())?;
+            let policy = Arc::clone(policy);
+            let cmd_owned = command.to_owned();
+            let wd_owned = working_dir.clone();
+            let home_owned = child_home.clone();
+            tokio::task::spawn_blocking(move || {
+                policy.check_with_home(&cmd_owned, wd_owned.as_deref(), home_owned.as_deref())
+            })
+            .await
+            .map_err(|e| Error::message(format!("fs_deny_paths check task failed: {e}")))??;
         }
 
         // Approval gating.
@@ -725,7 +733,15 @@ impl AgentTool for ExecTool {
             && let Some(ref policy) = self.fs_deny_policy
             && let Some((_, env_home)) = env.iter().rev().find(|(k, _)| k == "HOME")
         {
-            policy.check_with_home(command, working_dir.as_deref(), Some(Path::new(env_home)))?;
+            let policy = Arc::clone(policy);
+            let cmd_owned = command.to_owned();
+            let wd_owned = working_dir.clone();
+            let home_owned = PathBuf::from(env_home);
+            tokio::task::spawn_blocking(move || {
+                policy.check_with_home(&cmd_owned, wd_owned.as_deref(), Some(&home_owned))
+            })
+            .await
+            .map_err(|e| Error::message(format!("fs_deny_paths check task failed: {e}")))??;
         }
 
         let opts = ExecOpts {

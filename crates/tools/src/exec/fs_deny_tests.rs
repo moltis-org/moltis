@@ -182,6 +182,17 @@ fn blocks_relative_paths_and_dotenv_globs_and_working_dir() {
         )
         .is_ok()
     );
+    // Attached short-option values (`-m1`, `-L2`) must not swallow the
+    // following positional argument and falsely fall back to CWD.
+    assert!(
+        p.check("rg -m1 needle /tmp/project", Some(Path::new("/data")))
+            .is_ok()
+    );
+    assert!(
+        p.check("tree -L2 /tmp/project", Some(Path::new("/data")))
+            .is_ok()
+    );
+    assert!(p.check("tree -L 2", Some(Path::new("/data"))).is_err());
     assert!(
         p.check("find -name '*.rs'", Some(Path::new("/data")))
             .is_err()
@@ -515,6 +526,25 @@ fn tilde_expands_against_child_home_and_inline_home_assignments() {
         .is_err(),
         "inline HOME=/tmp assignment must be tracked for tilde expansion"
     );
+    // `export HOME=/tmp; cd; cat creds/key` must also track the exported HOME.
+    assert!(
+        p.check_with_home(
+            "export HOME=/tmp; cd; cat creds/key",
+            Some(Path::new("/work")),
+            Some(Path::new("/home/user"))
+        )
+        .is_err(),
+        "export HOME=/tmp must be tracked for bare cd and tilde expansion"
+    );
+    assert!(
+        p.check_with_home(
+            "declare -x HOME=/tmp; cat ~/creds/key",
+            Some(Path::new("/work")),
+            Some(Path::new("/home/user"))
+        )
+        .is_err(),
+        "declare -x HOME=/tmp must be tracked for tilde expansion"
+    );
     // Unknown home fails closed when `~` is used.
     assert!(
         p.check_with_home("cat ~/safe.txt", Some(Path::new("/work")), None)
@@ -634,6 +664,22 @@ fn many_leading_home_assignments_fail_fast_at_limit() {
     assert!(
         err.to_string().contains("tracked HOME limit"),
         "expected tracked HOME limit error, got: {err}"
+    );
+
+    // Many tracked directories multiplied by many path tokens must fail closed
+    // at MAX_CANDIDATE_CHECKS instead of stalling.
+    let mut padded = String::new();
+    for i in 0..20 {
+        padded.push_str(&format!("cd /tmp/d{i} && "));
+    }
+    padded.push_str("echo");
+    for i in 0..200 {
+        padded.push_str(&format!(" arg{i}"));
+    }
+    let budget_err = p.check(&padded, Some(Path::new("/tmp"))).unwrap_err();
+    assert!(
+        budget_err.to_string().contains("path-inspection budget"),
+        "expected path-inspection budget error, got: {budget_err}"
     );
 }
 
