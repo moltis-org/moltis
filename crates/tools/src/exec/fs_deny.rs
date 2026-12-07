@@ -637,9 +637,15 @@ fn segment_is_recursive_traversal(segment: &[ShellToken]) -> bool {
 
 /// Returns `true` when a recursive command will implicitly walk the current
 /// working directory because no explicit target path was supplied (e.g.
-/// `rg secret`, `grep -r pattern`, `ls -R`, `find -name '*.rs'`, `tree`, `du`),
-/// while returning `false` when an explicit target path replaces CWD (e.g.
-/// `rg needle /tmp/project`, `ls -R /tmp/project`, `find /tmp/project -name '*.rs'`).
+/// `rg secret`, `rg --encoding utf-8 secret`, `grep -r pattern`, `ls -R`,
+/// `find -name '*.rs'`, `tree`, `du`), while returning `false` when an explicit
+/// target path replaces CWD (e.g. `rg needle /tmp/project`, `ls -R /tmp/project`,
+/// `find /tmp/project -name '*.rs'`).
+///
+/// Option parsing fails closed: only known boolean flags skip without consuming
+/// a value, and any unrecognized option without `=` is assumed to consume the
+/// following token so option values (such as `utf-8` in `rg --encoding utf-8 needle`)
+/// can never be miscounted as an explicit target path.
 fn segment_defaults_to_cwd(segment: &[ShellToken]) -> bool {
     let Some((bin, args)) = resolve_effective_command(segment) else {
         return false;
@@ -673,40 +679,28 @@ fn segment_defaults_to_cwd(segment: &[ShellToken]) -> bool {
                         skip_next = true;
                         continue;
                     }
-                    if val.starts_with("--regexp=")
-                        || val.starts_with("--file=")
-                        || (val.starts_with('-')
-                            && !val.starts_with("--")
-                            && (val[1..].contains('e') || val[1..].contains('f')))
-                    {
+                    if val.starts_with("--regexp=") || val.starts_with("--file=") {
                         has_explicit_pattern_flag = true;
                         continue;
                     }
-                    if matches!(
-                        val,
-                        "-A" | "-B"
-                            | "-C"
-                            | "-m"
-                            | "-g"
-                            | "-t"
-                            | "-T"
-                            | "-d"
-                            | "--glob"
-                            | "--type"
-                            | "--type-not"
-                            | "--max-depth"
-                            | "--max-count"
-                            | "--context"
-                            | "--after-context"
-                            | "--before-context"
-                            | "--include"
-                            | "--exclude"
-                            | "--exclude-dir"
-                    ) {
-                        skip_next = true;
+                    if val.starts_with("--") {
+                        if !val.contains('=') && !is_known_search_bool_long_flag(val) {
+                            skip_next = true;
+                        }
                         continue;
                     }
                     if val.starts_with('-') && val.len() > 1 {
+                        let flags = &val[1..];
+                        if flags.contains('e') || flags.contains('f') {
+                            has_explicit_pattern_flag = true;
+                            if flags.ends_with('e') || flags.ends_with('f') {
+                                skip_next = true;
+                            }
+                            continue;
+                        }
+                        if !flags.chars().all(is_known_search_bool_short_flag) {
+                            skip_next = true;
+                        }
                         continue;
                     }
                 }
@@ -756,20 +750,16 @@ fn segment_defaults_to_cwd(segment: &[ShellToken]) -> bool {
                         end_of_opts = true;
                         continue;
                     }
-                    if matches!(
-                        val,
-                        "-e" | "-E"
-                            | "-t"
-                            | "-d"
-                            | "--extension"
-                            | "--exclude"
-                            | "--type"
-                            | "--max-depth"
-                    ) {
-                        skip_next = true;
+                    if val.starts_with("--") {
+                        if !val.contains('=') && !is_known_fd_bool_long_flag(val) {
+                            skip_next = true;
+                        }
                         continue;
                     }
                     if val.starts_with('-') && val.len() > 1 {
+                        if !val[1..].chars().all(is_known_fd_bool_short_flag) {
+                            skip_next = true;
+                        }
                         continue;
                     }
                 }
@@ -781,17 +771,31 @@ fn segment_defaults_to_cwd(segment: &[ShellToken]) -> bool {
         "tree" | "du" | "ls" => {
             let mut has_path = false;
             let mut end_of_opts = false;
+            let mut skip_next = false;
             for tok in args {
                 if tok.is_redirect_target {
                     continue;
                 }
                 let val = tok.value.as_str();
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
                 if !end_of_opts {
                     if val == "--" {
                         end_of_opts = true;
                         continue;
                     }
+                    if val.starts_with("--") {
+                        if !val.contains('=') && !is_known_list_bool_long_flag(val) {
+                            skip_next = true;
+                        }
+                        continue;
+                    }
                     if val.starts_with('-') && val.len() > 1 {
+                        if !val[1..].chars().all(is_known_list_bool_short_flag) {
+                            skip_next = true;
+                        }
                         continue;
                     }
                 }
@@ -802,6 +806,158 @@ fn segment_defaults_to_cwd(segment: &[ShellToken]) -> bool {
         },
         _ => false,
     }
+}
+
+fn is_known_search_bool_short_flag(c: char) -> bool {
+    matches!(
+        c,
+        'r' | 'R'
+            | 'n'
+            | 'N'
+            | 'i'
+            | 'l'
+            | 'L'
+            | 'c'
+            | 'v'
+            | 'w'
+            | 'x'
+            | 'F'
+            | 'E'
+            | 'P'
+            | 'G'
+            | 'H'
+            | 'h'
+            | 's'
+            | 'q'
+            | 'o'
+            | 'a'
+            | 'I'
+            | 'S'
+            | 'u'
+            | 'U'
+            | 'z'
+            | 'Z'
+            | '0'
+            | 'b'
+            | 'p'
+    )
+}
+
+fn is_known_search_bool_long_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--recursive"
+            | "--dereference-recursive"
+            | "--line-number"
+            | "--no-line-number"
+            | "--ignore-case"
+            | "--case-sensitive"
+            | "--smart-case"
+            | "--fixed-strings"
+            | "--extended-regexp"
+            | "--perl-regexp"
+            | "--word-regexp"
+            | "--line-regexp"
+            | "--invert-match"
+            | "--files-with-matches"
+            | "--files-without-match"
+            | "--count"
+            | "--count-matches"
+            | "--quiet"
+            | "--silent"
+            | "--only-matching"
+            | "--with-filename"
+            | "--no-filename"
+            | "--hidden"
+            | "--no-ignore"
+            | "--unrestricted"
+            | "--follow"
+            | "--multiline"
+            | "--null"
+            | "--null-data"
+            | "--text"
+            | "--binary"
+            | "--heading"
+            | "--no-heading"
+            | "--vimgrep"
+            | "--json"
+            | "--stats"
+            | "--files"
+    )
+}
+
+fn is_known_fd_bool_short_flag(c: char) -> bool {
+    matches!(
+        c,
+        'H' | 'I' | 'u' | 's' | 'i' | 'g' | 'F' | 'a' | 'l' | 'L' | 'p' | '0' | '1' | 'q'
+    )
+}
+
+fn is_known_fd_bool_long_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--hidden"
+            | "--no-ignore"
+            | "--no-ignore-vcs"
+            | "--unrestricted"
+            | "--case-sensitive"
+            | "--ignore-case"
+            | "--glob"
+            | "--fixed-strings"
+            | "--absolute-path"
+            | "--list-details"
+            | "--follow"
+            | "--full-path"
+            | "--print0"
+            | "--quiet"
+    )
+}
+
+fn is_known_list_bool_short_flag(c: char) -> bool {
+    matches!(
+        c,
+        'R' | 'r'
+            | 'l'
+            | 'a'
+            | 'A'
+            | 'h'
+            | 's'
+            | 'S'
+            | 't'
+            | '1'
+            | 'd'
+            | 'F'
+            | 'f'
+            | 'i'
+            | 'k'
+            | 'm'
+            | 'n'
+            | 'o'
+            | 'p'
+            | 'q'
+            | 'u'
+            | 'x'
+            | 'c'
+            | 'b'
+    )
+}
+
+fn is_known_list_bool_long_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--recursive"
+            | "--all"
+            | "--almost-all"
+            | "--human-readable"
+            | "--reverse"
+            | "--classify"
+            | "--directory"
+            | "--summarize"
+            | "--bytes"
+            | "--apparent-size"
+            | "--one-file-system"
+            | "--full-time"
+    )
 }
 
 fn strip_file_url_prefix(s: &str) -> Option<&str> {

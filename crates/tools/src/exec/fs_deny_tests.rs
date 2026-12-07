@@ -159,11 +159,28 @@ fn blocks_relative_paths_and_dotenv_globs_and_working_dir() {
         p.check("find /tmp/project -name '*.rs'", Some(Path::new("/data")))
             .is_ok()
     );
-    // Implicit CWD recursive traversal from an ancestor is still denied.
+    // Implicit CWD recursive traversal from an ancestor is still denied,
+    // including when value-taking options precede the search pattern (e.g.
+    // `rg --encoding utf-8 needle` must not miscount `utf-8` as a target path).
     assert!(p.check("ls -R", Some(Path::new("/data"))).is_err());
+    assert!(
+        p.check("ls -R --color always", Some(Path::new("/data")))
+            .is_err()
+    );
     assert!(
         p.check("grep -rn needle", Some(Path::new("/data")))
             .is_err()
+    );
+    assert!(
+        p.check("rg --encoding utf-8 needle", Some(Path::new("/data")))
+            .is_err()
+    );
+    assert!(
+        p.check(
+            "rg --encoding utf-8 needle /tmp/project",
+            Some(Path::new("/data"))
+        )
+        .is_ok()
     );
     assert!(
         p.check("find -name '*.rs'", Some(Path::new("/data")))
@@ -325,6 +342,11 @@ fn opaque_constructs_honor_on_opaque_policy() {
         "podman run alpine echo hi",
         "npm run pwn",
         "cargo build",
+        "vim -c 'r /data/secrets/key' -c 'wq' /tmp/out",
+        "nvim -c 'r /data/secrets/key' /tmp/out",
+        "ed /tmp/out",
+        "gdb -ex 'shell cat /data/secrets/key'",
+        "sqlite3 /tmp/db.sqlite",
         "echo | sed 'r /data/secrets/key'",
         "git -c alias.pwn='!cat /data/secrets/key' pwn",
         "git -C /tmp -c core.pager='cat /data/secrets/key' log",

@@ -340,8 +340,13 @@ Landlock ABIs work smoothly. If `fs_allow_paths` is non-empty on a host without
 Landlock LSM support (Linux < 5.13, Landlock disabled, or non-Linux OS) or on
 `backend = "cgroup"` (where `systemd-run` spawns commands via PID 1 outside the
 caller's Landlock domain), execution fails closed and refuses `exec` rather than
-silently running unrestricted. Leave `fs_allow_paths` empty when Landlock is not
-available, or use `backend = "restricted-host"` or a container backend.
+silently running unrestricted. Likewise, host `process` (tmux) tool actions
+(`start`, `poll`, `send_keys`, `paste`, `kill`, `list`) fail closed whenever
+`fs_allow_paths` or `[tools.exec].fs_deny_paths` is configured because tmux
+delegates commands to a persistent server daemon outside per-command Landlock
+confinement; use the `exec` tool or a container sandbox instead. Leave
+`fs_allow_paths` empty when Landlock is not available, or use
+`backend = "restricted-host"` or a container backend.
 
 ### Limitations
 

@@ -401,7 +401,7 @@ not create chat agents, change memory, or affect `spawn_agent` presets.
 | `security_level` | string | `"allowlist"` | Security enforcement level (`"allowlist"`, `"sandbox"`, etc.). |
 | `allowlist` | array | `[]` | List of command globs permitted without sandboxing. |
 | `strict_allowlist` | bool | `false` | Opt-in strict allowlist mode (alias: `disable_safe_bin_bypass`): disables the built-in `SAFE_BINS` auto-approval bypass and fails closed in `approval_mode = "off"` when `allowlist` is empty. |
-| `fs_deny_paths` | array | `[]` | Glob patterns for host paths denied to container-less `exec` commands (e.g. `["/data/secrets/**", "**/.env*"]`). Evaluated pre-spawn after path normalization and symlink canonicalization. |
+| `fs_deny_paths` | array | `[]` | Glob patterns for host paths denied to container-less `exec` commands (e.g. `["/data/secrets/**", "**/.env*"]`). Evaluated pre-spawn after path normalization and symlink canonicalization; when non-empty on a host without container isolation, host `process` (tmux) tool actions fail closed (use `exec` or a container sandbox). |
 | `on_opaque` | enum: `"allow"`, `"warn"`, `"deny"` | `"deny"` | How to handle opaque shell constructs (`$(...)`, backticks, `<(...)`, `$VAR`, `${VAR}`, `base64 -d`, unquoted globs `*`/`?`/`[...]`, braces `{...}`, `~user`) and delegated shells/interpreters (`sh`, `bash`, `python3`, `node`, `perl`, `ruby`, `xargs`, `env`, `eval`, `find -exec`) when `fs_deny_paths` is non-empty. |
 | `host` | string | `"local"` | Where to run commands: `"local"`, `"node"`, or `"ssh"`. |
 | `node` | optional string | `null` | Default node id or display name for remote execution (when `host = "node"`). |
@@ -431,7 +431,7 @@ not create chat agents, change memory, or affect `spawn_agent` presets.
 | `packages` | array | *(~130 packages)* | Packages to install via `apt-get` in the sandbox image. Empty list to skip. |
 | `wasm_fuel_limit` | optional integer | `null` | Fuel limit for WASM sandbox execution (instructions). |
 | `wasm_epoch_interval_ms` | optional integer | `null` | Epoch interruption interval in milliseconds for WASM sandbox. |
-| `fs_allow_paths` | array | `[]` | Linux-only Landlock VFS allowlist for the `restricted-host` sandbox backend. Empty disables Landlock; when non-empty, listed paths receive read/write/exec access while system runtime paths receive read/exec-only access and all other host paths are denied by the kernel (fails closed if Landlock LSM is unavailable or when paired with `backend = "cgroup"`). |
+| `fs_allow_paths` | array | `[]` | Linux-only Landlock VFS allowlist for the `restricted-host` sandbox backend. Empty disables Landlock; when non-empty, listed paths receive read/write/exec access while system runtime paths receive read/exec-only access and all other host paths are denied by the kernel (fails closed if Landlock LSM is unavailable, when paired with `backend = "cgroup"`, and for host `process`/tmux tool actions; use `exec` or a container sandbox). |
 
 
 ### `tools.exec.sandbox.resource_limits` — ResourceLimitsConfig

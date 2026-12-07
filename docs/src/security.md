@@ -125,6 +125,14 @@ static argv scanning cannot resolve. Quoted literals (such as `grep "foo*" file`
 remain allowed. Set `on_opaque = "warn"` or `"allow"` only if you intentionally
 need those constructs alongside `fs_deny_paths`.
 
+**Host `process` (tmux) tool restriction:** When `fs_deny_paths` (or
+`[tools.exec.sandbox].fs_allow_paths`) is non-empty on a container-less host,
+every host `process` tool action (`start`, `poll`, `send_keys`, `paste`,
+`kill`, `list`) fails closed because stateful tmux panes can assemble commands
+across separate keystrokes or delegate execution to an unconfined host tmux
+server. Use the `exec` tool (or a container sandbox) when these host filesystem
+policies are enabled.
+
 **Caveat:** Static argv scanning is defense-in-depth, not a kernel isolation
 boundary against adversarial obfuscation. On Linux without containers, pair it
 with `[tools.exec.sandbox].fs_allow_paths` (Landlock VFS isolation) or run
