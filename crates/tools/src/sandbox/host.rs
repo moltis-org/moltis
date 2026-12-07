@@ -49,8 +49,23 @@ pub(crate) async fn provision_packages(
             stderr = %stderr.trim(),
             "package provisioning failed (non-fatal)"
         );
+        if cli == "container" && is_dns_resolution_error(&stderr) {
+            warn!(
+                container = container_name,
+                "apple container DNS resolution failed during package provisioning; \
+                 if behind a corporate proxy (e.g. Zscaler), set HTTP_PROXY/HTTPS_PROXY/NO_PROXY \
+                 or MOLTIS_SANDBOX_DNS=<dns-ip>, or switch [tools.exec.sandbox] backend = \"docker\""
+            );
+        }
     }
     Ok(())
+}
+
+pub(crate) fn is_dns_resolution_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("temporary failure resolving")
+        || lower.contains("could not resolve")
+        || lower.contains("name or service not known")
 }
 
 /// Check whether the current process is running as root (UID 0).

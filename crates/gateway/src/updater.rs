@@ -4,7 +4,7 @@
 //! - Binary installs: download tarball, verify checksum, replace binary.
 //! - Homebrew: run `brew upgrade moltis`.
 //! - Package managers (deb/rpm/arch/snap): return the manual command.
-//! - Docker: replace binary in-place + warn about image persistence.
+//! - Docker / containers: return the container image upgrade command.
 
 use std::{
     io::Read,
@@ -21,6 +21,14 @@ static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 const GITHUB_REPO: &str = "moltis-org/moltis";
 const GPG_KEY_URL: &str = "https://pen.so/gpg.asc";
+/// Official published container image for Docker/Podman deployments.
+pub const DOCKER_IMAGE: &str = "ghcr.io/moltis-org/moltis:latest";
+
+/// Upgrade command shown for container/Docker installations.
+#[must_use]
+pub fn docker_update_command() -> String {
+    format!("docker pull {DOCKER_IMAGE}")
+}
 
 // ── Types ────────────────────────────────────────────────────
 
@@ -138,17 +146,45 @@ fn probe_package_manager(cmd: &str, args: &[&str]) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-fn is_running_in_container() -> bool {
-    if Path::new("/.dockerenv").exists() {
+/// Detect whether the gateway is running inside a container (Docker, Podman,
+/// Kubernetes, or cloud container platform).
+#[must_use]
+pub fn is_running_in_container() -> bool {
+    let dockerenv = Path::new("/.dockerenv").exists();
+    let containerenv = Path::new("/run/.containerenv").exists();
+    let container_var = std::env::var("container").ok();
+    let deploy_platform = std::env::var("MOLTIS_DEPLOY_PLATFORM").ok();
+    let cgroup = std::fs::read_to_string("/proc/1/cgroup").ok();
+    is_container_env(
+        dockerenv,
+        containerenv,
+        container_var.as_deref(),
+        deploy_platform.as_deref(),
+        cgroup.as_deref(),
+    )
+}
+
+fn is_container_env(
+    dockerenv: bool,
+    containerenv: bool,
+    container_var: Option<&str>,
+    deploy_platform: Option<&str>,
+    cgroup: Option<&str>,
+) -> bool {
+    if dockerenv || containerenv {
         return true;
     }
-    if std::env::var_os("container").is_some() {
+    if container_var.is_some_and(|v| !v.trim().is_empty()) {
         return true;
     }
-    if let Ok(cgroup) = std::fs::read_to_string("/proc/1/cgroup")
+    if deploy_platform.is_some_and(|v| !v.trim().is_empty()) {
+        return true;
+    }
+    if let Some(cgroup) = cgroup
         && (cgroup.contains("docker")
             || cgroup.contains("kubepods")
-            || cgroup.contains("containerd"))
+            || cgroup.contains("containerd")
+            || cgroup.contains("podman"))
     {
         return true;
     }
@@ -230,9 +266,8 @@ async fn perform_update_inner(
     let method = detect_install_method();
 
     match method {
-        InstallMethod::Binary | InstallMethod::Docker => {
-            do_binary_update(client, current, &target, method).await
-        },
+        InstallMethod::Binary => do_binary_update(client, current, &target, method).await,
+        InstallMethod::Docker => Ok(manual_command(method, &target, &docker_update_command())),
         InstallMethod::Homebrew => do_homebrew_update(current, &target),
         InstallMethod::Deb => Ok(manual_command(
             method,
@@ -739,5 +774,68 @@ mod tests {
                 .is_err()
         );
         UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn is_container_env_detects_all_container_markers() {
+        assert!(!is_container_env(false, false, None, None, None));
+        assert!(!is_container_env(
+            false,
+            false,
+            Some("  "),
+            Some(""),
+            Some("0::/")
+        ));
+        assert!(is_container_env(true, false, None, None, None));
+        assert!(is_container_env(false, true, None, None, None));
+        assert!(is_container_env(false, false, Some("podman"), None, None));
+        assert!(is_container_env(false, false, None, Some("fly"), None));
+        assert!(is_container_env(
+            false,
+            false,
+            None,
+            None,
+            Some("12:memory:/docker/abcdef")
+        ));
+        assert!(is_container_env(
+            false,
+            false,
+            None,
+            None,
+            Some("0::/kubepods.slice/pod123")
+        ));
+        assert!(is_container_env(
+            false,
+            false,
+            None,
+            None,
+            Some("0::/system.slice/containerd.service")
+        ));
+        assert!(is_container_env(
+            false,
+            false,
+            None,
+            None,
+            Some("0::/user.slice/libpod-podman")
+        ));
+    }
+
+    #[test]
+    fn docker_update_command_points_to_official_image() {
+        let cmd = docker_update_command();
+        assert_eq!(cmd, "docker pull ghcr.io/moltis-org/moltis:latest");
+        let outcome = manual_command(InstallMethod::Docker, "20260604.01", &cmd);
+        match outcome {
+            UpdateOutcome::ManualRequired {
+                method,
+                command,
+                version,
+            } => {
+                assert_eq!(method, InstallMethod::Docker);
+                assert_eq!(command, "docker pull ghcr.io/moltis-org/moltis:latest");
+                assert_eq!(version, "20260604.01");
+            },
+            _ => panic!("expected ManualRequired for Docker"),
+        }
     }
 }

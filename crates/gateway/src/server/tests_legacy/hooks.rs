@@ -561,3 +561,58 @@ async fn seed_dcg_guard_hook_logs_status_even_if_mkdir_fails() {
 
     seed_dcg_guard_hook().await;
 }
+
+#[test]
+fn dcg_guard_hook_md_restricts_to_unix_oses() {
+    let parsed = moltis_plugins::hook_metadata::parse_hook_md(
+        DCG_GUARD_HOOK_MD,
+        std::path::Path::new("/tmp/dcg-guard"),
+    )
+    .expect("DCG_GUARD_HOOK_MD should parse");
+    assert_eq!(parsed.metadata.name, "dcg-guard");
+    assert_eq!(parsed.metadata.requires.os, vec![
+        "macos".to_string(),
+        "linux".to_string()
+    ]);
+
+    let win = moltis_plugins::hook_eligibility::check_hook_eligibility_for_os(
+        &parsed.metadata,
+        "windows",
+    );
+    assert!(!win.eligible);
+    assert!(win.missing_os);
+
+    let linux =
+        moltis_plugins::hook_eligibility::check_hook_eligibility_for_os(&parsed.metadata, "linux");
+    assert!(linux.eligible);
+    assert!(!linux.missing_os);
+
+    let macos =
+        moltis_plugins::hook_eligibility::check_hook_eligibility_for_os(&parsed.metadata, "macos");
+    assert!(macos.eligible);
+    assert!(!macos.missing_os);
+}
+
+#[tokio::test]
+async fn seed_dcg_guard_hook_refreshes_hook_md_missing_os_requirement() {
+    let _guard = LocalModelConfigTestGuard::new();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    moltis_config::set_data_dir(tmp.path().to_path_buf());
+
+    let hook_dir = tmp.path().join("hooks/dcg-guard");
+    std::fs::create_dir_all(&hook_dir).expect("create hook dir");
+
+    // Pre-fix HOOK.md has the uv install instructions but no `[requires] os = [...]`.
+    let legacy_hook_md = "+++\nname = \"dcg-guard\"\nevents = [\"BeforeToolCall\"]\ncommand = \"./handler.sh\"\n+++\n\n\
+         uv tool install destructive-command-guard\n";
+    let hook_md_path = hook_dir.join("HOOK.md");
+    std::fs::write(&hook_md_path, legacy_hook_md).expect("seed legacy HOOK.md");
+
+    seed_dcg_guard_hook().await;
+
+    let refreshed = std::fs::read_to_string(&hook_md_path).expect("read refreshed HOOK.md");
+    assert!(
+        refreshed.contains(r#"os = ["macos", "linux"]"#),
+        "expected refreshed HOOK.md to declare Unix OS requirement, got:\n{refreshed}"
+    );
+}

@@ -93,6 +93,9 @@ emoji = "🛡️"
 events = ["BeforeToolCall"]
 command = "./handler.sh"
 timeout = 5
+
+[requires]
+os = ["macos", "linux"]
 +++
 
 # Destructive Command Guard (dcg)

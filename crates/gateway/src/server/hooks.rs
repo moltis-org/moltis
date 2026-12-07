@@ -32,6 +32,9 @@ pub(crate) const DCG_GUARD_HANDLER_FINGERPRINT: &str = "export PATH=";
 /// Marker string that must be present in an up-to-date seeded `HOOK.md`.
 pub(crate) const DCG_GUARD_HOOK_MD_FINGERPRINT: &str = "uv tool install destructive-command-guard";
 
+/// Marker string ensuring seeded `dcg-guard/HOOK.md` restricts the bash handler to Unix OSes.
+pub(crate) const DCG_GUARD_HOOK_MD_OS_FINGERPRINT: &str = r#"os = ["macos", "linux"]"#;
+
 /// Seed the `dcg-guard` hook into `~/.moltis/hooks/dcg-guard/` on first run,
 /// and refresh on-disk files that predate the PATH-fix in #626.
 pub(crate) async fn seed_dcg_guard_hook() {
@@ -63,7 +66,10 @@ pub(crate) async fn seed_dcg_guard_hook() {
             warn!(path = %hook_md.display(), "refusing to overwrite symlinked dcg-guard HOOK.md");
         } else {
             let hook_md_needs_write = match std::fs::read_to_string(&hook_md) {
-                Ok(existing) => !existing.contains(DCG_GUARD_HOOK_MD_FINGERPRINT),
+                Ok(existing) => {
+                    !existing.contains(DCG_GUARD_HOOK_MD_FINGERPRINT)
+                        || !existing.contains(DCG_GUARD_HOOK_MD_OS_FINGERPRINT)
+                },
                 Err(_) => true,
             };
             if hook_md_needs_write && let Err(e) = std::fs::write(&hook_md, DCG_GUARD_HOOK_MD) {
@@ -124,13 +130,20 @@ fn resolve_dcg_binary() -> Option<PathBuf> {
         }
     }
 
-    let existing = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
-    for entry in existing.split(':').filter(|s| !s.is_empty()) {
-        dirs.push(PathBuf::from(entry));
+    if let Some(existing) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&existing).filter(|p| !p.as_os_str().is_empty()));
+    } else if cfg!(unix) {
+        dirs.push(PathBuf::from("/usr/bin"));
+        dirs.push(PathBuf::from("/bin"));
     }
 
+    let bin_name = if cfg!(windows) {
+        "dcg.exe"
+    } else {
+        "dcg"
+    };
     for dir in dirs {
-        let candidate = dir.join("dcg");
+        let candidate = dir.join(bin_name);
         if candidate.is_file() {
             #[cfg(unix)]
             {
@@ -154,6 +167,11 @@ fn resolve_dcg_binary() -> Option<PathBuf> {
 
 /// Emit a single startup log line describing whether the dcg-guard is active.
 async fn log_dcg_guard_status() {
+    if cfg!(windows) {
+        tracing::debug!("dcg-guard: skipped on Windows (requires Unix bash handler)");
+        return;
+    }
+
     let Some(path) = resolve_dcg_binary() else {
         tracing::warn!(
             "dcg-guard: 'dcg' not found on PATH; destructive command guard is INACTIVE. \

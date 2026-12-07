@@ -9,9 +9,7 @@ use {
 };
 
 #[cfg(any(target_os = "macos", test))]
-use super::types::APPLE_CONTAINER_SAFE_WORKDIR;
-#[cfg(target_os = "macos")]
-use super::types::ResourceLimits;
+use super::types::{APPLE_CONTAINER_SAFE_WORKDIR, ResourceLimits};
 use {
     super::types::{
         GO_TOOL_INSTALLS, GOGCLI_MODULE_PATH, GOGCLI_VERSION, SANDBOX_HOME_DIR,
@@ -100,7 +98,197 @@ WORKDIR {SANDBOX_HOME_DIR}\n"
     )
 }
 
-#[cfg(target_os = "macos")]
+/// Standard proxy environment variables forwarded into container builds and runs.
+pub(crate) const PROXY_ENV_KEYS: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+];
+
+/// Environment variable providing comma- or whitespace-separated DNS server IPs
+/// for Apple Container builds and runs (e.g. `MOLTIS_SANDBOX_DNS=1.1.1.1,8.8.8.8`).
+pub(crate) const SANDBOX_DNS_ENV: &str = "MOLTIS_SANDBOX_DNS";
+
+/// Collect non-empty proxy environment variables using the given lookup function.
+pub(crate) fn collect_proxy_env_from(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    PROXY_ENV_KEYS
+        .iter()
+        .filter_map(|key| {
+            let value = lookup(key)?;
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            Some(((*key).to_string(), trimmed.to_string()))
+        })
+        .collect()
+}
+
+/// Collect non-empty proxy environment variables from the host process environment.
+pub(crate) fn collect_host_proxy_env() -> Vec<(String, String)> {
+    collect_proxy_env_from(|key| std::env::var(key).ok())
+}
+
+/// Parse and validate comma/whitespace-separated DNS server IP addresses.
+///
+/// Rejects malformed tokens, loopback addresses (`127.0.0.0/8`, `::1`), and
+/// unspecified addresses (`0.0.0.0`, `::`) so container VMs never receive
+/// broken host-loopback resolvers or injected CLI flags.
+pub(crate) fn parse_sandbox_dns_servers(raw: &str) -> Vec<String> {
+    let mut servers = Vec::new();
+    let mut seen = HashSet::new();
+    for token in raw.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match trimmed.parse::<std::net::IpAddr>() {
+            Ok(ip) if !ip.is_loopback() && !ip.is_unspecified() => {
+                let normalized = ip.to_string();
+                if seen.insert(normalized.clone()) {
+                    servers.push(normalized);
+                }
+            },
+            Ok(ip) => {
+                warn!(
+                    dns = %ip,
+                    "ignoring loopback/unspecified DNS server in {SANDBOX_DNS_ENV}"
+                );
+            },
+            Err(_) => {
+                warn!(
+                    dns = trimmed,
+                    "ignoring invalid DNS server IP in {SANDBOX_DNS_ENV}"
+                );
+            },
+        }
+    }
+    servers
+}
+
+/// Read configured sandbox DNS server IPs from `MOLTIS_SANDBOX_DNS`.
+pub(crate) fn collect_sandbox_dns_servers() -> Vec<String> {
+    std::env::var(SANDBOX_DNS_ENV)
+        .ok()
+        .map(|raw| parse_sandbox_dns_servers(&raw))
+        .unwrap_or_default()
+}
+
+/// Build `--build-arg` flags for proxy env vars and optional `--dns` flags
+/// for container image builds.
+pub(crate) fn container_build_proxy_args(
+    proxy_env: &[(String, String)],
+    dns_servers: &[String],
+    include_dns: bool,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    for (key, value) in proxy_env {
+        args.extend(["--build-arg".to_string(), format!("{key}={value}")]);
+    }
+    if include_dns {
+        for dns in dns_servers {
+            args.extend(["--dns".to_string(), dns.clone()]);
+        }
+    }
+    args
+}
+
+/// Build argument vector for `<cli> build` with host proxy `--build-arg`
+/// forwarding and, for Apple Container (`cli == "container"`), optional
+/// `--dns` server flags.
+pub(crate) fn container_build_args(
+    cli: &str,
+    tag: &str,
+    dockerfile_path: &std::path::Path,
+    context_dir: &std::path::Path,
+    proxy_env: &[(String, String)],
+    dns_servers: &[String],
+) -> Vec<String> {
+    let mut args = vec!["build".to_string()];
+    args.extend(container_build_proxy_args(
+        proxy_env,
+        dns_servers,
+        cli == "container",
+    ));
+    args.extend([
+        "-t".to_string(),
+        tag.to_string(),
+        "-f".to_string(),
+        dockerfile_path.display().to_string(),
+        context_dir.display().to_string(),
+    ]);
+    args
+}
+
+/// Convenience wrapper that builds `<cli> build` args using the current host's
+/// proxy environment variables and (for Apple Container) `MOLTIS_SANDBOX_DNS`.
+pub(crate) fn host_container_build_args(
+    cli: &str,
+    tag: &str,
+    dockerfile_path: &std::path::Path,
+    context_dir: &std::path::Path,
+) -> Vec<String> {
+    let proxy_env = collect_host_proxy_env();
+    let dns_servers = if cli == "container" {
+        collect_sandbox_dns_servers()
+    } else {
+        Vec::new()
+    };
+    container_build_args(
+        cli,
+        tag,
+        dockerfile_path,
+        context_dir,
+        &proxy_env,
+        &dns_servers,
+    )
+}
+
+/// Build argument vector for Podman BuildKit `--output type=docker,dest=...`
+/// export builds with host proxy `--build-arg` forwarding.
+pub(crate) fn podman_export_build_args(
+    tag: &str,
+    tar_path: &std::path::Path,
+    dockerfile_path: &std::path::Path,
+    context_dir: &std::path::Path,
+    proxy_env: &[(String, String)],
+) -> Vec<String> {
+    let mut args = vec!["build".to_string()];
+    args.extend(container_build_proxy_args(proxy_env, &[], false));
+    args.extend([
+        "--output".to_string(),
+        format!("type=docker,dest={}", tar_path.display()),
+        "-t".to_string(),
+        tag.to_string(),
+        "-f".to_string(),
+        dockerfile_path.display().to_string(),
+        context_dir.display().to_string(),
+    ]);
+    args
+}
+
+/// Convenience wrapper for Podman BuildKit export builds using host proxy env vars.
+pub(crate) fn host_podman_export_build_args(
+    tag: &str,
+    tar_path: &std::path::Path,
+    dockerfile_path: &std::path::Path,
+    context_dir: &std::path::Path,
+) -> Vec<String> {
+    podman_export_build_args(
+        tag,
+        tar_path,
+        dockerfile_path,
+        context_dir,
+        &collect_host_proxy_env(),
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
 const APPLE_CONTAINER_FALLBACK_SLEEP_SECONDS: u64 = 2_147_483_647;
 
 #[cfg(any(target_os = "macos", test))]
@@ -108,20 +296,33 @@ fn apple_container_wrap_shell_command(shell_command: String) -> String {
     format!("mkdir -p {SANDBOX_HOME_DIR} && {shell_command}")
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn apple_container_bootstrap_command() -> String {
     apple_container_wrap_shell_command(format!(
         "if command -v gnusleep >/dev/null 2>&1; then exec gnusleep infinity; else exec sleep {APPLE_CONTAINER_FALLBACK_SLEEP_SECONDS}; fi"
     ))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", test))]
 pub(crate) fn apple_container_run_args(
     name: &str,
     image: &str,
     tz: Option<&str>,
     volumes: &[String],
     resource_limits: &ResourceLimits,
+) -> Result<Vec<String>> {
+    apple_container_run_args_with_network(name, image, tz, volumes, resource_limits, &[], &[])
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn apple_container_run_args_with_network(
+    name: &str,
+    image: &str,
+    tz: Option<&str>,
+    volumes: &[String],
+    resource_limits: &ResourceLimits,
+    proxy_env: &[(String, String)],
+    dns_servers: &[String],
 ) -> Result<Vec<String>> {
     validate_apple_container_resource_limits(resource_limits)?;
 
@@ -136,6 +337,12 @@ pub(crate) fn apple_container_run_args(
 
     if let Some(tz) = tz {
         args.extend(["-e".to_string(), format!("TZ={tz}")]);
+    }
+    for (key, value) in proxy_env {
+        args.extend(["-e".to_string(), format!("{key}={value}")]);
+    }
+    for dns in dns_servers {
+        args.extend(["--dns".to_string(), dns.clone()]);
     }
     if let Some(ref memory) = resource_limits.memory_limit {
         args.extend(["--memory".to_string(), memory.clone()]);
@@ -159,7 +366,7 @@ pub(crate) fn apple_container_run_args(
     Ok(args)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn validate_apple_container_resource_limits(
     resource_limits: &ResourceLimits,
 ) -> Result<()> {

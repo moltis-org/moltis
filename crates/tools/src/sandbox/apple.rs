@@ -18,11 +18,11 @@ use tokio::sync::{Mutex, RwLock};
 
 #[cfg(target_os = "macos")]
 use super::containers::{
-    ContainerRunState, apple_container_exec_args, apple_container_run_args,
-    apple_container_run_state_from_inspect, is_apple_container_daemon_stale_error,
-    is_apple_container_exists_error, is_apple_container_service_error,
-    rebuildable_sandbox_image_tag, sandbox_image_exists, unmark_zombie,
-    validate_apple_container_resource_limits,
+    ContainerRunState, apple_container_exec_args, apple_container_run_args_with_network,
+    apple_container_run_state_from_inspect, collect_host_proxy_env, collect_sandbox_dns_servers,
+    is_apple_container_daemon_stale_error, is_apple_container_exists_error,
+    is_apple_container_service_error, rebuildable_sandbox_image_tag, sandbox_image_exists,
+    unmark_zombie, validate_apple_container_resource_limits,
 };
 #[cfg(target_os = "macos")]
 use super::host::provision_packages;
@@ -479,9 +479,23 @@ impl AppleContainerSandbox {
         tz: Option<&str>,
         volumes: &[String],
         resource_limits: &ResourceLimits,
+        network: NetworkPolicy,
     ) -> std::result::Result<(), CreateError> {
-        let args = apple_container_run_args(name, image, tz, volumes, resource_limits)
-            .map_err(|error| CreateError::Other(error.to_string()))?;
+        let (proxy_env, dns_servers) = if network == NetworkPolicy::Blocked {
+            (Vec::new(), Vec::new())
+        } else {
+            (collect_host_proxy_env(), collect_sandbox_dns_servers())
+        };
+        let args = apple_container_run_args_with_network(
+            name,
+            image,
+            tz,
+            volumes,
+            resource_limits,
+            &proxy_env,
+            &dns_servers,
+        )
+        .map_err(|error| CreateError::Other(error.to_string()))?;
 
         let output = tokio::process::Command::new("container")
             .args(&args)
@@ -887,8 +901,15 @@ impl Sandbox for AppleContainerSandbox {
 
             // Phase 2: Create a new container.
             info!(name, image = %image, attempt, "creating apple container");
-            match Self::run_container(&name, &image, tz, &volumes, &self.config.resource_limits)
-                .await
+            match Self::run_container(
+                &name,
+                &image,
+                tz,
+                &volumes,
+                &self.config.resource_limits,
+                self.config.network,
+            )
+            .await
             {
                 Ok(()) => {},
                 Err(CreateError::AlreadyExists) => {
