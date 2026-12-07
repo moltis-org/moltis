@@ -94,9 +94,10 @@ LLMs. These controls apply **per agent run** (not per iteration within a run)
 and are available on agent presets, `spawn_agent`, and `cron` `agentTurn`
 payloads.
 
-- `active_tools` filters the tool schemas visible to the agent when non-empty.
-  An empty array (`[]`) is treated as no override so preset/default tools are
-  preserved; use `tool_choice: { "type": "none" }` to disable all tools.
+- `active_tools` filters the tool schemas visible to the agent. In `spawn_agent`
+  tool calls, an empty array (`[]`) or `null` is ignored so preset/default tools
+  are preserved; in preset config, prefer `tool_choice: { "type": "none" }` to
+  disable all tools explicitly.
 - `tool_choice` controls provider-level tool selection:
   - `auto` — model decides (default).
   - `any` — model must call some tool but chooses which one.

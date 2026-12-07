@@ -61,6 +61,41 @@ const DELEGATE_TOOLS: &[&str] = &[
 /// Callback for emitting events from the sub-agent back to the parent UI.
 pub type OnSpawnEvent = Arc<dyn Fn(RunnerEvent) + Send + Sync>;
 
+/// Resolved provider handle plus optional `ProviderChain` reference so callers
+/// can inspect which fallback model actually answered after execution.
+struct ResolvedProvider {
+    provider: Arc<dyn LlmProvider>,
+    chain: Option<Arc<ProviderChain>>,
+}
+
+impl ResolvedProvider {
+    fn single(provider: Arc<dyn LlmProvider>) -> Self {
+        Self {
+            provider,
+            chain: None,
+        }
+    }
+
+    fn chained(chain: Arc<ProviderChain>) -> Self {
+        let provider: Arc<dyn LlmProvider> = Arc::clone(&chain) as Arc<dyn LlmProvider>;
+        Self {
+            provider,
+            chain: Some(chain),
+        }
+    }
+
+    fn primary_model_id(&self) -> String {
+        self.provider.id().to_string()
+    }
+
+    fn active_model_id(&self) -> String {
+        self.chain
+            .as_deref()
+            .map_or_else(|| self.provider.id(), ProviderChain::last_used_model)
+            .to_string()
+    }
+}
+
 /// Dependencies for building policy-aware session tools in sub-agents.
 #[derive(Clone)]
 pub struct SessionDeps {
@@ -267,7 +302,7 @@ impl SpawnAgentTool {
         explicit_model: Option<&str>,
         preset: Option<&AgentPreset>,
         preset_name: Option<&str>,
-    ) -> crate::Result<Arc<dyn LlmProvider>> {
+    ) -> crate::Result<ResolvedProvider> {
         let model_id = explicit_model
             .map(str::to_string)
             .or_else(|| preset.and_then(|p| p.model.clone()));
@@ -367,9 +402,9 @@ impl SpawnAgentTool {
         primary: Arc<dyn LlmProvider>,
         raw_fallbacks: Vec<Arc<dyn LlmProvider>>,
         preset: Option<&AgentPreset>,
-    ) -> Arc<dyn LlmProvider> {
+    ) -> ResolvedProvider {
         if raw_fallbacks.is_empty() {
-            return primary;
+            return ResolvedProvider::single(primary);
         }
 
         let mut seen = HashSet::new();
@@ -391,9 +426,9 @@ impl SpawnAgentTool {
         }
 
         if chain.len() == 1 {
-            primary
+            ResolvedProvider::single(primary)
         } else {
-            Arc::new(ProviderChain::new(chain))
+            ResolvedProvider::chained(Arc::new(ProviderChain::new(chain)))
         }
     }
 }
@@ -657,7 +692,7 @@ impl AgentTool for SpawnAgentTool {
         }
 
         // Resolve provider (with preset/global failover chain and reasoning_effort).
-        let provider = self
+        let resolved_provider = self
             .resolve_provider(
                 explicit_model.as_deref(),
                 preset.as_ref(),
@@ -665,8 +700,8 @@ impl AgentTool for SpawnAgentTool {
             )
             .await?;
 
-        // Capture model ID before provider is moved into the sub-agent loop.
-        let model_id = provider.id().to_string();
+        // Capture initial (primary) model ID for SubAgentStart and running task metadata.
+        let model_id = resolved_provider.primary_model_id();
 
         info!(
             task = %task,
@@ -737,9 +772,7 @@ impl AgentTool for SpawnAgentTool {
         if let Some(ref key) = session_key {
             tool_context["_session_key"] = serde_json::Value::String(key.clone());
         }
-        if let Some(active_tools) = tool_controls.active_tools
-            && !active_tools.is_empty()
-        {
+        if let Some(active_tools) = tool_controls.active_tools {
             tool_context["active_tools"] = serde_json::json!(active_tools);
         }
         if let Some(tool_choice) = tool_controls.tool_choice {
@@ -774,7 +807,7 @@ impl AgentTool for SpawnAgentTool {
             tokio::spawn(async move {
                 let result = Abortable::new(
                     std::panic::AssertUnwindSafe(run_spawned_agent(
-                        provider,
+                        Arc::clone(&resolved_provider.provider),
                         sub_tools,
                         system_prompt,
                         task_for_run.clone(),
@@ -792,6 +825,7 @@ impl AgentTool for SpawnAgentTool {
                         store
                             .complete(&task_id, SpawnTaskUpdate {
                                 text: None,
+                                model: None,
                                 iterations: 0,
                                 tool_calls_made: 0,
                                 error: Some("cancelled by caller".to_string()),
@@ -822,6 +856,12 @@ impl AgentTool for SpawnAgentTool {
                     },
                 };
 
+                let completed_model = if matches!(result, Ok(Ok(_))) {
+                    resolved_provider.active_model_id()
+                } else {
+                    model_for_run
+                };
+
                 let (update, iterations, tool_calls_made) = match result {
                     Ok(Ok(result)) => {
                         let iterations = result.iterations;
@@ -829,6 +869,7 @@ impl AgentTool for SpawnAgentTool {
                         (
                             SpawnTaskUpdate {
                                 text: Some(result.text),
+                                model: Some(completed_model.clone()),
                                 iterations,
                                 tool_calls_made,
                                 error: None,
@@ -840,6 +881,7 @@ impl AgentTool for SpawnAgentTool {
                     Ok(Err(err)) => (
                         SpawnTaskUpdate {
                             text: None,
+                            model: None,
                             iterations: 0,
                             tool_calls_made: 0,
                             error: Some(err.to_string()),
@@ -856,6 +898,7 @@ impl AgentTool for SpawnAgentTool {
                         (
                             SpawnTaskUpdate {
                                 text: None,
+                                model: None,
                                 iterations: 0,
                                 tool_calls_made: 0,
                                 error: Some("sub-agent panicked".to_string()),
@@ -877,7 +920,7 @@ impl AgentTool for SpawnAgentTool {
                 info!(
                     task_id = %task_id,
                     task = %task_for_run,
-                    model = %model_for_run,
+                    model = %completed_model,
                     depth = depth,
                     iterations = iterations,
                     tool_calls = tool_calls_made,
@@ -900,7 +943,7 @@ impl AgentTool for SpawnAgentTool {
                 if let Some(cb) = on_event {
                     cb(RunnerEvent::SubAgentEnd {
                         task: task_for_run,
-                        model: model_for_run,
+                        model: completed_model,
                         depth,
                         iterations,
                         tool_calls_made,
@@ -924,7 +967,7 @@ impl AgentTool for SpawnAgentTool {
         }
 
         let result = run_spawned_agent(
-            provider,
+            Arc::clone(&resolved_provider.provider),
             sub_tools,
             system_prompt,
             task.to_string(),
@@ -933,6 +976,12 @@ impl AgentTool for SpawnAgentTool {
         )
         .await;
 
+        let completed_model = if result.is_ok() {
+            resolved_provider.active_model_id()
+        } else {
+            model_id
+        };
+
         // Emit SubAgentEnd regardless of success/failure.
         let (iterations, tool_calls_made) = match &result {
             Ok(r) => (r.iterations, r.tool_calls_made),
@@ -940,7 +989,7 @@ impl AgentTool for SpawnAgentTool {
         };
         self.emit(RunnerEvent::SubAgentEnd {
             task: task.to_string(),
-            model: model_id.clone(),
+            model: completed_model.clone(),
             depth,
             iterations,
             tool_calls_made,
@@ -965,6 +1014,7 @@ impl AgentTool for SpawnAgentTool {
 
         info!(
             task = %task,
+            model = %completed_model,
             depth = depth,
             iterations = result.iterations,
             tool_calls = result.tool_calls_made,
@@ -976,7 +1026,7 @@ impl AgentTool for SpawnAgentTool {
             "text": result.text,
             "iterations": result.iterations,
             "tool_calls_made": result.tool_calls_made,
-            "model": model_id,
+            "model": completed_model,
             "preset": preset_name,
         }))
     }
@@ -1025,3 +1075,8 @@ async fn run_spawned_agent(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "spawn_agent_tests.rs"]
 mod spawn_agent_tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[path = "spawn_agent_failover_tests.rs"]
+mod spawn_agent_failover_tests;

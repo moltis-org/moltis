@@ -1363,6 +1363,14 @@ fn validate_tool_controls(
     controls: &crate::schema::AgentToolControls,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    if controls.active_tools.as_ref().is_some_and(Vec::is_empty) {
+        diagnostics.push(Diagnostic {
+            severity: Severity::Warning,
+            category: "invalid-value",
+            path: format!("{path_prefix}.active_tools"),
+            message: "empty active_tools hides all tools; prefer tool_choice = { type = \"none\" } to disable tools explicitly".into(),
+        });
+    }
     if let Err((subpath, message)) = controls.validate() {
         diagnostics.push(Diagnostic {
             severity: Severity::Error,

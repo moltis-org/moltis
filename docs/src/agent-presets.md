@@ -184,7 +184,7 @@ auth, billing, and 5xx errors):
    model = "openai-codex::gpt-5.4-mini"
    fallback_models = [
      "github-copilot::gpt-5.4-mini",
-     "openrouter/openai/gpt-4o-mini",
+     "openrouter::openai/gpt-4o-mini",
    ]
    ```
 

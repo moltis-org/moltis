@@ -66,19 +66,14 @@ impl AgentToolControls {
         };
 
         let active_tools = context.get("active_tools").and_then(|value| {
-            value.as_array().and_then(|items| {
-                let names: Vec<String> = items
+            value.as_array().map(|items| {
+                items
                     .iter()
                     .filter_map(serde_json::Value::as_str)
                     .map(str::trim)
                     .filter(|name| !name.is_empty())
                     .map(str::to_string)
-                    .collect();
-                if names.is_empty() {
-                    None
-                } else {
-                    Some(names)
-                }
+                    .collect::<Vec<_>>()
             })
         });
 
@@ -111,7 +106,7 @@ impl AgentToolControls {
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.active_tools.as_ref().is_none_or(Vec::is_empty) && self.tool_choice.is_none()
+        self.active_tools.is_none() && self.tool_choice.is_none()
     }
 
     /// Validate that `tool_choice` and `active_tools` are mutually consistent.
@@ -729,29 +724,24 @@ mod tests {
     }
 
     #[test]
-    fn tool_controls_empty_active_tools_normalizes_to_none() {
-        let empty = serde_json::json!({
+    fn tool_controls_preserves_operator_empty_active_tools_and_ignores_null_tool_choice() {
+        let context = serde_json::json!({
             "active_tools": [],
             "tool_choice": null,
         });
-        let controls = AgentToolControls::from_tool_context(Some(&empty));
-        assert!(controls.active_tools.is_none());
+        let controls = AgentToolControls::from_tool_context(Some(&context));
+        assert_eq!(controls.active_tools, Some(Vec::new()));
         assert!(controls.tool_choice.is_none());
-        assert!(controls.is_empty());
+        assert!(!controls.is_empty());
 
-        let blank = serde_json::json!({
-            "active_tools": ["", "   "],
+        let null_both = serde_json::json!({
+            "active_tools": null,
+            "tool_choice": null,
         });
-        let blank_controls = AgentToolControls::from_tool_context(Some(&blank));
-        assert!(blank_controls.active_tools.is_none());
-        assert!(blank_controls.is_empty());
-
-        let struct_empty = AgentToolControls {
-            active_tools: Some(Vec::new()),
-            tool_choice: None,
-            session_key: None,
-        };
-        assert!(struct_empty.is_empty());
+        let null_controls = AgentToolControls::from_tool_context(Some(&null_both));
+        assert!(null_controls.active_tools.is_none());
+        assert!(null_controls.tool_choice.is_none());
+        assert!(null_controls.is_empty());
     }
 
     #[test]
@@ -761,7 +751,7 @@ mod tests {
 model = "openai-codex::gpt-5.4-mini"
 fallback_models = [
     "github-copilot::gpt-5.4-mini",
-    "openrouter/openai/gpt-4o-mini",
+    "openrouter::openai/gpt-4o-mini",
 ]
 "#,
         )
@@ -770,7 +760,7 @@ fallback_models = [
         assert_eq!(preset.model.as_deref(), Some("openai-codex::gpt-5.4-mini"));
         assert_eq!(preset.fallback_models, vec![
             "github-copilot::gpt-5.4-mini".to_string(),
-            "openrouter/openai/gpt-4o-mini".to_string(),
+            "openrouter::openai/gpt-4o-mini".to_string(),
         ]);
 
         // Omitting fallback_models defaults to empty and skips serialization.

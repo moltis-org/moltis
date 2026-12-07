@@ -375,8 +375,8 @@ loopback_http = true                # Plain HTTP on loopback binds: http://local
 # [agents.presets.research]
 # identity.name = "Researcher"
 # identity.theme = "thorough, skeptical, and evidence-oriented"
-# # model = "anthropic/claude-sonnet-4-6"
-# # fallback_models = ["openai/gpt-5.2", "openrouter/google/gemini-2.5-pro"]
+# # model = "anthropic::claude-sonnet-4-6"
+# # fallback_models = ["openai::gpt-5.2", "openrouter::google/gemini-2.5-pro"]
 # system_prompt_suffix = "..."
 # max_iterations = 16
 # reasoning_effort = "high"        # minimal | low | medium | high | xhigh | max
