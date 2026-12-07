@@ -39,6 +39,33 @@ fn strip_nulls_recursive(map: &mut serde_json::Map<String, serde_json::Value>) {
     }
 }
 
+fn format_media_data_uri(mime_type: &str, data: &str) -> String {
+    if data.starts_with("data:") {
+        data.to_string()
+    } else {
+        format!("data:{mime_type};base64,{data}")
+    }
+}
+
+fn serialize_tool_content(content: &[ToolContent]) -> Vec<serde_json::Value> {
+    content
+        .iter()
+        .map(|block| match block {
+            ToolContent::Image { data, mime_type } => serde_json::json!({
+                "type": "image",
+                "mimeType": mime_type,
+                "data": format_media_data_uri(mime_type, data),
+            }),
+            ToolContent::Audio { data, mime_type } => serde_json::json!({
+                "type": "audio",
+                "mimeType": mime_type,
+                "data": format_media_data_uri(mime_type, data),
+            }),
+            other => serde_json::to_value(other).unwrap_or(serde_json::Value::Null),
+        })
+        .collect()
+}
+
 /// An `AgentTool` implementation that delegates to an MCP server via `McpClient`.
 pub struct McpToolBridge {
     /// Prefixed tool name: `mcp__<server>__<tool>`.
@@ -183,7 +210,7 @@ impl McpAgentTool for McpToolBridge {
             } else if let Some(structured) = result.structured_content {
                 structured.to_string()
             } else {
-                serde_json::to_string(&result.content).unwrap_or_default()
+                serde_json::to_string(&serialize_tool_content(&result.content)).unwrap_or_default()
             };
             return Err(Error::message(format!("MCP tool error: {detail}")));
         }
@@ -202,7 +229,7 @@ impl McpAgentTool for McpToolBridge {
             }
             return Ok(serde_json::json!({
                 "structuredContent": structured,
-                "content": result.content,
+                "content": serialize_tool_content(&result.content),
             }));
         }
 
@@ -212,7 +239,9 @@ impl McpAgentTool for McpToolBridge {
             .all(|c| matches!(c, ToolContent::Text { .. }));
 
         if !all_text {
-            return Ok(serde_json::json!({ "content": result.content }));
+            return Ok(serde_json::json!({
+                "content": serialize_tool_content(&result.content),
+            }));
         }
 
         // Flatten text-only content into a single JSON value.
@@ -686,6 +715,7 @@ mod tests {
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0]["type"], "audio");
         assert_eq!(blocks[0]["mimeType"], "audio/wav");
+        assert_eq!(blocks[0]["data"], "data:audio/wav;base64,AAEC");
         assert_eq!(blocks[1]["type"], "resource_link");
         assert_eq!(blocks[1]["uri"], "file:///tmp/item.txt");
     }
