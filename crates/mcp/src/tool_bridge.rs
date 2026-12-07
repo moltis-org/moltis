@@ -191,6 +191,12 @@ impl McpAgentTool for McpToolBridge {
             })
             .collect();
 
+        if texts.is_empty()
+            && let Some(structured) = result.structured_content
+        {
+            return Ok(structured);
+        }
+
         if texts.len() == 1 {
             // Try to parse as JSON first.
             if let Ok(val) = serde_json::from_str(texts[0]) {
@@ -249,6 +255,7 @@ mod tests {
                 content: vec![ToolContent::Text {
                     text: "ok".to_string(),
                 }],
+                structured_content: None,
                 is_error: false,
             })
         }
@@ -514,5 +521,62 @@ mod tests {
         assert!(error.to_string().contains("is not running"));
         assert!(old_received.lock().await.is_none());
         assert!(replacement_received.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_execute_returns_structured_content_when_text_empty() {
+        struct StructuredClient;
+
+        #[async_trait]
+        impl McpClientTrait for StructuredClient {
+            fn server_name(&self) -> &str {
+                "structured"
+            }
+
+            fn state(&self) -> McpClientState {
+                McpClientState::Ready
+            }
+
+            fn tools(&self) -> &[McpToolDef] {
+                &[]
+            }
+
+            async fn list_tools(&mut self) -> Result<&[McpToolDef]> {
+                Ok(&[])
+            }
+
+            async fn call_tool(
+                &self,
+                _name: &str,
+                _arguments: serde_json::Value,
+            ) -> Result<ToolsCallResult> {
+                Ok(ToolsCallResult {
+                    content: vec![ToolContent::ResourceLink {
+                        uri: "file:///tmp/item".into(),
+                        name: Some("item".into()),
+                        description: None,
+                        mime_type: None,
+                    }],
+                    structured_content: Some(serde_json::json!({"ok": true, "items": [1, 2]})),
+                    is_error: false,
+                })
+            }
+
+            async fn is_alive(&self) -> bool {
+                true
+            }
+
+            async fn shutdown(&mut self) {}
+        }
+
+        let client: Arc<RwLock<dyn McpClientTrait>> = Arc::new(RwLock::new(StructuredClient));
+        let tool_def = McpToolDef {
+            name: "list".to_string(),
+            description: None,
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+        let bridge = McpToolBridge::new("svc", &tool_def, client);
+        let output = bridge.execute(serde_json::json!({})).await.unwrap();
+        assert_eq!(output, serde_json::json!({"ok": true, "items": [1, 2]}));
     }
 }
