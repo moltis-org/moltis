@@ -1034,6 +1034,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_pdf_rejects_disallowed_filters_indirect_and_obj_in_string() {
+        // 1. ASCIIHexDecode-wrapped FlateDecode, RunLengthDecode, and short names.
+        for filter_spec in [
+            " /Filter [/ASCIIHexDecode /FlateDecode]",
+            " /Filter /RunLengthDecode",
+            " /Filter /Fl",
+            " /Filter /AHx",
+            " /Filter 99 0 R",
+            // String literal containing ` obj ` must not hide preceding /Filter.
+            " /Type /XRef /Filter /LZWDecode /Note ( obj )",
+            // Duplicate /Filter entries must be rejected fail-closed.
+            " /Filter /FlateDecode /Filter []",
+        ] {
+            let pdf_bytes = build_single_stream_pdf(b"789c", filter_spec, 0);
+            let outcome = extract_pdf_from_bytes(
+                "/tmp/disallowed.pdf",
+                pdf_bytes,
+                None,
+                1,
+                MAX_READ_OUTPUT_BYTES,
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(outcome, PdfExtractOutcome::Error { .. }),
+                "expected filter spec '{filter_spec}' to be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_pdf_enforces_document_wide_ascii85_work_budget() {
+        // 5 streams × ~7 MiB of ASCII85 `z` runs (= 35 MiB > 32 MiB total budget)
+        // must fail fast against the shared document-wide work budget.
+        let z_run = vec![b'z'; 1_800_000]; // 1.8M * 4 = 7.2 MiB decoded per stream
+        let mut fake_pdf = b"%PDF-1.4\n".to_vec();
+        for obj_num in 1..=5 {
+            fake_pdf.extend_from_slice(
+                format!(
+                    "{obj_num} 0 obj\n<< /Length {} /Filter /ASCII85Decode >>\nstream\n",
+                    z_run.len() + 2
+                )
+                .as_bytes(),
+            );
+            fake_pdf.extend_from_slice(&z_run);
+            fake_pdf.extend_from_slice(b"~>\nendstream\nendobj\n");
+        }
+
+        let outcome = extract_pdf_from_bytes(
+            "/tmp/ascii85-budget.pdf",
+            fake_pdf,
+            None,
+            1,
+            MAX_READ_OUTPUT_BYTES,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, PdfExtractOutcome::Error { .. }));
+        let result = into_payload(outcome);
+        assert_eq!(result["kind"], "pdf_error");
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap()
+                .contains("maximum decoded size"),
+            "expected ASCII85 budget error, got: {result}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_pdf_allows_page_text_with_many_stream_keywords() {
+        // An uncompressed page containing 5,000 occurrences of `stream\n` in
+        // ordinary text (> MAX_PDF_STREAMS = 4,096) must not be mistaken for
+        // 5,000 PDF stream objects.
+        let mut raw_stream = String::from("BT /F1 12 Tf 72 720 Td (hello stream) Tj ");
+        for _ in 0..5_000 {
+            raw_stream.push_str("(stream\n) Tj ");
+        }
+        raw_stream.push_str("ET");
+        let pdf_bytes = build_single_stream_pdf(raw_stream.as_bytes(), "", 0);
+
+        let outcome = extract_pdf_from_bytes(
+            "/tmp/many-stream-words.pdf",
+            pdf_bytes,
+            None,
+            1,
+            MAX_READ_OUTPUT_BYTES,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, PdfExtractOutcome::Extracted { .. }));
+        let result = into_payload(outcome);
+        assert_eq!(result["kind"], "pdf");
+        assert_eq!(result["has_text"], true);
+        assert!(result["content"].as_str().unwrap().contains("hello stream"));
+    }
+
+    #[tokio::test]
     async fn read_pdf_rejects_chained_flate_filters() {
         let mut inner = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         inner.write_all(b"BT /F1 12 Tf (nested) Tj ET").unwrap();
