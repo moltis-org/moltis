@@ -34,7 +34,7 @@ pub fn local_daemon() -> Option<LocalDaemon> {
 pub fn endpoint_for(config: &MoltisConfig, config_dir: &Path) -> Result<Endpoint> {
     let host = connect_host(&config.server.bind);
     let port = config.server.port;
-    if !config.tls.enabled {
+    if !config.tls_active() {
         return Endpoint::parse(&format!("http://{host}:{port}"), TlsTrust::System);
     }
     // Auto-generated certificates chain to the local CA; a custom
@@ -113,6 +113,20 @@ mod tests {
         config.tls.cert_path = Some("/etc/cert.pem".into());
         let endpoint = endpoint_for(&config, dir.path()).unwrap();
         assert_eq!(endpoint.tls, TlsTrust::System);
+    }
+
+    #[test]
+    fn loopback_http_serves_plain_http_on_loopback_and_https_elsewhere() {
+        let mut loopback = config("127.0.0.1", 49155, true);
+        loopback.tls.loopback_http = true;
+        let ep = endpoint_for(&loopback, Path::new("/x")).unwrap();
+        assert_eq!(ep.to_string(), "http://localhost:49155");
+        assert_eq!(ep.tls, TlsTrust::System);
+
+        let mut wildcard = config("0.0.0.0", 49155, true);
+        wildcard.tls.loopback_http = true;
+        let ep = endpoint_for(&wildcard, Path::new("/x")).unwrap();
+        assert_eq!(ep.to_string(), "https://localhost:49155");
     }
 
     #[test]
