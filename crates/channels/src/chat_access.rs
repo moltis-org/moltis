@@ -54,6 +54,12 @@ pub enum ChannelChatAccessDenial {
 enum AccessPolicyScope {
     Dm,
     Group,
+    /// Require both `dm_policy` and `group_policy` to allow the target.
+    ///
+    /// Used when a stored `direct_chat: true` hint could have gone stale after
+    /// the room topology changed (for example, a Matrix 1:1 DM room that later
+    /// gained a third member while keeping the same `!room:server` ID).
+    DmAndGroup,
     Unverifiable,
 }
 
@@ -119,9 +125,23 @@ fn resolve_access_policy_scope(target: &ChannelReplyTarget) -> AccessPolicyScope
                 AccessPolicyScope::Dm
             }
         },
-        ChannelType::Discord | ChannelType::Matrix => {
+        // Discord 1:1 DM channels (`ChannelType::Private`) have immutable
+        // topology — adding a third user creates a distinct group channel ID.
+        ChannelType::Discord => {
             if target.direct_chat {
                 AccessPolicyScope::Dm
+            } else {
+                AccessPolicyScope::Group
+            }
+        },
+        // Matrix rooms keep the same `!room:server` ID if a third user is later
+        // invited or joins, so a serialized `direct_chat: true` snapshot in
+        // `channel_binding` can go stale. Require both `dm_policy` and
+        // `group_policy` to permit the room so stale DM snapshots cannot bypass
+        // `group_policy` / `group_allowlist`.
+        ChannelType::Matrix => {
+            if target.direct_chat {
+                AccessPolicyScope::DmAndGroup
             } else {
                 AccessPolicyScope::Group
             }
@@ -156,6 +176,10 @@ pub fn check_channel_chat_access(
     match resolve_access_policy_scope(target) {
         AccessPolicyScope::Dm => check_dm_chat_access(target, config),
         AccessPolicyScope::Group => check_group_chat_access(target, config),
+        AccessPolicyScope::DmAndGroup => {
+            check_dm_chat_access(target, config)?;
+            check_group_chat_access(target, config)
+        },
         AccessPolicyScope::Unverifiable => {
             Err(ChannelChatAccessDenial::ConversationKindUnverifiable)
         },
@@ -868,6 +892,66 @@ mod tests {
         assert_eq!(
             registry.check_chat_access(&unknown_account).await,
             Err(ChannelChatAccessDenial::AccountNotConfigured)
+        );
+    }
+
+    #[test]
+    fn matrix_direct_chat_snapshot_also_enforces_group_policy() {
+        let dm_room = target(ChannelType::Matrix, "!dm:example.org", true);
+
+        // Stale `direct_chat: true` snapshot must not bypass `group_policy = Disabled`.
+        let dm_open_group_disabled = MockConfig {
+            dm_policy: DmPolicy::Open,
+            group_policy: GroupPolicy::Disabled,
+            ..Default::default()
+        };
+        assert_eq!(
+            check_channel_chat_access(&dm_room, &dm_open_group_disabled),
+            Err(ChannelChatAccessDenial::GroupsDisabled)
+        );
+
+        // Stale `direct_chat: true` snapshot must not bypass `group_policy = Allowlist`
+        // when the room is absent from `group_allowlist`.
+        let dm_open_group_other_allowlist = MockConfig {
+            dm_policy: DmPolicy::Open,
+            group_policy: GroupPolicy::Allowlist,
+            group_allowlist: vec!["!other:example.org".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            check_channel_chat_access(&dm_room, &dm_open_group_other_allowlist),
+            Err(ChannelChatAccessDenial::GroupNotOnAllowlist)
+        );
+
+        // Allowed when both DM policy and group allowlist permit the room.
+        let dm_open_group_allowlisted = MockConfig {
+            dm_policy: DmPolicy::Open,
+            group_policy: GroupPolicy::Allowlist,
+            group_allowlist: vec!["!dm:example.org".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            check_channel_chat_access(&dm_room, &dm_open_group_allowlisted),
+            Ok(())
+        );
+
+        // Allowed when both DM policy and group policy are open.
+        let both_open = MockConfig {
+            dm_policy: DmPolicy::Open,
+            group_policy: GroupPolicy::Open,
+            ..Default::default()
+        };
+        assert_eq!(check_channel_chat_access(&dm_room, &both_open), Ok(()));
+
+        // Still denied by DM policy even if group policy is open.
+        let dm_disabled_group_open = MockConfig {
+            dm_policy: DmPolicy::Disabled,
+            group_policy: GroupPolicy::Open,
+            ..Default::default()
+        };
+        assert_eq!(
+            check_channel_chat_access(&dm_room, &dm_disabled_group_open),
+            Err(ChannelChatAccessDenial::DmsDisabled)
         );
     }
 }
