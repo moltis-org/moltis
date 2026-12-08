@@ -7,6 +7,29 @@ pub struct UpdateAvailability {
     pub latest_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release_url: Option<String>,
+    /// True when the gateway runs inside a container (Docker/Podman/cloud).
+    /// Signals the web UI to display container image upgrade instructions
+    /// instead of the in-place "Update now" binary replacement button.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_container: bool,
+    /// Optional upgrade command (populated for container deployments).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_command: Option<String>,
+}
+
+impl UpdateAvailability {
+    /// Attach container runtime metadata so clients render container-appropriate
+    /// upgrade instructions instead of host binary self-update controls.
+    #[must_use]
+    pub fn with_container_context(mut self, in_container: bool) -> Self {
+        self.in_container = in_container;
+        self.update_command = if in_container {
+            Some(crate::updater::docker_update_command())
+        } else {
+            None
+        };
+        self
+    }
 }
 
 /// A channel entry in the releases manifest.
@@ -77,13 +100,15 @@ async fn try_fetch_update(
         manifest.stable
     };
 
+    let in_container = crate::updater::is_running_in_container();
     match channel {
         Some(release) => Ok(update_from_release(
             &release.version,
             release.release_url.as_deref(),
             current_version,
-        )),
-        None => Ok(UpdateAvailability::default()),
+        )
+        .with_container_context(in_container)),
+        None => Ok(UpdateAvailability::default().with_container_context(in_container)),
     }
 }
 
@@ -97,6 +122,8 @@ fn update_from_release(
         available: is_newer_version(&latest, current),
         latest_version: Some(latest),
         release_url: release_url.map(str::to_owned),
+        in_container: false,
+        update_command: None,
     }
 }
 
@@ -340,5 +367,34 @@ mod tests {
         );
         // Both are 0.11.0 after stripping pre-release suffix, so no update
         assert!(!update.available);
+    }
+
+    #[test]
+    fn container_context_sets_docker_upgrade_command_and_omits_when_host() {
+        let base = update_from_release(
+            "20260604.01",
+            Some("https://github.com/moltis-org/moltis/releases/tag/20260604.01"),
+            "20260603.01",
+        );
+
+        let host = base.clone().with_container_context(false);
+        assert!(!host.in_container);
+        assert!(host.update_command.is_none());
+        let host_json = serde_json::to_value(&host).unwrap_or_default();
+        assert!(host_json.get("in_container").is_none());
+        assert!(host_json.get("update_command").is_none());
+
+        let container = base.with_container_context(true);
+        assert!(container.in_container);
+        assert_eq!(
+            container.update_command.as_deref(),
+            Some("docker pull ghcr.io/moltis-org/moltis:latest")
+        );
+        let container_json = serde_json::to_value(&container).unwrap_or_default();
+        assert_eq!(container_json["in_container"], serde_json::json!(true));
+        assert_eq!(
+            container_json["update_command"],
+            serde_json::json!("docker pull ghcr.io/moltis-org/moltis:latest")
+        );
     }
 }

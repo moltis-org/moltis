@@ -9,9 +9,7 @@ use {
 };
 
 #[cfg(any(target_os = "macos", test))]
-use super::types::APPLE_CONTAINER_SAFE_WORKDIR;
-#[cfg(target_os = "macos")]
-use super::types::ResourceLimits;
+use super::types::{APPLE_CONTAINER_SAFE_WORKDIR, ResourceLimits};
 use {
     super::types::{
         GO_TOOL_INSTALLS, GOGCLI_MODULE_PATH, GOGCLI_VERSION, SANDBOX_HOME_DIR,
@@ -100,7 +98,7 @@ WORKDIR {SANDBOX_HOME_DIR}\n"
     )
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 const APPLE_CONTAINER_FALLBACK_SLEEP_SECONDS: u64 = 2_147_483_647;
 
 #[cfg(any(target_os = "macos", test))]
@@ -108,20 +106,33 @@ fn apple_container_wrap_shell_command(shell_command: String) -> String {
     format!("mkdir -p {SANDBOX_HOME_DIR} && {shell_command}")
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn apple_container_bootstrap_command() -> String {
     apple_container_wrap_shell_command(format!(
         "if command -v gnusleep >/dev/null 2>&1; then exec gnusleep infinity; else exec sleep {APPLE_CONTAINER_FALLBACK_SLEEP_SECONDS}; fi"
     ))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", test))]
 pub(crate) fn apple_container_run_args(
     name: &str,
     image: &str,
     tz: Option<&str>,
     volumes: &[String],
     resource_limits: &ResourceLimits,
+) -> Result<Vec<String>> {
+    apple_container_run_args_with_network(name, image, tz, volumes, resource_limits, &[], &[])
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn apple_container_run_args_with_network(
+    name: &str,
+    image: &str,
+    tz: Option<&str>,
+    volumes: &[String],
+    resource_limits: &ResourceLimits,
+    proxy_env: &[(String, String)],
+    dns_servers: &[String],
 ) -> Result<Vec<String>> {
     validate_apple_container_resource_limits(resource_limits)?;
 
@@ -136,6 +147,12 @@ pub(crate) fn apple_container_run_args(
 
     if let Some(tz) = tz {
         args.extend(["-e".to_string(), format!("TZ={tz}")]);
+    }
+    for (key, value) in proxy_env {
+        args.extend(["-e".to_string(), format!("{key}={value}")]);
+    }
+    for dns in dns_servers {
+        args.extend(["--dns".to_string(), dns.clone()]);
     }
     if let Some(ref memory) = resource_limits.memory_limit {
         args.extend(["--memory".to_string(), memory.clone()]);
@@ -159,7 +176,7 @@ pub(crate) fn apple_container_run_args(
     Ok(args)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn validate_apple_container_resource_limits(
     resource_limits: &ResourceLimits,
 ) -> Result<()> {

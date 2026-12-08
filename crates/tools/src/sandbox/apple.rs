@@ -17,15 +17,19 @@ use tracing::{debug, info, warn};
 use tokio::sync::{Mutex, RwLock};
 
 #[cfg(target_os = "macos")]
+use super::container_proxy::{
+    apple_container_trusted_proxy_prefix, collect_host_proxy_env, collect_sandbox_dns_servers,
+};
+#[cfg(target_os = "macos")]
 use super::containers::{
-    ContainerRunState, apple_container_exec_args, apple_container_run_args,
+    ContainerRunState, apple_container_exec_args, apple_container_run_args_with_network,
     apple_container_run_state_from_inspect, is_apple_container_daemon_stale_error,
     is_apple_container_exists_error, is_apple_container_service_error,
     rebuildable_sandbox_image_tag, sandbox_image_exists, unmark_zombie,
     validate_apple_container_resource_limits,
 };
 #[cfg(target_os = "macos")]
-use super::host::provision_packages;
+use super::host::provision_packages_with_env_prefix;
 #[cfg(target_os = "macos")]
 use super::types::{
     BuildImageResult, DEFAULT_SANDBOX_IMAGE, ManagedFilesMount, NetworkPolicy, ResourceLimits,
@@ -116,6 +120,15 @@ impl AppleContainerSandbox {
         }
 
         gateway
+    }
+
+    #[tracing::instrument(skip(self), fields(container = %container_name))]
+    async fn trusted_proxy_shell_prefix(&self, container_name: &str) -> Option<String> {
+        if self.config.network != NetworkPolicy::Trusted {
+            return None;
+        }
+        let gateway = self.detect_host_gateway(container_name).await;
+        Some(apple_container_trusted_proxy_prefix(&gateway))
     }
 
     fn image(&self) -> &str {
@@ -479,9 +492,28 @@ impl AppleContainerSandbox {
         tz: Option<&str>,
         volumes: &[String],
         resource_limits: &ResourceLimits,
+        network: NetworkPolicy,
     ) -> std::result::Result<(), CreateError> {
-        let args = apple_container_run_args(name, image, tz, volumes, resource_limits)
-            .map_err(|error| CreateError::Other(error.to_string()))?;
+        // In Blocked mode, inject no network env or DNS.
+        // In Trusted mode, traffic routes through Moltis's host filtering proxy
+        // (which itself chains through any host corporate proxy on the host side),
+        // so host corporate proxy env vars are never placed inside the container.
+        // In Bypass mode, forward sanitized (credential-free) host proxy env vars.
+        let (proxy_env, dns_servers) = match network {
+            NetworkPolicy::Blocked => (Vec::new(), Vec::new()),
+            NetworkPolicy::Trusted => (Vec::new(), collect_sandbox_dns_servers()),
+            NetworkPolicy::Bypass => (collect_host_proxy_env(), collect_sandbox_dns_servers()),
+        };
+        let args = apple_container_run_args_with_network(
+            name,
+            image,
+            tz,
+            volumes,
+            resource_limits,
+            &proxy_env,
+            &dns_servers,
+        )
+        .map_err(|error| CreateError::Other(error.to_string()))?;
 
         let output = tokio::process::Command::new("container")
             .args(&args)
@@ -887,8 +919,15 @@ impl Sandbox for AppleContainerSandbox {
 
             // Phase 2: Create a new container.
             info!(name, image = %image, attempt, "creating apple container");
-            match Self::run_container(&name, &image, tz, &volumes, &self.config.resource_limits)
-                .await
+            match Self::run_container(
+                &name,
+                &image,
+                tz,
+                &volumes,
+                &self.config.resource_limits,
+                self.config.network,
+            )
+            .await
             {
                 Ok(()) => {},
                 Err(CreateError::AlreadyExists) => {
@@ -950,7 +989,14 @@ impl Sandbox for AppleContainerSandbox {
                     // Skip provisioning for pre-built sandbox images.
                     let is_prebuilt = image.starts_with(&format!("{}:", self.image_repo()));
                     if !is_prebuilt {
-                        provision_packages("container", &name, &self.config.packages).await?;
+                        let proxy_prefix = self.trusted_proxy_shell_prefix(&name).await;
+                        provision_packages_with_env_prefix(
+                            "container",
+                            &name,
+                            &self.config.packages,
+                            proxy_prefix.as_deref(),
+                        )
+                        .await?;
                     }
 
                     fingerprints.insert(name.clone(), desired_fingerprint.clone());
@@ -978,10 +1024,13 @@ impl Sandbox for AppleContainerSandbox {
                                     let is_prebuilt =
                                         image.starts_with(&format!("{}:", self.image_repo()));
                                     if !is_prebuilt {
-                                        provision_packages(
+                                        let proxy_prefix =
+                                            self.trusted_proxy_shell_prefix(&name).await;
+                                        provision_packages_with_env_prefix(
                                             "container",
                                             &name,
                                             &self.config.packages,
+                                            proxy_prefix.as_deref(),
                                         )
                                         .await?;
                                     }
@@ -1096,22 +1145,9 @@ impl Sandbox for AppleContainerSandbox {
         let mut prefix = String::new();
 
         // Inject proxy env vars so traffic routes through the trusted-network
-        // proxy running on the host.
-        if self.config.network == NetworkPolicy::Trusted {
-            let gateway = self.detect_host_gateway(&name).await;
-            let proxy_url = format!(
-                "http://{}:{}",
-                gateway,
-                moltis_network_filter::DEFAULT_PROXY_PORT
-            );
-            let escaped_proxy = proxy_url.replace('\'', "'\\''");
-            for key in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"] {
-                prefix.push_str(&format!("export {key}='{escaped_proxy}'; "));
-            }
-            let no_proxy = "localhost,127.0.0.1,::1";
-            for key in ["NO_PROXY", "no_proxy"] {
-                prefix.push_str(&format!("export {key}='{no_proxy}'; "));
-            }
+        // proxy running on the host (which chains to any corporate proxy).
+        if let Some(proxy_prefix) = self.trusted_proxy_shell_prefix(&name).await {
+            prefix.push_str(&proxy_prefix);
         }
 
         for (k, v) in &opts.env {

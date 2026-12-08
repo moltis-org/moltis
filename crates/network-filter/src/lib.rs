@@ -12,6 +12,8 @@ pub mod types;
 pub mod domain_approval;
 #[cfg(feature = "proxy")]
 pub mod proxy;
+#[cfg(feature = "proxy")]
+pub mod upstream_proxy;
 
 #[cfg(feature = "service")]
 pub mod buffer;

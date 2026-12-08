@@ -6,18 +6,21 @@ version.workspace = true
 [features]
 default = ["metrics", "proxy", "service"]
 metrics = ["dep:moltis-metrics"]
-proxy   = ["dep:uuid"]
+proxy   = ["dep:base64", "dep:secrecy", "dep:url", "dep:uuid"]
 service = []
 
 [dependencies]
 async-trait    = { workspace = true }
+base64         = { optional = true, workspace = true }
 moltis-metrics = { optional = true, workspace = true }
+secrecy        = { optional = true, workspace = true }
 serde          = { workspace = true }
 serde_json     = { workspace = true }
 thiserror      = { workspace = true }
 time           = { workspace = true }
 tokio          = { workspace = true }
 tracing        = { workspace = true }
+url            = { optional = true, workspace = true }
 uuid           = { optional = true, workspace = true }
 
 [dev-dependencies]

@@ -67,7 +67,54 @@
               pkgs.libiconv
             ];
         };
+
+        moltis-web-assets = pkgs.buildNpmPackage {
+          pname = "moltis-web-assets";
+          version = "0.1.0";
+          src = pkgs.lib.fileset.toSource {
+            root = ./crates/web;
+            fileset = pkgs.lib.fileset.unions [
+              ./crates/web/ui
+              ./crates/web/src/assets
+            ];
+          };
+          npmRoot = "ui";
+          npmDeps = pkgs.importNpmLock {
+            npmRoot = ./crates/web/ui;
+          };
+          npmConfigHook = pkgs.importNpmLock.npmConfigHook;
+          npmFlags = ["--ignore-scripts"];
+          nativeBuildInputs =
+            [pkgs.tailwindcss_4]
+            ++ pkgs.lib.optionals pkgs.stdenv.isLinux [pkgs.autoPatchelfHook];
+          buildInputs = pkgs.lib.optionals pkgs.stdenv.isLinux [pkgs.stdenv.cc.cc.lib];
+          dontAutoPatchelf = true;
+          buildPhase = ''
+            runHook preBuild
+            ${pkgs.lib.optionalString pkgs.stdenv.isLinux ''
+              autoPatchelf ui/node_modules
+            ''}
+            pushd ui
+            npm run build
+            "${pkgs.tailwindcss_4}/bin/tailwindcss" -i input.css -o ../src/assets/css/style.css
+            cp ../src/assets/css/style.css ../src/assets/style.css
+            npm run build:sw
+            popd
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            mkdir -p "$out/css"
+            cp -r src/assets/dist "$out/dist"
+            cp src/assets/css/style.css "$out/css/style.css"
+            cp src/assets/style.css "$out/style.css"
+            cp src/assets/sw.js "$out/sw.js"
+            runHook postInstall
+          '';
+        };
       in {
+        packages.web-assets = moltis-web-assets;
+
         packages.default = rustPlatform.buildRustPackage {
           pname = "moltis";
           version = "0.1.0";
@@ -81,11 +128,19 @@
           preBuild = ''
             mkdir -p target/wasm32-wasip2/release/
             ln -s ${moltis-wasm-tools}/lib/* target/wasm32-wasip2/release/
+            mkdir -p crates/web/src/assets/css
+            rm -rf crates/web/src/assets/dist
+            cp -r ${moltis-web-assets}/dist crates/web/src/assets/dist
+            cp ${moltis-web-assets}/css/style.css crates/web/src/assets/css/style.css
+            cp ${moltis-web-assets}/style.css crates/web/src/assets/style.css
+            cp ${moltis-web-assets}/sw.js crates/web/src/assets/sw.js
           '';
           cargoLock = {
             lockFile = ./Cargo.lock;
             outputHashes = {
               "sqlx-core-0.8.6" = "sha256-iZZlJ8YGlM1YUEGitK4aZH68tmg3y+gAVysXS8B+DW8=";
+              "wacore-0.6.0" = "sha256-gjb3Lt0hMF5unxT8xTYX282wxi4aik7Vx0blxYzGF4w=";
+              "zvec-rust-0.6.0" = "sha256-10JztaOrXQ7yPABMf5rYB3gTelWsYtclnLBW3O29Gns=";
             };
           };
           nativeBuildInputs = with pkgs; [
@@ -113,6 +168,8 @@
             cmake
             perl
             pkg-config
+            nodejs
+            tailwindcss_4
           ];
         };
       }

@@ -211,6 +211,8 @@ export interface UpdateAvailability {
 	available: boolean;
 	latest_version?: string;
 	release_url?: string;
+	in_container?: boolean;
+	update_command?: string;
 }
 
 // ── GonData ─────────────────────────────────────────────────

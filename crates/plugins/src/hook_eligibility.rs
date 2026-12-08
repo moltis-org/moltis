@@ -17,6 +17,14 @@ pub struct EligibilityResult {
 
 /// Check whether a hook's requirements are met on the current system.
 pub fn check_hook_eligibility(metadata: &HookMetadata) -> EligibilityResult {
+    check_hook_eligibility_for_os(metadata, std::env::consts::OS)
+}
+
+/// Check whether a hook's requirements are met for the given target OS string.
+pub fn check_hook_eligibility_for_os(
+    metadata: &HookMetadata,
+    current_os: &str,
+) -> EligibilityResult {
     let mut result = EligibilityResult {
         eligible: true,
         missing_os: false,
@@ -31,7 +39,7 @@ pub fn check_hook_eligibility(metadata: &HookMetadata) -> EligibilityResult {
             .requires
             .os
             .iter()
-            .any(|os| os == std::env::consts::OS)
+            .any(|os| os_matches(os, current_os))
     {
         result.missing_os = true;
         result.eligible = false;
@@ -59,14 +67,73 @@ pub fn check_hook_eligibility(metadata: &HookMetadata) -> EligibilityResult {
     result
 }
 
-/// Check if a binary exists on PATH.
-fn bin_exists(name: &str) -> bool {
-    std::process::Command::new("which")
-        .arg(name)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+/// Normalize OS aliases so both `"darwin"` and `"macos"` match on macOS.
+fn os_matches(required: &str, current: &str) -> bool {
+    normalize_os_name(required) == normalize_os_name(current)
+}
+
+fn normalize_os_name(os: &str) -> String {
+    match os.trim().to_ascii_lowercase().as_str() {
+        "darwin" | "macos" => "macos".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Check if a binary exists on PATH (pure Rust — works on Unix and Windows).
+pub fn bin_exists(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let path_candidate = std::path::Path::new(trimmed);
+    if path_candidate.components().count() > 1 {
+        return is_executable_file(path_candidate);
+    }
+
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(trimmed);
+        if is_executable_file(&candidate) {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            let pathext =
+                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+            for ext in pathext.split(';').filter(|e| !e.is_empty()) {
+                let with_ext = dir.join(format!("{trimmed}{ext}"));
+                if is_executable_file(&with_ext) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 #[cfg(test)]
@@ -138,5 +205,30 @@ mod tests {
         meta.requires.env = vec!["PATH".into()];
         let result = check_hook_eligibility(&meta);
         assert!(result.missing_env.is_empty());
+    }
+
+    #[test]
+    fn darwin_and_macos_os_aliases_match() {
+        let mut meta = minimal_metadata();
+        meta.requires.os = vec!["darwin".into(), "linux".into()];
+
+        assert!(check_hook_eligibility_for_os(&meta, "macos").eligible);
+        assert!(check_hook_eligibility_for_os(&meta, "linux").eligible);
+        let win = check_hook_eligibility_for_os(&meta, "windows");
+        assert!(!win.eligible);
+        assert!(win.missing_os);
+    }
+
+    #[test]
+    fn macos_and_linux_requirement_rejects_windows() {
+        let mut meta = minimal_metadata();
+        meta.requires.os = vec!["macos".into(), "linux".into()];
+
+        assert!(check_hook_eligibility_for_os(&meta, "macos").eligible);
+        assert!(check_hook_eligibility_for_os(&meta, "darwin").eligible);
+        assert!(check_hook_eligibility_for_os(&meta, "linux").eligible);
+        let win = check_hook_eligibility_for_os(&meta, "windows");
+        assert!(!win.eligible);
+        assert!(win.missing_os);
     }
 }

@@ -17,6 +17,7 @@ const MANAGED_FILES_POLICY_LABEL: &str = "org.moltis.managed-files-mount";
 
 use {
     super::{
+        container_proxy::{host_container_build_args, host_podman_export_build_args},
         containers::{
             rebuildable_sandbox_image_tag, sandbox_image_dockerfile, sandbox_image_exists,
             sandbox_image_tag,
@@ -703,16 +704,12 @@ impl DockerSandbox {
         // BuildKit's layer cache makes this a near-instant cache hit for the
         // same Dockerfile.
         let export_output = tokio::process::Command::new(self.cli)
-            .args([
-                "build",
-                "--output",
-                &format!("type=docker,dest={}", tar_path.display()),
-                "-t",
+            .args(host_podman_export_build_args(
                 tag,
-                "-f",
-            ])
-            .arg(dockerfile_path)
-            .arg(context_dir)
+                &tar_path,
+                dockerfile_path,
+                context_dir,
+            ))
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .output()
@@ -971,9 +968,12 @@ impl Sandbox for DockerSandbox {
         info!(tag, packages = %pkg_list, "building pre-built sandbox image");
 
         let output = tokio::process::Command::new(self.cli)
-            .args(["build", "-t", &tag, "-f"])
-            .arg(&dockerfile_path)
-            .arg(&tmp_dir)
+            .args(host_container_build_args(
+                self.cli,
+                &tag,
+                &dockerfile_path,
+                &tmp_dir,
+            ))
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .output()
