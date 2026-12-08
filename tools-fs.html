@@ -49,9 +49,14 @@ numbers), <code>total_lines</code>, <code>rendered_lines</code>, <code>start_lin
 <li><code>kind: "image"</code> — file detected as a supported image format
 (PNG, JPEG, GIF, WebP). Includes <code>width</code>, <code>height</code>, <code>format</code>, and <code>base64</code>
 data. Images are resized and optimized for LLM consumption.</li>
-<li><code>kind: "pdf"</code> — file detected as PDF. Includes <code>text</code> (extracted content),
-<code>pages</code> (total page count), <code>rendered_pages</code>, and <code>truncated</code>. Supports
-optional <code>pages</code> parameter (e.g. <code>"1-5"</code>) to extract a page range.</li>
+<li><code>kind: "pdf"</code> — file detected as PDF (supported in both host and sandboxed
+sessions). Includes <code>content</code> (extracted per-page text), <code>total_pages</code>,
+<code>pages_returned</code>, <code>start_page</code>, <code>end_page</code>, <code>truncated</code>, and <code>has_text</code>.
+Supports optional <code>pages</code> parameter (e.g. <code>"1-5"</code>) to extract a page range.
+Scanned or image-only PDFs without a text layer return <code>has_text: false</code>
+with an explanatory <code>message</code> instead of raw bytes.</li>
+<li><code>kind: "pdf_error"</code> — file has a <code>.pdf</code> extension but could not be parsed
+(corrupt, encrypted, or non-PDF content).</li>
 </ul>
 <p>CRLF files are rendered with <code>\r</code> stripped so the line-number column
 aligns correctly; the file on disk is not modified.</p>
