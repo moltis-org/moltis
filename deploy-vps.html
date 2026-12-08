@@ -50,12 +50,14 @@ docker compose up -d"><code><span class="line"><span style="color:#6F42C1;--shik
     command: [&#x22;--bind&#x22;, &#x22;0.0.0.0&#x22;, &#x22;--port&#x22;, &#x22;13131&#x22;, &#x22;--no-tls&#x22;]
     environment:
       - MOLTIS_BEHIND_PROXY=true
+      - MOLTIS_TRUSTED_PROXIES=172.18.0.2/32  # Replace with your reverse proxy container IP/CIDR
       - MOLTIS_EXTERNAL_URL=https://chat.example.com"><code><span class="line"><span style="color:#D32F2F;--shiki-dark:#85E89D">services</span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">:</span></span>
 <span class="line"><span style="color:#D32F2F;--shiki-dark:#85E89D">  moltis</span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">:</span></span>
 <span class="line"><span style="color:#D32F2F;--shiki-dark:#85E89D">    image</span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">:</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> ghcr.io/moltis-org/moltis:latest</span></span>
 <span class="line"><span style="color:#D32F2F;--shiki-dark:#85E89D">    command</span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">:</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8"> [</span><span style="color:#22863A;--shiki-dark:#9ECBFF">"--bind"</span><span style="color:#212121;--shiki-dark:#E1E4E8">,</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> "0.0.0.0"</span><span style="color:#212121;--shiki-dark:#E1E4E8">,</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> "--port"</span><span style="color:#212121;--shiki-dark:#E1E4E8">,</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> "13131"</span><span style="color:#212121;--shiki-dark:#E1E4E8">,</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> "--no-tls"</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">]</span></span>
 <span class="line"><span style="color:#D32F2F;--shiki-dark:#85E89D">    environment</span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">:</span></span>
 <span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">      - </span><span style="color:#22863A;--shiki-dark:#9ECBFF">MOLTIS_BEHIND_PROXY=true</span></span>
+<span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">      - </span><span style="color:#22863A;--shiki-dark:#9ECBFF">MOLTIS_TRUSTED_PROXIES=172.18.0.2/32</span><span style="color:#C2C3C5;--shiki-dark:#6A737D">  # Replace with your reverse proxy container IP/CIDR</span></span>
 <span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">      - </span><span style="color:#22863A;--shiki-dark:#9ECBFF">MOLTIS_EXTERNAL_URL=https://chat.example.com</span></span></code></pre>
 <p>Point your proxy at <code>http://&#x3C;moltis-host>:13131</code>, then open your public URL,
 for example <code>https://chat.example.com</code>.</p>

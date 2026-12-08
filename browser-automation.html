@@ -115,22 +115,28 @@ exceeds <code>memory_limit_percent</code></li>
 </ul>
 <p>This allows multiple chat sessions to each have their own browser without
 artificial limits, while protecting system stability when memory is constrained.</p>
-<h3 id="domain-restrictions">Domain Restrictions</h3>
-<p>For improved security, you can restrict which domains the browser can navigate to:</p>
+<h3 id="domain-restrictions--ssrf-protection">Domain Restrictions &#x26; SSRF Protection</h3>
+<p>By default (<code>allowed_domains = []</code>), the browser tool allows only <code>http://</code> and
+<code>https://</code> requests to public hosts and blocks private, loopback, link-local,
+cloud-metadata, and IPv6-transition addresses (as well as non-HTTP schemes such
+as <code>file://</code> and <code>chrome://</code>).</p>
+<p>For tighter control — or to explicitly opt in to internal hosts such as
+<code>localhost</code> or an intranet service — configure <code>allowed_domains</code>:</p>
 <pre class="astro-code astro-code-themes min-light github-dark" style="background-color:#ffffff;--shiki-dark-bg:#24292e;color:#24292eff;--shiki-dark:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="toml" data-code="[tools.browser]
 allowed_domains = [
     &#x22;docs.example.com&#x22;,    # Exact match
     &#x22;*.github.com&#x22;,        # Wildcard: matches any subdomain
-    &#x22;localhost&#x22;,           # Allow localhost
+    &#x22;localhost&#x22;,           # Explicitly allow localhost
 ]"><code><span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">[</span><span style="color:#24292EFF;--shiki-dark:#B392F0">tools</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">.</span><span style="color:#24292EFF;--shiki-dark:#B392F0">browser</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">]</span></span>
 <span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">allowed_domains </span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">=</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8"> [</span></span>
 <span class="line"><span style="color:#22863A;--shiki-dark:#9ECBFF">    "docs.example.com"</span><span style="color:#212121;--shiki-dark:#E1E4E8">,</span><span style="color:#C2C3C5;--shiki-dark:#6A737D">    # Exact match</span></span>
 <span class="line"><span style="color:#22863A;--shiki-dark:#9ECBFF">    "*.github.com"</span><span style="color:#212121;--shiki-dark:#E1E4E8">,</span><span style="color:#C2C3C5;--shiki-dark:#6A737D">        # Wildcard: matches any subdomain</span></span>
-<span class="line"><span style="color:#22863A;--shiki-dark:#9ECBFF">    "localhost"</span><span style="color:#212121;--shiki-dark:#E1E4E8">,</span><span style="color:#C2C3C5;--shiki-dark:#6A737D">           # Allow localhost</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#9ECBFF">    "localhost"</span><span style="color:#212121;--shiki-dark:#E1E4E8">,</span><span style="color:#C2C3C5;--shiki-dark:#6A737D">           # Explicitly allow localhost</span></span>
 <span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">]</span></span></code></pre>
-<p>When <code>allowed_domains</code> is set, any navigation to a domain not in the list will
-be blocked with an error. Wildcards (<code>*.domain.com</code>) match any subdomain and
-also the base domain itself.</p>
+<p>When <code>allowed_domains</code> is set, only <code>http://</code>/<code>https://</code> navigations matching
+the list are permitted (explicit entries override the default private-host SSRF
+block). Wildcards (<code>*.domain.com</code>) match any subdomain and also the base domain
+itself.</p>
 <h2 id="tool-usage">Tool Usage</h2>
 <h3 id="actions">Actions</h3>
 
