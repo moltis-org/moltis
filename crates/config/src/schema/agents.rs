@@ -106,6 +106,31 @@ impl AgentToolControls {
     pub fn is_empty(&self) -> bool {
         self.active_tools.is_none() && self.tool_choice.is_none()
     }
+
+    /// Validate that `tool_choice` and `active_tools` are mutually consistent.
+    ///
+    /// Returns `Err((subpath, message))` where `subpath` is either `""` (referring
+    /// to the `tool_controls` table itself) or a dot-prefixed child field such as
+    /// `".tool_choice.name"`.
+    pub fn validate(&self) -> Result<(), (&'static str, String)> {
+        if let Some(ToolChoice::Tool { name: tool_name }) = &self.tool_choice {
+            if tool_name.trim().is_empty() {
+                return Err((
+                    ".tool_choice.name",
+                    "forced tool_choice requires a non-empty name".into(),
+                ));
+            }
+            if let Some(active_tools) = &self.active_tools
+                && !active_tools.iter().any(|active| active == tool_name)
+            {
+                return Err((
+                    "",
+                    format!("forced tool_choice `{tool_name}` must be included in active_tools"),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl AgentsConfig {

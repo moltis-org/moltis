@@ -54,6 +54,7 @@ mod builder;
 mod cloudflare_tunnel;
 mod gateway;
 mod handlers;
+mod heartbeat_sync;
 mod launch;
 mod middleware;
 #[cfg(feature = "netbird")]

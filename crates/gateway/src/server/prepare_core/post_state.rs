@@ -606,7 +606,11 @@ pub(super) async fn complete_startup(
 
     {
         let mut inner = state.inner.write().await;
-        inner.heartbeat_config = config.heartbeat.clone();
+        let mut hb_cfg = config.heartbeat.clone();
+        if hb_cfg.active_hours.validate().is_err() {
+            hb_cfg.active_hours = moltis_config::schema::ActiveHoursConfig::default();
+        }
+        inner.heartbeat_config = hb_cfg;
         inner.channels_offered = config.channels.offered.clone();
     }
     #[cfg(feature = "graphql")]

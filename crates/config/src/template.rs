@@ -690,6 +690,13 @@ loopback_http = true                # Plain HTTP on loopback binds: http://local
 # end = "24:00"
 # timezone = "local"                # "local" or IANA name like "Europe/Paris"
 
+# Optional per-turn tool visibility and tool-choice controls for heartbeat turns:
+# [heartbeat.tool_controls]
+# active_tools = ["send_message", "check_notifications"]
+# [heartbeat.tool_controls.tool_choice]
+# type = "auto"                     # auto | any | none | tool
+# name = "check_notifications"      # Required only when type = "tool"
+
 # ══════════════════════════════════════════════════════════════════════════════
 # FAILOVER
 # ══════════════════════════════════════════════════════════════════════════════

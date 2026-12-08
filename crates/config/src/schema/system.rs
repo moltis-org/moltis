@@ -333,6 +333,9 @@ pub struct HeartbeatConfig {
     /// Prevents exec-completion callbacks from re-waking the heartbeat in a tight loop.
     /// Defaults to "5m". Set to "0" to disable.
     pub wake_cooldown: String,
+    /// Per-turn tool visibility and provider tool-choice controls for heartbeat turns.
+    #[serde(default, skip_serializing_if = "AgentToolControls::is_empty")]
+    pub tool_controls: AgentToolControls,
 }
 
 impl Default for HeartbeatConfig {
@@ -351,6 +354,7 @@ impl Default for HeartbeatConfig {
             sandbox_enabled: true,
             sandbox_image: None,
             wake_cooldown: "5m".into(),
+            tool_controls: AgentToolControls::default(),
         }
     }
 }
@@ -375,6 +379,64 @@ impl Default for ActiveHoursConfig {
             timezone: "local".into(),
         }
     }
+}
+
+impl ActiveHoursConfig {
+    /// Validate that `start`, `end`, and `timezone` are parseable by the
+    /// heartbeat active-hours gate.
+    ///
+    /// Returns `Err((subpath, message))` where `subpath` is a dot-prefixed
+    /// child field such as `".start"`, `".end"`, or `".timezone"`.
+    pub fn validate(&self) -> Result<(), (&'static str, String)> {
+        let start = self.start.trim();
+        if !is_valid_hhmm(start) {
+            return Err((
+                ".start",
+                format!(
+                    "invalid active_hours.start `{}`: expected HH:MM in 00:00..=23:59",
+                    self.start
+                ),
+            ));
+        }
+
+        let end = self.end.trim();
+        if end != "24:00" && !is_valid_hhmm(end) {
+            return Err((
+                ".end",
+                format!(
+                    "invalid active_hours.end `{}`: expected HH:MM in 00:00..=23:59 or \"24:00\"",
+                    self.end
+                ),
+            ));
+        }
+
+        let tz = self.timezone.trim();
+        if !tz.is_empty() && tz != "local" && tz.parse::<chrono_tz::Tz>().is_err() {
+            return Err((
+                ".timezone",
+                format!(
+                    "invalid active_hours.timezone `{}`: expected \"local\" or a valid IANA timezone",
+                    self.timezone
+                ),
+            ));
+        }
+
+        Ok(())
+    }
+}
+
+fn is_valid_hhmm(s: &str) -> bool {
+    let Some((h_str, m_str)) = s.split_once(':') else {
+        return false;
+    };
+    if !(1..=2).contains(&h_str.len())
+        || m_str.len() != 2
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+        || !m_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    matches!((h_str.parse::<u8>(), m_str.parse::<u8>()), (Ok(h), Ok(m)) if h <= 23 && m <= 59)
 }
 
 /// Cron scheduler configuration.

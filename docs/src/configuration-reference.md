@@ -86,6 +86,7 @@
 - **Scheduling & Webhooks**
   - [`heartbeat`](#heartbeat)
   - [`heartbeat.active_hours`](#heartbeatactive-hours)
+  - [`heartbeat.tool_controls`](#heartbeattool-controls)
   - [`cron`](#cron)
   - [`caldav`](#caldav)
   - [`caldav.accounts.<name>`](#caldavaccountsname)
@@ -814,6 +815,7 @@ Each channel account (`channels.<channel_type>.<account_name>`) is an arbitrary 
 | `sandbox_enabled` | bool | `true` | Whether heartbeat runs inside a sandbox. |
 | `sandbox_image` | optional string | — | Override sandbox image for heartbeat. |
 | `wake_cooldown` | string | `"5m"` | Minimum duration between exec-triggered heartbeat wakes. Use `"0"` to disable the guard. |
+| `tool_controls` | map (see `heartbeat.tool_controls`) | — | Per-turn tool visibility (`active_tools`) and provider tool-choice controls (`tool_choice`) for heartbeat turns. |
 
 
 ### `heartbeat.active_hours`
@@ -822,9 +824,19 @@ Each channel account (`channels.<channel_type>.<account_name>`) is an arbitrary 
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `start` | string | `"08:00"` | Start time in HH:MM format. |
-| `end` | string | `"24:00"` | End time in HH:MM format. |
+| `start` | string | `"08:00"` | Start time in `HH:MM` format (inclusive). |
+| `end` | string | `"24:00"` | End time in `HH:MM` format (exclusive). `"24:00"` means end of day (`[start, 24:00)`). Use `start = "00:00"`, `end = "24:00"` for 24/7 operation. Supports overnight windows where `start > end` (e.g. `22:00`–`06:00`). |
 | `timezone` | string | `"local"` | IANA timezone (e.g. `"Europe/Paris"`) or `"local"`. |
+
+
+### `heartbeat.tool_controls`
+
+**Struct:** `AgentToolControls`
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `active_tools` | optional list of strings | — | Restrict the tools advertised to the model during heartbeat turns to this explicit allowlist. |
+| `tool_choice` | optional map (`{ type = "auto" \| "any" \| "none" \| "tool", name = "..." }`) | — | Provider tool-choice directive for heartbeat turns (`name` is required when `type = "tool"` and must be included in `active_tools` if set). |
 
 
 ### `cron`
