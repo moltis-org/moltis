@@ -331,6 +331,20 @@ pub(super) fn check_semantic_warnings(config: &MoltisConfig, diagnostics: &mut V
         }
     }
 
+    // server.trusted_proxies: every entry must be a valid IP address or CIDR.
+    for entry in &config.server.trusted_proxies {
+        if crate::schema::ServerConfig::parse_trusted_proxy_entry(entry).is_none() {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                category: "invalid-value",
+                path: "server.trusted_proxies".into(),
+                message: format!(
+                    "invalid trusted_proxies entry \"{entry}\": expected an IP address or CIDR (e.g. \"127.0.0.1\" or \"10.0.0.0/8\")"
+                ),
+            });
+        }
+    }
+
     // upstream_proxy: must be a valid URL with a supported scheme.
     if let Some(ref proxy) = config.upstream_proxy {
         let url = proxy.expose_secret();

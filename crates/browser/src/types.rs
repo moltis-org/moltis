@@ -461,7 +461,12 @@ pub struct BrowserConfig {
     /// Container name prefix for sandboxed browser instances.
     #[serde(default = "default_container_prefix")]
     pub container_prefix: String,
-    /// Allowed domains for navigation (empty = all allowed).
+    /// Allowed domains for navigation.
+    ///
+    /// When empty, public `http`/`https` hosts are allowed while private,
+    /// loopback, link-local, metadata, and IPv6-transition addresses are
+    /// blocked by default to prevent SSRF. Set explicit entries (e.g.
+    /// `"localhost"`, `"127.0.0.1"`, `"*.internal.corp"`) to override.
     #[serde(default)]
     pub allowed_domains: Vec<String>,
     /// Total system RAM threshold (MB) below which memory-saving Chrome flags
@@ -591,26 +596,79 @@ impl From<&moltis_config::schema::BrowserConfig> for BrowserConfig {
     }
 }
 
-/// Check if a URL is allowed based on the allowed domains list.
-/// Returns true if allowed, false if blocked.
-pub fn is_domain_allowed(url: &str, allowed_domains: &[String]) -> bool {
-    if allowed_domains.is_empty() {
-        return true; // No restrictions
-    }
+/// Returns `true` if a hostname is a well-known loopback, link-local, LAN, or
+/// cloud-metadata name that should be blocked by default when no explicit
+/// `allowed_domains` allowlist overrides it.
+#[must_use]
+pub fn is_blocked_internal_host(host: &str) -> bool {
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "localhost"
+            | "localhost.localdomain"
+            | "ip6-localhost"
+            | "ip6-loopback"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "instance-data"
+            | "instance-data.ec2.internal"
+    ) || normalized.ends_with(".localhost")
+        || normalized.ends_with(".local")
+        || normalized.ends_with(".internal")
+}
 
+fn normalize_host_for_allowlist(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+/// Check if a URL is allowed based on the allowed domains list and default
+/// SSRF / scheme protections.
+///
+/// Always rejects invalid URLs and non-`http`/`https` schemes (such as
+/// `file://`, `chrome://`, `javascript:`, `data:`).
+///
+/// When `allowed_domains` is empty, blocks loopback, private, link-local,
+/// CGNAT, cloud-metadata, and IPv6-transition addresses/hostnames by default.
+/// When `allowed_domains` is non-empty, only explicitly matching domains/hosts
+/// are permitted (allowing operators to opt in to specific internal hosts).
+pub fn is_domain_allowed(url: &str, allowed_domains: &[String]) -> bool {
     let Ok(parsed) = url::Url::parse(url) else {
         return false; // Invalid URL, block it
     };
 
-    let Some(host) = parsed.host_str() else {
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false; // Block file://, chrome://, javascript:, data:, etc.
+    }
+
+    let Some(parsed_host) = parsed.host() else {
         return false; // No host, block it
     };
 
-    for pattern in allowed_domains {
-        if pattern.starts_with("*.") {
-            // Wildcard: *.example.com matches foo.example.com, bar.example.com
-            let suffix = &pattern[1..]; // .example.com
-            if host.ends_with(suffix) || host == &pattern[2..] {
+    if allowed_domains.is_empty() {
+        return match parsed_host {
+            url::Host::Ipv4(v4) => !moltis_common::ssrf::is_private_ip(&std::net::IpAddr::V4(v4)),
+            url::Host::Ipv6(v6) => !moltis_common::ssrf::is_private_ip(&std::net::IpAddr::V6(v6)),
+            url::Host::Domain(domain) => !is_blocked_internal_host(domain),
+        };
+    }
+
+    let Some(host_str) = parsed.host_str() else {
+        return false;
+    };
+    let host = normalize_host_for_allowlist(host_str);
+
+    for raw_pattern in allowed_domains {
+        let pattern = normalize_host_for_allowlist(raw_pattern);
+        if pattern.is_empty() {
+            continue;
+        }
+        if let Some(base) = pattern.strip_prefix("*.") {
+            // Wildcard: *.example.com matches foo.example.com and example.com
+            if host == base || host.ends_with(&format!(".{base}")) {
                 return true;
             }
         } else if host == pattern {
@@ -626,10 +684,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_domain_allowed_empty_list() {
-        // Empty allowed_domains means all domains are allowed
+    fn test_domain_allowed_empty_list_allows_public_and_blocks_ssrf() {
+        // Empty allowed_domains allows public http/https URLs...
         assert!(is_domain_allowed("https://example.com", &[]));
-        assert!(is_domain_allowed("https://evil.com", &[]));
+        assert!(is_domain_allowed("http://8.8.8.8/", &[]));
+
+        // ...but blocks private/loopback/link-local/metadata/IPv6-transition URLs
+        for blocked in [
+            "http://127.0.0.1:18080/probe",
+            "http://127.0.0.1/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/",
+            "http://172.16.0.1/",
+            "http://192.168.1.1/",
+            "http://100.64.0.1/",
+            "http://0.0.0.0/",
+            "http://[::1]:8080/",
+            "http://[fe80::1]/",
+            "http://[fd00::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[64:ff9b::a9fe:a9fe]/",
+            "http://[2002:a9fe:a9fe::]/",
+            "http://localhost:8080/",
+            "http://sub.localhost/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://metadata.goog/",
+            "http://instance-data/",
+            "http://printer.local/",
+            "file:///etc/passwd",
+            "chrome://settings",
+            "chrome-extension://abcdef/index.html",
+            "devtools://devtools/bundled/inspector.html",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "about:blank",
+            "ftp://example.com/file",
+        ] {
+            assert!(
+                !is_domain_allowed(blocked, &[]),
+                "{blocked} should be blocked by default"
+            );
+        }
+    }
+
+    #[test]
+    fn test_domain_allowed_explicit_allowlist_overrides_ssrf_but_keeps_scheme_guard() {
+        let allowed = vec![
+            "127.0.0.1".to_string(),
+            "localhost".to_string(),
+            "::1".to_string(),
+        ];
+        assert!(is_domain_allowed("http://127.0.0.1:18080/probe", &allowed));
+        assert!(is_domain_allowed("http://localhost:3000/", &allowed));
+        assert!(is_domain_allowed("http://[::1]:8080/", &allowed));
+        assert!(!is_domain_allowed("http://169.254.169.254/", &allowed));
+        // Dangerous schemes are never permitted even when an allowlist is set.
+        assert!(!is_domain_allowed("file:///etc/passwd", &allowed));
+        assert!(!is_domain_allowed("chrome://settings", &allowed));
     }
 
     #[test]

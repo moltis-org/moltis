@@ -1,17 +1,23 @@
 use std::{
     collections::HashMap,
-    sync::Mutex,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 #[cfg(feature = "firecrawl")]
 use secrecy::ExposeSecret;
-use {async_trait::async_trait, tracing::debug, url::Url};
+use {
+    async_trait::async_trait,
+    tracing::debug,
+    url::{Host, Url},
+};
 
 use crate::error::Error;
 
 use {
-    crate::ssrf::ssrf_check, moltis_agents::tool_registry::AgentTool,
+    crate::ssrf::{SsrfDnsResolver, ssrf_check_resolve},
+    moltis_agents::tool_registry::AgentTool,
     moltis_config::schema::WebFetchConfig,
 };
 
@@ -144,21 +150,10 @@ impl WebFetchTool {
         }
     }
 
-    async fn fetch_url(
+    fn build_http_client(
         &self,
-        url_str: &str,
-        extract_mode: &str,
-        max_chars: usize,
-        accept_language: Option<&str>,
-    ) -> crate::Result<serde_json::Value> {
-        let mut current_url = Url::parse(url_str)?;
-
-        // Validate scheme.
-        match current_url.scheme() {
-            "http" | "https" => {},
-            s => return Err(Error::message(format!("unsupported URL scheme: {s}"))),
-        }
-
+        pinned_host: Option<(&str, &[SocketAddr])>,
+    ) -> crate::Result<reqwest::Client> {
         let mut client_builder = reqwest::Client::builder()
             .timeout(self.timeout)
             .redirect(reqwest::redirect::Policy::none()); // Manual redirect handling.
@@ -171,15 +166,51 @@ impl WebFetchTool {
         {
             let proxy = proxy.no_proxy(reqwest::NoProxy::from_string("localhost,127.0.0.1,::1"));
             client_builder = client_builder.proxy(proxy);
+        } else {
+            // Defense-in-depth: validate any fallback DNS lookup at connect time.
+            client_builder = client_builder
+                .dns_resolver(Arc::new(SsrfDnsResolver::new(self.ssrf_allowlist.clone())));
         }
-        let client = client_builder.build()?;
+        // Pin the pre-validated resolved socket addresses so reqwest connects
+        // only to the IPs approved by `ssrf_check_resolve` (eliminates DNS
+        // rebinding TOCTOU races).
+        if let Some((domain, addrs)) = pinned_host
+            && !addrs.is_empty()
+        {
+            client_builder = client_builder.resolve_to_addrs(domain, addrs);
+        }
+        Ok(client_builder.build()?)
+    }
+
+    #[tracing::instrument(level = "debug", skip(self, url_str, accept_language))]
+    async fn fetch_url(
+        &self,
+        url_str: &str,
+        extract_mode: &str,
+        max_chars: usize,
+        accept_language: Option<&str>,
+    ) -> crate::Result<serde_json::Value> {
+        let mut current_url = Url::parse(url_str)?;
 
         let mut visited: Vec<String> = Vec::new();
         let mut hops = 0u8;
 
         loop {
-            // SSRF check before each request.
-            ssrf_check(&current_url, &self.ssrf_allowlist).await?;
+            // Validate scheme on every hop (including redirects).
+            match current_url.scheme() {
+                "http" | "https" => {},
+                s => return Err(Error::message(format!("unsupported URL scheme: {s}"))),
+            }
+
+            // Resolve and validate DNS before each hop, then pin the validated
+            // SocketAddrs on the HTTP client so reqwest cannot re-resolve DNS
+            // to a private IP between check and connect.
+            let resolved_addrs = ssrf_check_resolve(&current_url, &self.ssrf_allowlist).await?;
+            let pinned = match current_url.host() {
+                Some(Host::Domain(domain)) => Some((domain, resolved_addrs.as_slice())),
+                _ => None,
+            };
+            let client = self.build_http_client(pinned)?;
             visited.push(current_url.to_string());
 
             let mut req = client.get(current_url.as_str());
@@ -793,5 +824,127 @@ mod tests {
         let cfg = WebFetchConfig::default();
         let tool = WebFetchTool::from_config(&cfg).unwrap();
         assert!(tool.proxy_url.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_fetch_url_blocks_ipv6_transition_addresses() {
+        let tool = default_tool();
+        for url in [
+            "http://[64:ff9b::a9fe:a9fe]/latest/meta-data/",
+            "http://[64:ff9b::7f00:1]/",
+            "http://[64:ff9b:1::1]/",
+            "http://[2002:a9fe:a9fe::]/",
+            "http://[2001:0000:4136:e378:8000:63bf:5601:5602]/",
+            "http://[::169.254.169.254]/",
+            "http://[::ffff:7f00:1]/",
+        ] {
+            let err = tool.fetch_url(url, "text", 50_000, None).await.unwrap_err();
+            assert!(
+                err.to_string().contains("SSRF"),
+                "expected SSRF error for {url}, got: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_build_http_client_pins_resolved_socket_addr() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = "pinned-ok";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            req
+        });
+
+        // `.invalid` is guaranteed non-resolvable by DNS (RFC 2606). The request
+        // succeeds if and only if `build_http_client` pins `addr` via `resolve_to_addrs`.
+        let tool = default_tool();
+        let client = tool
+            .build_http_client(Some(("rebind-test.invalid", &[addr])))
+            .unwrap();
+        let url = format!("http://rebind-test.invalid:{}/hello", addr.port());
+        let resp = client.get(&url).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "pinned-ok");
+
+        let raw_req = server.await.unwrap();
+        assert!(
+            raw_req
+                .to_ascii_lowercase()
+                .contains(&format!("host: rebind-test.invalid:{}", addr.port())),
+            "expected preserved Host header, got: {raw_req}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fetch_url_revalidates_redirect_against_ssrf_and_scheme() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_redirect_server(
+            location: String,
+        ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+            (addr, handle)
+        }
+
+        // Allow only 127.0.0.1 so hop 1 succeeds, then verify redirect hop 2 is blocked.
+        let mut tool = default_tool();
+        tool.ssrf_allowlist = vec!["127.0.0.1/32".parse().unwrap()];
+
+        let (addr1, h1) =
+            spawn_redirect_server("http://169.254.169.254/latest/meta-data/".to_string()).await;
+        let err1 = tool
+            .fetch_url(&format!("http://{addr1}/start"), "text", 50_000, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err1.to_string().contains("SSRF"),
+            "redirect to metadata IP must be blocked: {err1}"
+        );
+        h1.await.unwrap();
+
+        let (addr2, h2) = spawn_redirect_server("http://[64:ff9b::a9fe:a9fe]/".to_string()).await;
+        let err2 = tool
+            .fetch_url(&format!("http://{addr2}/start"), "text", 50_000, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err2.to_string().contains("SSRF"),
+            "redirect to NAT64 metadata IP must be blocked: {err2}"
+        );
+        h2.await.unwrap();
+
+        let (addr3, h3) = spawn_redirect_server("file:///etc/passwd".to_string()).await;
+        let err3 = tool
+            .fetch_url(&format!("http://{addr3}/start"), "text", 50_000, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err3.to_string().contains("unsupported URL scheme"),
+            "redirect to file:// must be blocked: {err3}"
+        );
+        h3.await.unwrap();
     }
 }

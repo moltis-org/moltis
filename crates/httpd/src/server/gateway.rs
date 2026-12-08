@@ -952,24 +952,17 @@ pub async fn prepare_gateway(
                       body: axum::body::Bytes| {
                     let gw = Arc::clone(&state_for_webhook_ingest);
                     async move {
-                        // Extract remote IP. Behind a proxy, trust forwarded
-                        // headers; otherwise use the real TCP peer address.
-                        let remote_ip = if gw.behind_proxy {
-                            headers
-                                .get("x-forwarded-for")
-                                .and_then(|v| v.to_str().ok())
-                                .and_then(|v| v.split(',').next())
-                                .map(|s| s.trim().to_string())
-                                .or_else(|| {
-                                    headers
-                                        .get("x-real-ip")
-                                        .and_then(|v| v.to_str().ok())
-                                        .map(|s| s.trim().to_string())
-                                })
-                                .or_else(|| Some(peer.ip().to_string()))
-                        } else {
-                            Some(peer.ip().to_string())
-                        };
+                        // Extract remote IP using trusted-proxy-aware rightmost-untrusted
+                        // resolution so client-prepended X-Forwarded-For values cannot spoof
+                        // the webhook CIDR allowlist.
+                        let resolved_ip =
+                            crate::request_throttle::resolve_client_ip_with_trusted_proxies(
+                                &headers,
+                                peer,
+                                gw.behind_proxy,
+                                &gw.trusted_proxies,
+                            );
+                        let remote_ip = Some(resolved_ip.to_string());
 
                         let resp = async {
                             let Some(store) = gw.webhook_store.get() else {
@@ -1025,32 +1018,14 @@ pub async fn prepare_gateway(
                             }
 
                             // Check CIDR allowlist (before auth to avoid timing side-channels).
-                            if !webhook.allowed_cidrs.is_empty() {
-                                let allowed = match &remote_ip {
-                                    Some(ip) => {
-                                        if let Ok(addr) = ip.parse::<std::net::IpAddr>() {
-                                            webhook.allowed_cidrs.iter().any(|cidr| {
-                                                cidr.parse::<ipnet::IpNet>()
-                                                    .map(|net| net.contains(&addr))
-                                                    .unwrap_or_else(|_| {
-                                                        // Fall back to exact string match.
-                                                        cidr == ip
-                                                    })
-                                            })
-                                        } else {
-                                            // IP couldn't be parsed -- no match.
-                                            false
-                                        }
-                                    },
-                                    None => false, // No IP available -- can't match allowlist.
-                                };
-                                if !allowed {
-                                    return (
-                                        StatusCode::FORBIDDEN,
-                                        Json(serde_json::json!({ "error": "IP not in allowlist" })),
-                                    )
-                                        .into_response();
-                                }
+                            if !webhook.allowed_cidrs.is_empty()
+                                && !is_webhook_ip_allowed(resolved_ip, &webhook.allowed_cidrs)
+                            {
+                                return (
+                                    StatusCode::FORBIDDEN,
+                                    Json(serde_json::json!({ "error": "IP not in allowlist" })),
+                                )
+                                    .into_response();
                             }
 
                             // Check body size limit.
@@ -1294,5 +1269,111 @@ pub async fn prepare_gateway(
     .await
 }
 
+/// Check whether a resolved webhook client IP matches at least one configured
+/// CIDR or exact IP entry in `allowed_cidrs`.
+fn is_webhook_ip_allowed(resolved_ip: std::net::IpAddr, allowed_cidrs: &[String]) -> bool {
+    let ip = crate::request_throttle::canonical_ip(resolved_ip);
+    let ip_str = ip.to_string();
+    allowed_cidrs.iter().any(|cidr| {
+        if let Ok(net) = cidr.parse::<ipnet::IpNet>() {
+            net.contains(&ip)
+        } else if let Ok(exact) = cidr.parse::<std::net::IpAddr>() {
+            crate::request_throttle::canonical_ip(exact) == ip
+        } else {
+            cidr == &ip_str
+        }
+    })
+}
+
 #[cfg(all(test, feature = "telephony"))]
 mod tests;
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[cfg(test)]
+mod webhook_cidr_tests {
+    use {
+        super::is_webhook_ip_allowed,
+        crate::request_throttle::resolve_client_ip_with_trusted_proxies,
+        axum::http::{HeaderMap, HeaderValue},
+        moltis_config::schema::TrustedProxyPolicy,
+        std::net::{IpAddr, SocketAddr},
+    };
+
+    #[test]
+    fn webhook_cidr_blocks_spoofed_leftmost_xff_behind_proxy() {
+        let allowed = vec!["192.0.2.1/32".to_string()];
+        let proxy_peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+
+        // Attacker prepends allowlisted 192.0.2.1; reverse proxy appends real IP 203.0.113.50.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("192.0.2.1, 203.0.113.50"),
+        );
+        let ip = resolve_client_ip_with_trusted_proxies(
+            &headers,
+            proxy_peer,
+            true,
+            &TrustedProxyPolicy::DefaultLoopback,
+        );
+        let expected: IpAddr = "203.0.113.50".parse().unwrap();
+        assert!(ip == expected);
+        assert!(!is_webhook_ip_allowed(ip, &allowed));
+    }
+
+    #[test]
+    fn webhook_cidr_blocks_direct_public_and_lan_peers_with_spoofed_xff_and_xri() {
+        let allowed = vec!["192.0.2.1/32".to_string()];
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("192.0.2.1"));
+        headers.insert("x-real-ip", HeaderValue::from_static("192.0.2.1"));
+
+        for peer_str in ["203.0.113.50:40000", "172.17.0.5:40000", "10.0.0.42:40000"] {
+            let peer: SocketAddr = peer_str.parse().unwrap();
+            let ip = resolve_client_ip_with_trusted_proxies(
+                &headers,
+                peer,
+                true,
+                &TrustedProxyPolicy::DefaultLoopback,
+            );
+            assert!(ip == peer.ip());
+            assert!(!is_webhook_ip_allowed(ip, &allowed));
+        }
+    }
+
+    #[test]
+    fn webhook_cidr_blocks_unlisted_proxy_when_trusted_proxies_configured() {
+        let allowed = vec!["192.0.2.1/32".to_string()];
+        let trusted = TrustedProxyPolicy::Explicit(vec!["127.0.0.1/32".parse().unwrap()]);
+        let docker_bridge_peer: SocketAddr = "172.17.0.1:40000".parse().unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("192.0.2.1"));
+
+        let ip =
+            resolve_client_ip_with_trusted_proxies(&headers, docker_bridge_peer, true, &trusted);
+        assert!(ip == docker_bridge_peer.ip());
+        assert!(!is_webhook_ip_allowed(ip, &allowed));
+    }
+
+    #[test]
+    fn webhook_cidr_allows_legitimate_client_via_trusted_proxy_chain() {
+        let allowed = vec!["192.0.2.0/24".to_string()];
+        let trusted = TrustedProxyPolicy::Explicit(vec![
+            "127.0.0.1/32".parse().unwrap(),
+            "10.0.0.0/8".parse().unwrap(),
+        ]);
+        let proxy_peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.1, 192.0.2.42, 10.0.0.9"),
+        );
+
+        let ip = resolve_client_ip_with_trusted_proxies(&headers, proxy_peer, true, &trusted);
+        let expected: IpAddr = "192.0.2.42".parse().unwrap();
+        assert!(ip == expected);
+        assert!(is_webhook_ip_allowed(ip, &allowed));
+    }
+}

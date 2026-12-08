@@ -482,7 +482,8 @@ fn validate_config(config: &moltis_config::MoltisConfig) -> Vec<String> {
 
         if config.tools.browser.allowed_domains.is_empty() {
             warnings.push(
-                "No allowed_domains set for browser. All domains are accessible. \
+                "No allowed_domains set for browser. All public http/https domains are accessible \
+                 (private/loopback/metadata addresses are blocked by default). \
                  Consider restricting to trusted domains for security."
                     .to_string(),
             );

@@ -95,6 +95,7 @@ async fn shadow_dom_lookups_pierce_open_roots() {
         headless: true,
         persist_profile: false,
         chrome_path: Some(chromium.path.to_string_lossy().into_owned()),
+        allowed_domains: vec!["127.0.0.1".to_string()],
         ..BrowserConfig::default()
     };
     let manager = BrowserManager::new(config);
