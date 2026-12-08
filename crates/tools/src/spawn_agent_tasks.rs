@@ -73,6 +73,7 @@ impl SpawnTaskRetention {
 #[derive(Debug, Clone)]
 pub struct SpawnTaskUpdate {
     pub text: Option<String>,
+    pub model: Option<String>,
     pub iterations: usize,
     pub tool_calls_made: usize,
     pub error: Option<String>,
@@ -223,6 +224,9 @@ impl SpawnTaskStore {
             SpawnTaskStatus::Completed
         };
         task.finished_at = Some(OffsetDateTime::now_utc());
+        if let Some(model) = update.model {
+            task.model = model;
+        }
         task.text = update.text;
         task.iterations = update.iterations;
         task.tool_calls_made = update.tool_calls_made;

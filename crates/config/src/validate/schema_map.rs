@@ -324,6 +324,7 @@ pub(super) fn build_schema_map() -> KnownKeys {
                 ])),
             ),
             ("model", Leaf),
+            ("fallback_models", Leaf),
             (
                 "tools",
                 Struct(HashMap::from([("allow", Leaf), ("deny", Leaf)])),

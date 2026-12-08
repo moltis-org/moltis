@@ -856,6 +856,7 @@ pub(super) fn register(reg: &mut MethodRegistry) {
                                 "emoji": preset.identity.emoji,
                                 "theme": preset.identity.theme,
                                 "model": preset.model,
+                                "fallback_models": preset.fallback_models,
                                 "system_prompt_suffix": preset.system_prompt_suffix,
                                 "tools_allow": preset.tools.allow,
                                 "tools_deny": preset.tools.deny,
@@ -921,6 +922,9 @@ fn preset_from_rpc_params(
     }
     if params.get("model").is_some() {
         preset.model = optional_string(params, "model");
+    }
+    if params.get("fallback_models").is_some() {
+        preset.fallback_models = string_list_param(params, "fallback_models");
     }
     if params.get("system_prompt_suffix").is_some() || params.get("soul").is_some() {
         preset.system_prompt_suffix = optional_string(params, "system_prompt_suffix")

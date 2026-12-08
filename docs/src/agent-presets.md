@@ -65,6 +65,7 @@ Per preset (`[agents.presets.<name>]`):
 
 - `identity.name`, `identity.emoji`, `identity.theme`
 - `model`
+- `fallback_models` — ordered fallback model IDs for sub-agent provider failover
 - `tools.allow`, `tools.deny`
 - `mcp` — MCP server access: `allow_servers` or `deny_servers`
 - `sandbox.*` — per-agent sandbox overrides
@@ -163,13 +164,39 @@ deny = ["gaming", "social-media"]
 When `allow` is non-empty, only matching skills (by name or category) are
 visible. `deny` is then applied on top.
 
-## Model Selection Order
+## Model Selection and Provider Failover
 
-When `spawn_agent` runs, model choice is:
+When `spawn_agent` runs, primary model choice is:
 
 1. Explicit `model` parameter in tool call
 2. Preset `model`
 3. Parent/default provider model
+
+Sub-agents also support automatic provider failover (via `ProviderChain` on rate-limit,
+auth, billing, and 5xx errors):
+
+1. If the preset sets a non-empty `fallback_models` list (and the caller did not override
+   `model` to a different model), `spawn_agent` tries those models in order. This overrides
+   global `[failover]` settings so each preset stays within its capability-matched chain:
+
+   ```toml
+   [agents.presets.scout]
+   model = "openai-codex::gpt-5.4-mini"
+   fallback_models = [
+     "github-copilot::gpt-5.4-mini",
+     "openrouter::openai/gpt-4o-mini",
+   ]
+   ```
+
+2. If the preset pins `model` without setting `fallback_models`, that pin stays exact
+   (no automatic global failover) so local or privacy-scoped presets never silently route
+   to unrelated cloud providers. Add `fallback_models` to opt a model-pinned preset into
+   failover.
+
+3. Otherwise (when the preset does not pin a model and inherits the default provider, or
+   when the caller overrides `model` to a different model), `spawn_agent` inherits the
+   global `[failover]` configuration (`enabled`, `exact_model`, `fallback_models`, or
+   registered provider fallbacks), matching the main chat runner.
 
 ## Markdown Agent Definitions
 
@@ -207,7 +234,7 @@ timeout_secs: 60
 You are a code reviewer. Focus on correctness and security.
 ```
 
-Frontmatter fields: `name` (required), `tools`, `deny_tools`, `model`, `emoji`,
+Frontmatter fields: `name` (required), `tools`, `deny_tools`, `model`, `fallback_models`, `emoji`,
 `theme`, `delegate_only`, `max_iterations`, `timeout_secs`, `display_name`,
 `reasoning_effort`, `mcp_allow_servers`, `mcp_deny_servers`, `sandbox_mode`,
 `skills_allow`, and `skills_deny`.

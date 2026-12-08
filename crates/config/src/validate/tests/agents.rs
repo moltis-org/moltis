@@ -460,3 +460,71 @@ binary = "claude"
         warning
     );
 }
+
+#[test]
+fn preset_fallback_models_recognized_in_schema() {
+    let toml = r#"
+[agents.presets.scout]
+model = "openai-codex::gpt-5.4-mini"
+fallback_models = [
+    "github-copilot::gpt-5.4-mini",
+    "openrouter::openai/gpt-4o-mini",
+]
+"#;
+    let result = validate_toml_str(toml);
+    let unexpected: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.path.contains("fallback_models"))
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "fallback_models should be recognized with no errors/warnings, got: {unexpected:?}"
+    );
+}
+
+#[test]
+fn preset_fallback_models_rejects_empty_entry() {
+    let toml = r#"
+[agents.presets.scout]
+model = "openai-codex::gpt-5.4-mini"
+fallback_models = ["github-copilot::gpt-5.4-mini", "  "]
+"#;
+    let result = validate_toml_str(toml);
+    assert!(result.diagnostics.iter().any(|d| {
+        d.severity == Severity::Error
+            && d.category == "invalid-value"
+            && d.path == "agents.presets.scout.fallback_models[1]"
+    }));
+}
+
+#[test]
+fn preset_empty_active_tools_warns_and_still_rejects_forced_tool_choice() {
+    let toml = r#"
+[agents.presets.summarizer]
+[agents.presets.summarizer.tool_controls]
+active_tools = []
+"#;
+    let result = validate_toml_str(toml);
+    assert!(result.diagnostics.iter().any(|d| {
+        d.severity == Severity::Warning
+            && d.path == "agents.presets.summarizer.tool_controls.active_tools"
+            && d.message.contains("tool_choice")
+    }));
+
+    let forced = r#"
+[agents.presets.router]
+[agents.presets.router.tool_controls]
+active_tools = []
+[agents.presets.router.tool_controls.tool_choice]
+type = "tool"
+name = "classify_destination"
+"#;
+    let forced_result = validate_toml_str(forced);
+    assert!(forced_result.diagnostics.iter().any(|d| {
+        d.severity == Severity::Error
+            && d.category == "invalid-value"
+            && d.path == "agents.presets.router.tool_controls"
+            && d.message.contains("classify_destination")
+    }));
+}
