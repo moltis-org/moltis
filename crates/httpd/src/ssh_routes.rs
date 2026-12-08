@@ -34,21 +34,10 @@ const SSH_HOST_SCAN_FAILED: &str = "SSH_HOST_SCAN_FAILED";
 const SSH_HOST_PIN_FAILED: &str = "SSH_HOST_PIN_FAILED";
 const SSH_HOST_PIN_CLEAR_FAILED: &str = "SSH_HOST_PIN_CLEAR_FAILED";
 
+use crate::ssh_target_validation::{validate_ssh_hostname, validate_ssh_target};
+
 fn validate_ssh_target_value(target: &str) -> Result<&str, ApiError> {
-    let target = target.trim();
-    if target.is_empty() {
-        return Err(ApiError::bad_request(
-            SSH_TARGET_REQUIRED,
-            "target is required",
-        ));
-    }
-    if target.starts_with('-') {
-        return Err(ApiError::bad_request(
-            SSH_TARGET_REQUIRED,
-            "target must be a user@host or hostname, not an ssh option",
-        ));
-    }
-    Ok(target)
+    validate_ssh_target(target).map_err(|msg| ApiError::bad_request(SSH_TARGET_REQUIRED, msg))
 }
 
 #[derive(Serialize)]
@@ -981,10 +970,13 @@ async fn resolve_scan_target(
     target: &str,
     port: Option<u16>,
 ) -> crate::error::Result<ResolvedScanTarget> {
+    let validated_target = validate_ssh_target_value(target)
+        .map_err(|err| crate::Error::Ssh(err.message))?
+        .to_string();
     let output = Command::new("ssh")
         .arg("-G")
         .arg("--")
-        .arg(target)
+        .arg(&validated_target)
         .output()
         .await;
     if let Ok(output) = output
@@ -993,7 +985,7 @@ async fn resolve_scan_target(
         let text = String::from_utf8_lossy(&output.stdout);
         let mut resolved = parse_ssh_g_output(&text);
         if resolved.host.is_empty() {
-            resolved.host = fallback_scan_host(target);
+            resolved.host = fallback_scan_host(&validated_target);
         }
         if port.is_some() {
             resolved.port = port;
@@ -1002,7 +994,7 @@ async fn resolve_scan_target(
     }
 
     Ok(ResolvedScanTarget {
-        host: fallback_scan_host(target),
+        host: fallback_scan_host(&validated_target),
         port,
     })
 }
@@ -1017,13 +1009,14 @@ async fn scan_target_known_host(
             "could not resolve a hostname for ssh target '{target}'"
         )));
     }
+    let validated_host = validate_ssh_hostname(&resolved.host)?;
 
     let mut command = Command::new("ssh-keyscan");
     command.arg("-H");
     if let Some(port) = resolved.port {
         command.arg("-p").arg(port.to_string());
     }
-    command.arg(&resolved.host);
+    command.arg("--").arg(&validated_host);
     let output = command.output().await?;
     if !output.status.success() {
         return Err(crate::Error::Ssh(

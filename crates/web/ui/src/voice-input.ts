@@ -7,7 +7,7 @@
 //      auto-detects speech via energy-based VAD, auto-sends on silence,
 //      auto-re-listens after TTS playback finishes.
 
-import { chatAddMsg, scrollChatToBottom, smartScrollToBottom } from "./chat-ui";
+import { appendSanitizedHtml, chatAddMsg, scrollChatToBottom, smartScrollToBottom } from "./chat-ui";
 import * as gon from "./gon";
 import { renderAudioPlayer, renderMarkdown, sendRpc, warmAudioPlayback } from "./helpers";
 import { t } from "./i18n";
@@ -413,9 +413,7 @@ function sendTranscribedMessage(
 			if (text) {
 				const textWrap = document.createElement("div");
 				textWrap.className = "mt-2";
-				const rendered = renderMarkdown(text);
-				const fragment = document.createRange().createContextualFragment(rendered);
-				textWrap.appendChild(fragment);
+				appendSanitizedHtml(textWrap, renderMarkdown(text));
 				userEl.appendChild(textWrap);
 			}
 		}

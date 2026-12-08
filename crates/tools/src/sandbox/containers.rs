@@ -264,11 +264,50 @@ pub(crate) fn rebuildable_sandbox_image_tag(
 /// (`image ls`, `ps`, `system df`, etc.).
 pub(crate) const OCI_COMPATIBLE_CLIS: &[&str] = &["docker", "podman"];
 
+const MAX_CONTAINER_NAME_LEN: usize = 128;
+const MAX_IMAGE_REF_LEN: usize = 255;
+
+/// Validate that a container name is a safe OCI / Apple Container identifier
+/// (starts with ASCII alphanumeric, contains only `[A-Za-z0-9_.-]`, bounded length).
+pub fn is_valid_container_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > MAX_CONTAINER_NAME_LEN {
+        return false;
+    }
+    let mut bytes = name.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn validate_container_name(name: &str) -> Result<String> {
+    if !is_valid_container_name(name) {
+        return Err(Error::message(format!("invalid container name: {name}")));
+    }
+    Ok(name.to_string())
+}
+
+fn validate_image_ref(tag: &str) -> Result<String> {
+    if tag.is_empty() || tag.len() > MAX_IMAGE_REF_LEN || tag.contains("..") {
+        return Err(Error::message(format!("invalid image reference: {tag}")));
+    }
+    let mut bytes = tag.bytes();
+    let valid = bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && bytes.all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'@')
+        });
+    if !valid {
+        return Err(Error::message(format!("invalid image reference: {tag}")));
+    }
+    Ok(tag.to_string())
+}
+
 /// Check whether a container image exists locally.
 /// `cli` is the container CLI binary (e.g. `"docker"`, `"podman"`, or `"container"`).
 pub(crate) async fn sandbox_image_exists(cli: &str, tag: &str) -> bool {
+    let Ok(validated_tag) = validate_image_ref(tag) else {
+        return false;
+    };
     tokio::process::Command::new(cli)
-        .args(["image", "inspect", tag])
+        .args(["image", "inspect", "--", &validated_tag])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -367,11 +406,14 @@ async fn list_images_matching(matches_tag: impl Fn(&str) -> bool) -> Result<Vec<
 
 /// Extract size and created timestamp from Apple Container `image inspect` JSON.
 async fn inspect_apple_container_image(tag: &str) -> (String, String) {
+    let fallback = ("—".to_string(), "—".to_string());
+    let Ok(validated_tag) = validate_image_ref(tag) else {
+        return fallback;
+    };
     let output = tokio::process::Command::new("container")
-        .args(["image", "inspect", tag])
+        .args(["image", "inspect", "--", &validated_tag])
         .output()
         .await;
-    let fallback = ("—".to_string(), "—".to_string());
     let Ok(output) = output else {
         return fallback;
     };
@@ -437,6 +479,7 @@ pub async fn remove_sandbox_image(tag: &str) -> Result<()> {
 }
 
 async fn remove_verified_sandbox_image(tag: &str) -> Result<()> {
+    let validated_tag = validate_image_ref(tag)?;
     // OCI-compatible CLIs (docker, podman) + Apple Container.
     let all_clis: Vec<&str> = OCI_COMPATIBLE_CLIS
         .iter()
@@ -447,7 +490,7 @@ async fn remove_verified_sandbox_image(tag: &str) -> Result<()> {
         if !is_cli_available(cli) {
             continue;
         }
-        if sandbox_image_exists(cli, tag).await {
+        if sandbox_image_exists(cli, &validated_tag).await {
             // Apple Container uses `image delete`, Docker/Podman use `image rm`.
             let subcmd = if *cli == "container" {
                 "delete"
@@ -455,13 +498,13 @@ async fn remove_verified_sandbox_image(tag: &str) -> Result<()> {
                 "rm"
             };
             let output = tokio::process::Command::new(cli)
-                .args(["image", subcmd, tag])
+                .args(["image", subcmd, "--", &validated_tag])
                 .output()
                 .await?;
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 return Err(Error::message(format!(
-                    "{cli} image {subcmd} failed for {tag}: {}",
+                    "{cli} image {subcmd} failed for {validated_tag}: {}",
                     stderr.trim()
                 )));
             }
@@ -590,11 +633,59 @@ pub async fn list_running_containers(container_prefix: &str) -> Result<Vec<Runni
     list_running_containers_for_prefixes(&[container_prefix.to_string()]).await
 }
 
+struct ContainerListOutcome {
+    containers: Vec<RunningContainer>,
+    queried_any: bool,
+    last_error: Option<String>,
+}
+
+fn resolve_managed_container_from_outcome(
+    outcome: ContainerListOutcome,
+    name: &str,
+) -> Result<Option<String>> {
+    if let Some(found) = outcome
+        .containers
+        .into_iter()
+        .find(|container| container.name == name)
+    {
+        return Ok(Some(found.name));
+    }
+    if let Some(err) = outcome.last_error {
+        return Err(Error::message(err));
+    }
+    if !outcome.queried_any {
+        return Err(Error::message(
+            "no container runtime available to list containers",
+        ));
+    }
+    Ok(None)
+}
+
 pub async fn list_running_containers_for_prefixes(
     prefixes: &[String],
 ) -> Result<Vec<RunningContainer>> {
+    Ok(list_running_containers_inner(prefixes).await.containers)
+}
+
+/// Look up a managed container name across available container runtimes.
+///
+/// Unlike [`list_running_containers_for_prefixes`], this returns an error when
+/// the container is not found and any available container runtime failed to
+/// list (or no container runtime was available), so callers never mistake a
+/// daemon failure for a confirmed absence.
+pub async fn find_managed_container_name(
+    prefixes: &[String],
+    name: &str,
+) -> Result<Option<String>> {
+    let outcome = list_running_containers_inner(prefixes).await;
+    resolve_managed_container_from_outcome(outcome, name)
+}
+
+async fn list_running_containers_inner(prefixes: &[String]) -> ContainerListOutcome {
     let mut containers = Vec::new();
     let mut seen = HashSet::new();
+    let mut queried_any = false;
+    let mut last_error: Option<String> = None;
 
     // Apple Container: `container list --all --format json` outputs a JSON array.
     // Each element has nested fields: configuration.id, status,
@@ -604,70 +695,80 @@ pub async fn list_running_containers_for_prefixes(
             .args(["list", "--all", "--format", "json"])
             .output()
             .await;
-        if let Ok(output) = output
-            && output.status.success()
-        {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let entries: Vec<serde_json::Value> = serde_json::from_str(&stdout).unwrap_or_default();
-            for entry in entries {
-                let name = entry
-                    .pointer("/configuration/id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                if !prefixes.iter().any(|prefix| {
-                    super::container_name::has_apple_container_prefix(name, prefix)
-                        || name.starts_with(prefix)
-                }) || !seen.insert(name.to_string())
-                {
-                    continue;
-                }
-                let state = apple_container_run_state(&entry).unwrap_or(ContainerRunState::Unknown);
-                let image = entry
-                    .pointer("/configuration/image/reference")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let cpus = entry
-                    .pointer("/configuration/resources/cpus")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as u32);
-                let memory_mb = entry
-                    .pointer("/configuration/resources/memoryInBytes")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v / (1024 * 1024));
-                // startedDate is a Core Foundation absolute time (seconds since 2001-01-01).
-                // Store as unix timestamp string; the frontend formats for display.
-                let started = entry
-                    .pointer("/status/startedDate")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .or_else(|| {
-                        entry
-                            .get("startedDate")
-                            .and_then(|v| v.as_f64())
-                            .map(|cf_timestamp| {
-                                // Legacy CF absolute time epoch: 2001-01-01T00:00:00Z = 978307200 unix seconds.
-                                let unix_secs = cf_timestamp as i64 + 978_307_200;
-                                unix_secs.to_string()
-                            })
-                    });
-                let addr = entry
-                    .pointer("/status/networks/0/ipv4Address")
-                    .or_else(|| entry.pointer("/networks/0/ipv4Address"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
+        match output {
+            Ok(output) if output.status.success() => {
+                queried_any = true;
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let entries: Vec<serde_json::Value> =
+                    serde_json::from_str(&stdout).unwrap_or_default();
+                for entry in entries {
+                    let name = entry
+                        .pointer("/configuration/id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    if !prefixes.iter().any(|prefix| {
+                        super::container_name::has_apple_container_prefix(name, prefix)
+                            || name.starts_with(prefix)
+                    }) || !seen.insert(name.to_string())
+                    {
+                        continue;
+                    }
+                    let state =
+                        apple_container_run_state(&entry).unwrap_or(ContainerRunState::Unknown);
+                    let image = entry
+                        .pointer("/configuration/image/reference")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let cpus = entry
+                        .pointer("/configuration/resources/cpus")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as u32);
+                    let memory_mb = entry
+                        .pointer("/configuration/resources/memoryInBytes")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v / (1024 * 1024));
+                    // startedDate is a Core Foundation absolute time (seconds since 2001-01-01).
+                    // Store as unix timestamp string; the frontend formats for display.
+                    let started = entry
+                        .pointer("/status/startedDate")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                        .or_else(|| {
+                            entry
+                                .get("startedDate")
+                                .and_then(|v| v.as_f64())
+                                .map(|cf_timestamp| {
+                                    // Legacy CF absolute time epoch: 2001-01-01T00:00:00Z = 978307200 unix seconds.
+                                    let unix_secs = cf_timestamp as i64 + 978_307_200;
+                                    unix_secs.to_string()
+                                })
+                        });
+                    let addr = entry
+                        .pointer("/status/networks/0/ipv4Address")
+                        .or_else(|| entry.pointer("/networks/0/ipv4Address"))
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
 
-                containers.push(RunningContainer {
-                    name: name.to_string(),
-                    image,
-                    state,
-                    backend: ContainerBackend::AppleContainer,
-                    cpus,
-                    memory_mb,
-                    started,
-                    addr,
-                });
-            }
+                    containers.push(RunningContainer {
+                        name: name.to_string(),
+                        image,
+                        state,
+                        backend: ContainerBackend::AppleContainer,
+                        cpus,
+                        memory_mb,
+                        started,
+                        addr,
+                    });
+                }
+            },
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                last_error = Some(format!("container list failed: {}", stderr.trim()));
+            },
+            Err(e) => {
+                last_error = Some(format!("container list failed: {e}"));
+            },
         }
     }
 
@@ -683,64 +784,76 @@ pub async fn list_running_containers_for_prefixes(
             .args(["ps", "-a", "--format", "{{json .}}"])
             .output()
             .await;
-        if let Ok(output) = output
-            && output.status.success()
-        {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            for line in stdout.lines() {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                let Ok(json): std::result::Result<serde_json::Value, _> =
-                    serde_json::from_str(line)
-                else {
-                    continue;
-                };
-                let name = json
-                    .get("Names")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                if !prefixes.iter().any(|prefix| name.starts_with(prefix))
-                    || !seen.insert(name.to_string())
-                {
-                    continue;
-                }
-                let state_str = json
-                    .get("State")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                let state = match state_str {
-                    "running" => ContainerRunState::Running,
-                    "exited" => ContainerRunState::Exited,
-                    _ => ContainerRunState::Stopped,
-                };
-                let image = json
-                    .get("Image")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let started = json
-                    .get("CreatedAt")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
+        match output {
+            Ok(output) if output.status.success() => {
+                queried_any = true;
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                for line in stdout.lines() {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let Ok(json): std::result::Result<serde_json::Value, _> =
+                        serde_json::from_str(line)
+                    else {
+                        continue;
+                    };
+                    let name = json
+                        .get("Names")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    if !prefixes.iter().any(|prefix| name.starts_with(prefix))
+                        || !seen.insert(name.to_string())
+                    {
+                        continue;
+                    }
+                    let state_str = json
+                        .get("State")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let state = match state_str {
+                        "running" => ContainerRunState::Running,
+                        "exited" => ContainerRunState::Exited,
+                        _ => ContainerRunState::Stopped,
+                    };
+                    let image = json
+                        .get("Image")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let started = json
+                        .get("CreatedAt")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
 
-                containers.push(RunningContainer {
-                    name: name.to_string(),
-                    image,
-                    state,
-                    backend,
-                    cpus: None,
-                    memory_mb: None,
-                    started,
-                    addr: None,
-                });
-            }
+                    containers.push(RunningContainer {
+                        name: name.to_string(),
+                        image,
+                        state,
+                        backend,
+                        cpus: None,
+                        memory_mb: None,
+                        started,
+                        addr: None,
+                    });
+                }
+            },
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                last_error = Some(format!("{cli} ps failed: {}", stderr.trim()));
+            },
+            Err(e) => {
+                last_error = Some(format!("{cli} ps failed: {e}"));
+            },
         }
     }
 
     containers.retain(|c| !is_zombie(&c.name));
-    Ok(containers)
+    ContainerListOutcome {
+        containers,
+        queried_any,
+        last_error,
+    }
 }
 
 /// Disk usage summary from the container runtime.
@@ -873,10 +986,11 @@ pub async fn clean_all_containers(container_prefix: &str) -> Result<usize> {
 /// Safety: callers must validate that `name` starts with the expected prefix
 /// to prevent stopping arbitrary containers.
 pub async fn stop_container(name: &str) -> Result<()> {
+    let validated_name = validate_container_name(name)?;
     // Try Apple Container first, then Docker/Podman.
     if is_cli_available("container") {
         let output = tokio::process::Command::new("container")
-            .args(["stop", name])
+            .args(["stop", "--", &validated_name])
             .output()
             .await;
         if let Ok(ref o) = output
@@ -890,20 +1004,20 @@ pub async fn stop_container(name: &str) -> Result<()> {
             continue;
         }
         let output = tokio::process::Command::new(cli)
-            .args(["stop", name])
+            .args(["stop", "--", &validated_name])
             .output()
             .await?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(Error::message(format!(
-                "{cli} stop failed for {name}: {}",
+                "{cli} stop failed for {validated_name}: {}",
                 stderr.trim()
             )));
         }
         return Ok(());
     }
     Err(Error::message(format!(
-        "no container CLI available to stop {name}"
+        "no container CLI available to stop {validated_name}"
     )))
 }
 
@@ -912,22 +1026,23 @@ pub async fn stop_container(name: &str) -> Result<()> {
 /// Safety: callers must validate that `name` starts with the expected prefix
 /// to prevent removing arbitrary containers.
 pub async fn remove_container(name: &str) -> Result<()> {
+    let validated_name = validate_container_name(name)?;
     // Try Apple Container first, then Docker.
     if is_cli_available("container") {
         let output = tokio::process::Command::new("container")
-            .args(["rm", "-f", name])
+            .args(["rm", "-f", "--", &validated_name])
             .output()
             .await;
         if let Ok(ref o) = output
             && o.status.success()
         {
-            unmark_zombie(name);
+            unmark_zombie(&validated_name);
             return Ok(());
         }
 
         // rm failed — inspect to classify the ghost container.
         let inspect = tokio::process::Command::new("container")
-            .args(["inspect", name, "--format", "json"])
+            .args(["inspect", "--format", "json", "--", &validated_name])
             .output()
             .await;
         match inspect {
@@ -941,23 +1056,23 @@ pub async fn remove_container(name: &str) -> Result<()> {
                         .map(|o| String::from_utf8_lossy(&o.stderr).to_string())
                         .unwrap_or_default();
                     return Err(Error::message(format!(
-                        "container rm failed for running container {name}: {}",
+                        "container rm failed for running container {validated_name}: {}",
                         stderr.trim()
                     )));
                 }
                 // Stopped/exited/unknown — ghost container, mark as zombie.
                 tracing::warn!(
-                    name,
+                    name = %validated_name,
                     ?status,
                     "container rm -f failed for stopped container, marking as zombie"
                 );
-                mark_zombie(name);
+                mark_zombie(&validated_name);
                 return Ok(());
             },
             _ => {
                 // Inspect failed (not found) — container is already gone,
                 // mark as zombie so it's filtered from stale list results.
-                mark_zombie(name);
+                mark_zombie(&validated_name);
                 return Ok(());
             },
         }
@@ -967,21 +1082,21 @@ pub async fn remove_container(name: &str) -> Result<()> {
             continue;
         }
         let output = tokio::process::Command::new(cli)
-            .args(["rm", "-f", name])
+            .args(["rm", "-f", "--", &validated_name])
             .output()
             .await?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(Error::message(format!(
-                "{cli} rm failed for {name}: {}",
+                "{cli} rm failed for {validated_name}: {}",
                 stderr.trim()
             )));
         }
-        unmark_zombie(name);
+        unmark_zombie(&validated_name);
         return Ok(());
     }
     Err(Error::message(format!(
-        "no container CLI available to remove {name}"
+        "no container CLI available to remove {validated_name}"
     )))
 }
 
@@ -1110,4 +1225,134 @@ pub fn container_cli() -> &'static str {
             "docker"
         }
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod validation_tests {
+    use super::*;
+
+    #[test]
+    fn container_name_validation_accepts_valid_and_rejects_flags_and_control_chars() {
+        for good in ["moltis-sandbox-1", "a.b_c-1", "moltis-browser-abc123"] {
+            assert!(is_valid_container_name(good), "should accept {good:?}");
+            assert_eq!(validate_container_name(good).unwrap(), good);
+        }
+        for bad in [
+            "",
+            "-f",
+            "--all",
+            "moltis-sandbox --force",
+            "moltis-sandbox\n-f",
+            "moltis-sandbox;id",
+            "moltis/sandbox",
+            &"a".repeat(MAX_CONTAINER_NAME_LEN + 1),
+        ] {
+            assert!(!is_valid_container_name(bad), "should reject {bad:?}");
+            assert!(validate_container_name(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn image_ref_validation_accepts_valid_and_rejects_flags_and_traversal() {
+        for good in [
+            "ubuntu:25.10",
+            "moltis-sandbox:abc123",
+            "ghcr.io/moltis-org/sandbox:v1.0",
+            "localhost:5000/moltis-sandbox@sha256:deadbeef",
+        ] {
+            assert_eq!(validate_image_ref(good).unwrap(), good);
+        }
+        for bad in [
+            "",
+            "-f",
+            "--format={{.ID}}",
+            "ubuntu:25.10 --force",
+            "ubuntu:25.10\n-f",
+            "repo/../escape:latest",
+            &"a".repeat(MAX_IMAGE_REF_LEN + 1),
+        ] {
+            assert!(validate_image_ref(bad).is_err(), "should reject {bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn container_commands_reject_invalid_identifiers_before_exec() {
+        assert!(stop_container("--all").await.is_err());
+        assert!(stop_container("moltis-sandbox --all").await.is_err());
+        assert!(remove_container("-f").await.is_err());
+        assert!(remove_container("moltis-sandbox;id").await.is_err());
+        assert!(!sandbox_image_exists("docker", "--help").await);
+    }
+
+    fn dummy_container(name: &str) -> RunningContainer {
+        RunningContainer {
+            name: name.to_string(),
+            image: "ubuntu:25.10".to_string(),
+            state: ContainerRunState::Running,
+            backend: ContainerBackend::Docker,
+            cpus: None,
+            memory_mb: None,
+            started: None,
+            addr: None,
+        }
+    }
+
+    #[test]
+    fn resolve_managed_container_errors_on_partial_or_total_runtime_failure() {
+        // Confirmed absent: at least one runtime succeeded and zero runtimes failed.
+        assert_eq!(
+            resolve_managed_container_from_outcome(
+                ContainerListOutcome {
+                    containers: vec![],
+                    queried_any: true,
+                    last_error: None,
+                },
+                "moltis-sandbox-1",
+            )
+            .unwrap(),
+            None
+        );
+
+        // Partial runtime failure (e.g. podman succeeded with empty list while docker failed):
+        // must NOT report confirmed absence.
+        let partial_err = resolve_managed_container_from_outcome(
+            ContainerListOutcome {
+                containers: vec![],
+                queried_any: true,
+                last_error: Some("docker ps failed: Cannot connect to the Docker daemon".into()),
+            },
+            "moltis-sandbox-1",
+        )
+        .unwrap_err();
+        assert!(partial_err.to_string().contains("docker ps failed"));
+
+        // No runtime available at all.
+        assert!(
+            resolve_managed_container_from_outcome(
+                ContainerListOutcome {
+                    containers: vec![],
+                    queried_any: false,
+                    last_error: None,
+                },
+                "moltis-sandbox-1",
+            )
+            .is_err()
+        );
+
+        // Container found on a healthy runtime succeeds even if another runtime errored.
+        assert_eq!(
+            resolve_managed_container_from_outcome(
+                ContainerListOutcome {
+                    containers: vec![dummy_container("moltis-sandbox-1")],
+                    queried_any: true,
+                    last_error: Some("podman ps failed: unavailable".into()),
+                },
+                "moltis-sandbox-1",
+            )
+            .unwrap()
+            .as_deref(),
+            Some("moltis-sandbox-1")
+        );
+    }
 }

@@ -5,7 +5,7 @@ use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
     aead::{Aead, KeyInit, Payload},
 };
-use rand::Rng;
+use rand::RngExt;
 
 use crate::{error::VaultError, traits::Cipher};
 
@@ -29,8 +29,7 @@ impl Cipher for XChaCha20Poly1305Cipher {
     fn encrypt(&self, key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, VaultError> {
         let cipher = XChaCha20Poly1305::new(key.into());
 
-        let mut nonce_bytes = [0u8; NONCE_LEN];
-        rand::rng().fill_bytes(&mut nonce_bytes);
+        let nonce_bytes: [u8; NONCE_LEN] = rand::rng().random();
         let nonce = XNonce::from_slice(&nonce_bytes);
 
         let ciphertext = cipher
@@ -149,6 +148,8 @@ mod tests {
         let enc1 = cipher.encrypt(&key, plaintext, b"").unwrap();
         let enc2 = cipher.encrypt(&key, plaintext, b"").unwrap();
         assert_ne!(enc1, enc2);
+        assert_ne!(&enc1[..NONCE_LEN], &enc2[..NONCE_LEN]);
+        assert_ne!(&enc1[..NONCE_LEN], &[0u8; NONCE_LEN]);
     }
 
     #[test]

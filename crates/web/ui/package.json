@@ -17,6 +17,7 @@
   },
   "dependencies": {
     "@preact/signals": "^2.0.0",
+    "entities": "^4.5.0",
     "i18next": "^26.3.4",
     "luxon": "^3.5.0",
     "marked": "^18.0.2",

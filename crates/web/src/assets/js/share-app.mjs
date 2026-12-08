@@ -82,8 +82,18 @@ import { DateTime } from "/assets/js/vendor/luxon.mjs";
     document.body.classList.remove("image-viewer-open");
   }
 
+  function isSafeShareMediaSrc(src, dataPrefix, blockSvg) {
+    if (typeof src !== "string" || !src) return false;
+    if (src.indexOf("/share/") === 0 && src.indexOf("..") === -1) return true;
+    if (src.indexOf(dataPrefix) === 0) {
+      if (blockSvg && /^data:image\/svg/i.test(src)) return false;
+      return true;
+    }
+    return false;
+  }
+
   function openImageViewer(src) {
-    if (!imageViewer || !imageViewerImage || !src) return;
+    if (!imageViewer || !imageViewerImage || !isSafeShareMediaSrc(src, "data:image/", true)) return;
     imageViewerImage.setAttribute("src", src);
     imageViewer.hidden = false;
     imageViewer.setAttribute("aria-hidden", "false");
@@ -201,6 +211,7 @@ import { DateTime } from "/assets/js/vendor/luxon.mjs";
   }
 
   function renderAudioPlayer(container, audioSrc, onEnded) {
+    if (!isSafeShareMediaSrc(audioSrc, "data:audio/", false)) return;
     var wrapper = document.createElement("div");
     wrapper.className = "waveform-player";
 
