@@ -101,6 +101,7 @@ sessions.can_send = true"><code><span class="line"><span style="color:#24292EFF;
 <ul>
 <li><code>identity.name</code>, <code>identity.emoji</code>, <code>identity.theme</code></li>
 <li><code>model</code></li>
+<li><code>fallback_models</code> — ordered fallback model IDs for sub-agent provider failover</li>
 <li><code>tools.allow</code>, <code>tools.deny</code></li>
 <li><code>mcp</code> — MCP server access: <code>allow_servers</code> or <code>deny_servers</code></li>
 <li><code>sandbox.*</code> — per-agent sandbox overrides</li>
@@ -192,12 +193,44 @@ deny = [&#x22;gaming&#x22;, &#x22;social-media&#x22;]"><code><span class="line">
 <span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">deny </span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">=</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8"> [</span><span style="color:#22863A;--shiki-dark:#9ECBFF">"gaming"</span><span style="color:#212121;--shiki-dark:#E1E4E8">,</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> "social-media"</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">]</span></span></code></pre>
 <p>When <code>allow</code> is non-empty, only matching skills (by name or category) are
 visible. <code>deny</code> is then applied on top.</p>
-<h2 id="model-selection-order">Model Selection Order</h2>
-<p>When <code>spawn_agent</code> runs, model choice is:</p>
+<h2 id="model-selection-and-provider-failover">Model Selection and Provider Failover</h2>
+<p>When <code>spawn_agent</code> runs, primary model choice is:</p>
 <ol>
 <li>Explicit <code>model</code> parameter in tool call</li>
 <li>Preset <code>model</code></li>
 <li>Parent/default provider model</li>
+</ol>
+<p>Sub-agents also support automatic provider failover (via <code>ProviderChain</code> on rate-limit,
+auth, billing, and 5xx errors):</p>
+<ol>
+<li>
+<p>If the preset sets a non-empty <code>fallback_models</code> list (and the caller did not override
+<code>model</code> to a different model), <code>spawn_agent</code> tries those models in order. This overrides
+global <code>[failover]</code> settings so each preset stays within its capability-matched chain:</p>
+<pre class="astro-code astro-code-themes min-light github-dark" style="background-color:#ffffff;--shiki-dark-bg:#24292e;color:#24292eff;--shiki-dark:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="toml" data-code="[agents.presets.scout]
+model = &#x22;openai-codex::gpt-5.4-mini&#x22;
+fallback_models = [
+  &#x22;github-copilot::gpt-5.4-mini&#x22;,
+  &#x22;openrouter::openai/gpt-4o-mini&#x22;,
+]"><code><span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">[</span><span style="color:#24292EFF;--shiki-dark:#B392F0">agents</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">.</span><span style="color:#24292EFF;--shiki-dark:#B392F0">presets</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">.</span><span style="color:#24292EFF;--shiki-dark:#B392F0">scout</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">]</span></span>
+<span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">model </span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">=</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> "openai-codex::gpt-5.4-mini"</span></span>
+<span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">fallback_models </span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">=</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8"> [</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#9ECBFF">  "github-copilot::gpt-5.4-mini"</span><span style="color:#212121;--shiki-dark:#E1E4E8">,</span></span>
+<span class="line"><span style="color:#22863A;--shiki-dark:#9ECBFF">  "openrouter::openai/gpt-4o-mini"</span><span style="color:#212121;--shiki-dark:#E1E4E8">,</span></span>
+<span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">]</span></span></code></pre>
+</li>
+<li>
+<p>If the preset pins <code>model</code> without setting <code>fallback_models</code>, that pin stays exact
+(no automatic global failover) so local or privacy-scoped presets never silently route
+to unrelated cloud providers. Add <code>fallback_models</code> to opt a model-pinned preset into
+failover.</p>
+</li>
+<li>
+<p>Otherwise (when the preset does not pin a model and inherits the default provider, or
+when the caller overrides <code>model</code> to a different model), <code>spawn_agent</code> inherits the
+global <code>[failover]</code> configuration (<code>enabled</code>, <code>exact_model</code>, <code>fallback_models</code>, or
+registered provider fallbacks), matching the main chat runner.</p>
+</li>
 </ol>
 <h2 id="markdown-agent-definitions">Markdown Agent Definitions</h2>
 <p>Presets can also be defined as markdown files with YAML frontmatter, discovered from:</p>
@@ -237,7 +270,7 @@ You are a code reviewer. Focus on correctness and security."><code><span class="
 <span class="line"><span style="color:#D32F2F;--shiki-dark:#85E89D">timeout_secs</span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">:</span><span style="color:#1976D2;--shiki-dark:#79B8FF"> 60</span></span>
 <span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">---</span></span>
 <span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">You are a code reviewer. Focus on correctness and security.</span></span></code></pre>
-<p>Frontmatter fields: <code>name</code> (required), <code>tools</code>, <code>deny_tools</code>, <code>model</code>, <code>emoji</code>,
+<p>Frontmatter fields: <code>name</code> (required), <code>tools</code>, <code>deny_tools</code>, <code>model</code>, <code>fallback_models</code>, <code>emoji</code>,
 <code>theme</code>, <code>delegate_only</code>, <code>max_iterations</code>, <code>timeout_secs</code>, <code>display_name</code>,
 <code>reasoning_effort</code>, <code>mcp_allow_servers</code>, <code>mcp_deny_servers</code>, <code>sandbox_mode</code>,
 <code>skills_allow</code>, and <code>skills_deny</code>.
