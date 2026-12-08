@@ -290,11 +290,19 @@ impl SpawnAgentTool {
         Ok((Some(preset_name), Some(preset)))
     }
 
+    fn provider_identity_key(provider: &dyn LlmProvider) -> (String, String) {
+        (
+            provider.name().to_string(),
+            moltis_providers::model_id::raw_model_id(provider.id()).to_string(),
+        )
+    }
+
     /// Resolve the primary provider and any failover chain for this sub-agent.
     ///
     /// Precedence for fallbacks:
     /// 1. Non-empty `preset.fallback_models` (unless the caller explicitly
-    ///    overrode `model` to a different model than `preset.model`).
+    ///    overrode `model` to a different resolved provider/model than the
+    ///    preset's primary provider).
     /// 2. Global `failover_config` attached via [`Self::with_failover`]
     ///    (respecting `enabled` and `exact_model`, matching main chat runner).
     async fn resolve_provider(
@@ -307,12 +315,33 @@ impl SpawnAgentTool {
             .map(str::to_string)
             .or_else(|| preset.and_then(|p| p.model.clone()));
 
-        let use_preset_fallbacks = preset.is_some_and(|p| {
-            !p.fallback_models.is_empty()
-                && explicit_model.is_none_or(|m| p.model.as_deref() == Some(m))
-        });
-
         let reg = self.provider_registry.read().await;
+
+        let explicit_provider = if let Some(id) = explicit_model {
+            Some(
+                reg.get(id)
+                    .ok_or_else(|| Error::message(format!("unknown model: {id}")))?,
+            )
+        } else {
+            None
+        };
+
+        let use_preset_fallbacks = preset.is_some_and(|p| {
+            if p.fallback_models.is_empty() {
+                return false;
+            }
+            let Some(ref explicit_p) = explicit_provider else {
+                return true;
+            };
+            let explicit_key = Self::provider_identity_key(explicit_p.as_ref());
+            let preset_key = match p.model.as_deref() {
+                Some(preset_model_id) => reg
+                    .get(preset_model_id)
+                    .map(|preset_p| Self::provider_identity_key(preset_p.as_ref())),
+                None => Some(Self::provider_identity_key(self.default_provider.as_ref())),
+            };
+            preset_key.as_ref() == Some(&explicit_key)
+        });
 
         let resolve_model_list = |models: &[String], source: &str| -> Vec<Arc<dyn LlmProvider>> {
             let mut resolved = Vec::with_capacity(models.len());
@@ -337,10 +366,12 @@ impl SpawnAgentTool {
                 .unwrap_or_default();
             let resolved_fallbacks = resolve_model_list(preset_fallback_ids, "preset");
 
-            let primary = if let Some(ref id) = model_id {
+            let primary = if let Some(base_provider) = explicit_provider {
+                Self::maybe_apply_reasoning_effort(base_provider, preset)
+            } else if let Some(ref id) = model_id {
                 if let Some(base_provider) = reg.get(id) {
                     Self::maybe_apply_reasoning_effort(base_provider, preset)
-                } else if explicit_model.is_none() && !resolved_fallbacks.is_empty() {
+                } else if !resolved_fallbacks.is_empty() {
                     tracing::warn!(
                         preset = ?preset_name,
                         model = %id,
@@ -367,7 +398,9 @@ impl SpawnAgentTool {
 
             (primary, resolved_fallbacks)
         } else {
-            let primary = if let Some(ref id) = model_id {
+            let primary = if let Some(base_provider) = explicit_provider {
+                Self::maybe_apply_reasoning_effort(base_provider, preset)
+            } else if let Some(ref id) = model_id {
                 let base_provider = reg
                     .get(id)
                     .ok_or_else(|| Error::message(format!("unknown model: {id}")))?;
@@ -408,18 +441,12 @@ impl SpawnAgentTool {
         }
 
         let mut seen = HashSet::new();
-        seen.insert((
-            primary.name().to_string(),
-            moltis_providers::model_id::raw_model_id(primary.id()).to_string(),
-        ));
+        seen.insert(Self::provider_identity_key(primary.as_ref()));
 
         let mut chain = Vec::with_capacity(1 + raw_fallbacks.len());
         chain.push(Arc::clone(&primary));
         for fallback in raw_fallbacks {
-            let key = (
-                fallback.name().to_string(),
-                moltis_providers::model_id::raw_model_id(fallback.id()).to_string(),
-            );
+            let key = Self::provider_identity_key(fallback.as_ref());
             if seen.insert(key) {
                 chain.push(Self::maybe_apply_reasoning_effort(fallback, preset));
             }

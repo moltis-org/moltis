@@ -556,3 +556,76 @@ async fn test_delegate_only_child_spawn_inherits_failover_config() {
     assert_eq!(primary_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(backup_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn test_equivalent_qualified_and_unqualified_model_names_keep_preset_fallbacks() {
+    let (primary, primary_calls) =
+        ErroringProvider::with_counter("openai", "gpt-5.2", "429 rate limit exceeded");
+    let (fallback, fallback_calls) =
+        NamedSuccessProvider::with_counter("anthropic", "fallback-model", "kept preset backup");
+    let (other, other_calls) =
+        ErroringProvider::with_counter("other", "other-model", "401 unauthorized: invalid api key");
+    let reg = registry_with_providers(&[
+        ("openai", "gpt-5.2", Arc::clone(&primary)),
+        ("anthropic", "fallback-model", Arc::clone(&fallback)),
+        ("other", "other-model", Arc::clone(&other)),
+    ]);
+
+    let spawn_tool = SpawnAgentTool::new(reg, primary, Arc::new(ToolRegistry::new()))
+        .with_failover(FailoverConfig {
+            enabled: false,
+            exact_model: true,
+            fallback_models: Vec::new(),
+        })
+        .with_agents_config(agents_config_with_presets(None, &[
+            ("scout-raw", AgentPreset {
+                model: Some("gpt-5.2".into()),
+                fallback_models: vec!["fallback-model".into()],
+                ..Default::default()
+            }),
+            ("scout-qualified", AgentPreset {
+                model: Some("openai::gpt-5.2".into()),
+                fallback_models: vec!["fallback-model".into()],
+                ..Default::default()
+            }),
+        ]));
+
+    // Preset uses raw ID, caller passes qualified ID for the same model -> keeps preset backup.
+    let res1 = spawn_tool
+        .execute(serde_json::json!({
+            "task": "qualified caller",
+            "preset": "scout-raw",
+            "model": "openai::gpt-5.2",
+        }))
+        .await
+        .unwrap();
+    assert_eq!(res1["text"], "kept preset backup");
+    assert_eq!(res1["model"], "anthropic::fallback-model");
+
+    // Preset uses qualified ID, caller passes raw ID for the same model -> keeps preset backup.
+    let res2 = spawn_tool
+        .execute(serde_json::json!({
+            "task": "raw caller",
+            "preset": "scout-qualified",
+            "model": "gpt-5.2",
+        }))
+        .await
+        .unwrap();
+    assert_eq!(res2["text"], "kept preset backup");
+    assert_eq!(res2["model"], "anthropic::fallback-model");
+    assert_eq!(primary_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(fallback_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    // Caller overrides to a genuinely different model -> skips preset backups (global failover disabled).
+    let err = spawn_tool
+        .execute(serde_json::json!({
+            "task": "different model override",
+            "preset": "scout-raw",
+            "model": "other-model",
+        }))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("401 unauthorized"));
+    assert_eq!(other_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(fallback_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
