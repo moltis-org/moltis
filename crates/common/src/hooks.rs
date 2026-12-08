@@ -546,7 +546,30 @@ impl HookRegistry {
         if event.is_read_only() {
             self.dispatch_parallel(event, payload, handlers).await
         } else {
-            self.dispatch_sequential(event, payload, handlers).await
+            self.dispatch_sequential(event, payload, handlers, false)
+                .await
+        }
+    }
+
+    /// Dispatch a modifying event fail-closed so handler errors or tripped
+    /// circuit breakers block publication instead of silently passing through.
+    ///
+    /// In dry-run mode, failures are logged without blocking.
+    #[tracing::instrument(skip_all, fields(event = %payload.event()))]
+    pub async fn dispatch_fail_closed(&self, payload: &HookPayload) -> Result<HookAction> {
+        let event = payload.event();
+        let handlers = match self.handlers.get(&event) {
+            Some(h) if !h.is_empty() => h,
+            _ => return Ok(HookAction::Continue),
+        };
+
+        debug!(event = %event, count = handlers.len(), "dispatching hook event (fail-closed)");
+
+        if event.is_read_only() {
+            self.dispatch_parallel(event, payload, handlers).await
+        } else {
+            self.dispatch_sequential(event, payload, handlers, true)
+                .await
         }
     }
 
@@ -599,16 +622,24 @@ impl HookRegistry {
     }
 
     /// Dispatch handlers sequentially (for modifying events).
+    #[tracing::instrument(skip_all, fields(event = %event, fail_closed))]
     async fn dispatch_sequential(
         &self,
         event: HookEvent,
         payload: &HookPayload,
         handlers: &[HandlerEntry],
+        fail_closed: bool,
     ) -> Result<HookAction> {
         let mut last_modify: Option<Value> = None;
 
         for entry in handlers {
             if self.check_circuit_breaker(entry) {
+                if fail_closed && !self.dry_run {
+                    return Err(crate::Error::message(format!(
+                        "hook handler '{}' is disabled after repeated failures",
+                        entry.handler.name()
+                    )));
+                }
                 continue;
             }
 
@@ -644,6 +675,12 @@ impl HookRegistry {
                 Err(e) => {
                     entry.stats.record_failure(latency);
                     warn!(handler = entry.handler.name(), event = %event, error = %e, "hook handler failed");
+                    if fail_closed && !self.dry_run {
+                        return Err(crate::Error::message(format!(
+                            "hook handler '{}' failed: {e}",
+                            entry.handler.name()
+                        )));
+                    }
                 },
             }
         }
@@ -1296,5 +1333,44 @@ mod tests {
         assert_eq!(stats.consecutive_failures.load(Ordering::Relaxed), 0);
         assert_eq!(stats.failure_count.load(Ordering::Relaxed), 0);
         assert_eq!(stats.call_count.load(Ordering::Relaxed), 10);
+    }
+
+    #[tokio::test]
+    async fn dispatch_fail_closed_propagates_errors_and_circuit_breaker() {
+        struct AlwaysFail;
+
+        #[async_trait]
+        impl HookHandler for AlwaysFail {
+            fn name(&self) -> &str {
+                "always-fail"
+            }
+
+            fn events(&self) -> &[HookEvent] {
+                &[HookEvent::MessageSending]
+            }
+
+            async fn handle(&self, _: HookEvent, _: &HookPayload) -> Result<HookAction> {
+                Err(crate::Error::message("handler crashed"))
+            }
+        }
+
+        let mut registry = HookRegistry::new().with_circuit_breaker(1, Duration::from_secs(60));
+        registry.register(Arc::new(AlwaysFail));
+        let payload = HookPayload::MessageSending {
+            session_key: "s".into(),
+            content: "secret".into(),
+        };
+
+        let first = registry.dispatch_fail_closed(&payload).await.unwrap_err();
+        assert!(first.to_string().contains("handler crashed"), "{first}");
+
+        // Second call hits the tripped circuit breaker and still fails closed.
+        let second = registry.dispatch_fail_closed(&payload).await.unwrap_err();
+        assert!(second.to_string().contains("disabled"), "{second}");
+
+        // Dry-run logs without blocking.
+        let dry_run = registry.with_dry_run(true);
+        let action = dry_run.dispatch_fail_closed(&payload).await.unwrap();
+        assert!(matches!(action, HookAction::Continue));
     }
 }
