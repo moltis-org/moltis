@@ -629,3 +629,57 @@ async fn test_equivalent_qualified_and_unqualified_model_names_keep_preset_fallb
     assert_eq!(other_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(fallback_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn test_preset_pinned_model_without_fallbacks_does_not_failover_to_global() {
+    let (local_ollama, ollama_calls) =
+        ErroringProvider::with_counter("ollama", "llama", "401 unauthorized: local error");
+    let (cloud_openai, openai_calls) =
+        NamedSuccessProvider::with_counter("openai", "gpt-5.2", "leaked to cloud");
+    let reg = registry_with_providers(&[
+        ("ollama", "llama", Arc::clone(&local_ollama)),
+        ("openai", "gpt-5.2", Arc::clone(&cloud_openai)),
+    ]);
+
+    // Global failover is enabled with exact_model = false (the default),
+    // and OpenAI is registered as a fallback candidate in the registry.
+    let spawn_tool = SpawnAgentTool::new(reg, cloud_openai, Arc::new(ToolRegistry::new()))
+        .with_failover(FailoverConfig {
+            enabled: true,
+            exact_model: false,
+            fallback_models: Vec::new(),
+        })
+        .with_agents_config(agents_config_with_presets(None, &[(
+            "local-only",
+            AgentPreset {
+                model: Some("ollama::llama".into()),
+                fallback_models: Vec::new(),
+                ..Default::default()
+            },
+        )]));
+
+    // Omitting `model` keeps the preset pin exact: must NOT silently fail over to OpenAI.
+    let err = spawn_tool
+        .execute(serde_json::json!({
+            "task": "sensitive local task",
+            "preset": "local-only",
+        }))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("local error"));
+    assert_eq!(ollama_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(openai_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Passing an equivalent bare ID for the same preset-pinned model also stays pinned.
+    let err2 = spawn_tool
+        .execute(serde_json::json!({
+            "task": "sensitive local task 2",
+            "preset": "local-only",
+            "model": "llama",
+        }))
+        .await
+        .unwrap_err();
+    assert!(err2.to_string().contains("local error"));
+    assert_eq!(ollama_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(openai_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}

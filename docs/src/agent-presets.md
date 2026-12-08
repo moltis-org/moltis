@@ -188,9 +188,15 @@ auth, billing, and 5xx errors):
    ]
    ```
 
-2. Otherwise, `spawn_agent` inherits the global `[failover]` configuration (`enabled`,
-   `exact_model`, `fallback_models`, or registered provider fallbacks), matching the main
-   chat runner.
+2. If the preset pins `model` without setting `fallback_models`, that pin stays exact
+   (no automatic global failover) so local or privacy-scoped presets never silently route
+   to unrelated cloud providers. Add `fallback_models` to opt a model-pinned preset into
+   failover.
+
+3. Otherwise (when the preset does not pin a model and inherits the default provider, or
+   when the caller overrides `model` to a different model), `spawn_agent` inherits the
+   global `[failover]` configuration (`enabled`, `exact_model`, `fallback_models`, or
+   registered provider fallbacks), matching the main chat runner.
 
 ## Markdown Agent Definitions
 

@@ -322,7 +322,7 @@ User profile collected during onboarding.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `model` | optional string | `null` | Optional model override for this preset. |
+| `model` | optional string | `null` | Optional model override for this preset. When set without `fallback_models`, `spawn_agent` keeps the pin exact and does not silently fail over to global providers. |
 | `fallback_models` | array | `[]` | Ordered list of fallback model IDs tried by `spawn_agent` when the primary fails with a retryable error. Overrides global `[failover]` when non-empty. |
 | `tools.allow` | array | `[]` | Tools to allow (whitelist). If empty, all tools are allowed. |
 | `tools.deny` | array | `[]` | Tools to deny (blacklist). Applied after `allow`. |

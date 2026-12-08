@@ -303,8 +303,12 @@ impl SpawnAgentTool {
     /// 1. Non-empty `preset.fallback_models` (unless the caller explicitly
     ///    overrode `model` to a different resolved provider/model than the
     ///    preset's primary provider).
-    /// 2. Global `failover_config` attached via [`Self::with_failover`]
-    ///    (respecting `enabled` and `exact_model`, matching main chat runner).
+    /// 2. If a preset pins `model` without configuring `fallback_models`, keep
+    ///    that model pin exact (no automatic global failover to unrelated
+    ///    providers such as cloud APIs when a local model is pinned).
+    /// 3. Otherwise, inherit global `failover_config` attached via
+    ///    [`Self::with_failover`] (respecting `enabled` and `exact_model`,
+    ///    matching the main chat runner).
     async fn resolve_provider(
         &self,
         explicit_model: Option<&str>,
@@ -326,10 +330,7 @@ impl SpawnAgentTool {
             None
         };
 
-        let use_preset_fallbacks = preset.is_some_and(|p| {
-            if p.fallback_models.is_empty() {
-                return false;
-            }
+        let matches_preset_primary = preset.is_some_and(|p| {
             let Some(ref explicit_p) = explicit_provider else {
                 return true;
             };
@@ -342,6 +343,15 @@ impl SpawnAgentTool {
             };
             preset_key.as_ref() == Some(&explicit_key)
         });
+
+        let use_preset_fallbacks =
+            matches_preset_primary && preset.is_some_and(|p| !p.fallback_models.is_empty());
+
+        // When a preset pins `model` without setting `fallback_models`, keep
+        // the pin exact instead of silently failing over to unrelated global
+        // providers (e.g. a local Ollama preset leaking to a cloud provider).
+        let preset_model_pinned_without_fallbacks = matches_preset_primary
+            && preset.is_some_and(|p| p.model.is_some() && p.fallback_models.is_empty());
 
         let resolve_model_list = |models: &[String], source: &str| -> Vec<Arc<dyn LlmProvider>> {
             let mut resolved = Vec::with_capacity(models.len());
@@ -410,9 +420,16 @@ impl SpawnAgentTool {
                 Self::maybe_apply_reasoning_effort(base, preset)
             };
 
-            let fallbacks = if let Some(ref failover) = self.failover_config {
-                let model_pinned = model_id.is_some();
-                if !failover.enabled || (failover.exact_model && model_pinned) {
+            let fallbacks = if preset_model_pinned_without_fallbacks {
+                tracing::debug!(
+                    preset = ?preset_name,
+                    model = %primary.id(),
+                    "preset pins model without fallback_models; skipping global failover"
+                );
+                Vec::new()
+            } else if let Some(ref failover) = self.failover_config {
+                let explicit_override_pinned = explicit_model.is_some();
+                if !failover.enabled || (failover.exact_model && explicit_override_pinned) {
                     Vec::new()
                 } else if failover.fallback_models.is_empty() {
                     reg.fallback_providers_for(primary.id(), primary.name())
