@@ -561,3 +561,96 @@ async fn seed_dcg_guard_hook_logs_status_even_if_mkdir_fails() {
 
     seed_dcg_guard_hook().await;
 }
+
+#[test]
+fn dcg_guard_hook_md_restricts_to_unix_oses() {
+    let parsed = moltis_plugins::hook_metadata::parse_hook_md(
+        DCG_GUARD_HOOK_MD,
+        std::path::Path::new("/tmp/dcg-guard"),
+    )
+    .expect("DCG_GUARD_HOOK_MD should parse");
+    assert_eq!(parsed.metadata.name, "dcg-guard");
+    assert_eq!(parsed.metadata.requires.os, vec![
+        "macos".to_string(),
+        "linux".to_string()
+    ]);
+
+    let win = moltis_plugins::hook_eligibility::check_hook_eligibility_for_os(
+        &parsed.metadata,
+        "windows",
+    );
+    assert!(!win.eligible);
+    assert!(win.missing_os);
+
+    let linux =
+        moltis_plugins::hook_eligibility::check_hook_eligibility_for_os(&parsed.metadata, "linux");
+    assert!(linux.eligible);
+    assert!(!linux.missing_os);
+
+    let macos =
+        moltis_plugins::hook_eligibility::check_hook_eligibility_for_os(&parsed.metadata, "macos");
+    assert!(macos.eligible);
+    assert!(!macos.missing_os);
+}
+
+#[tokio::test]
+async fn seed_dcg_guard_hook_refreshes_hook_md_missing_os_requirement() {
+    let _guard = LocalModelConfigTestGuard::new();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    moltis_config::set_data_dir(tmp.path().to_path_buf());
+
+    let hook_dir = tmp.path().join("hooks/dcg-guard");
+    std::fs::create_dir_all(&hook_dir).expect("create hook dir");
+
+    // Customized HOOK.md with default ./handler.sh, custom timeout/env, custom body,
+    // and no `[requires] os = [...]`.
+    let custom_hook_md = "+++\nname = \"dcg-guard\"\nevents = [\"BeforeToolCall\"]\n\
+         command = \"./handler.sh\"\ntimeout = 30\n\n[env]\nCUSTOM_FLAG = \"1\"\n+++\n\n\
+         Custom user notes without seed text.\n";
+    let hook_md_path = hook_dir.join("HOOK.md");
+    std::fs::write(&hook_md_path, custom_hook_md).expect("seed custom HOOK.md");
+
+    seed_dcg_guard_hook().await;
+
+    let refreshed = std::fs::read_to_string(&hook_md_path).expect("read refreshed HOOK.md");
+    let parsed = moltis_plugins::hook_metadata::parse_hook_md(&refreshed, &hook_dir)
+        .expect("patched HOOK.md should parse cleanly");
+    assert_eq!(parsed.metadata.command.as_deref(), Some("./handler.sh"));
+    assert_eq!(parsed.metadata.timeout, 30);
+    assert_eq!(
+        parsed.metadata.env.get("CUSTOM_FLAG").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(parsed.metadata.requires.os, vec![
+        "macos".to_string(),
+        "linux".to_string()
+    ]);
+    assert!(refreshed.contains("Custom user notes without seed text."));
+}
+
+#[test]
+fn ensure_dcg_guard_os_requirement_preserves_existing_os_custom_command_and_requires_fields() {
+    // Equivalent OS order is left untouched.
+    let reordered = "+++\nname = \"dcg-guard\"\nevents = [\"BeforeToolCall\"]\n\
+         command = \"./handler.sh\"\n[requires]\nos = [\"linux\", \"macos\"]\n+++\nBody\n";
+    assert!(crate::server::hooks::ensure_dcg_guard_os_requirement(reordered).is_none());
+
+    // Custom command (e.g. a user-supplied Windows hook) is left untouched.
+    let custom_cmd = "+++\nname = \"dcg-guard\"\nevents = [\"BeforeToolCall\"]\n\
+         command = \"./my-dcg.exe\"\ntimeout = 20\n+++\nCustom body\n";
+    assert!(crate::server::hooks::ensure_dcg_guard_os_requirement(custom_cmd).is_none());
+
+    // Existing [requires] section without os gets os inserted without losing bins.
+    let with_bins = "+++\nname = \"dcg-guard\"\nevents = [\"BeforeToolCall\"]\n\
+         command = \"./handler.sh\"\n[requires]\nbins = [\"dcg\"]\n+++\nBody\n";
+    let patched = crate::server::hooks::ensure_dcg_guard_os_requirement(with_bins)
+        .expect("should patch missing os");
+    let parsed =
+        moltis_plugins::hook_metadata::parse_hook_md(&patched, std::path::Path::new("HOOK.md"))
+            .expect("patched TOML should parse");
+    assert_eq!(parsed.metadata.requires.bins, vec!["dcg".to_string()]);
+    assert_eq!(parsed.metadata.requires.os, vec![
+        "macos".to_string(),
+        "linux".to_string()
+    ]);
+}

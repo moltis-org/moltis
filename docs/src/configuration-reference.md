@@ -86,6 +86,7 @@
 - **Scheduling & Webhooks**
   - [`heartbeat`](#heartbeat)
   - [`heartbeat.active_hours`](#heartbeatactive-hours)
+  - [`heartbeat.tool_controls`](#heartbeattool-controls)
   - [`cron`](#cron)
   - [`caldav`](#caldav)
   - [`caldav.accounts.<name>`](#caldavaccountsname)
@@ -137,6 +138,7 @@ Gateway server configuration.
 | `rpc_timeout_ms` | integer | `5000` | Milliseconds the web UI waits for a WebSocket RPC reply before failing with a `TIMEOUT` error. |
 | `shiki_cdn_url` | optional string | — | Base URL for the Shiki syntax-highlighting library loaded by the web UI. Defaults to `https://esm.sh/shiki@3.2.1?bundle` when unset. |
 | `terminal_enabled` | bool | `true` | Enable or disable the host terminal in the web UI. Set to `false` to prevent an unsandboxed shell. The `MOLTIS_TERMINAL_DISABLED` env var (`1` or `true`) takes precedence. |
+| `trusted_proxies` | array | `[]` | Trusted reverse-proxy IPs or CIDRs whose forwarding headers (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`) are honored when `MOLTIS_BEHIND_PROXY=true`. When unset, only loopback peers (`127.0.0.0/8`, `::1`) are trusted by default; **required** when running behind a non-loopback proxy (e.g. a separate Docker container or load balancer) so clients do not share a single rate-limit bucket or fail webhook `allowed_cidrs`. Ensure trusted proxies append `X-Forwarded-For` and overwrite or strip `X-Real-IP` / `CF-Connecting-IP`. The `MOLTIS_TRUSTED_PROXIES` env var (comma-separated IPs/CIDRs) takes precedence. |
 
 
 ### `auth` — AuthConfig
@@ -498,7 +500,7 @@ Default `tool_overrides` entries:
 | `user_agent` | optional string | `null` | Custom user agent string (uses Chrome default if not set). |
 | `chrome_args` | array | `[]` | Additional Chrome command-line arguments. |
 | `sandbox_image` | string | `"docker.io/browserless/chrome"` | Docker image for sandboxed browser instances. Must match `browserless_api_version`; use a pinned `ghcr.io/browserless/chromium:v2.x` image for v2. |
-| `allowed_domains` | array | `[]` | Allowed navigation domains (empty = all allowed). Supports wildcards (`"*.example.com"`). |
+| `allowed_domains` | array | `[]` | Allowed `http`/`https` navigation domains. When empty, public hosts are allowed while private, loopback, link-local, cloud-metadata, and IPv6-transition targets are blocked by default. Supports exact hosts (including explicit internal opt-ins such as `"localhost"` or `"127.0.0.1"`) and wildcards (`"*.example.com"`). |
 | `low_memory_threshold_mb` | integer | `2048` | System RAM threshold (MB) below which memory-saving Chrome flags are injected (0 to disable). |
 | `persist_profile` | bool | `true` | Persist Chrome user profile (cookies, auth, local storage) across sessions. |
 | `profile_dir` | optional string | `null` | Custom path for persistent Chrome profile directory. Implies `persist_profile = true`. |
@@ -817,6 +819,7 @@ Each channel account (`channels.<channel_type>.<account_name>`) is an arbitrary 
 | `sandbox_enabled` | bool | `true` | Whether heartbeat runs inside a sandbox. |
 | `sandbox_image` | optional string | — | Override sandbox image for heartbeat. |
 | `wake_cooldown` | string | `"5m"` | Minimum duration between exec-triggered heartbeat wakes. Use `"0"` to disable the guard. |
+| `tool_controls` | map (see `heartbeat.tool_controls`) | — | Per-turn tool visibility (`active_tools`) and provider tool-choice controls (`tool_choice`) for heartbeat turns. |
 
 
 ### `heartbeat.active_hours`
@@ -825,9 +828,19 @@ Each channel account (`channels.<channel_type>.<account_name>`) is an arbitrary 
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `start` | string | `"08:00"` | Start time in HH:MM format. |
-| `end` | string | `"24:00"` | End time in HH:MM format. |
+| `start` | string | `"08:00"` | Start time in `HH:MM` format (inclusive). |
+| `end` | string | `"24:00"` | End time in `HH:MM` format (exclusive). `"24:00"` means end of day (`[start, 24:00)`). Use `start = "00:00"`, `end = "24:00"` for 24/7 operation. Supports overnight windows where `start > end` (e.g. `22:00`–`06:00`). |
 | `timezone` | string | `"local"` | IANA timezone (e.g. `"Europe/Paris"`) or `"local"`. |
+
+
+### `heartbeat.tool_controls`
+
+**Struct:** `AgentToolControls`
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `active_tools` | optional list of strings | — | Restrict the tools advertised to the model during heartbeat turns to this explicit allowlist. |
+| `tool_choice` | optional map (`{ type = "auto" \| "any" \| "none" \| "tool", name = "..." }`) | — | Provider tool-choice directive for heartbeat turns (`name` is required when `type = "tool"` and must be included in `active_tools` if set). |
 
 
 ### `cron`

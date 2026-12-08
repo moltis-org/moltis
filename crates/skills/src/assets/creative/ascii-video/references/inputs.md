@@ -332,31 +332,31 @@ Voice settings notes:
 
 ### Voice Pool
 
-ElevenLabs has ~20 built-in voices. Use multiple voices for variety across quotes. Reference pool:
+Use multiple voices for variety across quotes. Reference pool using ElevenLabs' non-expiring Infinity voices (official replacements for the 19 Default voices retiring December 31, 2026) plus non-expiring premade voices. You can also fetch voices available to your account dynamically via `GET https://api.elevenlabs.io/v1/voices` (recommended if using a free-tier key or custom cloned voices):
 
 ```python
 VOICE_POOL = [
-    ("JBFqnCBsd6RMkjVDRZzb", "George"),
-    ("nPczCjzI2devNBz1zQrb", "Brian"),
-    ("pqHfZKP75CvOlQylNhV4", "Bill"),
-    ("CwhRBWXzGAHq8TQ4Fs17", "Roger"),
-    ("cjVigY5qzO86Huf0OWal", "Eric"),
-    ("onwK4e9ZLuTAKqWW03F9", "Daniel"),
-    ("IKne3meq5aSn9XLyUdCD", "Charlie"),
-    ("iP95p4xoKVk53GoZ742B", "Chris"),
-    ("bIHbv24MWmeRgasZH58o", "Will"),
-    ("TX3LPaxmHKxFdv7VOQHJ", "Liam"),
-    ("SAz9YHcvj6GT2YYXdXww", "River"),
-    ("EXAVITQu4vr4xnSDxMaL", "Sarah"),
-    ("Xb7hH8MSUJpSbSDYk0k2", "Alice"),
-    ("pFZP5JQG7iQjIQuC4Bku", "Lily"),
-    ("XrExE9yKIg1WjnnlVkGX", "Matilda"),
-    ("FGY2WhTYpPnrIDTdsKH5", "Laura"),
-    ("SOYHLrjzK2X1ezoPC6cr", "Harry"),
-    ("hpp4J3VqNfWAUOO0d1Us", "Bella"),
-    ("N2lVS1w4EtoT3dr4eOWO", "Callum"),
-    ("cgSgspJ2msm6clMCkdW9", "Jessica"),
-    ("pNInz6obpgDQGcFmaJgB", "Adam"),
+    ("6WwXjDDEMyNmFG95zycZ", "Eldrin"),    # Crisp British Baritone (replaces George)
+    ("8dEUmyPMdDdK91vboYih", "Sawyer"),    # Midnight Storyteller (replaces Brian)
+    ("FrS6cKLB1wg4WYgPa9GW", "Wyatt"),     # Seasoned Mentor (replaces Bill)
+    ("gOupLcAkjEnguROwi4oS", "Darian"),    # Warm Grounded Storyteller (replaces Roger)
+    ("l7kNoIfnJKPg7779LI2t", "Eddie"),     # Natural and Helpful (replaces Eric)
+    ("fnYMz3F5gMEDGMWcH1ex", "Finley"),    # Articulate Anchor (replaces Daniel)
+    ("jSuBIjxMKhqIfb0wCK1F", "Baxter"),    # Dry Calm Aussie (replaces Charlie)
+    ("AaOhDHYJ1XLZk74lXhdE", "Caleb"),     # Trusted Guide (replaces Chris)
+    ("7QN34D2r3hCNwbOYIeK0", "Warren"),    # Effortless and Cool (replaces Will)
+    ("ktkP7Nsj67dw2zcplQYt", "Lawrence"),  # Bright and Informative (replaces Liam)
+    ("dvbL7qkNGZY1IqPGZAjM", "Elowen"),    # Upbeat Modern Narrator (replaces River)
+    ("OZ0L6eISlOejga3XjDFt", "Talia"),     # Warm Soft Guide (replaces Sarah)
+    ("BFd5oBc2DDna33pSi4Gf", "Alicia"),    # Polished Global Anchor (replaces Alice)
+    ("22N9cF8z0o7y23njdyaY", "Florence"),  # Atmospheric Storyteller (replaces Lily)
+    ("QtY3JBOUKEB5xzrRfOKc", "Maisie"),    # Friendly Casual Neighbor (replaces Matilda)
+    ("WQP7cQUF5aAS6Axh5yaa", "Elara"),     # Crisp Pro Narrator (replaces Laura)
+    ("10NkTYmU7tSz3Kkl3Lex", "Kaelen"),    # Amateur Warrior (replaces Harry)
+    ("hpp4J3VqNfWAUOO0d1Us", "Bella"),     # Non-expiring premade voice
+    ("fs2OqxduwXgp9foh2xjK", "Callum"),    # Husky Trickster (replaces Callum Default)
+    ("g7LVvkPWALzPxOQbF6OE", "Jade"),      # Upbeat and Natural (replaces Jessica)
+    ("pNInz6obpgDQGcFmaJgB", "Adam"),      # Non-expiring premade voice
 ]
 ```
 

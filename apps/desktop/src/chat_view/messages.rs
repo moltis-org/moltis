@@ -93,14 +93,10 @@ impl ChatView {
         let reasoning = message.reasoning.clone().filter(|r| !r.trim().is_empty());
         let text = message.text.clone();
         // The daemon reports the model id; show the name the picker shows.
-        let model_name = message.model.as_ref().map(|id| {
-            self.daemon
-                .read(cx)
-                .models()
-                .iter()
-                .find(|model| &model.id == id)
-                .map_or_else(|| id.clone(), |model| model.name().to_string())
-        });
+        let model_name = message
+            .model
+            .as_ref()
+            .map(|id| crate::models::message_model_label(self.daemon.read(cx).models(), id));
         div()
             .flex()
             .flex_col()

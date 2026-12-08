@@ -61,6 +61,32 @@ pub struct ServerConfig {
     /// Only applies to interactive desktop sessions; SSH, containers, CI and
     /// service managers never open a browser.
     pub open_browser: OpenBrowser,
+    /// Trusted reverse-proxy IPs or CIDRs whose forwarding headers
+    /// (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`) are honored when
+    /// `MOLTIS_BEHIND_PROXY=true` (e.g. `["127.0.0.1/32", "10.0.0.0/8"]`).
+    ///
+    /// When empty and `MOLTIS_BEHIND_PROXY=true`, only loopback peers
+    /// (`127.0.0.0/8`, `::1`) are trusted by default for a single rightmost
+    /// hop. The `MOLTIS_TRUSTED_PROXIES` environment variable (comma-separated
+    /// IPs/CIDRs) takes precedence over this field.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
+}
+
+/// Policy controlling which immediate TCP peers are trusted to supply
+/// forwarding headers (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`)
+/// when `MOLTIS_BEHIND_PROXY=true`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum TrustedProxyPolicy {
+    /// No explicit `server.trusted_proxies` / `MOLTIS_TRUSTED_PROXIES` list
+    /// was configured. Only loopback peers (`127.0.0.0/8`, `::1`) are trusted
+    /// by default for a single rightmost `X-Forwarded-For` hop.
+    #[default]
+    DefaultLoopback,
+    /// Explicit proxy IPs/CIDRs were configured. Only matching peers are
+    /// trusted (an empty list here means entries were configured but all were
+    /// invalid — fail closed and trust no proxy peers).
+    Explicit(Vec<ipnet::IpNet>),
 }
 
 /// When the gateway opens the web UI in the local browser on startup.
@@ -107,6 +133,7 @@ impl Default for ServerConfig {
             terminal_enabled: default_terminal_enabled(),
             external_url: None,
             open_browser: OpenBrowser::default(),
+            trusted_proxies: Vec::new(),
         }
     }
 }
@@ -141,6 +168,72 @@ impl ServerConfig {
     pub fn resolve_external_url(env_val: Option<&str>, config_val: Option<&str>) -> Option<String> {
         let raw = env_val.or(config_val)?;
         Some(raw.trim_end_matches('/').to_string())
+    }
+
+    /// Returns the effective trusted reverse-proxy policy, checking
+    /// `MOLTIS_TRUSTED_PROXIES` (comma-separated IPs or CIDRs) first and
+    /// falling back to `server.trusted_proxies`.
+    #[must_use]
+    pub fn effective_trusted_proxies(&self) -> TrustedProxyPolicy {
+        let env_val = std::env::var("MOLTIS_TRUSTED_PROXIES")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        Self::resolve_trusted_proxies(env_val.as_deref(), &self.trusted_proxies)
+    }
+
+    /// Parse a single trusted-proxy IP or CIDR entry.
+    #[must_use]
+    pub fn parse_trusted_proxy_entry(entry: &str) -> Option<ipnet::IpNet> {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(net) = trimmed.parse::<ipnet::IpNet>() {
+            return Some(net);
+        }
+        if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+            return Some(ipnet::IpNet::from(ip));
+        }
+        None
+    }
+
+    /// Pure helper for [`effective_trusted_proxies`] — exposed for testing
+    /// without mutating process env vars.
+    ///
+    /// Distinguishes "not configured" ([`TrustedProxyPolicy::DefaultLoopback`])
+    /// from "explicitly configured, even if all entries are invalid"
+    /// ([`TrustedProxyPolicy::Explicit`]) so a typo in a narrow proxy list
+    /// fails closed instead of broadening trust to the default policy.
+    #[must_use]
+    pub fn resolve_trusted_proxies(
+        env_val: Option<&str>,
+        config_vals: &[String],
+    ) -> TrustedProxyPolicy {
+        let entries: Vec<&str> = match env_val {
+            Some(raw) => raw.split(',').collect(),
+            None => {
+                if config_vals.is_empty() {
+                    return TrustedProxyPolicy::DefaultLoopback;
+                }
+                config_vals.iter().map(String::as_str).collect()
+            },
+        };
+        let mut parsed = Vec::new();
+        for entry in entries {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(net) = Self::parse_trusted_proxy_entry(trimmed) {
+                parsed.push(net);
+            } else {
+                tracing::warn!(
+                    entry = trimmed,
+                    "ignoring invalid trusted_proxies entry (expected IP or CIDR)"
+                );
+            }
+        }
+        TrustedProxyPolicy::Explicit(parsed)
     }
 }
 
@@ -240,6 +333,9 @@ pub struct HeartbeatConfig {
     /// Prevents exec-completion callbacks from re-waking the heartbeat in a tight loop.
     /// Defaults to "5m". Set to "0" to disable.
     pub wake_cooldown: String,
+    /// Per-turn tool visibility and provider tool-choice controls for heartbeat turns.
+    #[serde(default, skip_serializing_if = "AgentToolControls::is_empty")]
+    pub tool_controls: AgentToolControls,
 }
 
 impl Default for HeartbeatConfig {
@@ -258,6 +354,7 @@ impl Default for HeartbeatConfig {
             sandbox_enabled: true,
             sandbox_image: None,
             wake_cooldown: "5m".into(),
+            tool_controls: AgentToolControls::default(),
         }
     }
 }
@@ -282,6 +379,64 @@ impl Default for ActiveHoursConfig {
             timezone: "local".into(),
         }
     }
+}
+
+impl ActiveHoursConfig {
+    /// Validate that `start`, `end`, and `timezone` are parseable by the
+    /// heartbeat active-hours gate.
+    ///
+    /// Returns `Err((subpath, message))` where `subpath` is a dot-prefixed
+    /// child field such as `".start"`, `".end"`, or `".timezone"`.
+    pub fn validate(&self) -> Result<(), (&'static str, String)> {
+        let start = self.start.trim();
+        if !is_valid_hhmm(start) {
+            return Err((
+                ".start",
+                format!(
+                    "invalid active_hours.start `{}`: expected HH:MM in 00:00..=23:59",
+                    self.start
+                ),
+            ));
+        }
+
+        let end = self.end.trim();
+        if end != "24:00" && !is_valid_hhmm(end) {
+            return Err((
+                ".end",
+                format!(
+                    "invalid active_hours.end `{}`: expected HH:MM in 00:00..=23:59 or \"24:00\"",
+                    self.end
+                ),
+            ));
+        }
+
+        let tz = self.timezone.trim();
+        if !tz.is_empty() && tz != "local" && tz.parse::<chrono_tz::Tz>().is_err() {
+            return Err((
+                ".timezone",
+                format!(
+                    "invalid active_hours.timezone `{}`: expected \"local\" or a valid IANA timezone",
+                    self.timezone
+                ),
+            ));
+        }
+
+        Ok(())
+    }
+}
+
+fn is_valid_hhmm(s: &str) -> bool {
+    let Some((h_str, m_str)) = s.split_once(':') else {
+        return false;
+    };
+    if !(1..=2).contains(&h_str.len())
+        || m_str.len() != 2
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+        || !m_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    matches!((h_str.parse::<u8>(), m_str.parse::<u8>()), (Ok(h), Ok(m)) if h <= 23 && m <= 59)
 }
 
 /// Cron scheduler configuration.

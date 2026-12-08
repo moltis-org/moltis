@@ -198,7 +198,7 @@ version      = "0.1.0"
 
 [workspace.dependencies]
 # APNS
-a2 = { default-features = false, features = ["ring"], version = "0.10" }
+apns-h2 = { default-features = false, features = ["aws-lc-rs"], version = "0.11" }
 # Async runtime
 agent-client-protocol = "0.10.2"
 tokio                 = { features = ["full"], version = "1" }
@@ -256,7 +256,7 @@ serde_yaml        = "0.9"
 tokio-tungstenite = "0.26"
 toml              = "0.8"
 toml_edit         = "0.22"
-zip               = { default-features = false, features = ["deflate"], version = "2" }
+zip               = { default-features = false, features = ["deflate"], version = "9.9" }
 # LLM provider crates (optional, behind feature flags)
 async-openai    = { features = ["chat-completion"], version = "0.32" }
 base64          = "0.22"
@@ -287,7 +287,7 @@ regex               = "1"
 ring                = "0.17"
 rustix              = { features = ["fs"], version = "1.1" }
 secrecy             = { features = ["serde"], version = "0.8" }
-serenity            = { features = ["cache", "client", "gateway", "model", "rustls_backend"], version = "0.12" }
+serenity            = { default-features = false, features = ["cache", "client", "gateway", "model", "native_tls_backend"], version = "0.12" }
 sha1                = "0.10"
 sha2                = "0.10"
 slack-morphism      = { features = ["axum", "hyper"], version = "2.28" }

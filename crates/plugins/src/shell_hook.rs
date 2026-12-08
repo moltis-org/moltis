@@ -211,8 +211,13 @@ impl HookHandler for ShellHookHandler {
             "spawning shell hook"
         );
 
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c")
+        let (shell_bin, shell_flag) = resolve_shell_invocation(
+            &self.command,
+            cfg!(windows),
+            crate::hook_eligibility::bin_exists("sh"),
+        );
+        let mut cmd = Command::new(shell_bin);
+        cmd.arg(shell_flag)
             .arg(&self.command)
             .envs(&self.env)
             .stdin(std::process::Stdio::piped())
@@ -225,7 +230,7 @@ impl HookHandler for ShellHookHandler {
 
         let mut child = cmd.spawn().map_err(|source| {
             HookError::message(format!(
-                "failed to spawn hook command '{}': {source}",
+                "failed to spawn hook command '{}' via '{shell_bin}': {source}",
                 self.command
             ))
         })?;
@@ -308,6 +313,78 @@ impl HookHandler for ShellHookHandler {
             },
         }
     }
+}
+
+/// Determine which shell executable and command flag to use for a hook command.
+///
+/// On Unix, hooks always execute through `sh -c`.
+/// On Windows, `sh` is usually absent unless Git Bash / MSYS2 is on `PATH`:
+/// - POSIX `.sh` scripts use `sh -c` when `sh` is available on `PATH`.
+/// - All other commands (and `.sh` fallback) use `cmd /C` instead of failing
+///   with `program not found` trying to spawn a nonexistent `sh`.
+pub(crate) fn resolve_shell_invocation(
+    command: &str,
+    is_windows: bool,
+    has_posix_sh: bool,
+) -> (&'static str, &'static str) {
+    if !is_windows {
+        return ("sh", "-c");
+    }
+    if has_posix_sh && command_invokes_sh_script(command) {
+        return ("sh", "-c");
+    }
+    ("cmd", "/C")
+}
+
+fn command_invokes_sh_script(command: &str) -> bool {
+    let first_token = extract_first_command_token(command);
+    let lower = first_token.to_ascii_lowercase();
+    if lower.ends_with(".sh") {
+        return true;
+    }
+    let basename = lower.rsplit(['/', '\\']).next().unwrap_or_default();
+    matches!(basename, "sh" | "sh.exe" | "bash" | "bash.exe")
+}
+
+/// Extract the first command token, preserving spaces inside matching single
+/// or double quotes (e.g. `"/c/My Hooks/handler.sh" --flag`).
+fn extract_first_command_token(command: &str) -> String {
+    let trimmed = command.trim_start();
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    if first == '"' || first == '\'' {
+        let quote = first;
+        let mut token = String::new();
+        let mut escaped = false;
+        for ch in chars {
+            if quote == '"' && !escaped && ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if !escaped && ch == quote {
+                break;
+            }
+            if escaped {
+                // Only treat `\"` and `\\` as escapes; preserve Windows drive/path backslashes.
+                if ch != '"' && ch != '\\' {
+                    token.push('\\');
+                }
+                escaped = false;
+            }
+            token.push(ch);
+        }
+        if escaped {
+            token.push('\\');
+        }
+        return token;
+    }
+    trimmed
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_string()
 }
 
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -658,5 +735,67 @@ mod tests {
             HookAction::Block(reason) => assert!(reason.contains("symlink")),
             other => panic!("expected Block on symlinked hook, got: {other:?}"),
         }
+    }
+
+    #[test]
+    fn resolve_shell_invocation_handles_unix_and_windows() {
+        // Unix always uses sh -c
+        assert_eq!(
+            resolve_shell_invocation("./handler.sh", false, false),
+            ("sh", "-c")
+        );
+        assert_eq!(
+            resolve_shell_invocation("my-hook --flag", false, true),
+            ("sh", "-c")
+        );
+
+        // Windows without POSIX sh falls back to cmd /C instead of failing to spawn sh
+        assert_eq!(
+            resolve_shell_invocation("echo ok", true, false),
+            ("cmd", "/C")
+        );
+        assert_eq!(
+            resolve_shell_invocation("./handler.sh", true, false),
+            ("cmd", "/C")
+        );
+
+        // Windows with POSIX sh on PATH uses sh -c for .sh scripts (including quoted paths with spaces)
+        // and cmd /C for native commands.
+        assert_eq!(
+            resolve_shell_invocation("./handler.sh", true, true),
+            ("sh", "-c")
+        );
+        assert_eq!(
+            resolve_shell_invocation("\"/c/My Hooks/handler.sh\" --verbose", true, true),
+            ("sh", "-c")
+        );
+        assert_eq!(
+            resolve_shell_invocation("'/c/My Hooks/handler.sh'", true, true),
+            ("sh", "-c")
+        );
+        assert_eq!(
+            resolve_shell_invocation("\"C:\\My Hooks\\handler.sh\"", true, true),
+            ("sh", "-c")
+        );
+        assert_eq!(
+            resolve_shell_invocation("bash ./handler.sh", true, true),
+            ("sh", "-c")
+        );
+        assert_eq!(
+            resolve_shell_invocation(
+                "\"C:\\Program Files\\Git\\bin\\bash.exe\" ./handler.sh",
+                true,
+                true
+            ),
+            ("sh", "-c")
+        );
+        assert_eq!(
+            resolve_shell_invocation("\"C:\\My Tools\\hook.exe\" --flag", true, true),
+            ("cmd", "/C")
+        );
+        assert_eq!(
+            resolve_shell_invocation("powershell -File ./handler.ps1", true, true),
+            ("cmd", "/C")
+        );
     }
 }

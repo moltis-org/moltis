@@ -16,6 +16,7 @@ export default new Proxy({}, {
 	},
 });
 
+export const appendSanitizedHtml = (...args) => chatUi().appendSanitizedHtml?.(...args);
 export const chatAddMsg = (...args) => chatUi().chatAddMsg?.(...args);
 export const chatAddMsgWithImages = (...args) => chatUi().chatAddMsgWithImages?.(...args);
 export const updateTokenBar = (...args) => chatUi().updateTokenBar?.(...args);

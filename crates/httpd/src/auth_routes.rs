@@ -193,8 +193,12 @@ async fn validate_setup_code_for_request(
     provided_code: Option<&str>,
     is_local: bool,
 ) -> Result<std::net::IpAddr, SetupCodeRejection> {
-    let client_ip =
-        crate::request_throttle::resolve_client_ip(headers, addr, state.gateway_state.behind_proxy);
+    let client_ip = crate::request_throttle::resolve_client_ip_with_trusted_proxies(
+        headers,
+        addr,
+        state.gateway_state.behind_proxy,
+        &state.gateway_state.trusted_proxies,
+    );
 
     if let Some(block) = state.login_guard.check(client_ip, SETUP_ACCOUNT) {
         return Err(SetupCodeRejection::Blocked(block));
@@ -451,10 +455,11 @@ async fn login_handler(
     headers: axum::http::HeaderMap,
     Json(body): Json<LoginRequest>,
 ) -> impl IntoResponse {
-    let client_ip = crate::request_throttle::resolve_client_ip(
+    let client_ip = crate::request_throttle::resolve_client_ip_with_trusted_proxies(
         &headers,
         addr,
         state.gateway_state.behind_proxy,
+        &state.gateway_state.trusted_proxies,
     );
     const PASSWORD_ACCOUNT: &str = "__password__";
 
@@ -641,10 +646,11 @@ async fn change_password_handler(
         };
     }
 
-    let client_ip = crate::request_throttle::resolve_client_ip(
+    let client_ip = crate::request_throttle::resolve_client_ip_with_trusted_proxies(
         &headers,
         addr,
         state.gateway_state.behind_proxy,
+        &state.gateway_state.trusted_proxies,
     );
     const PASSWORD_CHANGE_ACCOUNT: &str = "__password_change__";
 
@@ -1125,10 +1131,11 @@ async fn passkey_auth_finish_handler(
     headers: axum::http::HeaderMap,
     Json(body): Json<PasskeyAuthFinishRequest>,
 ) -> impl IntoResponse {
-    let client_ip = crate::request_throttle::resolve_client_ip(
+    let client_ip = crate::request_throttle::resolve_client_ip_with_trusted_proxies(
         &headers,
         addr,
         state.gateway_state.behind_proxy,
+        &state.gateway_state.trusted_proxies,
     );
     const PASSKEY_ACCOUNT: &str = "__passkey__";
 

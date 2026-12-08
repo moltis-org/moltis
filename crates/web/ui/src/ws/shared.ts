@@ -1,5 +1,6 @@
 // ── Shared helpers used across ws/ sub-modules ───────────────
 
+import { appendSanitizedHtml } from "../chat-ui";
 import { renderMarkdown } from "../helpers";
 import { setSessionActiveRunId } from "../sessions";
 import * as S from "../state";
@@ -67,9 +68,7 @@ export function moveFirstQueuedToChat(): void {
 export function setSafeMarkdownHtml(el: HTMLElement, text: string): void {
 	const rendered = renderMarkdown(text);
 	el.textContent = "";
-	const wrapper = document.createElement("span");
-	wrapper.insertAdjacentHTML("afterbegin", rendered);
-	while (wrapper.firstChild) el.appendChild(wrapper.firstChild);
+	appendSanitizedHtml(el, rendered);
 }
 
 export function hasNonWhitespaceContent(text: string | null | undefined): boolean {

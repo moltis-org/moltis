@@ -1,6 +1,6 @@
 use {
     super::*,
-    crate::schema::{KNOWN_PROVIDER_NAMES, MoltisConfig, ToolChoice},
+    crate::schema::{KNOWN_PROVIDER_NAMES, MoltisConfig},
     secrecy::ExposeSecret,
     std::path::Path,
 };
@@ -403,6 +403,20 @@ pub(super) fn check_semantic_warnings(config: &MoltisConfig, diagnostics: &mut V
         }
     }
 
+    // server.trusted_proxies: every entry must be a valid IP address or CIDR.
+    for entry in &config.server.trusted_proxies {
+        if crate::schema::ServerConfig::parse_trusted_proxy_entry(entry).is_none() {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                category: "invalid-value",
+                path: "server.trusted_proxies".into(),
+                message: format!(
+                    "invalid trusted_proxies entry \"{entry}\": expected an IP address or CIDR (e.g. \"127.0.0.1\" or \"10.0.0.0/8\")"
+                ),
+            });
+        }
+    }
+
     // upstream_proxy: must be a valid URL with a supported scheme.
     if let Some(ref proxy) = config.upstream_proxy {
         let url = proxy.expose_secret();
@@ -443,28 +457,24 @@ pub(super) fn check_semantic_warnings(config: &MoltisConfig, diagnostics: &mut V
                 message: "agents.presets.<name>.max_iterations must be at least 1".into(),
             });
         }
-        if let Some(ToolChoice::Tool { name: tool_name }) = &preset.tool_controls.tool_choice {
-            if tool_name.trim().is_empty() {
-                diagnostics.push(Diagnostic {
-                    severity: Severity::Error,
-                    category: "invalid-value",
-                    path: format!("agents.presets.{name}.tool_controls.tool_choice.name"),
-                    message: "forced tool_choice requires a non-empty name".into(),
-                });
-            }
-            if let Some(active_tools) = &preset.tool_controls.active_tools
-                && !active_tools.iter().any(|active| active == tool_name)
-            {
-                diagnostics.push(Diagnostic {
-                    severity: Severity::Error,
-                    category: "invalid-value",
-                    path: format!("agents.presets.{name}.tool_controls"),
-                    message: format!(
-                        "forced tool_choice `{tool_name}` must be included in active_tools"
-                    ),
-                });
-            }
-        }
+        validate_tool_controls(
+            &format!("agents.presets.{name}.tool_controls"),
+            &preset.tool_controls,
+            diagnostics,
+        );
+    }
+    validate_tool_controls(
+        "heartbeat.tool_controls",
+        &config.heartbeat.tool_controls,
+        diagnostics,
+    );
+    if let Err((subpath, message)) = config.heartbeat.active_hours.validate() {
+        diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            category: "invalid-value",
+            path: format!("heartbeat.active_hours{subpath}"),
+            message,
+        });
     }
 
     // A zero workspace file limit would silently drop all AGENTS.md / TOOLS.md content.
@@ -1428,5 +1438,20 @@ pub(super) fn check_file_references(
                 });
             }
         }
+    }
+}
+
+fn validate_tool_controls(
+    path_prefix: &str,
+    controls: &crate::schema::AgentToolControls,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if let Err((subpath, message)) = controls.validate() {
+        diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            category: "invalid-value",
+            path: format!("{path_prefix}{subpath}"),
+            message,
+        });
     }
 }

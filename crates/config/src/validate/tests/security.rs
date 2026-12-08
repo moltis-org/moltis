@@ -356,6 +356,43 @@ external_url = "http://moltis.local:8080"
 }
 
 #[test]
+fn trusted_proxies_invalid_entry_is_error() {
+    let toml = r#"
+[server]
+trusted_proxies = ["127.0.0.1", "not-a-cidr"]
+"#;
+    let result = validate_toml_str(toml);
+    let err = result.diagnostics.iter().find(|d| {
+        d.severity == Severity::Error
+            && d.category == "invalid-value"
+            && d.path == "server.trusted_proxies"
+    });
+    assert!(
+        err.is_some(),
+        "invalid trusted_proxies entry should be an error, got: {:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn trusted_proxies_valid_entries_no_diagnostics() {
+    let toml = r#"
+[server]
+trusted_proxies = ["127.0.0.1", "10.0.0.0/8", "::1"]
+"#;
+    let result = validate_toml_str(toml);
+    let issues: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.path == "server.trusted_proxies")
+        .collect();
+    assert!(
+        issues.is_empty(),
+        "valid trusted_proxies should produce no diagnostics, got: {issues:?}"
+    );
+}
+
+#[test]
 fn plaintext_provider_api_key_warned() {
     let toml = r#"
 [providers.anthropic]

@@ -46,7 +46,7 @@ import * as _sessionHistoryCache from "./stores/session-history-cache";
 import * as _sessionStoreModule from "./stores/session-store";
 import { insertSessionInOrder, sessionStore } from "./stores/session-store";
 import { initTheme, injectMarkdownStyles } from "./theme";
-import type { VaultStatus } from "./types/gon";
+import type { UpdateAvailability, VaultStatus } from "./types/gon";
 import { GlobalDialogs, Toasts } from "./ui";
 import { connect } from "./websocket";
 import * as _wsConnect from "./ws-connect";
@@ -176,6 +176,7 @@ function startAppAfterI18n(): void {
 }
 
 const UPDATE_DISMISS_KEY = "moltis-update-dismissed-version";
+const DEFAULT_DOCKER_UPDATE_CMD = "docker pull ghcr.io/moltis-org/moltis:latest";
 let currentUpdateVersion: string | null = null;
 
 // Apply server-injected identity immediately (no async wait), and
@@ -195,7 +196,7 @@ try {
 }
 gon.onChange("git_branch", showBranchBanner as (v: unknown) => void);
 try {
-	showUpdateBanner(gon.get("update") as { available?: boolean; latest_version?: string; release_url?: string } | null);
+	showUpdateBanner(gon.get("update") as UpdateAvailability | null);
 } catch (_) {
 	// Non-fatal — update indicator is cosmetic.
 }
@@ -475,27 +476,44 @@ fetch("/api/auth/status")
 		startAppAfterI18n();
 	});
 
-function showUpdateBanner(update: { available?: boolean; latest_version?: string; release_url?: string } | null): void {
+function applyUpdateBannerAction(update: Partial<UpdateAvailability>): void {
+	const isContainer = Boolean(update.in_container || gon.get("deploy_platform"));
+	const nowBtn = S.$<HTMLButtonElement>("updateNowBtn");
+	if (nowBtn) {
+		nowBtn.classList.toggle("hidden", isContainer);
+	}
+	const dockerCmdEl = document.getElementById("updateDockerCmd");
+	if (!dockerCmdEl) return;
+	if (isContainer) {
+		dockerCmdEl.textContent = update.update_command || DEFAULT_DOCKER_UPDATE_CMD;
+	}
+	dockerCmdEl.classList.toggle("hidden", !isContainer);
+}
+
+function showUpdateBanner(update: Partial<UpdateAvailability> | null): void {
 	const el = document.getElementById("updateBanner");
 	if (!el) return;
 
 	const latestVersion = update?.latest_version || null;
 	currentUpdateVersion = latestVersion;
 	const dismissedVersion = localStorage.getItem(UPDATE_DISMISS_KEY);
+	const shouldShow = Boolean(update?.available && (!latestVersion || dismissedVersion !== latestVersion));
 
-	if (update?.available && (!latestVersion || dismissedVersion !== latestVersion)) {
-		const versionEl = document.getElementById("updateLatestVersion");
-		if (versionEl) {
-			versionEl.textContent = latestVersion ? `v${latestVersion}` : "";
-		}
-		const linkEl = S.$<HTMLAnchorElement>("updateReleaseLink");
-		if (linkEl && update.release_url) {
-			linkEl.href = update.release_url;
-		}
-		el.style.display = "";
-	} else {
+	if (!(shouldShow && update)) {
 		el.style.display = "none";
+		return;
 	}
+
+	const versionEl = document.getElementById("updateLatestVersion");
+	if (versionEl) {
+		versionEl.textContent = latestVersion ? `v${latestVersion}` : "";
+	}
+	const linkEl = S.$<HTMLAnchorElement>("updateReleaseLink");
+	if (linkEl && update.release_url) {
+		linkEl.href = update.release_url;
+	}
+	applyUpdateBannerAction(update);
+	el.style.display = "";
 }
 
 function initUpdateBannerDismiss(): void {

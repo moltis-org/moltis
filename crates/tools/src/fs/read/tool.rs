@@ -28,9 +28,36 @@ use crate::{
     sandbox::{SandboxRouter, file_system::sandbox_file_system_for_session},
 };
 
-use super::{image, image::is_image_extension, pdf::read_pdf};
+use super::{
+    image,
+    image::is_image_extension,
+    pdf::{PdfExtractOutcome, extract_pdf_from_bytes, parse_page_range},
+};
 
 const MAX_AUTO_PAGED_READS: usize = 8;
+
+enum ReadBytesOutcome {
+    Bytes {
+        bytes: Vec<u8>,
+        from_sandbox: bool,
+        mtime: Option<std::time::SystemTime>,
+    },
+    EarlyPayload(Value),
+}
+
+fn too_large_payload(file_path: &str, bytes: u64, max_bytes: u64) -> Value {
+    json!({
+        "kind": FsErrorKind::TooLarge.as_str(),
+        "file_path": file_path,
+        "error": format!(
+            "file is too large ({:.1} MB) — maximum is {:.0} MB",
+            bytes as f64 / (1024.0 * 1024.0),
+            max_bytes as f64 / (1024.0 * 1024.0),
+        ),
+        "bytes": bytes,
+        "max_bytes": max_bytes,
+    })
+}
 
 struct TextReadPage {
     content: String,
@@ -199,49 +226,51 @@ impl ReadTool {
             .unwrap_or(MAX_READ_OUTPUT_BYTES)
     }
 
-    #[instrument(skip(self), fields(file_path = %file_path))]
-    async fn read_impl(
+    /// Fetch bounded raw file bytes from either the session sandbox or the
+    /// host filesystem, enforcing `require_absolute`, `path_policy`, regular
+    /// file checks, and `max_read_bytes`.
+    async fn read_file_bytes(
         &self,
         file_path: &str,
-        offset: usize,
-        limit: usize,
         session_key: &str,
-    ) -> Result<Value> {
+    ) -> Result<ReadBytesOutcome> {
         require_absolute(file_path, "file_path")?;
 
         // Sandbox dispatch: if the session is sandboxed, round-trip through
-        // the bridge and render the resulting bytes with the same logic as
-        // the host path. Path-policy and binary detection still run on
-        // host-side types, so both paths look identical to the LLM.
+        // the bridge without touching the host filesystem. Path policy runs
+        // against lexically normalized guest paths before entering the sandbox.
         if let Some(ref router) = self.sandbox_router
             && router.is_sandboxed(session_key).await
         {
             if let Some(ref policy) = self.path_policy
                 && let Some(payload) = enforce_path_policy(policy, Path::new(file_path))
             {
-                return Ok(payload);
+                return Ok(ReadBytesOutcome::EarlyPayload(payload));
             }
             let max = self.effective_max_read_bytes();
             let sandbox_fs = sandbox_file_system_for_session(router, session_key).await?;
             let result = sandbox_fs.read_file(file_path, max).await?;
-            match result {
+            return match result {
                 SandboxReadResult::Ok(bytes) => {
-                    return Ok(self.render_bytes_to_payload(
-                        file_path,
-                        offset,
-                        limit,
-                        &bytes,
-                        session_key,
-                        true,
-                        None, // sandbox mtime unavailable
-                    ));
+                    if bytes.len() as u64 > max {
+                        return Ok(ReadBytesOutcome::EarlyPayload(too_large_payload(
+                            file_path,
+                            bytes.len() as u64,
+                            max,
+                        )));
+                    }
+                    Ok(ReadBytesOutcome::Bytes {
+                        bytes,
+                        from_sandbox: true,
+                        mtime: None, // sandbox mtime unavailable
+                    })
                 },
-                other => {
-                    return Ok(other
+                other => Ok(ReadBytesOutcome::EarlyPayload(
+                    other
                         .into_typed_payload(file_path, max)
-                        .unwrap_or(json!({})));
-                },
-            }
+                        .unwrap_or(json!({})),
+                )),
+            };
         }
 
         // Stat first so we can surface not_found / permission_denied as
@@ -251,19 +280,19 @@ impl ReadTool {
             Ok(m) => m,
             Err(e) => {
                 if let Some(payload) = io_error_to_typed_payload(&e, file_path) {
-                    return Ok(payload);
+                    return Ok(ReadBytesOutcome::EarlyPayload(payload));
                 }
                 return Err(Error::message(format!("cannot stat '{file_path}': {e}")));
             },
         };
 
         if !meta.is_file() {
-            return Ok(fs_error_payload(
+            return Ok(ReadBytesOutcome::EarlyPayload(fs_error_payload(
                 FsErrorKind::NotRegularFile,
                 file_path,
                 "path is not a regular file",
                 None,
-            ));
+            )));
         }
 
         // Path policy check: canonicalize first so allowlist globs evaluate
@@ -273,46 +302,160 @@ impl ReadTool {
                 .await
                 .unwrap_or_else(|_| std::path::PathBuf::from(file_path));
             if let Some(payload) = enforce_path_policy(policy, &canonical) {
-                return Ok(payload);
+                return Ok(ReadBytesOutcome::EarlyPayload(payload));
             }
         }
 
         let size = meta.len();
         let max_read = self.effective_max_read_bytes();
         if size > max_read {
-            return Ok(json!({
-                "kind": FsErrorKind::TooLarge.as_str(),
-                "file_path": file_path,
-                "error": format!(
-                    "file is too large ({:.1} MB) — maximum is {:.0} MB",
-                    size as f64 / (1024.0 * 1024.0),
-                    max_read as f64 / (1024.0 * 1024.0),
-                ),
-                "bytes": size,
-                "max_bytes": max_read,
-            }));
+            return Ok(ReadBytesOutcome::EarlyPayload(too_large_payload(
+                file_path, size, max_read,
+            )));
         }
 
         let bytes = match fs::read(file_path).await {
             Ok(b) => b,
             Err(e) => {
                 if let Some(payload) = io_error_to_typed_payload(&e, file_path) {
-                    return Ok(payload);
+                    return Ok(ReadBytesOutcome::EarlyPayload(payload));
                 }
                 return Err(Error::message(format!("failed to read '{file_path}': {e}")));
             },
         };
+        if bytes.len() as u64 > max_read {
+            return Ok(ReadBytesOutcome::EarlyPayload(too_large_payload(
+                file_path,
+                bytes.len() as u64,
+                max_read,
+            )));
+        }
 
-        let mtime = meta.modified().ok();
-        Ok(self.render_bytes_to_payload(
+        Ok(ReadBytesOutcome::Bytes {
+            bytes,
+            from_sandbox: false,
+            mtime: meta.modified().ok(),
+        })
+    }
+
+    fn record_read_in_state(
+        &self,
+        file_path: &str,
+        offset: usize,
+        limit: usize,
+        session_key: &str,
+        from_sandbox: bool,
+        mtime: Option<std::time::SystemTime>,
+    ) {
+        if let Some(ref state) = self.fs_state {
+            let tracker_path = if from_sandbox {
+                std::path::PathBuf::from(file_path)
+            } else {
+                std::fs::canonicalize(file_path)
+                    .unwrap_or_else(|_| std::path::PathBuf::from(file_path))
+            };
+            let mut guard = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _consecutive = guard.record_read(session_key, tracker_path, offset, limit, mtime);
+        }
+    }
+
+    #[instrument(skip(self), fields(file_path = %file_path))]
+    async fn read_impl(
+        &self,
+        file_path: &str,
+        offset: usize,
+        limit: usize,
+        session_key: &str,
+    ) -> Result<Value> {
+        match self.read_file_bytes(file_path, session_key).await? {
+            ReadBytesOutcome::EarlyPayload(payload) => Ok(payload),
+            ReadBytesOutcome::Bytes {
+                bytes,
+                from_sandbox,
+                mtime,
+            } => Ok(self.render_bytes_to_payload(
+                file_path,
+                offset,
+                limit,
+                &bytes,
+                session_key,
+                from_sandbox,
+                mtime,
+            )),
+        }
+    }
+
+    #[instrument(skip(self), fields(file_path = %file_path))]
+    async fn read_pdf_impl(
+        &self,
+        file_path: &str,
+        pages: Option<&str>,
+        offset: usize,
+        limit: usize,
+        session_key: &str,
+    ) -> Result<Value> {
+        require_absolute(file_path, "file_path")?;
+        if let Some(range_str) = pages {
+            parse_page_range(range_str)?;
+        }
+
+        let (bytes, from_sandbox, mtime) =
+            match self.read_file_bytes(file_path, session_key).await? {
+                ReadBytesOutcome::EarlyPayload(payload) => return Ok(payload),
+                ReadBytesOutcome::Bytes {
+                    bytes,
+                    from_sandbox,
+                    mtime,
+                } => (bytes, from_sandbox, mtime),
+            };
+
+        let outcome = extract_pdf_from_bytes(
             file_path,
+            bytes,
+            pages,
             offset,
-            limit,
-            &bytes,
+            self.effective_render_byte_cap(),
+        )
+        .await?;
+
+        let (payload, tracked_offset, tracked_limit, metric_outcome) = match outcome {
+            PdfExtractOutcome::Extracted {
+                payload,
+                start_page,
+                end_page,
+            } => {
+                let tracked_offset = if offset > 1 {
+                    offset
+                } else {
+                    start_page
+                };
+                (payload, tracked_offset, end_page, "true")
+            },
+            PdfExtractOutcome::Error { payload } => (payload, offset, limit, "pdf_error"),
+        };
+
+        self.record_read_in_state(
+            file_path,
+            tracked_offset,
+            tracked_limit,
             session_key,
-            false,
+            from_sandbox,
             mtime,
-        ))
+        );
+
+        #[cfg(feature = "metrics")]
+        counter!(
+            tools_metrics::EXECUTIONS_TOTAL,
+            labels::TOOL => "Read".to_string(),
+            labels::SUCCESS => metric_outcome.to_string()
+        )
+        .increment(1);
+        #[cfg(not(feature = "metrics"))]
+        let _ = metric_outcome;
+
+        Ok(payload)
     }
 
     fn parse_text_page(payload: &Value) -> Option<TextReadPage> {
@@ -429,18 +572,7 @@ impl ReadTool {
         // Record the read in the tracker BEFORE any early return (including
         // binary). An operator with must_read_before_write + binary_policy=base64
         // needs binary Reads to count as "this session has read the file."
-        if let Some(ref state) = self.fs_state {
-            let tracker_path = if from_sandbox {
-                std::path::PathBuf::from(file_path)
-            } else {
-                std::fs::canonicalize(file_path)
-                    .unwrap_or_else(|_| std::path::PathBuf::from(file_path))
-            };
-            let mut guard = state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let _consecutive = guard.record_read(session_key, tracker_path, offset, limit, mtime);
-        }
+        self.record_read_in_state(file_path, offset, limit, session_key, from_sandbox, mtime);
 
         if is_binary_extension(file_path) || looks_binary(bytes) {
             #[cfg(feature = "metrics")]
@@ -526,11 +658,12 @@ impl AgentTool for ReadTool {
     fn description(&self) -> &str {
         "Read a file from the local filesystem with line-numbered output. \
          Supports `offset` (1-indexed line to start at) and `limit` (max lines \
-         to return) for paginating large files. Returns structured JSON with \
-         the file's content, total line count, and truncation flag. Binary \
-         files return a typed marker instead of garbage. In sandboxed sessions, \
-         use absolute workspace/data paths or `/home/sandbox/...` paths; both \
-         are routed through the sandbox when needed."
+         to return) for paginating large files, and `pages` for extracting text \
+         from `.pdf` files in both host and sandboxed sessions. Returns structured \
+         JSON with the file's content, total line/page count, and truncation flag. \
+         Binary files return a typed marker instead of garbage. In sandboxed \
+         sessions, use absolute workspace/data paths or `/home/sandbox/...` paths; \
+         both are routed through the sandbox when needed."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -586,59 +719,15 @@ impl AgentTool for ReadTool {
         let session_key = session_key_from(&params).to_string();
 
         let lower = file_path.to_ascii_lowercase();
-        let is_special = lower.ends_with(".pdf") || is_image_extension(&lower);
 
-        // PDF and image dispatches bypass read_impl, so the three
-        // gates that live inside read_impl must run here first:
-        //  1. Path policy
-        //  2. Sandbox routing (PDF/image extraction is host-only for
-        //     now — return a typed payload if sandboxed)
-        //  3. FsState read recording (so must-read-before-write works)
-        if is_special {
-            if let Some(ref policy) = self.path_policy {
-                let p = Path::new(file_path);
-                let canonical = fs::canonicalize(p)
-                    .await
-                    .unwrap_or_else(|_| p.to_path_buf());
-                if let Some(payload) = enforce_path_policy(policy, &canonical) {
-                    return Ok(payload);
-                }
-            }
-            if let Some(ref router) = self.sandbox_router
-                && router.is_sandboxed(&session_key).await
-            {
-                // PDF extraction and image resize run host-side; we
-                // can't invoke them inside a container. Return a clear
-                // typed payload so the LLM knows to fall back to the
-                // raw binary Read path.
-                return Ok(json!({
-                    "kind": "unsupported_in_sandbox",
-                    "file_path": file_path,
-                    "error": "PDF and image processing is not available for sandboxed sessions. \
-                              Use Read without a .pdf/.png/.jpg extension or access the file \
-                              from a non-sandboxed session.",
-                }));
-            }
-            // Record in FsState so must-read-before-write passes for
-            // subsequent writes to this path.
-            if let Some(ref state) = self.fs_state {
-                let canonical = fs::canonicalize(file_path)
-                    .await
-                    .unwrap_or_else(|_| std::path::PathBuf::from(file_path));
-                let mtime = fs::metadata(file_path)
-                    .await
-                    .ok()
-                    .and_then(|m| m.modified().ok());
-                let mut guard = state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.record_read(&session_key, canonical, offset, limit, mtime);
-            }
-        }
-
-        // PDF dispatch.
+        // PDF dispatch: works for both host and sandboxed sessions. Bounded
+        // bytes are fetched through read_file_bytes (enforcing path policy,
+        // sandbox isolation, and max_read_bytes) before pure-Rust extraction.
         if lower.ends_with(".pdf") {
-            return match read_pdf(file_path, pages.as_deref()).await {
+            return match self
+                .read_pdf_impl(file_path, pages.as_deref(), offset, limit, &session_key)
+                .await
+            {
                 Ok(value) => Ok(value),
                 Err(e) => {
                     #[cfg(feature = "metrics")]
@@ -652,8 +741,49 @@ impl AgentTool for ReadTool {
             };
         }
 
-        // Image dispatch.
+        // Image dispatch: host-only for now. Enforce require_absolute, path
+        // policy (without touching host fs when sandboxed), and FsState
+        // recording before delegating to image::read_image.
         if is_image_extension(&lower) {
+            require_absolute(file_path, "file_path")?;
+            let is_sandboxed = match self.sandbox_router {
+                Some(ref router) => router.is_sandboxed(&session_key).await,
+                None => false,
+            };
+            if let Some(ref policy) = self.path_policy {
+                let check_path = if is_sandboxed {
+                    std::path::PathBuf::from(file_path)
+                } else {
+                    let p = Path::new(file_path);
+                    fs::canonicalize(p)
+                        .await
+                        .unwrap_or_else(|_| p.to_path_buf())
+                };
+                if let Some(payload) = enforce_path_policy(policy, &check_path) {
+                    return Ok(payload);
+                }
+            }
+            if is_sandboxed {
+                return Ok(json!({
+                    "kind": "unsupported_in_sandbox",
+                    "file_path": file_path,
+                    "error": "Image processing is not available for sandboxed sessions. \
+                              Access the file from a non-sandboxed session.",
+                }));
+            }
+            if let Some(ref state) = self.fs_state {
+                let canonical = fs::canonicalize(file_path)
+                    .await
+                    .unwrap_or_else(|_| std::path::PathBuf::from(file_path));
+                let mtime = fs::metadata(file_path)
+                    .await
+                    .ok()
+                    .and_then(|m| m.modified().ok());
+                let mut guard = state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.record_read(&session_key, canonical, offset, limit, mtime);
+            }
             return match image::read_image(file_path).await {
                 Ok(value) => Ok(value),
                 Err(e) => {
@@ -694,7 +824,7 @@ impl AgentTool for ReadTool {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 #[cfg(test)]
 mod tests {
-    use {super::*, crate::fs::read::pdf, std::io::Write};
+    use {super::*, std::io::Write};
 
     #[tokio::test]
     async fn read_small_text_file() {
@@ -943,25 +1073,25 @@ mod tests {
 
     #[test]
     fn parse_page_range_single_page() {
-        let (start, end) = pdf::parse_page_range("3").unwrap();
+        let (start, end) = parse_page_range("3").unwrap();
         assert_eq!((start, end), (3, 3));
     }
 
     #[test]
     fn parse_page_range_range() {
-        let (start, end) = pdf::parse_page_range("2-5").unwrap();
+        let (start, end) = parse_page_range("2-5").unwrap();
         assert_eq!((start, end), (2, 5));
     }
 
     #[test]
     fn parse_page_range_zero_rejected() {
-        assert!(pdf::parse_page_range("0").is_err());
-        assert!(pdf::parse_page_range("0-5").is_err());
+        assert!(parse_page_range("0").is_err());
+        assert!(parse_page_range("0-5").is_err());
     }
 
     #[test]
     fn parse_page_range_inverted_rejected() {
-        assert!(pdf::parse_page_range("5-2").is_err());
+        assert!(parse_page_range("5-2").is_err());
     }
 
     #[tokio::test]

@@ -20,6 +20,7 @@ use crate::{
     daemon::{Daemon, DaemonEvent, Phase},
     input::{InputEvent, TextInput},
     markdown::parse::{Block, parse},
+    models::{ModelGroup, effort_label, group_models, selected_model_name, split_reasoning_suffix},
     status_view::reconnect_text,
     theme::Theme,
     transcript::{Change, RunState},
@@ -39,6 +40,7 @@ pub struct ChatView {
     /// Parsed markdown per item id, with the hash of the text it came from.
     markdown: HashMap<u64, (u64, Rc<Vec<Block>>)>,
     model_menu_open: bool,
+    reasoning_menu_open: bool,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -72,6 +74,7 @@ impl ChatView {
             expanded: HashSet::new(),
             markdown: HashMap::new(),
             model_menu_open: false,
+            reasoning_menu_open: false,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
@@ -223,15 +226,17 @@ impl ChatView {
     }
 
     /// The model name with a menu that opens upwards, above the composer.
-    fn render_model_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+    ///
+    /// Reasoning variants (`@reasoning-*`) are grouped under their base model
+    /// so each model appears once; effort is chosen in `render_reasoning_picker`.
+    fn render_model_picker(&self, groups: &[ModelGroup], cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::global(cx).clone();
-        let daemon = self.daemon.read(cx);
-        let model_name = daemon
-            .model()
-            .and_then(|id| daemon.models().iter().find(|m| m.id == id))
-            .map_or_else(|| "Default model".to_string(), |m| m.name().to_string());
-        let models = daemon.models().to_vec();
-        let current = daemon.model().map(String::from);
+        let current = self.daemon.read(cx).model().map(String::from);
+        let current_base = current
+            .as_deref()
+            .map(|id| split_reasoning_suffix(id).0.to_string());
+        let model_name = selected_model_name(groups, current.as_deref());
+        let groups = groups.to_vec();
         let hover = theme.surface_hover;
         div()
             .relative()
@@ -246,6 +251,7 @@ impl ChatView {
                     .hover(move |style| style.bg(hover))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.model_menu_open = !this.model_menu_open;
+                        this.reasoning_menu_open = false;
                         cx.notify();
                     }))
                     .flex()
@@ -273,9 +279,10 @@ impl ChatView {
                                 this.model_menu_open = false;
                                 cx.notify();
                             }))
-                            .children(models.into_iter().enumerate().map(|(i, model)| {
-                                let selected = current.as_deref() == Some(model.id.as_str());
-                                let id = model.id.clone();
+                            .children(groups.into_iter().enumerate().map(|(i, group)| {
+                                let selected = current_base.as_deref() == Some(group.id.as_str());
+                                let id = group.id.clone();
+                                let supports_reasoning = group.supports_reasoning();
                                 div()
                                     .id(("model", i))
                                     .px_2()
@@ -286,21 +293,143 @@ impl ChatView {
                                     .hover(move |style| style.bg(hover))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.model_menu_open = false;
-                                        this.daemon
-                                            .update(cx, |daemon, cx| daemon.set_model(&id, cx));
+                                        this.reasoning_menu_open = false;
+                                        this.daemon.update(cx, |daemon, cx| {
+                                            daemon.set_base_model(&id, cx);
+                                        });
                                     }))
-                                    .child(div().text_sm().child(model.name().to_string()))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_sm()
+                                                    .child(group.display_name),
+                                            )
+                                            .when(supports_reasoning, |this| {
+                                                this.child(
+                                                    icon(Icon::Sparkles, 12.)
+                                                        .text_color(theme.text_muted),
+                                                )
+                                            }),
+                                    )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(theme.text_muted)
-                                            .child(model.provider.clone()),
+                                            .child(group.provider),
                                     )
                             })),
                     ),
                 ))
             })
             .into_any_element()
+    }
+
+    /// Reasoning effort selector shown beside the model picker when the
+    /// active model supports extended thinking.
+    fn render_reasoning_picker(
+        &self,
+        groups: &[ModelGroup],
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let current = self.daemon.read(cx).model().map(String::from)?;
+        let (base_id, current_effort) = split_reasoning_suffix(&current);
+        let group = groups.iter().find(|group| group.id == base_id)?;
+        if !group.supports_reasoning() {
+            return None;
+        }
+        let current_effort = current_effort.map(String::from);
+        let theme = Theme::global(cx).clone();
+        let hover = theme.surface_hover;
+        let active = current_effort.is_some();
+        let trigger_label = effort_label(current_effort.as_deref()).into_owned();
+        let mut options: Vec<Option<String>> = Vec::with_capacity(group.efforts.len() + 1);
+        if group.has_base {
+            options.push(None);
+        }
+        options.extend(group.efforts.iter().cloned().map(Some));
+
+        Some(
+            div()
+                .relative()
+                .child(
+                    div()
+                        .id("reasoning-picker")
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_color(if active {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        })
+                        .hover(move |style| style.bg(hover))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.reasoning_menu_open = !this.reasoning_menu_open;
+                            this.model_menu_open = false;
+                            cx.notify();
+                        }))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(icon(Icon::Sparkles, 11.).text_color(if active {
+                            theme.brand
+                        } else {
+                            theme.text_muted
+                        }))
+                        .child(trigger_label)
+                        .child(icon(Icon::ChevronDown, 11.).text_color(theme.text_muted)),
+                )
+                .when(self.reasoning_menu_open, |this| {
+                    this.child(deferred(
+                        anchored().anchor(Anchor::BottomRight).child(
+                            div()
+                                .id("reasoning-menu")
+                                .mb_1()
+                                .w(px(160.))
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.surface)
+                                .shadow_lg()
+                                .p_1()
+                                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                    this.reasoning_menu_open = false;
+                                    cx.notify();
+                                }))
+                                .children(options.into_iter().enumerate().map(|(i, option)| {
+                                    let selected = current_effort == option;
+                                    let label = effort_label(option.as_deref()).into_owned();
+                                    div()
+                                        .id(("reasoning-effort", i))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .text_sm()
+                                        .text_color(theme.text)
+                                        .when(selected, |this| this.bg(theme.selected))
+                                        .hover(move |style| style.bg(hover))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.reasoning_menu_open = false;
+                                            this.daemon.update(cx, |daemon, cx| {
+                                                daemon.set_reasoning_effort(option.as_deref(), cx);
+                                            });
+                                        }))
+                                        .child(label)
+                                })),
+                        ),
+                    ))
+                })
+                .into_any_element(),
+        )
     }
 
     fn render_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -493,7 +622,9 @@ impl ChatView {
                 .child(icon(Icon::ArrowUp, 16.).text_color(theme.text_muted))
                 .into_any_element()
         };
-        let picker = self.render_model_picker(cx);
+        let model_groups = group_models(self.daemon.read(cx).models());
+        let reasoning_picker = self.render_reasoning_picker(&model_groups, cx);
+        let picker = self.render_model_picker(&model_groups, cx);
         div()
             .w_full()
             .max_w(px(messages::COLUMN))
@@ -559,6 +690,7 @@ impl ChatView {
                             ))
                         },
                     )
+                    .when_some(reasoning_picker, |this, control| this.child(control))
                     .child(picker),
             )
             .into_any_element()

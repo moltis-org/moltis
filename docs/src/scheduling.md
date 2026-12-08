@@ -19,6 +19,34 @@ Heartbeat replies can also be delivered to a configured channel destination via
 `[heartbeat] deliver`, `channel`, and `to` in `moltis.toml`, or from the web UI
 under **Settings -> Heartbeat**.
 
+### Active Hours
+
+Scheduled heartbeat runs are gated by `[heartbeat.active_hours]` (default:
+`start = "08:00"`, `end = "24:00"`, `timezone = "local"`). When a scheduled tick
+falls outside the window, the scheduler defers the next run until the window
+next opens instead of firing a turn.
+
+- Normal daytime window: `start = "07:00"`, `end = "23:00"` runs in `[07:00, 23:00)`.
+- End-of-day sentinel: `end = "24:00"` runs up to midnight (`[start, 24:00)`).
+- Always on (24/7): set `start = "00:00"` and `end = "24:00"`.
+- Overnight window: `start = "22:00"`, `end = "06:00"` runs across midnight.
+
+Explicit event-driven wakes (`wakeMode = "now"` or exec-completion wakes) and
+manual force-runs are not suppressed by `active_hours`.
+
+### Heartbeat Tool Controls
+
+To reduce prompt token overhead on unattended heartbeat turns, restrict which
+tools are exposed to the model with `[heartbeat.tool_controls]`:
+
+```toml
+[heartbeat.tool_controls]
+active_tools = ["check_notifications", "send_message"]
+
+[heartbeat.tool_controls.tool_choice]
+type = "auto" # auto | any | none | tool
+```
+
 ## Event-Driven Heartbeat Wake
 
 Normally the heartbeat fires on its regular schedule. The **wake** system lets

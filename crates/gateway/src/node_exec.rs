@@ -65,11 +65,147 @@ pub fn filter_env(env: &HashMap<String, String>) -> HashMap<String, String> {
     filter_remote_env(env)
 }
 
+/// Detect unquoted shell control syntax (pipes, logical chains, command
+/// separators, redirects, or backgrounding) in a command intended for direct
+/// structured execution on a paired remote node.
+///
+/// Characters inside single quotes, double quotes, or preceded by an unquoted
+/// backslash escape are treated as literal arguments and ignored.
+fn detect_unquoted_shell_operator(command: &str) -> Option<&'static str> {
+    let bytes = command.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut token_start = 0;
+    let mut token_has_quotes = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        // Unquoted context.
+        if i == token_start
+            && let Some(op) = leading_unquoted_redirect(&command[i..])
+        {
+            return Some(op);
+        }
+        match b {
+            b'\\' => {
+                token_has_quotes = true;
+                i += if i + 1 < bytes.len() {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            },
+            b'\'' => {
+                in_single = true;
+                token_has_quotes = true;
+                i += 1;
+                continue;
+            },
+            b'"' => {
+                in_double = true;
+                token_has_quotes = true;
+                i += 1;
+                continue;
+            },
+            b if b.is_ascii_whitespace() => {
+                if let Some(op) = check_unquoted_token(&command[token_start..i], token_has_quotes) {
+                    return Some(op);
+                }
+                i += 1;
+                token_start = i;
+                token_has_quotes = false;
+                continue;
+            },
+            b'&' if i + 1 < bytes.len() && bytes[i + 1] == b'&' => return Some("&&"),
+            b'|' if i + 1 < bytes.len() && bytes[i + 1] == b'|' => return Some("||"),
+            b'|' => return Some("|"),
+            b'>' if i + 1 < bytes.len() && bytes[i + 1] == b'>' => return Some(">>"),
+            b'>' => return Some(">"),
+            b'<' if i + 2 < bytes.len() && bytes[i + 1] == b'<' && bytes[i + 2] == b'<' => {
+                return Some("<<<");
+            },
+            b'<' if i + 1 < bytes.len() && bytes[i + 1] == b'<' => return Some("<<"),
+            b'<' => return Some("<"),
+            b';' => {
+                // Reject standalone `;` or trailing `;` (e.g. `ls; pwd`), while
+                // allowing mid-word `;` like `--format=%H;%s`.
+                let at_token_end = i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace();
+                if at_token_end {
+                    return Some(";");
+                }
+            },
+            _ => {},
+        }
+        i += 1;
+    }
+
+    if !in_single && !in_double {
+        return check_unquoted_token(&command[token_start..], token_has_quotes);
+    }
+    None
+}
+
+fn leading_unquoted_redirect(rest: &str) -> Option<&'static str> {
+    [
+        "2>&1", "1>&2", "&>>", "&>", "2>>", "2>", "1>>", "1>", "<<<", "<<", "<", ">>", ">",
+    ]
+    .into_iter()
+    .find(|&op| rest.starts_with(op))
+}
+
+fn check_unquoted_token(token: &str, has_quotes_or_escapes: bool) -> Option<&'static str> {
+    if token.is_empty() || has_quotes_or_escapes {
+        return None;
+    }
+    match token {
+        "&&" => Some("&&"),
+        "||" => Some("||"),
+        "|" => Some("|"),
+        ";" => Some(";"),
+        "&" => Some("&"),
+        _ => None,
+    }
+}
+
 fn parse_remote_command(command: &str) -> anyhow::Result<(String, Vec<String>)> {
+    if let Some(op) = detect_unquoted_shell_operator(command) {
+        anyhow::bail!(
+            "paired node execution does not use a shell; unquoted shell operator '{op}' is not \
+             supported (run a single allowlisted program directly, use 'working_dir' instead of \
+             'cd', or quote literal arguments)"
+        );
+    }
     let words = shell_words::split(command)?;
     let (program, args) = words
         .split_first()
         .ok_or_else(|| anyhow::anyhow!("node command must not be empty"))?;
+    if program == "cd" {
+        anyhow::bail!(
+            "paired node execution does not use a shell; 'cd' is a shell builtin — pass \
+             'working_dir' instead"
+        );
+    }
     Ok((program.clone(), args.to_vec()))
 }
 
@@ -905,6 +1041,64 @@ mod tests {
     }
 
     #[test]
+    fn remote_command_parser_allows_quoted_and_escaped_operators_and_urls() {
+        let (program, args) =
+            parse_remote_command(r#"find . -name '*.rs' -exec echo {} \;"#).unwrap();
+        assert_eq!(program, "find");
+        assert_eq!(args, [".", "-name", "*.rs", "-exec", "echo", "{}", ";"]);
+
+        let (program, args) = parse_remote_command("curl https://example.com/?a=1&b=2").unwrap();
+        assert_eq!(program, "curl");
+        assert_eq!(args, ["https://example.com/?a=1&b=2"]);
+
+        let (program, args) = parse_remote_command("git log --format=%H;%s").unwrap();
+        assert_eq!(program, "git");
+        assert_eq!(args, ["log", "--format=%H;%s"]);
+
+        let (program, args) = parse_remote_command(r#"printf "%s" "a && b | c > d""#).unwrap();
+        assert_eq!(program, "printf");
+        assert_eq!(args, ["%s", "a && b | c > d"]);
+
+        let (program, args) = parse_remote_command(r"printf %s a\>b").unwrap();
+        assert_eq!(program, "printf");
+        assert_eq!(args, ["%s", "a>b"]);
+    }
+
+    #[test]
+    fn remote_command_parser_rejects_unquoted_shell_syntax_and_cd() {
+        for (cmd, expected_fragment) in [
+            ("cd repo && git status | head", "&&"),
+            ("git status && git diff", "&&"),
+            ("test -f foo || echo missing", "||"),
+            ("git status | head", "|"),
+            ("git status|head", "|"),
+            ("ls; pwd", ";"),
+            ("ls ; pwd", ";"),
+            ("echo hi > /tmp/out", ">"),
+            ("echo hi>/tmp/out", ">"),
+            ("echo hi >\"/tmp/out\"", ">"),
+            ("echo hi >> /tmp/out", ">>"),
+            ("echo hi>>/tmp/out", ">>"),
+            ("cat < /tmp/in", "<"),
+            ("cat</tmp/in", "<"),
+            ("git status 2>&1", "2>&1"),
+            ("sleep 5 &", "&"),
+            ("cd repo", "working_dir"),
+        ] {
+            let err = parse_remote_command(cmd).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("does not use a shell"),
+                "error for `{cmd}` should explain no shell is used, got: {msg}"
+            );
+            assert!(
+                msg.contains(expected_fragment),
+                "error for `{cmd}` should mention `{expected_fragment}`, got: {msg}"
+            );
+        }
+    }
+
+    #[test]
     fn remote_command_parser_rejects_empty_or_unbalanced_input() {
         assert!(parse_remote_command("  ").is_err());
         assert!(parse_remote_command("printf 'unterminated").is_err());
@@ -963,6 +1157,10 @@ mod tests {
         assert!(!script.contains("LC_$(id)"));
         assert!(!script.contains("OPENAI_API_KEY"));
         assert!(script.ends_with("printf '%s' hi"));
+
+        // SSH targets execute via sh -lc and preserve compound/piped shell syntax.
+        let compound = build_remote_shell_script("cd repo && git status | head", None, None);
+        assert_eq!(compound, "cd repo && git status | head");
     }
 
     #[test]

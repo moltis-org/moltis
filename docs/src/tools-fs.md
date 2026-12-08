@@ -45,9 +45,14 @@ discriminator the LLM branches on):
 - `kind: "image"` — file detected as a supported image format
   (PNG, JPEG, GIF, WebP). Includes `width`, `height`, `format`, and `base64`
   data. Images are resized and optimized for LLM consumption.
-- `kind: "pdf"` — file detected as PDF. Includes `text` (extracted content),
-  `pages` (total page count), `rendered_pages`, and `truncated`. Supports
-  optional `pages` parameter (e.g. `"1-5"`) to extract a page range.
+- `kind: "pdf"` — file detected as PDF (supported in both host and sandboxed
+  sessions). Includes `content` (extracted per-page text), `total_pages`,
+  `pages_returned`, `start_page`, `end_page`, `truncated`, and `has_text`.
+  Supports optional `pages` parameter (e.g. `"1-5"`) to extract a page range.
+  Scanned or image-only PDFs without a text layer return `has_text: false`
+  with an explanatory `message` instead of raw bytes.
+- `kind: "pdf_error"` — file has a `.pdf` extension but could not be parsed
+  (corrupt, encrypted, or non-PDF content).
 
 CRLF files are rendered with `\r` stripped so the line-number column
 aligns correctly; the file on disk is not modified.

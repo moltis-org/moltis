@@ -52,6 +52,12 @@ port = {port}                           # Port number (auto-generated for this i
                                                  # Env var MOLTIS_EXTERNAL_URL takes precedence.
 # open_browser = "first-run"             # Open the web UI on start: "first-run" | "always" | "never"
                                          # Interactive desktop sessions only (never over SSH/containers/CI).
+# trusted_proxies = []                   # Trusted reverse-proxy IPs/CIDRs honored when MOLTIS_BEHIND_PROXY=true.
+                                         # When unset, only loopback peers (127.0.0.0/8, ::1) are trusted by default.
+                                         # REQUIRED for non-loopback proxies (e.g. separate container/LB) so clients
+                                         # do not share one rate-limit bucket; proxies must append X-Forwarded-For
+                                         # and overwrite or strip X-Real-IP / CF-Connecting-IP.
+                                         # Env var MOLTIS_TRUSTED_PROXIES (comma-separated) takes precedence.
 
 # ══════════════════════════════════════════════════════════════════════════════
 # UPSTREAM PROXY
@@ -553,7 +559,7 @@ loopback_http = true                # Plain HTTP on loopback binds: http://local
 # device_scale_factor = 2.0         # HiDPI/Retina scaling
 # max_instances = 3                 # Maximum concurrent browser instances
 # idle_timeout_secs = 300           # Close idle browsers after this many seconds
-# allowed_domains = []              # Domain restrictions (empty = all allowed)
+# allowed_domains = []              # Domain allowlist (empty = public http/https allowed; private/loopback/metadata blocked)
 # chrome_path = "/path/to/chrome"   # Custom Chrome binary path
 # obscura_path = "/path/to/obscura" # Custom Obscura binary path for browser = "obscura"
 # obscura_stealth = true             # Pass --stealth (full TLS mode needs a stealth build)
@@ -687,6 +693,13 @@ loopback_http = true                # Plain HTTP on loopback binds: http://local
 # start = "08:00"
 # end = "24:00"
 # timezone = "local"                # "local" or IANA name like "Europe/Paris"
+
+# Optional per-turn tool visibility and tool-choice controls for heartbeat turns:
+# [heartbeat.tool_controls]
+# active_tools = ["send_message", "check_notifications"]
+# [heartbeat.tool_controls.tool_choice]
+# type = "auto"                     # auto | any | none | tool
+# name = "check_notifications"      # Required only when type = "tool"
 
 # ══════════════════════════════════════════════════════════════════════════════
 # FAILOVER

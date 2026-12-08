@@ -4,11 +4,15 @@ use std::{
     collections::VecDeque,
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use {
+    chrono::{DateTime, Utc},
     tokio::{
         sync::{Mutex, Notify, RwLock},
         task::JoinHandle,
@@ -19,8 +23,14 @@ use {
 #[cfg(feature = "metrics")]
 use moltis_metrics::{counter, cron as cron_metrics, gauge, histogram};
 
+use moltis_config::schema::ActiveHoursConfig;
+
 use crate::{
-    Error, Result, schedule::compute_next_run, store::CronStore, system_events::SystemEventsQueue,
+    Error, Result,
+    heartbeat::{is_within_active_hours_at, ms_until_active_hours_at},
+    schedule::compute_next_run,
+    store::CronStore,
+    system_events::SystemEventsQueue,
     types::*,
 };
 
@@ -134,6 +144,13 @@ pub struct CronService {
     events_queue: Arc<SystemEventsQueue>,
     /// Minimum ms between exec-triggered heartbeat wakes. Zero disables cooldown.
     wake_cooldown_ms: u64,
+    /// Active-hours window enforced on scheduled `__heartbeat__` runs.
+    /// `None` leaves the heartbeat unrestricted (used by tests/embedders without config).
+    heartbeat_active_hours: RwLock<Option<ActiveHoursConfig>>,
+    /// Set by [`CronService::wake`] and consumed when `__heartbeat__` is evaluated
+    /// in `process_due_jobs_at`, so explicit wakes bypass the active-hours window
+    /// without letting subsequent scheduled ticks bypass it.
+    heartbeat_wake_pending: AtomicBool,
 }
 
 /// Max time a job can be in "running" state before we consider it stuck (2 hours).
@@ -213,6 +230,7 @@ impl CronService {
             rate_limit_config,
             wake_cooldown_ms,
             SystemEventsQueue::new(),
+            None,
         )
     }
 
@@ -220,6 +238,7 @@ impl CronService {
     ///
     /// Use this when the queue must be shared with closures created before
     /// the service (e.g. the `on_agent_turn` callback).
+    #[allow(clippy::too_many_arguments)]
     pub fn with_events_queue(
         store: Arc<dyn CronStore>,
         on_system_event: SystemEventFn,
@@ -228,6 +247,7 @@ impl CronService {
         rate_limit_config: RateLimitConfig,
         wake_cooldown_ms: u64,
         events_queue: Arc<SystemEventsQueue>,
+        heartbeat_active_hours: Option<ActiveHoursConfig>,
     ) -> Arc<Self> {
         Arc::new(Self {
             store,
@@ -241,7 +261,16 @@ impl CronService {
             rate_limiter: Mutex::new(RateLimiter::new(rate_limit_config)),
             events_queue,
             wake_cooldown_ms,
+            heartbeat_active_hours: RwLock::new(heartbeat_active_hours.map(sanitize_active_hours)),
+            heartbeat_wake_pending: AtomicBool::new(false),
         })
+    }
+
+    /// Update the active-hours window enforced on scheduled heartbeat runs.
+    #[tracing::instrument(skip(self))]
+    pub async fn set_heartbeat_active_hours(&self, active_hours: Option<ActiveHoursConfig>) {
+        *self.heartbeat_active_hours.write().await = active_hours.map(sanitize_active_hours);
+        self.wake_notify.notify_one();
     }
 
     /// Access the shared events queue for enqueueing system events.
@@ -287,6 +316,7 @@ impl CronService {
 
             debug!(reason, "waking heartbeat");
             job.state.next_run_at_ms = Some(now);
+            self.heartbeat_wake_pending.store(true, Ordering::Release);
         }
         drop(jobs);
         self.wake_notify.notify_one();
@@ -420,11 +450,16 @@ impl CronService {
 
         validate_job_spec(job)?;
 
-        // Recompute next run.
+        // Recompute next run. Replacing the heartbeat's due time also clears
+        // any unclaimed pending wake so it cannot leak onto a later scheduled
+        // tick outside active hours.
         if job.enabled {
             job.state.next_run_at_ms = compute_next_run(&job.schedule, now)?;
         } else {
             job.state.next_run_at_ms = None;
+        }
+        if job.id == "__heartbeat__" {
+            self.heartbeat_wake_pending.store(false, Ordering::Release);
         }
 
         let updated = job.clone();
@@ -444,6 +479,9 @@ impl CronService {
         self.store.delete_job(id).await?;
         let mut jobs = self.jobs.write().await;
         jobs.retain(|j| j.id != id);
+        if id == "__heartbeat__" {
+            self.heartbeat_wake_pending.store(false, Ordering::Release);
+        }
         drop(jobs);
         self.notify(CronNotification::Removed {
             job_id: id.to_string(),
@@ -553,7 +591,18 @@ impl CronService {
     }
 
     async fn process_due_jobs(self: &Arc<Self>) {
-        let now = now_ms();
+        self.process_due_jobs_at(now_ms()).await;
+    }
+
+    #[tracing::instrument(skip(self))]
+    async fn process_due_jobs_at(self: &Arc<Self>, now: u64) {
+        let now_utc = DateTime::from_timestamp_millis(i64::try_from(now).unwrap_or(i64::MAX))
+            .unwrap_or_else(Utc::now);
+        let active_hours = self.heartbeat_active_hours.read().await.clone();
+        let heartbeat_may_run = active_hours.as_ref().is_none_or(|hours| {
+            is_within_active_hours_at(&hours.start, &hours.end, &hours.timezone, &now_utc)
+        });
+
         let due_jobs: Vec<CronJob> = {
             let mut jobs = self.jobs.write().await;
             let mut due = Vec::new();
@@ -562,6 +611,33 @@ impl CronService {
                     && job.state.next_run_at_ms.is_some_and(|t| t <= now)
                     && job.state.running_at_ms.is_none()
                 {
+                    if job.id == "__heartbeat__" {
+                        // Always consume any pending explicit wake when the heartbeat
+                        // is evaluated, so a wake served inside active hours cannot
+                        // leak to a later scheduled firing outside active hours.
+                        let woken = self.heartbeat_wake_pending.swap(false, Ordering::AcqRel);
+                        if !woken && !heartbeat_may_run {
+                            // Outside the active-hours window: defer until the window
+                            // next opens so a daily interval cannot stay pinned to an
+                            // excluded hour forever, falling back to the normal next
+                            // interval for empty/unparseable windows.
+                            let next = active_hours
+                                .as_ref()
+                                .and_then(|hours| {
+                                    ms_until_active_hours_at(
+                                        &hours.start,
+                                        &hours.end,
+                                        &hours.timezone,
+                                        &now_utc,
+                                    )
+                                })
+                                .map(|ms| now.saturating_add(ms))
+                                .or_else(|| compute_next_run(&job.schedule, now).unwrap_or(None));
+                            debug!(?next, "skipping heartbeat — outside active hours");
+                            job.state.next_run_at_ms = next;
+                            continue;
+                        }
+                    }
                     // Mark as running under the write lock BEFORE spawning,
                     // so the next timer tick won't pick up the same job again.
                     job.state.running_at_ms = Some(now);
@@ -779,6 +855,20 @@ impl CronService {
                 counter!(cron_metrics::STUCK_JOBS_CLEARED_TOTAL).increment(1);
             }
         }
+    }
+}
+
+fn sanitize_active_hours(hours: ActiveHoursConfig) -> ActiveHoursConfig {
+    match hours.validate() {
+        Ok(()) => hours,
+        Err((subpath, error)) => {
+            warn!(
+                field = %format!("heartbeat.active_hours{subpath}"),
+                error = %error,
+                "invalid [heartbeat.active_hours], falling back to default (08:00-24:00 local)"
+            );
+            ActiveHoursConfig::default()
+        },
     }
 }
 

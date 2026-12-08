@@ -1262,6 +1262,14 @@ async fn test_exec_schema_hides_node_when_no_nodes_connected() {
         !props.contains_key("node"),
         "node param should be hidden when no nodes are connected"
     );
+    assert_eq!(
+        schema["properties"]["command"]["description"].as_str(),
+        Some("The shell command to execute")
+    );
+    assert!(
+        !tool.description().contains("paired remote node"),
+        "tool description should stay concise without connected nodes"
+    );
 }
 
 #[tokio::test]
@@ -1272,6 +1280,27 @@ async fn test_exec_schema_allows_explicit_null_node_when_connected() {
     assert_eq!(
         schema["properties"]["node"]["type"],
         serde_json::json!(["string", "null"])
+    );
+    let cmd_desc = schema["properties"]["command"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        cmd_desc.contains("paired remote node (not SSH)"),
+        "command description should distinguish paired nodes from SSH: {cmd_desc}"
+    );
+    assert!(
+        cmd_desc.contains("not run through a shell"),
+        "command description should state paired nodes do not run a shell: {cmd_desc}"
+    );
+    assert!(
+        cmd_desc.contains("working_dir") && cmd_desc.contains("allowed by that node"),
+        "command description should mention working_dir and allowlist: {cmd_desc}"
+    );
+    assert!(
+        tool.description()
+            .contains("without a shell on a paired remote node"),
+        "tool description should explain non-shell paired-node execution: {}",
+        tool.description()
     );
 }
 

@@ -297,6 +297,16 @@ pub(super) fn build_schema_map() -> KnownKeys {
         ]))
     };
 
+    let tool_controls = || {
+        Struct(HashMap::from([
+            ("active_tools", Leaf),
+            (
+                "tool_choice",
+                Struct(HashMap::from([("type", Leaf), ("name", Leaf)])),
+            ),
+        ]))
+    };
+
     let qmd_collection = || Struct(HashMap::from([("paths", Leaf), ("globs", Leaf)]));
 
     let qmd = || {
@@ -324,16 +334,7 @@ pub(super) fn build_schema_map() -> KnownKeys {
                 Struct(HashMap::from([("allow", Leaf), ("deny", Leaf)])),
             ),
             ("delegate_only", Leaf),
-            (
-                "tool_controls",
-                Struct(HashMap::from([
-                    ("active_tools", Leaf),
-                    (
-                        "tool_choice",
-                        Struct(HashMap::from([("type", Leaf), ("name", Leaf)])),
-                    ),
-                ])),
-            ),
+            ("tool_controls", tool_controls()),
             ("system_prompt_suffix", Leaf),
             ("max_iterations", Leaf),
             ("timeout_secs", Leaf),
@@ -390,6 +391,7 @@ pub(super) fn build_schema_map() -> KnownKeys {
                 ("terminal_enabled", Leaf),
                 ("external_url", Leaf),
                 ("open_browser", Leaf),
+                ("trusted_proxies", Array(Box::new(Leaf))),
             ])),
         ),
         ("providers", MapWithFields {
@@ -677,6 +679,7 @@ pub(super) fn build_schema_map() -> KnownKeys {
                 ("sandbox_enabled", Leaf),
                 ("sandbox_image", Leaf),
                 ("wake_cooldown", Leaf),
+                ("tool_controls", tool_controls()),
             ])),
         ),
         (
