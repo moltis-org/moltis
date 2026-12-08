@@ -20,6 +20,31 @@ turn is skipped to save tokens.</p>
 <p>Heartbeat replies can also be delivered to a configured channel destination via
 <code>[heartbeat] deliver</code>, <code>channel</code>, and <code>to</code> in <code>moltis.toml</code>, or from the web UI
 under <strong>Settings -> Heartbeat</strong>.</p>
+<h3 id="active-hours">Active Hours</h3>
+<p>Scheduled heartbeat runs are gated by <code>[heartbeat.active_hours]</code> (default:
+<code>start = "08:00"</code>, <code>end = "24:00"</code>, <code>timezone = "local"</code>). When a scheduled tick
+falls outside the window, the scheduler defers the next run until the window
+next opens instead of firing a turn.</p>
+<ul>
+<li>Normal daytime window: <code>start = "07:00"</code>, <code>end = "23:00"</code> runs in <code>[07:00, 23:00)</code>.</li>
+<li>End-of-day sentinel: <code>end = "24:00"</code> runs up to midnight (<code>[start, 24:00)</code>).</li>
+<li>Always on (24/7): set <code>start = "00:00"</code> and <code>end = "24:00"</code>.</li>
+<li>Overnight window: <code>start = "22:00"</code>, <code>end = "06:00"</code> runs across midnight.</li>
+</ul>
+<p>Explicit event-driven wakes (<code>wakeMode = "now"</code> or exec-completion wakes) and
+manual force-runs are not suppressed by <code>active_hours</code>.</p>
+<h3 id="heartbeat-tool-controls">Heartbeat Tool Controls</h3>
+<p>To reduce prompt token overhead on unattended heartbeat turns, restrict which
+tools are exposed to the model with <code>[heartbeat.tool_controls]</code>:</p>
+<pre class="astro-code astro-code-themes min-light github-dark" style="background-color:#ffffff;--shiki-dark-bg:#24292e;color:#24292eff;--shiki-dark:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="toml" data-code="[heartbeat.tool_controls]
+active_tools = [&#x22;check_notifications&#x22;, &#x22;send_message&#x22;]
+
+[heartbeat.tool_controls.tool_choice]
+type = &#x22;auto&#x22; # auto | any | none | tool"><code><span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">[</span><span style="color:#24292EFF;--shiki-dark:#B392F0">heartbeat</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">.</span><span style="color:#24292EFF;--shiki-dark:#B392F0">tool_controls</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">]</span></span>
+<span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">active_tools </span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">=</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8"> [</span><span style="color:#22863A;--shiki-dark:#9ECBFF">"check_notifications"</span><span style="color:#212121;--shiki-dark:#E1E4E8">,</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> "send_message"</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">]</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">[</span><span style="color:#24292EFF;--shiki-dark:#B392F0">heartbeat</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">.</span><span style="color:#24292EFF;--shiki-dark:#B392F0">tool_controls</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">.</span><span style="color:#24292EFF;--shiki-dark:#B392F0">tool_choice</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">]</span></span>
+<span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">type </span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">=</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> "auto"</span><span style="color:#C2C3C5;--shiki-dark:#6A737D"> # auto | any | none | tool</span></span></code></pre>
 <h2 id="event-driven-heartbeat-wake">Event-Driven Heartbeat Wake</h2>
 <p>Normally the heartbeat fires on its regular schedule. The <strong>wake</strong> system lets
 other parts of Moltis trigger an immediate heartbeat when something noteworthy

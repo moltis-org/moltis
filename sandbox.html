@@ -101,6 +101,37 @@ container run --rm ubuntu echo &#x22;hello from VM&#x22;"><code><span class="lin
 <span class="line"><span style="color:#6F42C1;--shiki-dark:#B392F0">container</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> run</span><span style="color:#2B5581;--shiki-dark:#79B8FF"> --rm</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> ubuntu</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> echo</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> "hello from VM"</span></span></code></pre>
 <p>Once installed, restart <code>moltis gateway</code> — the startup banner will show
 <code>sandbox: apple-container backend</code>.</p>
+<h3 id="corporate-proxies-and-dns">Corporate proxies and DNS</h3>
+<p>Apple Container runs each sandbox inside a lightweight VM connected over a
+<code>vmnet</code> bridge. Behind corporate HTTPS proxies or VPN DNS interceptors (such as
+Zscaler), default VM DNS forwarding can fail with <code>Temporary failure resolving</code>.</p>
+<p>Moltis supports corporate proxy environments safely:</p>
+<ul>
+<li>In <code>trusted</code> network mode (the default), Moltis’s host-side filtering proxy
+enforces your domain allowlist first and then transparently chains allowed
+connections through the host’s <code>http://</code> <code>HTTP_PROXY</code>, <code>HTTPS_PROXY</code>, and
+<code>NO_PROXY</code> settings (keeping any proxy credentials strictly on the host;
+<code>https://</code> proxy transport is rejected rather than downgraded to plaintext).
+Package provisioning inside Apple Container also routes through this host
+filtering proxy.</li>
+<li>For container image builds and <code>bypass</code>-mode Apple Container runs, Moltis
+forwards host proxy variables (<code>HTTP_PROXY</code>, <code>HTTPS_PROXY</code>, <code>NO_PROXY</code>, and
+lowercase variants) after stripping any embedded <code>user:pass@</code> credentials.</li>
+<li>To override container DNS servers explicitly, set <code>MOLTIS_SANDBOX_DNS</code> to a
+comma-separated list of non-loopback DNS IP addresses before starting Moltis:</li>
+</ul>
+<pre class="astro-code astro-code-themes min-light github-dark" style="background-color:#ffffff;--shiki-dark-bg:#24292e;color:#24292eff;--shiki-dark:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="bash" data-code="export HTTP_PROXY=&#x22;http://proxy.corp.example:8080&#x22;
+export HTTPS_PROXY=&#x22;http://proxy.corp.example:8080&#x22;
+export NO_PROXY=&#x22;localhost,127.0.0.1&#x22;
+export MOLTIS_SANDBOX_DNS=&#x22;10.0.0.53,1.1.1.1&#x22;
+moltis gateway"><code><span class="line"><span style="color:#D32F2F;--shiki-dark:#F97583">export</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8"> HTTP_PROXY</span><span style="color:#D32F2F;--shiki-dark:#F97583">=</span><span style="color:#22863A;--shiki-dark:#9ECBFF">"http://proxy.corp.example:8080"</span></span>
+<span class="line"><span style="color:#D32F2F;--shiki-dark:#F97583">export</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8"> HTTPS_PROXY</span><span style="color:#D32F2F;--shiki-dark:#F97583">=</span><span style="color:#22863A;--shiki-dark:#9ECBFF">"http://proxy.corp.example:8080"</span></span>
+<span class="line"><span style="color:#D32F2F;--shiki-dark:#F97583">export</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8"> NO_PROXY</span><span style="color:#D32F2F;--shiki-dark:#F97583">=</span><span style="color:#22863A;--shiki-dark:#9ECBFF">"localhost,127.0.0.1"</span></span>
+<span class="line"><span style="color:#D32F2F;--shiki-dark:#F97583">export</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8"> MOLTIS_SANDBOX_DNS</span><span style="color:#D32F2F;--shiki-dark:#F97583">=</span><span style="color:#22863A;--shiki-dark:#9ECBFF">"10.0.0.53,1.1.1.1"</span></span>
+<span class="line"><span style="color:#6F42C1;--shiki-dark:#B392F0">moltis</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> gateway</span></span></code></pre>
+<p>If your corporate VPN blocks all vmnet egress from Apple Container VMs, switch
+to Docker Desktop (<code>backend = "docker"</code> in <code>[tools.exec.sandbox]</code>), which
+tunnels DNS through the host network stack.</p>
 <h2 id="podman">Podman</h2>
 <p><a href="https://podman.io/">Podman</a> is a daemonless, rootless container engine that
 is CLI-compatible with Docker. It is preferred over Docker in auto-detection

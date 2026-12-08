@@ -122,6 +122,7 @@
 <ul>
 <li><a href="#heartbeat"><code>heartbeat</code></a></li>
 <li><a href="#heartbeatactive-hours"><code>heartbeat.active_hours</code></a></li>
+<li><a href="#heartbeattool-controls"><code>heartbeat.tool_controls</code></a></li>
 <li><a href="#cron"><code>cron</code></a></li>
 <li><a href="#caldav"><code>caldav</code></a></li>
 <li><a href="#caldavaccountsname"><code>caldav.accounts.&#x3C;name></code></a></li>
@@ -2565,7 +2566,13 @@ not create chat agents, change memory, or affect <code>spawn_agent</code> preset
 
 
 
-<table><thead><tr><th>Key</th><th>Type</th><th>Default</th><th>Description</th></tr></thead><tbody><tr><td><code>enabled</code></td><td>bool</td><td><code>true</code></td><td>Whether the heartbeat is enabled.</td></tr><tr><td><code>every</code></td><td>string</td><td><code>"30m"</code></td><td>Interval between heartbeats (e.g. <code>"30m"</code>, <code>"1h"</code>).</td></tr><tr><td><code>model</code></td><td>optional string</td><td>—</td><td>Provider/model override for heartbeat turns.</td></tr><tr><td><code>prompt</code></td><td>optional string</td><td>—</td><td>Custom prompt override. Empty uses the built-in default.</td></tr><tr><td><code>ack_max_chars</code></td><td>integer</td><td><code>300</code></td><td>Max characters for an acknowledgment reply before truncation.</td></tr><tr><td><code>active_hours</code></td><td>map (see <code>heartbeat.active_hours</code>)</td><td>—</td><td>Active hours window — heartbeats only run during this window.</td></tr><tr><td><code>deliver</code></td><td>bool</td><td><code>false</code></td><td>Whether heartbeat replies should be delivered to a channel account.</td></tr><tr><td><code>channel</code></td><td>optional string</td><td>—</td><td>Channel account identifier for heartbeat delivery.</td></tr><tr><td><code>to</code></td><td>optional string</td><td>—</td><td>Destination chat/recipient id for heartbeat delivery.</td></tr><tr><td><code>sandbox_enabled</code></td><td>bool</td><td><code>true</code></td><td>Whether heartbeat runs inside a sandbox.</td></tr><tr><td><code>sandbox_image</code></td><td>optional string</td><td>—</td><td>Override sandbox image for heartbeat.</td></tr><tr><td><code>wake_cooldown</code></td><td>string</td><td><code>"5m"</code></td><td>Minimum duration between exec-triggered heartbeat wakes. Use <code>"0"</code> to disable the guard.</td></tr></tbody></table>
+
+
+
+
+
+
+<table><thead><tr><th>Key</th><th>Type</th><th>Default</th><th>Description</th></tr></thead><tbody><tr><td><code>enabled</code></td><td>bool</td><td><code>true</code></td><td>Whether the heartbeat is enabled.</td></tr><tr><td><code>every</code></td><td>string</td><td><code>"30m"</code></td><td>Interval between heartbeats (e.g. <code>"30m"</code>, <code>"1h"</code>).</td></tr><tr><td><code>model</code></td><td>optional string</td><td>—</td><td>Provider/model override for heartbeat turns.</td></tr><tr><td><code>prompt</code></td><td>optional string</td><td>—</td><td>Custom prompt override. Empty uses the built-in default.</td></tr><tr><td><code>ack_max_chars</code></td><td>integer</td><td><code>300</code></td><td>Max characters for an acknowledgment reply before truncation.</td></tr><tr><td><code>active_hours</code></td><td>map (see <code>heartbeat.active_hours</code>)</td><td>—</td><td>Active hours window — heartbeats only run during this window.</td></tr><tr><td><code>deliver</code></td><td>bool</td><td><code>false</code></td><td>Whether heartbeat replies should be delivered to a channel account.</td></tr><tr><td><code>channel</code></td><td>optional string</td><td>—</td><td>Channel account identifier for heartbeat delivery.</td></tr><tr><td><code>to</code></td><td>optional string</td><td>—</td><td>Destination chat/recipient id for heartbeat delivery.</td></tr><tr><td><code>sandbox_enabled</code></td><td>bool</td><td><code>true</code></td><td>Whether heartbeat runs inside a sandbox.</td></tr><tr><td><code>sandbox_image</code></td><td>optional string</td><td>—</td><td>Override sandbox image for heartbeat.</td></tr><tr><td><code>wake_cooldown</code></td><td>string</td><td><code>"5m"</code></td><td>Minimum duration between exec-triggered heartbeat wakes. Use <code>"0"</code> to disable the guard.</td></tr><tr><td><code>tool_controls</code></td><td>map (see <code>heartbeat.tool_controls</code>)</td><td>—</td><td>Per-turn tool visibility (<code>active_tools</code>) and provider tool-choice controls (<code>tool_choice</code>) for heartbeat turns.</td></tr></tbody></table>
 <h3 id="heartbeatactive_hours"><code>heartbeat.active_hours</code></h3>
 <p><strong>Struct:</strong> <code>ActiveHoursConfig</code></p>
 
@@ -2597,7 +2604,33 @@ not create chat agents, change memory, or affect <code>spawn_agent</code> preset
 
 
 
-<table><thead><tr><th>Key</th><th>Type</th><th>Default</th><th>Description</th></tr></thead><tbody><tr><td><code>start</code></td><td>string</td><td><code>"08:00"</code></td><td>Start time in HH:MM format.</td></tr><tr><td><code>end</code></td><td>string</td><td><code>"24:00"</code></td><td>End time in HH:MM format.</td></tr><tr><td><code>timezone</code></td><td>string</td><td><code>"local"</code></td><td>IANA timezone (e.g. <code>"Europe/Paris"</code>) or <code>"local"</code>.</td></tr></tbody></table>
+<table><thead><tr><th>Key</th><th>Type</th><th>Default</th><th>Description</th></tr></thead><tbody><tr><td><code>start</code></td><td>string</td><td><code>"08:00"</code></td><td>Start time in <code>HH:MM</code> format (inclusive).</td></tr><tr><td><code>end</code></td><td>string</td><td><code>"24:00"</code></td><td>End time in <code>HH:MM</code> format (exclusive). <code>"24:00"</code> means end of day (<code>[start, 24:00)</code>). Use <code>start = "00:00"</code>, <code>end = "24:00"</code> for 24/7 operation. Supports overnight windows where <code>start > end</code> (e.g. <code>22:00</code>–<code>06:00</code>).</td></tr><tr><td><code>timezone</code></td><td>string</td><td><code>"local"</code></td><td>IANA timezone (e.g. <code>"Europe/Paris"</code>) or <code>"local"</code>.</td></tr></tbody></table>
+<h3 id="heartbeattool_controls"><code>heartbeat.tool_controls</code></h3>
+<p><strong>Struct:</strong> <code>AgentToolControls</code></p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th>Key</th><th>Type</th><th>Default</th><th>Description</th></tr></thead><tbody><tr><td><code>active_tools</code></td><td>optional list of strings</td><td>—</td><td>Restrict the tools advertised to the model during heartbeat turns to this explicit allowlist.</td></tr><tr><td><code>tool_choice</code></td><td>optional map (<code>{ type = "auto" | "any" | "none" | "tool", name = "..." }</code>)</td><td>—</td><td>Provider tool-choice directive for heartbeat turns (<code>name</code> is required when <code>type = "tool"</code> and must be included in <code>active_tools</code> if set).</td></tr></tbody></table>
 <h3 id="cron"><code>cron</code></h3>
 <p><strong>Struct:</strong> <code>CronConfig</code></p>
 
