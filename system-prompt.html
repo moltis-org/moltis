@@ -99,8 +99,7 @@ file, tell the user — it’s your soul, and they should know.</p>
 <p>Loaded from <code>~/.moltis/USER.md</code> using YAML frontmatter.</p>
 <ul>
 <li><code>name</code> is injected as: <em>“The user’s name is {name}.”</em></li>
-<li><code>timezone</code> is used by runtime context to localize <code>Host: time=...</code> and
-<code>Host: today=...</code> fields.</li>
+<li><code>timezone</code> is used by runtime context to localize the injected user datetime.</li>
 </ul>
 <h3 id="project-context">Project Context</h3>
 <p>Resolved by <code>moltis_projects::context::load_context_files()</code>. The loader walks
@@ -118,9 +117,10 @@ from the project directory upward to the filesystem root, collecting:</p>
 project-specific instructions override workspace-level ones.</p>
 <h3 id="runtime-context">Runtime Context</h3>
 <p>Injected as compact key=value lines under a <code>## Runtime</code> heading:</p>
-<pre class="astro-code astro-code-themes min-light github-dark" style="background-color:#ffffff;--shiki-dark-bg:#24292e;color:#24292eff;--shiki-dark:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="plaintext" data-code="Host: host=moltis-devbox | os=macos | arch=aarch64 | shell=zsh | time=2026-02-17 16:18:00 CET | today=2026-02-17 | provider=openai | model=gpt-5 | session=main | data_dir=/home/user/.moltis | files_dir=/home/user/.moltis/files | sudo_non_interactive=true | timezone=Europe/Paris
-Sandbox(exec): enabled=true | mode=all | backend=docker | scope=session | image=moltis-sandbox:abc123 | workspace_mount=ro | files_path=/home/sandbox/files | files_mount=ro | network=disabled"><code><span class="line"><span>Host: host=moltis-devbox | os=macos | arch=aarch64 | shell=zsh | time=2026-02-17 16:18:00 CET | today=2026-02-17 | provider=openai | model=gpt-5 | session=main | data_dir=/home/user/.moltis | files_dir=/home/user/.moltis/files | sudo_non_interactive=true | timezone=Europe/Paris</span></span>
+<pre class="astro-code astro-code-themes min-light github-dark" style="background-color:#ffffff;--shiki-dark-bg:#24292e;color:#24292eff;--shiki-dark:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="plaintext" data-code="Host: host=moltis-devbox | os=macos | arch=aarch64 | shell=zsh | provider=openai | model=gpt-5 | session=main | data_dir=/home/user/.moltis | files_dir=/home/user/.moltis/files | sudo_non_interactive=true | timezone=Europe/Paris
+Sandbox(exec): enabled=true | mode=all | backend=docker | scope=session | image=moltis-sandbox:abc123 | workspace_mount=ro | files_path=/home/sandbox/files | files_mount=ro | network=disabled"><code><span class="line"><span>Host: host=moltis-devbox | os=macos | arch=aarch64 | shell=zsh | provider=openai | model=gpt-5 | session=main | data_dir=/home/user/.moltis | files_dir=/home/user/.moltis/files | sudo_non_interactive=true | timezone=Europe/Paris</span></span>
 <span class="line"><span>Sandbox(exec): enabled=true | mode=all | backend=docker | scope=session | image=moltis-sandbox:abc123 | workspace_mount=ro | files_path=/home/sandbox/files | files_mount=ro | network=disabled</span></span></code></pre>
+<p>Dynamic runtime datetime (<code>[The current user datetime is ...]</code>) is prepended to the latest user message rather than the static system prompt to maintain KV-cache prefix stability across turns.</p>
 <p>For channel-bound sessions, the host line also includes surface metadata so the
 LLM knows where it is operating, for example:</p>
 <pre class="astro-code astro-code-themes min-light github-dark" style="background-color:#ffffff;--shiki-dark-bg:#24292e;color:#24292eff;--shiki-dark:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="text" data-code="Host: ... | session=telegram:bot-main:123456 | surface=telegram | session_kind=channel | channel_type=telegram | channel_account=bot-main | channel_chat_id=123456 | channel_chat_type=private"><code><span class="line"><span>Host: ... | session=telegram:bot-main:123456 | surface=telegram | session_kind=channel | channel_type=telegram | channel_account=bot-main | channel_chat_id=123456 | channel_chat_type=private</span></span></code></pre>

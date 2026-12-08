@@ -113,7 +113,7 @@
 
 
 
-<table><thead><tr><th>Event</th><th>Description</th><th>Can Modify</th><th>Can Block</th></tr></thead><tbody><tr><td><code>BeforeAgentStart</code></td><td>Before agent loop starts</td><td>yes</td><td>yes</td></tr><tr><td><code>BeforeLLMCall</code></td><td>Before prompt is sent to the LLM provider</td><td>yes</td><td>yes</td></tr><tr><td><code>AfterLLMCall</code></td><td>After LLM response, before tool execution</td><td>yes</td><td>yes</td></tr><tr><td><code>BeforeToolCall</code></td><td>Before a tool executes</td><td>yes</td><td>yes</td></tr><tr><td><code>BeforeCompaction</code></td><td>Before context compaction</td><td>yes</td><td>yes</td></tr><tr><td><code>MessageReceived</code></td><td>When an inbound channel/UI message arrives</td><td>yes</td><td>yes</td></tr><tr><td><code>MessageSending</code></td><td>Before sending a response</td><td>yes</td><td>yes</td></tr><tr><td><code>ToolResultPersist</code></td><td>When a tool result is persisted</td><td>yes</td><td>yes</td></tr></tbody></table>
+<table><thead><tr><th>Event</th><th>Description</th><th>Can Modify</th><th>Can Block</th></tr></thead><tbody><tr><td><code>BeforeAgentStart</code></td><td>Before agent loop starts</td><td>yes</td><td>yes</td></tr><tr><td><code>BeforeLLMCall</code></td><td>Before prompt is sent to the LLM provider</td><td>yes</td><td>yes</td></tr><tr><td><code>AfterLLMCall</code></td><td>After LLM response, before tool execution</td><td>yes</td><td>yes</td></tr><tr><td><code>BeforeToolCall</code></td><td>Before a tool executes</td><td>yes</td><td>yes</td></tr><tr><td><code>BeforeCompaction</code></td><td>Before context compaction</td><td>yes</td><td>yes</td></tr><tr><td><code>MessageReceived</code></td><td>When an inbound channel/UI message arrives</td><td>yes</td><td>yes</td></tr><tr><td><code>MessageSending</code></td><td>Before publishing the final assistant response</td><td>yes</td><td>yes</td></tr><tr><td><code>ToolResultPersist</code></td><td>When a tool result is persisted</td><td>yes</td><td>yes</td></tr></tbody></table>
 <p>For <code>MessageReceived</code>, <code>Block(reason)</code> aborts the turn — the user message is
 not persisted, no run starts, and the reason is delivered back to the sender
 via the originating channel (or broadcast as a <code>chat</code> rejection event for web
@@ -167,7 +167,40 @@ the session store.</p>
 
 
 
-<table><thead><tr><th>Event</th><th>Description</th></tr></thead><tbody><tr><td><code>AfterToolCall</code></td><td>After a tool completes</td></tr><tr><td><code>AfterCompaction</code></td><td>After context is compacted</td></tr><tr><td><code>AgentEnd</code></td><td>When agent loop completes</td></tr><tr><td><code>MessageSent</code></td><td>After response is delivered</td></tr><tr><td><code>SessionStart</code></td><td>When a new session begins</td></tr><tr><td><code>SessionEnd</code></td><td>When a session ends</td></tr><tr><td><code>GatewayStart</code></td><td>When Moltis starts</td></tr><tr><td><code>GatewayStop</code></td><td>When Moltis shuts down</td></tr><tr><td><code>Command</code></td><td>When a slash command is used</td></tr></tbody></table>
+<table><thead><tr><th>Event</th><th>Description</th></tr></thead><tbody><tr><td><code>AfterToolCall</code></td><td>After a tool completes</td></tr><tr><td><code>AfterCompaction</code></td><td>After context is compacted</td></tr><tr><td><code>AgentEnd</code></td><td>When agent loop completes</td></tr><tr><td><code>MessageSent</code></td><td>After logical assistant response publication (not a transport receipt)</td></tr><tr><td><code>SessionStart</code></td><td>When a new session begins</td></tr><tr><td><code>SessionEnd</code></td><td>When a session ends</td></tr><tr><td><code>GatewayStart</code></td><td>When Moltis starts</td></tr><tr><td><code>GatewayStop</code></td><td>When Moltis shuts down</td></tr><tr><td><code>Command</code></td><td>When a slash command is used</td></tr></tbody></table>
+<h3 id="outbound-response-lifecycle">Outbound Response Lifecycle</h3>
+<p>For model-backed chat turns (with or without tools), <code>MessageSending</code> receives
+<code>session_key</code> and the final response <code>content</code>. <code>ModifyPayload</code> must return an
+object with a string <code>content</code> field. That text is used for the final web event,
+session history, channel replies, push notifications, and TTS. An empty rewrite
+is allowed and suppresses channel text and voice output. <code>MessageSending</code> fails
+closed: malformed modifications (missing a string <code>content</code> field), handler
+errors, and handlers disabled by the circuit breaker block publication rather
+than leaking unfiltered responses (dry-run mode still logs without blocking).</p>
+<p>When any <code>MessageSending</code> handler is registered, assistant text and reasoning
+previews are withheld, including reconnect drafts and channel text streaming.
+The response is published only after the hook approves it. Without subscribers,
+normal streaming is unchanged. Tool execution, tool status/results, and their
+side effects are not gated by this hook. <code>Block(reason)</code> reports a response-blocked
+error and suppresses the final assistant response, its history entry, and TTS;
+it does not undo tools already executed or tool records already persisted.
+Only response <code>content</code> is mutable here; reasoning and raw provider diagnostics
+are not rewritten. This hook is not a general-purpose diagnostic-data redactor.</p>
+<p><code>MessageSent</code> runs once in the shared successful model-turn send path, after
+channel delivery attempts, the history persistence attempt (except ephemeral
+turns), and the final web broadcast. Its <code>content</code> is the approved final text.
+It denotes logical publication, <strong>not</strong> successful delivery to every transport:
+channel failures/timeouts and persistence failures are best-effort and may
+already have been logged, WebSocket broadcasts do not await client receipts,
+and push notifications may still be pending. It also runs for successful silent
+or ephemeral responses, but not blocked, failed, or aborted turns. Explicit
+<code>/sh</code> commands and other non-model command responses are outside this lifecycle.</p>
+<p><code>AgentEnd</code> runs once on successful agent-loop completion, before <code>MessageSending</code>,
+with the generated final <code>text</code> (before outbound rewriting), <code>iterations</code>, and
+<code>tool_calls</code> totals. Both streaming and non-streaming tool runners dispatch it;
+no-tools chat streaming reports <code>iterations: 1</code> and <code>tool_calls: 0</code>. Failed,
+cancelled, or incomplete loops do not emit <code>AgentEnd</code>: its payload represents a
+completed result, not an error. A later outbound block does not undo <code>AgentEnd</code>.</p>
 <h2 id="prompt-injection-filtering">Prompt Injection Filtering</h2>
 <p>The <code>BeforeLLMCall</code> and <code>AfterLLMCall</code> hooks provide filtering points for prompt injection defense.</p>
 <h3 id="beforellmcall">BeforeLLMCall</h3>
