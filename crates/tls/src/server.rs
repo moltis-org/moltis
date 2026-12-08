@@ -489,6 +489,7 @@ mod tests {
         ca_path: &Path,
         alpn_protocols: Vec<Vec<u8>>,
     ) -> Arc<rustls::ClientConfig> {
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let ca_bytes = std::fs::read(ca_path).unwrap();
         let mut roots = rustls::RootCertStore::empty();

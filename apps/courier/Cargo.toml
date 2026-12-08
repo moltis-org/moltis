@@ -12,8 +12,8 @@ name = "moltis-courier"
 path = "src/main.rs"
 
 [dependencies]
-a2                 = { workspace = true }
 anyhow             = { workspace = true }
+apns-h2            = { workspace = true }
 axum               = { workspace = true }
 clap               = { workspace = true }
 serde              = { workspace = true }
