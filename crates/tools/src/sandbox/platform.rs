@@ -84,6 +84,24 @@ impl Sandbox for CgroupSandbox {
     }
 
     async fn exec(&self, id: &SandboxId, command: &str, opts: &ExecOpts) -> Result<ExecResult> {
+        // `systemd-run --user --scope` spawns commands via the systemd user
+        // manager (PID 1 / user@UID) over D-Bus, so a `pre_exec` Landlock hook
+        // on the `systemd-run` client would not restrict the spawned process.
+        // Fail closed rather than running unrestricted when `fs_allow_paths` is
+        // explicitly configured.
+        if !self.config.fs_allow_paths.is_empty() {
+            tracing::error!(
+                "tools.exec.sandbox.fs_allow_paths cannot be enforced on backend = \"cgroup\"; \
+                 refusing to run systemd-run command without Landlock isolation"
+            );
+            return Err(Error::message(
+                "cgroup sandbox: tools.exec.sandbox.fs_allow_paths cannot be enforced via \
+                 systemd-run (commands are spawned outside the caller's Landlock domain); \
+                 use backend = \"restricted-host\" for Linux Landlock VFS isolation or a \
+                 container sandbox backend",
+            ));
+        }
+
         let scope = self.scope_name(id);
 
         let mut args = vec![
@@ -143,8 +161,7 @@ impl Sandbox for CgroupSandbox {
         file_path: &str,
         max_bytes: u64,
     ) -> Result<SandboxReadResult> {
-        let checked = check_restricted_host_path(file_path)?;
-        native_host_read_file(&checked.to_string_lossy(), max_bytes).await
+        read_restricted_host_file(file_path, max_bytes, &self.config.fs_allow_paths).await
     }
 
     async fn write_file(
@@ -153,30 +170,15 @@ impl Sandbox for CgroupSandbox {
         file_path: &str,
         content: &[u8],
     ) -> Result<Option<serde_json::Value>> {
-        let checked = check_restricted_host_write_path(file_path)?;
-        let target = checked_write_target(file_path, &checked);
-        native_host_write_file(&target, content).await
+        write_restricted_host_file(file_path, content, &self.config.fs_allow_paths).await
     }
 
     async fn list_files(&self, _id: &SandboxId, root: &str) -> Result<SandboxListFilesResult> {
-        let checked = check_restricted_host_path(root)?;
-        let target = checked_list_target(root, &checked);
-        let mut result = native_host_list_files(&target).await?;
-        result
-            .files
-            .retain(|path| check_restricted_host_path(path).is_ok());
-        Ok(result)
+        list_restricted_host_files(root, &self.config.fs_allow_paths).await
     }
 
-    async fn grep(
-        &self,
-        id: &SandboxId,
-        mut opts: SandboxGrepOptions,
-    ) -> Result<serde_json::Value> {
-        let checked = check_restricted_host_path(&opts.path)?;
-        opts.path = checked.to_string_lossy().into_owned();
-        let result = command_grep(self, id, opts).await?;
-        Ok(filter_restricted_host_grep_result(result))
+    async fn grep(&self, id: &SandboxId, opts: SandboxGrepOptions) -> Result<serde_json::Value> {
+        grep_restricted_host(self, id, opts, &self.config.fs_allow_paths).await
     }
 
     async fn cleanup(&self, id: &SandboxId) -> Result<()> {
@@ -295,6 +297,8 @@ impl Sandbox for RestrictedHostSandbox {
             .stderr(std::process::Stdio::piped())
             .stdin(std::process::Stdio::null());
 
+        super::landlock::apply_landlock_if_configured(&mut cmd, &self.config.fs_allow_paths)?;
+
         let child = cmd.spawn()?;
         let result = tokio::time::timeout(opts.timeout, child.wait_with_output()).await;
 
@@ -332,8 +336,7 @@ impl Sandbox for RestrictedHostSandbox {
         file_path: &str,
         max_bytes: u64,
     ) -> Result<SandboxReadResult> {
-        let checked = check_restricted_host_path(file_path)?;
-        native_host_read_file(&checked.to_string_lossy(), max_bytes).await
+        read_restricted_host_file(file_path, max_bytes, &self.config.fs_allow_paths).await
     }
 
     async fn write_file(
@@ -342,35 +345,193 @@ impl Sandbox for RestrictedHostSandbox {
         file_path: &str,
         content: &[u8],
     ) -> Result<Option<serde_json::Value>> {
-        let checked = check_restricted_host_write_path(file_path)?;
-        let target = checked_write_target(file_path, &checked);
-        native_host_write_file(&target, content).await
+        write_restricted_host_file(file_path, content, &self.config.fs_allow_paths).await
     }
 
     async fn list_files(&self, _id: &SandboxId, root: &str) -> Result<SandboxListFilesResult> {
-        let checked = check_restricted_host_path(root)?;
-        let target = checked_list_target(root, &checked);
-        let mut result = native_host_list_files(&target).await?;
-        result
-            .files
-            .retain(|path| check_restricted_host_path(path).is_ok());
-        Ok(result)
+        list_restricted_host_files(root, &self.config.fs_allow_paths).await
     }
 
-    async fn grep(
-        &self,
-        id: &SandboxId,
-        mut opts: SandboxGrepOptions,
-    ) -> Result<serde_json::Value> {
-        let checked = check_restricted_host_path(&opts.path)?;
-        opts.path = checked.to_string_lossy().into_owned();
-        let result = command_grep(self, id, opts).await?;
-        Ok(filter_restricted_host_grep_result(result))
+    async fn grep(&self, id: &SandboxId, opts: SandboxGrepOptions) -> Result<serde_json::Value> {
+        grep_restricted_host(self, id, opts, &self.config.fs_allow_paths).await
     }
 
     async fn cleanup(&self, _id: &SandboxId) -> Result<()> {
         Ok(())
     }
+}
+
+async fn read_restricted_host_file(
+    file_path: &str,
+    max_bytes: u64,
+    fs_allow_paths: &[std::path::PathBuf],
+) -> Result<SandboxReadResult> {
+    if !fs_allow_paths.is_empty() {
+        let (root, rel) = resolve_fs_allow_root_and_relative(file_path, fs_allow_paths)?;
+        return super::host_read::native_host_read_file_within_root(
+            &root, &rel, file_path, max_bytes,
+        )
+        .await;
+    }
+    let checked = check_restricted_host_path(file_path)?;
+    native_host_read_file(&checked.to_string_lossy(), max_bytes).await
+}
+
+async fn write_restricted_host_file(
+    file_path: &str,
+    content: &[u8],
+    fs_allow_paths: &[std::path::PathBuf],
+) -> Result<Option<serde_json::Value>> {
+    if !fs_allow_paths.is_empty() {
+        check_restricted_host_write_path_with_extra(file_path, fs_allow_paths)?;
+        let (root, rel) = resolve_fs_allow_root_and_relative(file_path, fs_allow_paths)?;
+        if rel.as_os_str().is_empty()
+            && !root.is_dir()
+            && let (Some(parent), Some(name)) = (root.parent(), root.file_name())
+        {
+            return super::host_write::native_host_write_file_within_root(
+                parent,
+                std::path::Path::new(name),
+                file_path,
+                content,
+            )
+            .await;
+        }
+        return super::host_write::native_host_write_file_within_root(
+            &root, &rel, file_path, content,
+        )
+        .await;
+    }
+    let checked = check_restricted_host_write_path(file_path)?;
+    let target = checked_write_target(file_path, &checked);
+    native_host_write_file(&target, content).await
+}
+
+async fn list_restricted_host_files(
+    root: &str,
+    fs_allow_paths: &[std::path::PathBuf],
+) -> Result<SandboxListFilesResult> {
+    if !fs_allow_paths.is_empty() {
+        let (allowed_root, rel) = resolve_fs_allow_root_and_relative(root, fs_allow_paths)?;
+        return super::host_read::native_host_list_files_within_root(&allowed_root, &rel, root)
+            .await;
+    }
+    let checked = check_restricted_host_path(root)?;
+    let target = checked_list_target(root, &checked);
+    let mut result = native_host_list_files(&target).await?;
+    result
+        .files
+        .retain(|path| check_restricted_host_path(path).is_ok());
+    Ok(result)
+}
+
+async fn grep_restricted_host<S: Sandbox + ?Sized>(
+    sandbox: &S,
+    id: &SandboxId,
+    mut opts: SandboxGrepOptions,
+    fs_allow_paths: &[std::path::PathBuf],
+) -> Result<serde_json::Value> {
+    if !fs_allow_paths.is_empty() {
+        check_fs_allow_paths(&opts.path, fs_allow_paths)?;
+        return command_grep(sandbox, id, opts).await;
+    }
+    let checked = check_restricted_host_path(&opts.path)?;
+    opts.path = checked.to_string_lossy().into_owned();
+    let result = command_grep(sandbox, id, opts).await?;
+    Ok(filter_restricted_host_grep_result(result))
+}
+
+/// Resolve `path` to a `(canonical_allowed_root, relative_path)` pair within
+/// `fs_allow_paths` so native file operations can open the allowed root fd and
+/// traverse every descendant component with `O_NOFOLLOW`, closing TOCTOU
+/// symlink-swap races.
+///
+/// Parent traversal (`..`) components are rejected outright when
+/// `fs_allow_paths` is configured so lexical folding cannot redirect
+/// `/allowed/link/../file` to `/allowed/file` instead of the symlink's real
+/// parent.
+fn resolve_fs_allow_root_and_relative(
+    path: &str,
+    fs_allow_paths: &[std::path::PathBuf],
+) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let raw = std::path::Path::new(path);
+    if raw
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(Error::message(format!(
+            "restricted-host sandbox: path '{path}' must not contain '..' components when \
+             tools.exec.sandbox.fs_allow_paths is configured"
+        )));
+    }
+    check_fs_allow_paths(path, fs_allow_paths)?;
+    let target = normalize_path(raw);
+    let mut best_match: Option<(usize, std::path::PathBuf, std::path::PathBuf)> = None;
+
+    for dir in fs_allow_paths {
+        let norm_dir = normalize_path(dir);
+        let canon_dir = std::fs::canonicalize(dir)
+            .unwrap_or_else(|_| crate::exec::fs_deny::resolve_real_path_components(dir));
+        let rel = target
+            .strip_prefix(&norm_dir)
+            .or_else(|_| target.strip_prefix(&canon_dir));
+        if let Ok(rel_path) = rel {
+            let depth = norm_dir.components().count();
+            if best_match
+                .as_ref()
+                .is_none_or(|(best_depth, ..)| depth > *best_depth)
+            {
+                best_match = Some((depth, canon_dir, rel_path.to_path_buf()));
+            }
+        }
+    }
+
+    best_match.map(|(_, root, rel)| (root, rel)).ok_or_else(|| {
+        Error::message(format!(
+            "restricted-host sandbox: path '{path}' is outside tools.exec.sandbox.fs_allow_paths"
+        ))
+    })
+}
+
+fn check_restricted_host_write_path_with_extra(
+    path: &str,
+    fs_allow_paths: &[std::path::PathBuf],
+) -> Result<()> {
+    let raw = std::path::Path::new(path);
+    if let Some(reason) = crate::fs::protected_paths::protected_fs_mutation_reason(raw) {
+        return Err(Error::message(format!(
+            "restricted-host sandbox: {reason} ('{path}')"
+        )));
+    }
+    let resolved = crate::exec::fs_deny::resolve_real_path_components(raw);
+    if let Some(reason) = crate::fs::protected_paths::protected_fs_mutation_reason(&resolved) {
+        return Err(Error::message(format!(
+            "restricted-host sandbox: {reason} ('{path}')"
+        )));
+    }
+    check_fs_allow_paths(path, fs_allow_paths)
+}
+
+fn check_fs_allow_paths(path: &str, fs_allow_paths: &[std::path::PathBuf]) -> Result<()> {
+    let raw = std::path::Path::new(path);
+    let target = normalize_path(raw);
+    // Resolve symlinks left-to-right on both the target and configured
+    // allowed roots so a symlink inside an allowed directory pointing
+    // outside cannot escape via native read_file/list_files/write_file.
+    let resolved_target = crate::exec::fs_deny::resolve_real_path_components(raw);
+    let lexical_ok = fs_allow_paths
+        .iter()
+        .any(|dir| target.starts_with(normalize_path(dir)));
+    let resolved_ok = fs_allow_paths.iter().any(|dir| {
+        let resolved_dir = crate::exec::fs_deny::resolve_real_path_components(dir);
+        resolved_target.starts_with(&resolved_dir)
+    });
+    if lexical_ok && resolved_ok {
+        return Ok(());
+    }
+    Err(Error::message(format!(
+        "restricted-host sandbox: path '{path}' is outside tools.exec.sandbox.fs_allow_paths"
+    )))
 }
 
 /// Validate that a file path is permitted for host writes in the

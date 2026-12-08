@@ -26,8 +26,8 @@ pub enum WebhooksCommand {
         /// Source profile (github, gitlab, stripe, linear, pagerduty, sentry, generic).
         #[arg(long, default_value = "generic")]
         source_profile: String,
-        /// Auth mode (none, bearer, github_hmac_sha256, etc.).
-        #[arg(long, default_value = "none")]
+        /// Auth mode (static_header, bearer, github_hmac_sha256, etc.; 'none' requires server opt-in).
+        #[arg(long, default_value = "static_header")]
         auth_mode: String,
         /// Session mode (per_delivery, per_entity, named_session).
         #[arg(long, default_value = "per_delivery")]

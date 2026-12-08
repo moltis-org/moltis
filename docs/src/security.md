@@ -89,6 +89,55 @@ When a non-empty `allowlist` is configured, it is authoritative in both
 explicit allowlist, and chained/redirected commands never match a single-command
 allowlist entry.
 
+#### Strict Allowlist Mode
+
+To disable the built-in safe-binary auto-approval even when `allowlist` is
+empty (for example, to steer agents toward native filesystem tools instead of
+`cat`/`grep`/`ls`, or to fail closed in headless `approval_mode = "never"`
+deployments), enable `strict_allowlist`:
+
+```toml
+[tools.exec]
+strict_allowlist = true
+allowlist = ["git", "cargo"]
+```
+
+#### Container-less Host Path Deny (`fs_deny_paths`)
+
+When running without a container runtime (`NoSandbox` or `restricted-host`),
+you can add pre-spawn argv path deny checks mirroring `[tools.fs].deny_paths`:
+
+```toml
+[tools.exec]
+fs_deny_paths = ["/data/secrets/**", "**/.env*", "**/.ssh/**", "/etc/shadow"]
+on_opaque = "deny" # "deny" (default) | "warn" | "allow"
+```
+
+Moltis inspects `working_dir`, shell arguments (including attached short-option
+paths such as `grep -f/data/secrets/patterns`), and redirection targets (after
+`~` expansion, symlink-aware `..` resolution, and canonicalization) before
+spawning host commands. By default (`on_opaque = "deny"`), Moltis also rejects
+opaque constructs (`$(...)`, backticks, `<(...)`, `$VAR`, `${VAR}`, `base64 -d`,
+unquoted shell globs `*`/`?`/`[...]`, brace expansions `{...}`, and named-user
+tilde expansions `~user`) and delegated shells/interpreters (`sh`, `bash`,
+`python3`, `node`, `perl`, `ruby`, `xargs`, `env`, `eval`, `find -exec`) that
+static argv scanning cannot resolve. Quoted literals (such as `grep "foo*" file`)
+remain allowed. Set `on_opaque = "warn"` or `"allow"` only if you intentionally
+need those constructs alongside `fs_deny_paths`.
+
+**Host `process` (tmux) tool restriction:** When `fs_deny_paths` (or
+`[tools.exec.sandbox].fs_allow_paths`) is non-empty on a container-less host,
+every host `process` tool action (`start`, `poll`, `send_keys`, `paste`,
+`kill`, `list`) fails closed because stateful tmux panes can assemble commands
+across separate keystrokes or delegate execution to an unconfined host tmux
+server. Use the `exec` tool (or a container sandbox) when these host filesystem
+policies are enabled.
+
+**Caveat:** Static argv scanning is defense-in-depth, not a kernel isolation
+boundary against adversarial obfuscation. On Linux without containers, pair it
+with `[tools.exec.sandbox].fs_allow_paths` (Landlock VFS isolation) or run
+inside a container runtime.
+
 ### Built-in Dangerous Command Blocklist
 
 Even with `approval_mode = "never"` or `security_level = "full"`, Moltis

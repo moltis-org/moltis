@@ -2,7 +2,12 @@
 
 use std::sync::Arc;
 
-use {async_trait::async_trait, base64::Engine as _, serde_json::Value, tracing::error};
+use {
+    async_trait::async_trait,
+    base64::Engine as _,
+    serde_json::Value,
+    tracing::{error, warn},
+};
 
 #[cfg(feature = "vault")]
 use {
@@ -319,6 +324,7 @@ impl WebhookStore for VaultWebhookStore {
 pub struct LiveWebhooksService {
     store: Arc<dyn WebhookStore>,
     profiles: ProfileRegistry,
+    allow_unauthenticated: bool,
 }
 
 impl LiveWebhooksService {
@@ -326,11 +332,41 @@ impl LiveWebhooksService {
         Self {
             store,
             profiles: ProfileRegistry::new(),
+            allow_unauthenticated: false,
         }
+    }
+
+    /// Explicitly opt into allowing webhooks with `auth_mode = "none"`.
+    #[must_use]
+    pub fn with_allow_unauthenticated(mut self, allow: bool) -> Self {
+        self.allow_unauthenticated = allow;
+        self
     }
 
     pub fn store(&self) -> &Arc<dyn WebhookStore> {
         &self.store
+    }
+
+    fn enforce_auth_mode_policy(&self, mode: &AuthMode, context: &str) -> Result<(), ServiceError> {
+        if *mode != AuthMode::None {
+            return Ok(());
+        }
+        if !self.allow_unauthenticated {
+            warn!(
+                context,
+                "rejected webhook configuration with auth_mode=none (webhooks.allow_unauthenticated is false)"
+            );
+            return Err(ServiceError::message(
+                "unauthenticated webhooks (auth_mode = 'none') are disabled by default; \
+                 configure an authenticated mode (static_header, bearer, or provider signature) \
+                 or set [webhooks] allow_unauthenticated = true in moltis.toml",
+            ));
+        }
+        warn!(
+            context,
+            "creating/updating unauthenticated webhook (auth_mode=none): endpoint will accept unsigned requests"
+        );
+        Ok(())
     }
 }
 
@@ -371,6 +407,7 @@ impl WebhooksServiceTrait for LiveWebhooksService {
     async fn create(&self, params: Value) -> ServiceResult {
         let create: WebhookCreate = serde_json::from_value(params)
             .map_err(|e| ServiceError::message(format!("invalid webhook spec: {e}")))?;
+        self.enforce_auth_mode_policy(&create.auth_mode, &create.name)?;
         let webhook = self
             .store
             .create_webhook(create)
@@ -395,6 +432,9 @@ impl WebhooksServiceTrait for LiveWebhooksService {
                 .unwrap_or(Value::Object(Default::default())),
         )
         .map_err(|e| ServiceError::message(format!("invalid patch: {e}")))?;
+        if let Some(ref mode) = patch.auth_mode {
+            self.enforce_auth_mode_policy(mode, &format!("webhook:{id}"))?;
+        }
         let webhook = self
             .store
             .update_webhook(id, patch)
@@ -493,6 +533,81 @@ impl WebhooksServiceTrait for LiveWebhooksService {
     async fn profiles(&self) -> ServiceResult {
         let profiles = self.profiles.list();
         Ok(serde_json::to_value(profiles)?)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod auth_policy_tests {
+    use sqlx::SqlitePool;
+
+    use super::*;
+
+    async fn make_raw_store() -> Arc<dyn WebhookStore> {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        moltis_webhooks::run_migrations(&pool).await.unwrap();
+        Arc::new(moltis_webhooks::store::SqliteWebhookStore::with_pool(pool))
+    }
+
+    #[tokio::test]
+    async fn create_rejects_auth_mode_none_by_default() {
+        let store = make_raw_store().await;
+        let svc = LiveWebhooksService::new(store);
+        let err = svc
+            .create(serde_json::json!({
+                "name": "unauth-hook",
+                "authMode": "none",
+                "sourceProfile": "generic"
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("allow_unauthenticated"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_allows_auth_mode_none_when_explicitly_enabled() {
+        let store = make_raw_store().await;
+        let svc = LiveWebhooksService::new(store).with_allow_unauthenticated(true);
+        let created = svc
+            .create(serde_json::json!({
+                "name": "unauth-hook",
+                "authMode": "none",
+                "sourceProfile": "generic"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(created["authMode"], "none");
+    }
+
+    #[tokio::test]
+    async fn update_rejects_downgrading_to_auth_mode_none_by_default() {
+        let store = make_raw_store().await;
+        let svc = LiveWebhooksService::new(store);
+        let created = svc
+            .create(serde_json::json!({
+                "name": "auth-hook",
+                "authMode": "bearer",
+                "authConfig": { "token": "secret" },
+                "sourceProfile": "generic"
+            }))
+            .await
+            .unwrap();
+        let id = created["id"].as_i64().unwrap();
+
+        let err = svc
+            .update(serde_json::json!({
+                "id": id,
+                "patch": { "authMode": "none" }
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("allow_unauthenticated"),
+            "unexpected error: {err}"
+        );
     }
 }
 

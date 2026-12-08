@@ -298,6 +298,361 @@ fn test_wasm_sandbox_available() {
     assert!(is_wasm_sandbox_available());
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_restricted_host_landlock_enforces_fs_allow_paths() {
+    if !landlock::is_landlock_supported() {
+        return;
+    }
+
+    let allowed_dir = tempfile::tempdir().unwrap();
+    let secret_dir = tempfile::tempdir().unwrap();
+    let allowed_file = allowed_dir.path().join("ok.txt");
+    let secret_file = secret_dir.path().join("api_key");
+    std::fs::write(&allowed_file, "visible-data").unwrap();
+    std::fs::write(&secret_file, "super-secret-token").unwrap();
+
+    let cfg = SandboxConfig {
+        fs_allow_paths: vec![allowed_dir.path().to_path_buf()],
+        ..SandboxConfig::default()
+    };
+    let sandbox = RestrictedHostSandbox::new(cfg);
+    let id = SandboxId {
+        scope: SandboxScope::Session,
+        key: "test-rh-landlock".into(),
+    };
+
+    // Reading inside fs_allow_paths succeeds.
+    let ok_res = sandbox
+        .exec(
+            &id,
+            &format!("cat '{}'", allowed_file.display()),
+            &ExecOpts::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_res.exit_code, 0, "stderr: {}", ok_res.stderr);
+    assert_eq!(ok_res.stdout.trim(), "visible-data");
+
+    // Writing inside fs_allow_paths succeeds.
+    let written_file = allowed_dir.path().join("created.txt");
+    let write_res = sandbox
+        .exec(
+            &id,
+            &format!("echo hi > '{}'", written_file.display()),
+            &ExecOpts::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(write_res.exit_code, 0, "stderr: {}", write_res.stderr);
+    assert_eq!(std::fs::read_to_string(&written_file).unwrap().trim(), "hi");
+
+    // Reading outside fs_allow_paths is blocked by the kernel VFS.
+    let blocked_res = sandbox
+        .exec(
+            &id,
+            &format!("cat '{}'", secret_file.display()),
+            &ExecOpts::default(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        blocked_res.exit_code, 0,
+        "Landlock must block reading files outside fs_allow_paths"
+    );
+    assert!(
+        !blocked_res.stdout.contains("super-secret-token"),
+        "secret contents must not leak"
+    );
+
+    // Even shell variable/command-substitution obfuscation cannot bypass Landlock.
+    let obfuscated_res = sandbox
+        .exec(
+            &id,
+            &format!("P='{}'; cat \"$P\"", secret_file.display()),
+            &ExecOpts::default(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(obfuscated_res.exit_code, 0);
+    assert!(!obfuscated_res.stdout.contains("super-secret-token"));
+
+    // Writing outside fs_allow_paths is also blocked.
+    let secret_write = secret_dir.path().join("pwned.txt");
+    let blocked_write = sandbox
+        .exec(
+            &id,
+            &format!("echo nope > '{}'", secret_write.display()),
+            &ExecOpts::default(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(blocked_write.exit_code, 0);
+    assert!(!secret_write.exists());
+
+    // Gateway's own /proc/<pid>/environ must NOT be readable by the child.
+    let gateway_pid = std::process::id();
+    let proc_env_res = sandbox
+        .exec(
+            &id,
+            &format!("cat /proc/{gateway_pid}/environ"),
+            &ExecOpts::default(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        proc_env_res.exit_code, 0,
+        "Landlock must block reading the gateway process's /proc/<pid>/environ"
+    );
+
+    // Native read_file/write_file also honor fs_allow_paths and reject symlinks
+    // inside allowed_dir that point outside fs_allow_paths.
+    let escape_link = allowed_dir.path().join("escape_link");
+    std::os::unix::fs::symlink(&secret_file, &escape_link).unwrap();
+    assert!(
+        sandbox
+            .read_file(&id, &allowed_file.display().to_string(), 1024)
+            .await
+            .is_ok()
+    );
+    assert!(
+        sandbox
+            .read_file(&id, &secret_file.display().to_string(), 1024)
+            .await
+            .is_err()
+    );
+    assert!(
+        sandbox
+            .read_file(&id, &escape_link.display().to_string(), 1024)
+            .await
+            .is_err(),
+        "native read_file must reject symlink escaping fs_allow_paths"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_cgroup_sandbox_exec_fails_closed_with_fs_allow_paths() {
+    use crate::sandbox::CgroupSandbox;
+
+    let cfg = SandboxConfig {
+        backend: "cgroup".into(),
+        fs_allow_paths: vec![PathBuf::from("/tmp")],
+        ..SandboxConfig::default()
+    };
+    let sandbox = CgroupSandbox::new(cfg);
+    let id = SandboxId {
+        scope: SandboxScope::Session,
+        key: "test-cgroup-landlock".into(),
+    };
+
+    let err = sandbox
+        .exec(&id, "echo should-not-run", &ExecOpts::default())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("fs_allow_paths"),
+        "expected fail-closed fs_allow_paths error on cgroup exec, got: {err}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_fs_allow_paths_native_ops_are_rooted_and_reject_symlinks() {
+    let allowed_dir = tempfile::tempdir().unwrap();
+    let secret_dir = tempfile::tempdir().unwrap();
+
+    let nested_dir = allowed_dir.path().join("nested");
+    std::fs::create_dir(&nested_dir).unwrap();
+    let ok_file = nested_dir.join("ok.txt");
+    std::fs::write(&ok_file, "safe-content").unwrap();
+
+    let secret_file = secret_dir.path().join("secret.txt");
+    std::fs::write(&secret_file, "top-secret").unwrap();
+
+    // Symlink to an outside file and symlink to an outside directory inside allowed_dir.
+    let file_escape = allowed_dir.path().join("file_escape.txt");
+    std::os::unix::fs::symlink(&secret_file, &file_escape).unwrap();
+    let dir_escape = allowed_dir.path().join("dir_escape");
+    std::os::unix::fs::symlink(secret_dir.path(), &dir_escape).unwrap();
+
+    let cfg = SandboxConfig {
+        fs_allow_paths: vec![allowed_dir.path().to_path_buf()],
+        ..SandboxConfig::default()
+    };
+    let sandbox = RestrictedHostSandbox::new(cfg);
+    let id = SandboxId {
+        scope: SandboxScope::Session,
+        key: "test-rh-rooted".into(),
+    };
+
+    // Reading a normal nested file within fs_allow_paths succeeds.
+    match sandbox
+        .read_file(&id, &ok_file.display().to_string(), 1024)
+        .await
+        .unwrap()
+    {
+        SandboxReadResult::Ok(bytes) => assert_eq!(bytes, b"safe-content"),
+        other => panic!("expected Ok, got {other:?}"),
+    }
+
+    // Writing a normal nested file within fs_allow_paths succeeds.
+    let new_file = nested_dir.join("written.txt");
+    assert!(
+        sandbox
+            .write_file(&id, &new_file.display().to_string(), b"written-data")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(std::fs::read_to_string(&new_file).unwrap(), "written-data");
+
+    // Listing allowed_dir returns only regular files inside it and skips symlinks.
+    let listed = sandbox
+        .list_files(&id, &allowed_dir.path().display().to_string())
+        .await
+        .unwrap();
+    assert_eq!(listed.files, vec![
+        ok_file.display().to_string(),
+        new_file.display().to_string(),
+    ]);
+
+    // Symlink escapes via read_file, write_file, and list_files are rejected.
+    assert!(
+        sandbox
+            .read_file(&id, &file_escape.display().to_string(), 1024)
+            .await
+            .is_err()
+    );
+    assert!(
+        sandbox
+            .read_file(
+                &id,
+                &dir_escape.join("secret.txt").display().to_string(),
+                1024
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        sandbox
+            .write_file(&id, &file_escape.display().to_string(), b"overwrite")
+            .await
+            .is_err()
+    );
+    assert!(
+        sandbox
+            .write_file(
+                &id,
+                &dir_escape.join("pwned.txt").display().to_string(),
+                b"overwrite"
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        sandbox
+            .list_files(&id, &dir_escape.display().to_string())
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(&secret_file).unwrap(), "top-secret");
+
+    // Direct openat-rooted helpers reject symlinks even without the upfront
+    // canonicalize check (closing the TOCTOU symlink-swap window).
+    let canon_allowed = std::fs::canonicalize(allowed_dir.path()).unwrap();
+    assert!(
+        host_read::native_host_read_file_within_root(
+            &canon_allowed,
+            std::path::Path::new("file_escape.txt"),
+            &file_escape.display().to_string(),
+            1024,
+        )
+        .await
+        .is_err(),
+        "rooted read must fail closed with O_NOFOLLOW on symlink target"
+    );
+    assert!(
+        host_read::native_host_read_file_within_root(
+            &canon_allowed,
+            std::path::Path::new("dir_escape/secret.txt"),
+            &dir_escape.join("secret.txt").display().to_string(),
+            1024,
+        )
+        .await
+        .is_err(),
+        "rooted read must fail closed with O_DIRECTORY|O_NOFOLLOW on symlink parent"
+    );
+    assert!(
+        host_read::native_host_list_files_within_root(
+            &canon_allowed,
+            std::path::Path::new("dir_escape"),
+            &dir_escape.display().to_string(),
+        )
+        .await
+        .is_err(),
+        "rooted list_files must fail closed on symlink target directory"
+    );
+    let write_denied = host_write::native_host_write_file_within_root(
+        &canon_allowed,
+        std::path::Path::new("dir_escape/pwned.txt"),
+        &dir_escape.join("pwned.txt").display().to_string(),
+        b"overwrite",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        write_denied.expect("expected path_denied payload")["kind"],
+        "path_denied"
+    );
+    assert!(!secret_dir.path().join("pwned.txt").exists());
+
+    // Regression: `..` components under fs_allow_paths must be rejected rather
+    // than lexically folded (which would misdirect `/allowed/link/../note.txt`
+    // to `/allowed/note.txt` when `link` points to `/allowed/sub/nested`).
+    let sub_nested = allowed_dir.path().join("sub").join("nested");
+    std::fs::create_dir_all(&sub_nested).unwrap();
+    let intra_link = allowed_dir.path().join("link");
+    std::os::unix::fs::symlink(&sub_nested, &intra_link).unwrap();
+    let parent_traversal = format!("{}/../note.txt", intra_link.display());
+    assert!(
+        sandbox
+            .write_file(&id, &parent_traversal, b"wrong-target")
+            .await
+            .is_err(),
+        "write_file must reject '..' components under fs_allow_paths"
+    );
+    assert!(
+        sandbox
+            .read_file(&id, &parent_traversal, 1024)
+            .await
+            .is_err(),
+        "read_file must reject '..' components under fs_allow_paths"
+    );
+    assert!(
+        !allowed_dir.path().join("note.txt").exists(),
+        "lexical folding must not create /allowed/note.txt"
+    );
+    assert!(
+        !allowed_dir.path().join("sub").join("note.txt").exists(),
+        "parent traversal must not write /allowed/sub/note.txt"
+    );
+
+    // Wide sibling directory listing must succeed using O(depth) open fds.
+    let wide_dir = allowed_dir.path().join("wide");
+    std::fs::create_dir(&wide_dir).unwrap();
+    for idx in 0..128 {
+        let child = wide_dir.join(format!("d{idx:03}"));
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(child.join("item.txt"), "x").unwrap();
+    }
+    let wide_listed = sandbox
+        .list_files(&id, &wide_dir.display().to_string())
+        .await
+        .unwrap();
+    assert_eq!(wide_listed.files.len(), 128);
+}
+
 // ── Credential leak regression tests ───────────────────────────────────────
 
 #[test]

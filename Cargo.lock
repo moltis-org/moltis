@@ -6367,6 +6367,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "landlock"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03795bb5dba9d001e861618f7301289e3ad0bb146d0a8192ff5fd8b06d069087"
+dependencies = [
+ "enumflags2",
+ "libc",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "language-tags"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7683,6 +7694,7 @@ dependencies = [
  "anyhow",
  "chrono-tz",
  "directories",
+ "globset",
  "ipnet",
  "moltis-metrics",
  "moltis-protocol",
@@ -8927,6 +8939,7 @@ dependencies = [
  "ignore",
  "image",
  "ipnet",
+ "landlock",
  "mockito",
  "moltis-agents",
  "moltis-browser",

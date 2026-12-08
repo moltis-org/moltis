@@ -338,18 +338,60 @@ When the restricted-host sandbox runs a command, it:
    - `ulimit -t` (CPU seconds) from `cpu_quota` config (default: 300s)
    - `ulimit -v` (virtual memory) from `memory_limit` config (default: 512M)
 5. **Enforces a timeout** via `tokio::time::timeout`
+6. **Optional Linux Landlock VFS isolation** when `fs_allow_paths` is configured
 
 User-specified environment variables from `opts.env` are re-applied after the
 environment is cleared, so the LLM tool can still pass required variables.
 
+### Optional Linux Landlock Filesystem Isolation
+
+On Linux (kernel 5.13+ with the Landlock LSM enabled), you can restrict
+filesystem access for `restricted-host` commands at the kernel VFS layer by
+setting `fs_allow_paths`:
+
+```toml
+[tools.exec.sandbox]
+backend = "restricted-host"
+fs_allow_paths = ["/data/workspace", "/tmp/moltis-work"]
+```
+
+When `fs_allow_paths` is non-empty:
+
+- Listed paths receive read, write, and execute access.
+- Minimal system runtime directories (`/usr`, `/bin`, `/sbin`, `/lib*`,
+  `/nix/store`) receive read/execute-only access (never write) so `sh` and
+  standard CLI utilities can run.
+- Minimal runtime metadata (`/etc/ld.so.cache`, `/etc/resolv.conf`, `/etc/ssl`)
+  and device nodes (`/dev/null`, `/dev/zero`, `/dev/urandom`) are permitted so
+  dynamic linking and redirects like `2>/dev/null` succeed.
+- Everything outside the allowlist (such as `/etc/shadow`, `/root`, `/home`,
+  `/proc/<gateway_pid>`, or `/data/secrets` directories) is denied by the kernel
+  VFS regardless of shell variable expansion, command substitution, or symlinks.
+
+Across Linux 5.13+ kernels, Landlock uses best-effort ABI compatibility so older
+Landlock ABIs work smoothly. If `fs_allow_paths` is non-empty on a host without
+Landlock LSM support (Linux < 5.13, Landlock disabled, or non-Linux OS) or on
+`backend = "cgroup"` (where `systemd-run` spawns commands via PID 1 outside the
+caller's Landlock domain), execution fails closed and refuses `exec` rather than
+silently running unrestricted. Likewise, host `process` (tmux) tool actions
+(`start`, `poll`, `send_keys`, `paste`, `kill`, `list`) fail closed whenever
+`fs_allow_paths` or `[tools.exec].fs_deny_paths` is configured because tmux
+delegates commands to a persistent server daemon outside per-command Landlock
+confinement; use the `exec` tool or a container sandbox instead. Leave
+`fs_allow_paths` empty when Landlock is not available, or use
+`backend = "restricted-host"` or a container backend.
+
 ### Limitations
 
-- No filesystem isolation — commands run on the host filesystem
+- Without `fs_allow_paths` (or on non-Linux / pre-5.13 kernels), commands run on
+  the host filesystem without VFS isolation
 - No network isolation — commands can make network requests
 - `ulimit` enforcement is best-effort
 - No image building — `moltis sandbox build` returns immediately
 
-For production use with untrusted workloads, prefer Apple Container or Docker.
+For production use with untrusted workloads, prefer Apple Container, Docker, or
+Podman. When a container runtime is unavailable, combine `fs_allow_paths`
+(Landlock) with `[tools.exec].strict_allowlist` and `[tools.exec].fs_deny_paths`.
 
 ## No sandbox
 

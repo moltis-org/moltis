@@ -343,7 +343,30 @@ pub fn approval_manager_from_config(config: &moltis_config::MoltisConfig) -> App
         });
 
     manager.allowlist = config.tools.exec.allowlist.clone();
+    manager.strict_allowlist = config.tools.exec.strict_allowlist;
     manager
+}
+
+/// Build the container-less exec path deny policy from config, failing closed
+/// if any configured glob pattern fails to compile.
+pub fn exec_fs_deny_policy_from_config(
+    config: &moltis_config::MoltisConfig,
+) -> Option<Arc<moltis_tools::exec::ExecFsDenyPolicy>> {
+    match moltis_tools::exec::ExecFsDenyPolicy::new(
+        &config.tools.exec.fs_deny_paths,
+        config.tools.exec.on_opaque,
+    ) {
+        Ok(policy) => policy.map(Arc::new),
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                "invalid tools.exec.fs_deny_paths — failing closed for host exec until fixed"
+            );
+            Some(Arc::new(moltis_tools::exec::ExecFsDenyPolicy::fail_closed(
+                e,
+            )))
+        },
+    }
 }
 
 // ── FS tools warning ─────────────────────────────────────────────────────────

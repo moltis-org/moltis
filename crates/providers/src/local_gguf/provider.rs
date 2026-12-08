@@ -354,8 +354,10 @@ impl LocalGgufProvider {
             "generation complete"
         );
 
-        // Detokenize output
+        // Detokenize output and strip chat-template role/stop delimiters
         let output_text = detokenize(&model, &output_tokens)?;
+        let output_text =
+            crate::local_llm::chat_template_sanitize::strip_chat_template_tokens(&output_text);
 
         Ok((output_text, input_tokens, output_token_count))
     }
@@ -582,6 +584,8 @@ fn stream_generate_sync(
         let base_pos = tokens.len() as i32;
         let eos_token = model.token_eos();
         let mut decoder = encoding_rs::UTF_8.new_decoder();
+        let mut template_filter =
+            crate::local_llm::chat_template_sanitize::ChatTemplateStreamFilter::new();
 
         for (i, _) in (0..max_tokens).enumerate() {
             // Sample from the last position in the batch
@@ -606,14 +610,19 @@ fn stream_generate_sync(
 
             sampler.accept(token);
 
-            // Detokenize and send
+            // Detokenize, strip chat-template delimiters, and send
             let piece = model
                 .token_to_piece(token, &mut decoder, true, None)
                 .map_err(|e| anyhow::anyhow!("detokenization failed: {e}"))?;
 
-            if tx.blocking_send(StreamEvent::Delta(piece)).is_err() {
+            let (safe_chunk, hit_delimiter) = template_filter.push(&piece);
+            if !safe_chunk.is_empty() && tx.blocking_send(StreamEvent::Delta(safe_chunk)).is_err() {
                 // Receiver dropped, stop generation
                 debug!("receiver dropped, stopping generation");
+                break;
+            }
+            if hit_delimiter {
+                debug!("reached chat-template delimiter, stopping generation");
                 break;
             }
 
@@ -624,6 +633,11 @@ fn stream_generate_sync(
                 .map_err(|e| anyhow::anyhow!("batch add token failed: {e}"))?;
             ctx.decode(&mut batch)
                 .map_err(|e| anyhow::anyhow!("token decode failed: {e}"))?;
+        }
+
+        let tail = template_filter.finish();
+        if !tail.is_empty() {
+            let _ = tx.blocking_send(StreamEvent::Delta(tail));
         }
 
         let token_gen_duration = token_gen_start.elapsed();

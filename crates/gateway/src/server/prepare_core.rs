@@ -987,9 +987,10 @@ pub async fn prepare_gateway_core_with_profile(
     );
     #[cfg(not(feature = "vault"))]
     let webhook_store = webhook_store_inner;
-    let live_webhooks = Arc::new(crate::webhooks::LiveWebhooksService::new(Arc::clone(
-        &webhook_store,
-    )));
+    let live_webhooks = Arc::new(
+        crate::webhooks::LiveWebhooksService::new(Arc::clone(&webhook_store))
+            .with_allow_unauthenticated(config.webhooks.allow_unauthenticated),
+    );
     services = services.with_webhooks(live_webhooks);
 
     // Build sandbox router from config.

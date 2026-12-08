@@ -108,6 +108,7 @@ pub(super) fn build_schema_map() -> KnownKeys {
             ("wasm_epoch_interval_ms", Leaf),
             ("wasm_tool_limits", wasm_tool_limits()),
             ("tools_policy", tool_policy_entry()),
+            ("fs_allow_paths", Array(Box::new(Leaf))),
         ]))
     };
 
@@ -163,6 +164,10 @@ pub(super) fn build_schema_map() -> KnownKeys {
             ("approval_mode", Leaf),
             ("security_level", Leaf),
             ("allowlist", Leaf),
+            ("strict_allowlist", Leaf),
+            ("disable_safe_bin_bypass", Leaf),
+            ("fs_deny_paths", Array(Box::new(Leaf))),
+            ("on_opaque", Leaf),
             ("sandbox", sandbox()),
             ("host", Leaf),
             ("node", Leaf),
@@ -723,15 +728,18 @@ pub(super) fn build_schema_map() -> KnownKeys {
         ),
         (
             "webhooks",
-            Struct(HashMap::from([(
-                "rate_limit",
-                Struct(HashMap::from([
-                    ("enabled", Leaf),
-                    ("requests_per_minute", Leaf),
-                    ("burst", Leaf),
-                    ("cleanup_interval_secs", Leaf),
-                ])),
-            )])),
+            Struct(HashMap::from([
+                ("allow_unauthenticated", Leaf),
+                (
+                    "rate_limit",
+                    Struct(HashMap::from([
+                        ("enabled", Leaf),
+                        ("requests_per_minute", Leaf),
+                        ("burst", Leaf),
+                        ("cleanup_interval_secs", Leaf),
+                    ])),
+                ),
+            ])),
         ),
         (
             "auxiliary",

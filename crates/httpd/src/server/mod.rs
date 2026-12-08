@@ -65,6 +65,7 @@ mod shutdown;
 #[cfg(feature = "slack")]
 mod slack_callbacks;
 mod types;
+mod webhook_ingest;
 
 // ── Re-exports ───────────────────────────────────────────────────────────────
 //
