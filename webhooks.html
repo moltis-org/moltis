@@ -383,112 +383,171 @@ common headers (<code>X-Event-Type</code>, <code>X-Webhook-Event</code>) if pres
 
 
 
-<table><thead><tr><th>Mode</th><th>Header</th><th>Verification</th></tr></thead><tbody><tr><td><code>none</code></td><td>—</td><td>No verification (testing only)</td></tr><tr><td><code>static_header</code></td><td>Configurable</td><td>Constant-time comparison of header value</td></tr><tr><td><code>bearer</code></td><td><code>Authorization</code></td><td><code>Bearer &#x3C;token></code> comparison</td></tr><tr><td><code>github_hmac_sha256</code></td><td><code>X-Hub-Signature-256</code></td><td>HMAC-SHA256 of body against shared secret</td></tr><tr><td><code>gitlab_token</code></td><td><code>X-Gitlab-Token</code></td><td>Constant-time token comparison</td></tr><tr><td><code>stripe_webhook_signature</code></td><td><code>Stripe-Signature</code></td><td>HMAC-SHA256 with timestamp tolerance</td></tr><tr><td><code>linear_webhook_signature</code></td><td><code>Linear-Signature</code></td><td>HMAC-SHA256</td></tr><tr><td><code>pagerduty_v2_signature</code></td><td><code>X-PagerDuty-Signature</code></td><td>HMAC-SHA256</td></tr><tr><td><code>sentry_webhook_signature</code></td><td><code>Sentry-Hook-Signature</code></td><td>HMAC-SHA256</td></tr></tbody></table>
-<aside class="admonition admonition-warning"><div class="admonition-title">Auth Mode: None</div><div class="admonition-body"><p>The <code>none</code> auth mode accepts all requests without verification. Use it only for<br>local testing. The UI displays a warning when this mode is selected.</p></div></aside>
-<p>All secret comparisons use constant-time operations to prevent timing attacks.</p>
-<h2 id="event-filtering">Event Filtering</h2>
-<p>Each webhook can filter which event types to process using allow and deny lists.</p>
-<ul>
-<li><strong>Allow list empty, deny list empty</strong> — accept all events.</li>
-<li><strong>Allow list non-empty</strong> — only accept events in the list.</li>
-<li><strong>Deny list</strong> — always applied last, explicitly skips matching events.</li>
-</ul>
-<p>Filtered events are logged with status <code>filtered</code> but not processed. They do
-not count against rate limits.</p>
-<p>When using a source profile, the UI shows the event catalog as checkboxes
-instead of requiring free-form text.</p>
-<h2 id="session-modes">Session Modes</h2>
-<p>Each delivery creates a chat session. The session mode controls how sessions
-are organized.</p>
+<table><thead><tr><th>Mode</th><th>Header</th><th>Verification</th></tr></thead><tbody><tr><td><code>none</code></td><td>—</td><td>No verification — <strong>disabled by default</strong>; requires explicit <code>[webhooks] allow_unauthenticated = true</code> opt-in</td></tr><tr><td><code>static_header</code></td><td>Configurable</td><td>Constant-time comparison of header value</td></tr><tr><td><code>bearer</code></td><td><code>Authorization</code></td><td><code>Bearer &#x3C;token></code> comparison</td></tr><tr><td><code>github_hmac_sha256</code></td><td><code>X-Hub-Signature-256</code></td><td>HMAC-SHA256 of body against shared secret</td></tr><tr><td><code>gitlab_token</code></td><td><code>X-Gitlab-Token</code></td><td>Constant-time token comparison</td></tr><tr><td><code>stripe_webhook_signature</code></td><td><code>Stripe-Signature</code></td><td>HMAC-SHA256 with timestamp tolerance</td></tr><tr><td><code>linear_webhook_signature</code></td><td><code>Linear-Signature</code></td><td>HMAC-SHA256</td></tr><tr><td><code>pagerduty_v2_signature</code></td><td><code>X-PagerDuty-Signature</code></td><td>HMAC-SHA256</td></tr><tr><td><code>sentry_webhook_signature</code></td><td><code>Sentry-Hook-Signature</code></td><td>HMAC-SHA256</td></tr></tbody></table>
+<aside class="admonition admonition-warning"><div class="admonition-title">Auth Mode: None (Opt-In Only)</div><div class="admonition-body"><p>The <code>none</code> auth mode accepts unsigned, unauthenticated requests and is<br><strong>disabled by default</strong> — both webhook creation/updates and inbound deliveries<br>reject <code>auth_mode = "none"</code> unless you explicitly opt in via <code>moltis.toml</code>:</p>
+<p>```toml<br>[webhooks]<br>allow_unauthenticated = true</p></div></aside>
+<p>Use <code>none</code> only for isolated local testing or behind a strict IP allowlist
+(<code>allowedCidrs</code>). Prefer HMAC signature verification or a secret header/bearer
+token for all production webhooks.</p>
+<pre class="astro-code astro-code-themes min-light github-dark" style="background-color:#ffffff;--shiki-dark-bg:#24292e;color:#24292eff;--shiki-dark:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="plaintext" data-code="
+All secret comparisons use constant-time operations and fail closed when auth
+configuration keys are missing or empty.
 
+## Event Filtering
 
+Each webhook can filter which event types to process using allow and deny lists.
 
+- **Allow list empty, deny list empty** — accept all events.
+- **Allow list non-empty** — only accept events in the list.
+- **Deny list** — always applied last, explicitly skips matching events.
 
+Filtered events are logged with status &#x60;filtered&#x60; but not processed. They do
+not count against rate limits.
 
+When using a source profile, the UI shows the event catalog as checkboxes
+instead of requiring free-form text.
 
+## Session Modes
 
+Each delivery creates a chat session. The session mode controls how sessions
+are organized.
 
+| Mode | Behaviour |
+|------|-----------|
+| &#x60;per_delivery&#x60; (default) | One new session per delivery. Best for debugging and clean history. |
+| &#x60;per_entity&#x60; | Group deliveries by entity key (e.g., all events for PR #567 in one session). Useful for maintaining context across an entity&#x27;s lifecycle. |
+| &#x60;named_session&#x60; | All deliveries go to one named session. Use sparingly — can become noisy. |
 
+### Entity Keys
 
+In &#x60;per_entity&#x60; mode, the source profile extracts a grouping key from the
+payload:
 
+| Profile | Entity Key Format |
+|---------|-------------------|
+| GitHub | &#x60;github:{repo}:pr:{number}&#x60; or &#x60;github:{repo}:issue:{number}&#x60; |
+| GitLab | &#x60;gitlab:{project}:mr:{iid}&#x60; or &#x60;gitlab:{project}:issue:{iid}&#x60; |
+| Stripe | &#x60;stripe:{subscription_id}&#x60; or &#x60;stripe:dispute:{charge_id}&#x60; |
+| Generic | None (falls back to &#x60;per_delivery&#x60;) |
 
+### Session Labels
 
+Sessions are labeled for easy identification in the sidebar:
 
+- **per_delivery**: &#x60;webhook:{public_id}:{delivery_id}&#x60;
+- **per_entity**: &#x60;webhook:{public_id}:{entity_key}&#x60;
+- **named_session**: configured key or &#x60;webhook:{public_id}&#x60;
 
+## Agent Execution
 
+Each webhook is bound to an agent preset. When a delivery is processed:
 
+1. The worker creates a session with the webhook&#x27;s session key.
+2. The configured agent is assigned to the session.
+3. A normalized message describing the event is injected.
+4. &#x60;chat.send_sync&#x60; runs the agent turn.
+5. The delivery record is updated with status, duration, and token counts.
 
+### Execution Overrides
 
+Webhooks can override specific agent settings without changing the base preset:
 
+- **Model** — use a different LLM for webhook processing.
+- **System prompt suffix** — append extra instructions (e.g., &#x22;Focus on security
+  issues&#x22; for a code review webhook).
+- **Tool policy** — webhook turns have no tools by default. An explicit policy
+  may opt into tools registered for the public audience, currently &#x60;calc&#x60;,
+  &#x60;web_search&#x60;, and &#x60;web_fetch&#x60;. Even &#x60;allow = [&#x22;*&#x22;]&#x60; cannot widen beyond this
+  ceiling. Webhook payloads are untrusted input and never inherit trusted-only
+  tools.
 
-<table><thead><tr><th>Mode</th><th>Behaviour</th></tr></thead><tbody><tr><td><code>per_delivery</code> (default)</td><td>One new session per delivery. Best for debugging and clean history.</td></tr><tr><td><code>per_entity</code></td><td>Group deliveries by entity key (e.g., all events for PR #567 in one session). Useful for maintaining context across an entity’s lifecycle.</td></tr><tr><td><code>named_session</code></td><td>All deliveries go to one named session. Use sparingly — can become noisy.</td></tr></tbody></table>
-<h3 id="entity-keys">Entity Keys</h3>
-<p>In <code>per_entity</code> mode, the source profile extracts a grouping key from the
-payload:</p>
+For example, the webhook create/update payload can opt into search only:
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-<table><thead><tr><th>Profile</th><th>Entity Key Format</th></tr></thead><tbody><tr><td>GitHub</td><td><code>github:{repo}:pr:{number}</code> or <code>github:{repo}:issue:{number}</code></td></tr><tr><td>GitLab</td><td><code>gitlab:{project}:mr:{iid}</code> or <code>gitlab:{project}:issue:{iid}</code></td></tr><tr><td>Stripe</td><td><code>stripe:{subscription_id}</code> or <code>stripe:dispute:{charge_id}</code></td></tr><tr><td>Generic</td><td>None (falls back to <code>per_delivery</code>)</td></tr></tbody></table>
-<h3 id="session-labels">Session Labels</h3>
-<p>Sessions are labeled for easy identification in the sidebar:</p>
-<ul>
-<li><strong>per_delivery</strong>: <code>webhook:{public_id}:{delivery_id}</code></li>
-<li><strong>per_entity</strong>: <code>webhook:{public_id}:{entity_key}</code></li>
-<li><strong>named_session</strong>: configured key or <code>webhook:{public_id}</code></li>
-</ul>
-<h2 id="agent-execution">Agent Execution</h2>
-<p>Each webhook is bound to an agent preset. When a delivery is processed:</p>
-<ol>
-<li>The worker creates a session with the webhook’s session key.</li>
-<li>The configured agent is assigned to the session.</li>
-<li>A normalized message describing the event is injected.</li>
-<li><code>chat.send_sync</code> runs the agent turn.</li>
-<li>The delivery record is updated with status, duration, and token counts.</li>
-</ol>
-<h3 id="execution-overrides">Execution Overrides</h3>
-<p>Webhooks can override specific agent settings without changing the base preset:</p>
-<ul>
-<li><strong>Model</strong> — use a different LLM for webhook processing.</li>
-<li><strong>System prompt suffix</strong> — append extra instructions (e.g., “Focus on security
-issues” for a code review webhook).</li>
-<li><strong>Tool policy</strong> — webhook turns have no tools by default. An explicit policy
-may opt into tools registered for the public audience, currently <code>calc</code>,
-<code>web_search</code>, and <code>web_fetch</code>. Even <code>allow = ["*"]</code> cannot widen beyond this
-ceiling. Webhook payloads are untrusted input and never inherit trusted-only
-tools.</li>
-</ul>
-<p>For example, the webhook create/update payload can opt into search only:</p>
-<pre class="astro-code astro-code-themes min-light github-dark" style="background-color:#ffffff;--shiki-dark-bg:#24292e;color:#24292eff;--shiki-dark:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="json" data-code="{
+&#x60;&#x60;&#x60;json
+{
   &#x22;toolPolicy&#x22;: {
     &#x22;allow&#x22;: [&#x22;web_search&#x22;]
   }
-}"><code><span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">{</span></span>
-<span class="line"><span style="color:#D32F2F;--shiki-dark:#79B8FF">  "toolPolicy"</span><span style="color:#212121;--shiki-dark:#E1E4E8">:</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8"> {</span></span>
-<span class="line"><span style="color:#D32F2F;--shiki-dark:#79B8FF">    "allow"</span><span style="color:#212121;--shiki-dark:#E1E4E8">:</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8"> [</span><span style="color:#22863A;--shiki-dark:#9ECBFF">"web_search"</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">]</span></span>
-<span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">  }</span></span>
-<span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">}</span></span></code></pre>
+}"><code><span class="line"><span></span></span>
+<span class="line"><span>All secret comparisons use constant-time operations and fail closed when auth</span></span>
+<span class="line"><span>configuration keys are missing or empty.</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>## Event Filtering</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>Each webhook can filter which event types to process using allow and deny lists.</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>- **Allow list empty, deny list empty** — accept all events.</span></span>
+<span class="line"><span>- **Allow list non-empty** — only accept events in the list.</span></span>
+<span class="line"><span>- **Deny list** — always applied last, explicitly skips matching events.</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>Filtered events are logged with status `filtered` but not processed. They do</span></span>
+<span class="line"><span>not count against rate limits.</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>When using a source profile, the UI shows the event catalog as checkboxes</span></span>
+<span class="line"><span>instead of requiring free-form text.</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>## Session Modes</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>Each delivery creates a chat session. The session mode controls how sessions</span></span>
+<span class="line"><span>are organized.</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>| Mode | Behaviour |</span></span>
+<span class="line"><span>|------|-----------|</span></span>
+<span class="line"><span>| `per_delivery` (default) | One new session per delivery. Best for debugging and clean history. |</span></span>
+<span class="line"><span>| `per_entity` | Group deliveries by entity key (e.g., all events for PR #567 in one session). Useful for maintaining context across an entity's lifecycle. |</span></span>
+<span class="line"><span>| `named_session` | All deliveries go to one named session. Use sparingly — can become noisy. |</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>### Entity Keys</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>In `per_entity` mode, the source profile extracts a grouping key from the</span></span>
+<span class="line"><span>payload:</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>| Profile | Entity Key Format |</span></span>
+<span class="line"><span>|---------|-------------------|</span></span>
+<span class="line"><span>| GitHub | `github:{repo}:pr:{number}` or `github:{repo}:issue:{number}` |</span></span>
+<span class="line"><span>| GitLab | `gitlab:{project}:mr:{iid}` or `gitlab:{project}:issue:{iid}` |</span></span>
+<span class="line"><span>| Stripe | `stripe:{subscription_id}` or `stripe:dispute:{charge_id}` |</span></span>
+<span class="line"><span>| Generic | None (falls back to `per_delivery`) |</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>### Session Labels</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>Sessions are labeled for easy identification in the sidebar:</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>- **per_delivery**: `webhook:{public_id}:{delivery_id}`</span></span>
+<span class="line"><span>- **per_entity**: `webhook:{public_id}:{entity_key}`</span></span>
+<span class="line"><span>- **named_session**: configured key or `webhook:{public_id}`</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>## Agent Execution</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>Each webhook is bound to an agent preset. When a delivery is processed:</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>1. The worker creates a session with the webhook's session key.</span></span>
+<span class="line"><span>2. The configured agent is assigned to the session.</span></span>
+<span class="line"><span>3. A normalized message describing the event is injected.</span></span>
+<span class="line"><span>4. `chat.send_sync` runs the agent turn.</span></span>
+<span class="line"><span>5. The delivery record is updated with status, duration, and token counts.</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>### Execution Overrides</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>Webhooks can override specific agent settings without changing the base preset:</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>- **Model** — use a different LLM for webhook processing.</span></span>
+<span class="line"><span>- **System prompt suffix** — append extra instructions (e.g., "Focus on security</span></span>
+<span class="line"><span>  issues" for a code review webhook).</span></span>
+<span class="line"><span>- **Tool policy** — webhook turns have no tools by default. An explicit policy</span></span>
+<span class="line"><span>  may opt into tools registered for the public audience, currently `calc`,</span></span>
+<span class="line"><span>  `web_search`, and `web_fetch`. Even `allow = ["*"]` cannot widen beyond this</span></span>
+<span class="line"><span>  ceiling. Webhook payloads are untrusted input and never inherit trusted-only</span></span>
+<span class="line"><span>  tools.</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>For example, the webhook create/update payload can opt into search only:</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>```json</span></span>
+<span class="line"><span>{</span></span>
+<span class="line"><span>  "toolPolicy": {</span></span>
+<span class="line"><span>    "allow": ["web_search"]</span></span>
+<span class="line"><span>  }</span></span>
+<span class="line"><span>}</span></span></code></pre>
 <p>Omitting <code>toolPolicy</code> denies every tool. Supplying an empty policy or only a
 <code>deny</code> list permits every public tool not denied, so prefer a narrow, non-empty
 <code>allow</code> list.</p>
@@ -633,7 +692,18 @@ deduplicated events do not count against rate limits.</p>
 <ul>
 <li><strong>Public IDs are routing identifiers, not secrets.</strong> Authentication is
 handled by the configured auth mode.</li>
-<li><strong>Secrets use constant-time comparison</strong> to prevent timing attacks.</li>
+<li><strong>Unauthenticated webhooks (<code>auth_mode = "none"</code>) are disabled by default</strong>
+and require explicit opt-in via <code>[webhooks] allow_unauthenticated = true</code>.</li>
+<li><strong>No permissive browser CORS.</strong> Webhook ingest endpoints are server-to-server
+<code>POST</code> endpoints and do not emit <code>Access-Control-Allow-Origin: *</code> or
+<code>OPTIONS</code> preflight headers, preventing third-party web pages from reading
+ingest responses or sending preflighted cross-origin requests (such as
+<code>application/json</code> or custom auth/signature headers). Browsers can still fire
+simple cross-origin <code>POST</code> requests (e.g. <code>text/plain</code>), which is why
+<code>auth_mode = "none"</code> is disabled by default and should be avoided or paired
+with <code>allowedCidrs</code>.</li>
+<li><strong>Secrets use constant-time comparison</strong> and fail closed on missing or empty
+auth secrets to prevent timing attacks and misconfiguration bypasses.</li>
 <li><strong>Request body size is limited</strong> (default: 1 MB, configurable per webhook).</li>
 <li><strong>Auth headers are never logged.</strong> Only safe headers (event type, delivery
 ID, content type) are persisted.</li>

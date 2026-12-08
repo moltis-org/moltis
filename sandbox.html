@@ -390,17 +390,55 @@ wrappers. This is the fallback when no container runtime is available.</p>
 </ul>
 </li>
 <li><strong>Enforces a timeout</strong> via <code>tokio::time::timeout</code></li>
+<li><strong>Optional Linux Landlock VFS isolation</strong> when <code>fs_allow_paths</code> is configured</li>
 </ol>
 <p>User-specified environment variables from <code>opts.env</code> are re-applied after the
 environment is cleared, so the LLM tool can still pass required variables.</p>
+<h3 id="optional-linux-landlock-filesystem-isolation">Optional Linux Landlock Filesystem Isolation</h3>
+<p>On Linux (kernel 5.13+ with the Landlock LSM enabled), you can restrict
+filesystem access for <code>restricted-host</code> commands at the kernel VFS layer by
+setting <code>fs_allow_paths</code>:</p>
+<pre class="astro-code astro-code-themes min-light github-dark" style="background-color:#ffffff;--shiki-dark-bg:#24292e;color:#24292eff;--shiki-dark:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="toml" data-code="[tools.exec.sandbox]
+backend = &#x22;restricted-host&#x22;
+fs_allow_paths = [&#x22;/data/workspace&#x22;, &#x22;/tmp/moltis-work&#x22;]"><code><span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">[</span><span style="color:#24292EFF;--shiki-dark:#B392F0">tools</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">.</span><span style="color:#24292EFF;--shiki-dark:#B392F0">exec</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">.</span><span style="color:#24292EFF;--shiki-dark:#B392F0">sandbox</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">]</span></span>
+<span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">backend </span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">=</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> "restricted-host"</span></span>
+<span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">fs_allow_paths </span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">=</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8"> [</span><span style="color:#22863A;--shiki-dark:#9ECBFF">"/data/workspace"</span><span style="color:#212121;--shiki-dark:#E1E4E8">,</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> "/tmp/moltis-work"</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">]</span></span></code></pre>
+<p>When <code>fs_allow_paths</code> is non-empty:</p>
+<ul>
+<li>Listed paths receive read, write, and execute access.</li>
+<li>Minimal system runtime directories (<code>/usr</code>, <code>/bin</code>, <code>/sbin</code>, <code>/lib*</code>,
+<code>/nix/store</code>) receive read/execute-only access (never write) so <code>sh</code> and
+standard CLI utilities can run.</li>
+<li>Minimal runtime metadata (<code>/etc/ld.so.cache</code>, <code>/etc/resolv.conf</code>, <code>/etc/ssl</code>)
+and device nodes (<code>/dev/null</code>, <code>/dev/zero</code>, <code>/dev/urandom</code>) are permitted so
+dynamic linking and redirects like <code>2>/dev/null</code> succeed.</li>
+<li>Everything outside the allowlist (such as <code>/etc/shadow</code>, <code>/root</code>, <code>/home</code>,
+<code>/proc/&#x3C;gateway_pid></code>, or <code>/data/secrets</code> directories) is denied by the kernel
+VFS regardless of shell variable expansion, command substitution, or symlinks.</li>
+</ul>
+<p>Across Linux 5.13+ kernels, Landlock uses best-effort ABI compatibility so older
+Landlock ABIs work smoothly. If <code>fs_allow_paths</code> is non-empty on a host without
+Landlock LSM support (Linux &#x3C; 5.13, Landlock disabled, or non-Linux OS) or on
+<code>backend = "cgroup"</code> (where <code>systemd-run</code> spawns commands via PID 1 outside the
+caller’s Landlock domain), execution fails closed and refuses <code>exec</code> rather than
+silently running unrestricted. Likewise, host <code>process</code> (tmux) tool actions
+(<code>start</code>, <code>poll</code>, <code>send_keys</code>, <code>paste</code>, <code>kill</code>, <code>list</code>) fail closed whenever
+<code>fs_allow_paths</code> or <code>[tools.exec].fs_deny_paths</code> is configured because tmux
+delegates commands to a persistent server daemon outside per-command Landlock
+confinement; use the <code>exec</code> tool or a container sandbox instead. Leave
+<code>fs_allow_paths</code> empty when Landlock is not available, or use
+<code>backend = "restricted-host"</code> or a container backend.</p>
 <h3 id="limitations-1">Limitations</h3>
 <ul>
-<li>No filesystem isolation — commands run on the host filesystem</li>
+<li>Without <code>fs_allow_paths</code> (or on non-Linux / pre-5.13 kernels), commands run on
+the host filesystem without VFS isolation</li>
 <li>No network isolation — commands can make network requests</li>
 <li><code>ulimit</code> enforcement is best-effort</li>
 <li>No image building — <code>moltis sandbox build</code> returns immediately</li>
 </ul>
-<p>For production use with untrusted workloads, prefer Apple Container or Docker.</p>
+<p>For production use with untrusted workloads, prefer Apple Container, Docker, or
+Podman. When a container runtime is unavailable, combine <code>fs_allow_paths</code>
+(Landlock) with <code>[tools.exec].strict_allowlist</code> and <code>[tools.exec].fs_deny_paths</code>.</p>
 <h2 id="no-sandbox">No sandbox</h2>
 <p>If no runtime is found (and the <code>wasm</code> feature is disabled), commands execute
 directly on the host. The startup banner will show a warning. This is <strong>not

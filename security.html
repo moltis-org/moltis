@@ -79,6 +79,46 @@ only when every segment is independently safe.</p>
 <code>"on-miss"</code> and <code>"never"</code> modes: built-in safe binaries do not bypass the
 explicit allowlist, and chained/redirected commands never match a single-command
 allowlist entry.</p>
+<h4 id="strict-allowlist-mode">Strict Allowlist Mode</h4>
+<p>To disable the built-in safe-binary auto-approval even when <code>allowlist</code> is
+empty (for example, to steer agents toward native filesystem tools instead of
+<code>cat</code>/<code>grep</code>/<code>ls</code>, or to fail closed in headless <code>approval_mode = "never"</code>
+deployments), enable <code>strict_allowlist</code>:</p>
+<pre class="astro-code astro-code-themes min-light github-dark" style="background-color:#ffffff;--shiki-dark-bg:#24292e;color:#24292eff;--shiki-dark:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="toml" data-code="[tools.exec]
+strict_allowlist = true
+allowlist = [&#x22;git&#x22;, &#x22;cargo&#x22;]"><code><span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">[</span><span style="color:#24292EFF;--shiki-dark:#B392F0">tools</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">.</span><span style="color:#24292EFF;--shiki-dark:#B392F0">exec</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">]</span></span>
+<span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">strict_allowlist </span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">=</span><span style="color:#1976D2;--shiki-dark:#79B8FF"> true</span></span>
+<span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">allowlist </span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">=</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8"> [</span><span style="color:#22863A;--shiki-dark:#9ECBFF">"git"</span><span style="color:#212121;--shiki-dark:#E1E4E8">,</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> "cargo"</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">]</span></span></code></pre>
+<h4 id="container-less-host-path-deny-fs_deny_paths">Container-less Host Path Deny (<code>fs_deny_paths</code>)</h4>
+<p>When running without a container runtime (<code>NoSandbox</code> or <code>restricted-host</code>),
+you can add pre-spawn argv path deny checks mirroring <code>[tools.fs].deny_paths</code>:</p>
+<pre class="astro-code astro-code-themes min-light github-dark" style="background-color:#ffffff;--shiki-dark-bg:#24292e;color:#24292eff;--shiki-dark:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="toml" data-code="[tools.exec]
+fs_deny_paths = [&#x22;/data/secrets/**&#x22;, &#x22;**/.env*&#x22;, &#x22;**/.ssh/**&#x22;, &#x22;/etc/shadow&#x22;]
+on_opaque = &#x22;deny&#x22; # &#x22;deny&#x22; (default) | &#x22;warn&#x22; | &#x22;allow&#x22;"><code><span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">[</span><span style="color:#24292EFF;--shiki-dark:#B392F0">tools</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">.</span><span style="color:#24292EFF;--shiki-dark:#B392F0">exec</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">]</span></span>
+<span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">fs_deny_paths </span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">=</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8"> [</span><span style="color:#22863A;--shiki-dark:#9ECBFF">"/data/secrets/**"</span><span style="color:#212121;--shiki-dark:#E1E4E8">,</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> "**/.env*"</span><span style="color:#212121;--shiki-dark:#E1E4E8">,</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> "**/.ssh/**"</span><span style="color:#212121;--shiki-dark:#E1E4E8">,</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> "/etc/shadow"</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">]</span></span>
+<span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">on_opaque </span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">=</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> "deny"</span><span style="color:#C2C3C5;--shiki-dark:#6A737D"> # "deny" (default) | "warn" | "allow"</span></span></code></pre>
+<p>Moltis inspects <code>working_dir</code>, shell arguments (including attached short-option
+paths such as <code>grep -f/data/secrets/patterns</code>), and redirection targets (after
+<code>~</code> expansion, symlink-aware <code>..</code> resolution, and canonicalization) before
+spawning host commands. By default (<code>on_opaque = "deny"</code>), Moltis also rejects
+opaque constructs (<code>$(...)</code>, backticks, <code>&#x3C;(...)</code>, <code>$VAR</code>, <code>${VAR}</code>, <code>base64 -d</code>,
+unquoted shell globs <code>*</code>/<code>?</code>/<code>[...]</code>, brace expansions <code>{...}</code>, and named-user
+tilde expansions <code>~user</code>) and delegated shells/interpreters (<code>sh</code>, <code>bash</code>,
+<code>python3</code>, <code>node</code>, <code>perl</code>, <code>ruby</code>, <code>xargs</code>, <code>env</code>, <code>eval</code>, <code>find -exec</code>) that
+static argv scanning cannot resolve. Quoted literals (such as <code>grep "foo*" file</code>)
+remain allowed. Set <code>on_opaque = "warn"</code> or <code>"allow"</code> only if you intentionally
+need those constructs alongside <code>fs_deny_paths</code>.</p>
+<p><strong>Host <code>process</code> (tmux) tool restriction:</strong> When <code>fs_deny_paths</code> (or
+<code>[tools.exec.sandbox].fs_allow_paths</code>) is non-empty on a container-less host,
+every host <code>process</code> tool action (<code>start</code>, <code>poll</code>, <code>send_keys</code>, <code>paste</code>,
+<code>kill</code>, <code>list</code>) fails closed because stateful tmux panes can assemble commands
+across separate keystrokes or delegate execution to an unconfined host tmux
+server. Use the <code>exec</code> tool (or a container sandbox) when these host filesystem
+policies are enabled.</p>
+<p><strong>Caveat:</strong> Static argv scanning is defense-in-depth, not a kernel isolation
+boundary against adversarial obfuscation. On Linux without containers, pair it
+with <code>[tools.exec.sandbox].fs_allow_paths</code> (Landlock VFS isolation) or run
+inside a container runtime.</p>
 <h3 id="built-in-dangerous-command-blocklist">Built-in Dangerous Command Blocklist</h3>
 <p>Even with <code>approval_mode = "never"</code> or <code>security_level = "full"</code>, Moltis
 maintains a safety floor: a hardcoded set of regex patterns for the most
