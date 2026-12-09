@@ -958,6 +958,29 @@ mod tests {
     }
 
     #[test]
+    fn minimax_m4_uses_native_efforts_and_replays_tool_reasoning() {
+        use moltis_agents::model::ReasoningEffort;
+
+        let minimax = crate::model_catalogs::OPENAI_COMPAT_PROVIDERS
+            .iter()
+            .find(|def| def.config_name == "minimax")
+            .expect("MiniMax provider");
+        let mut p = provider("MiniMax-M4", minimax.config_name, minimax.default_base_url)
+            .with_capabilities(minimax.capabilities);
+        assert!(p.requires_reasoning_content_on_tool_messages());
+        assert_eq!(p.reasoning_effort_str(), None);
+        for (effort, expected) in ReasoningEffort::ALL
+            .iter()
+            .zip(["low", "low", "medium", "high", "xhigh", "max"])
+        {
+            p.reasoning_effort = Some(*effort);
+            let mut body = serde_json::json!({});
+            p.apply_reasoning_effort_chat(&mut body);
+            assert_eq!(body, serde_json::json!({"reasoning_effort": expected}));
+        }
+    }
+
+    #[test]
     fn deepseek_v4_reasoning_effort_enables_thinking_and_maps_top_levels_to_max() {
         for effort in [
             moltis_agents::model::ReasoningEffort::ExtraHigh,

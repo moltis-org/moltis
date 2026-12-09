@@ -31,6 +31,7 @@ const TOOL_MODEL: &str = "MiniMax-M2.7";
 /// `crates/providers/src/lib.rs`. If this list drifts, the
 /// `catalog_models_are_live` test will catch it.
 const KNOWN_MODELS: &[&str] = &[
+    "MiniMax-M4",
     "MiniMax-M2.7",
     "MiniMax-M2.7-highspeed",
     "MiniMax-M2.5",

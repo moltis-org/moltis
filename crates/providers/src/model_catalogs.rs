@@ -38,6 +38,7 @@ pub(crate) const CEREBRAS_MODELS: &[(&str, &str)] =
 pub(crate) const MINIMAX_MODELS: &[(&str, &str)] = &[
     ("MiniMax-M3.1-Flash", "MiniMax M3.1 Flash"),
     ("MiniMax-M3", "MiniMax M3"),
+    ("MiniMax-M4", "MiniMax M4"),
     ("MiniMax-M2.7", "MiniMax M2.7"),
     ("MiniMax-M2.7-highspeed", "MiniMax M2.7 Highspeed"),
     ("MiniMax-M2.5", "MiniMax M2.5"),
@@ -224,6 +225,8 @@ pub(crate) const OPENAI_COMPAT_PROVIDERS: &[OpenAiCompatDef] = &[
         // MiniMax API does not expose a /models endpoint (returns 404).
         supports_model_discovery: false,
         capabilities: OpenAiProviderCapabilities {
+            reasoning_effort_policy: ReasoningEffortPolicy::MiniMax,
+            reasoning_content_model_prefixes: &["minimax-m4"],
             supports_user_name: false,
             system_message_rewrite: SystemMessageRewriteStrategy::InlineIntoFirstUser,
             ..OpenAiProviderCapabilities::DEFAULT
@@ -421,9 +424,10 @@ mod tests {
 
     #[test]
     fn minimax_catalog_starts_with_target_models() {
-        assert_eq!(&MINIMAX_MODELS[..2], &[
+        assert_eq!(&MINIMAX_MODELS[..3], &[
             ("MiniMax-M3.1-Flash", "MiniMax M3.1 Flash"),
             ("MiniMax-M3", "MiniMax M3"),
+            ("MiniMax-M4", "MiniMax M4"),
         ]);
     }
 

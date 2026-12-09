@@ -263,26 +263,34 @@ impl OpenAiProvider {
                 ReasoningEffort::ExtraHigh | ReasoningEffort::Max => "max",
             }),
             ReasoningEffortPolicy::KimiMax => self.reasoning_effort.map(|_| "max"),
-            ReasoningEffortPolicy::OpenAi => self.reasoning_effort.map(|e| match e {
-                ReasoningEffort::Minimal => {
-                    tracing::debug!(
-                        model = %self.model,
-                        "reasoning effort Minimal clamped to \"low\" (OpenAI minimum)"
-                    );
-                    "low"
-                },
-                ReasoningEffort::Low => "low",
-                ReasoningEffort::Medium => "medium",
-                ReasoningEffort::High => "high",
-                ReasoningEffort::ExtraHigh | ReasoningEffort::Max => {
-                    tracing::debug!(
-                        model = %self.model,
-                        effort = e.as_str(),
-                        "reasoning effort clamped to \"high\" (OpenAI Chat Completions maximum)"
-                    );
-                    "high"
-                },
-            }),
+            ReasoningEffortPolicy::MiniMax if capability_model_id(&self.model) == "MiniMax-M4" => {
+                self.reasoning_effort.map(|effort| match effort {
+                    ReasoningEffort::Minimal => "low",
+                    other => other.as_str(),
+                })
+            },
+            ReasoningEffortPolicy::OpenAi | ReasoningEffortPolicy::MiniMax => {
+                self.reasoning_effort.map(|e| match e {
+                    ReasoningEffort::Minimal => {
+                        tracing::debug!(
+                            model = %self.model,
+                            "reasoning effort Minimal clamped to \"low\" (OpenAI minimum)"
+                        );
+                        "low"
+                    },
+                    ReasoningEffort::Low => "low",
+                    ReasoningEffort::Medium => "medium",
+                    ReasoningEffort::High => "high",
+                    ReasoningEffort::ExtraHigh | ReasoningEffort::Max => {
+                        tracing::debug!(
+                            model = %self.model,
+                            effort = e.as_str(),
+                            "reasoning effort clamped to \"high\" (OpenAI Chat Completions maximum)"
+                        );
+                        "high"
+                    },
+                })
+            },
         }
     }
 

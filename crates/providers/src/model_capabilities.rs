@@ -86,6 +86,7 @@ const GENERIC_CONTEXT_WINDOW_FALLBACKS: &[ContextWindowFallback] = &[
     ContextWindowFallback::Exact("gpt-5.6-terra", 1_050_000),
     ContextWindowFallback::Prefix("codestral", 256_000),
     ContextWindowFallback::Prefix("gemini-", 1_000_000),
+    ContextWindowFallback::Exact("MiniMax-M4", 1_000_000),
     ContextWindowFallback::Exact("MiniMax-M3", 1_000_000),
     ContextWindowFallback::Prefix("MiniMax-", 204_800),
     ContextWindowFallback::Prefix("gpt-4", 128_000),
@@ -312,6 +313,9 @@ pub fn supports_reasoning_for_model(model_id: &str) -> bool {
     if id.starts_with("grok-3") || id.starts_with("grok-4") {
         return true;
     }
+    if id == "MiniMax-M4" {
+        return true;
+    }
     // Kimi K3 uses the top-level reasoning_effort field; K2.7 Code also has thinking mode.
     if id == "kimi-k3" || id.starts_with("kimi-k2.7-code") {
         return true;
@@ -405,6 +409,9 @@ mod tests {
         );
         assert_eq!(context_window_for_model("kimi-k2.6"), 256_000);
         assert_eq!(context_window_for_model("kimi-k2.5"), 128_000);
+        assert_eq!(context_window_for_model("MiniMax-M4"), 1_000_000);
+        assert!(supports_reasoning_for_model("MiniMax-M4"));
+        assert!(supports_vision_for_model("MiniMax-M4"));
         assert_eq!(context_window_for_model("MiniMax-M3"), 1_000_000);
         assert_eq!(context_window_for_model("MiniMax-M2.7"), 204_800);
         // Z.AI GLM models
