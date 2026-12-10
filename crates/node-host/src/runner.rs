@@ -181,6 +181,7 @@ impl NodeHost {
         // tokio-tungstenite uses rustls under the hood and no provider is
         // registered in the node-host code path (the gateway sets its own
         // in `gateway.rs`). See #744.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
 
         // Validate URL first, then pass string to connect_async.

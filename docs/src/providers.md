@@ -150,16 +150,65 @@ Gemini supports native tool calling, vision/multimodal inputs, streaming, and au
 1. Get an API key from [platform.openai.com](https://platform.openai.com/).
 2. Set `OPENAI_API_KEY` in your environment.
 
+### DeepSeek
+
+Use `deepseek-flash` for the current Flash model and `deepseek-v4-pro` for Pro:
+
+```toml
+[providers.deepseek]
+models = ["deepseek-flash", "deepseek-v4-pro"]
+# Set DEEPSEEK_API_KEY in the environment.
+```
+
+Both have a 1M-token context window. Flash supports images; Pro is text-only.
+DeepSeek still accepts `deepseek-v4-flash` as a legacy alias for the current
+Flash model. When reasoning effort is configured, Moltis explicitly enables
+thinking and maps minimal/low to `low`, medium/high/extra-high to `high`, and
+max to `max`. Reasoning is replayed on prior assistant turns, including answers
+without tool calls, when available. See the [model list](https://api-docs.deepseek.com/quick_start/pricing)
+and [thinking-mode guide](https://api-docs.deepseek.com/guides/thinking_mode).
+
+### Z.AI
+
+The static catalog includes GLM-5.3, GLM-5.3-Flash, GLM-5.3-FlashX, and GLM-5.2,
+alongside earlier supported models. These current models have 1M-token context
+windows; the GLM-5.3 Flash variants also support image input. GLM-4.5-Flash
+remains listed as a supported free model.
+
+```toml
+[providers.zai]
+models = ["glm-5.3", "glm-5.3-flash", "glm-5.3-flashx"]
+# Set Z_API_KEY for the standard API.
+```
+
+Use the separate `zai-code` provider and `Z_CODE_API_KEY` for Coding Plan
+credentials. Model access depends on the endpoint and plan; FlashX is not
+currently included in the Coding Plan. GLM-5.3 requires thinking to stay enabled;
+Moltis maps configured effort to the supported `low`, `high`, and `max` levels
+and preserves returned reasoning. See [Z.AI pricing](https://docs.z.ai/guides/overview/pricing)
+and the [GLM-5.3 migration guide](https://docs.z.ai/guides/overview/migrate-to-glm-new).
+
+Streaming transport failures include timeout/connection flags and the underlying
+cause, with the request URL removed. These errors are distinct from HTTP model
+availability or authentication errors.
+
 ### MiniMax
 
 The built-in `minimax` provider uses the OpenAI-compatible chat completions
-API and includes `MiniMax-M3.1-Flash`, `MiniMax-M3`, `MiniMax-M4`, and `MiniMax-M2.7` in the static model catalog. New ordinary text selections prefer `MiniMax-M3.1-Flash`, with `MiniMax-M3` as the fallback; explicit model overrides remain unchanged.
+API and includes `MiniMax-M3.1-Flash`, `MiniMax-M3`, and `MiniMax-M4` in the static model catalog.
+All three have a 1M-token context window and support image input. MiniMax has retired
+the M2 API models, including their highspeed variants; update any pinned M2
+model IDs to one of these current models to avoid HTTP 404 errors.
+
+The built-in MiniMax provider preserves Flash and M4 reasoning across tool calls for
+both streaming chat and non-streaming spawned agents. Simple tool calls may
+omit reasoning; Moltis replays it only when the provider actually returns it.
 
 ```toml
 [providers.minimax]
 enabled = true
 api_key = "..."                         # Or set MINIMAX_API_KEY
-models = ["MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M4", "MiniMax-M2.7"]
+models = ["MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M4"]
 fetch_models = false
 base_url = "https://api.minimax.io/v1"  # Global endpoint
 # For China, use "https://api.minimaxi.com/v1".
@@ -172,7 +221,7 @@ Anthropic adapter when that protocol is required:
 [providers.anthropic]
 enabled = true
 api_key = "..."
-models = ["MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M4", "MiniMax-M2.7"]
+models = ["MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M4"]
 fetch_models = false
 base_url = "https://api.minimax.io/anthropic" # Global endpoint
 alias = "minimax-anthropic"
@@ -186,9 +235,9 @@ The adapter appends `/v1/messages` to the configured base URL. Keep the
 
 NEAR AI Cloud exposes an OpenAI-compatible chat completions API with a public
 model catalog that includes TEE and attestation metadata.
-The API accepts OpenAI-compatible tool schemas, but the public model catalog does
-not currently expose per-model tool capability metadata. Moltis therefore does
-not mark auto-discovered NEAR AI Cloud models as tool-capable.
+The API accepts OpenAI-compatible tool schemas. Moltis currently keeps tool and
+reasoning capabilities disabled for auto-discovered NEAR AI Cloud models pending
+validation of the catalog's feature metadata against the adapter.
 
 1. Get an API key from [cloud.near.ai](https://cloud.near.ai/).
 2. Set `NEARAI_API_KEY` in your environment.
@@ -197,10 +246,14 @@ not mark auto-discovered NEAR AI Cloud models as tool-capable.
 ```toml
 [providers.nearai]
 enabled = true
-models = ["zai-org/GLM-5.1-FP8"]
+models = ["z-ai/glm-5.3-flash"]
 # api_key = "..."                    # Or set NEARAI_API_KEY
 # base_url = "https://cloud-api.near.ai/v1"
 ```
+
+Use the canonical `modelId` from the catalog when choosing a preferred model.
+For example, `zai-org/GLM-5.1-FP8` remains a completion alias for
+`z-ai/glm-5.3-flash`, but is no longer a separate model in discovery results.
 
 ### OpenAI Codex
 

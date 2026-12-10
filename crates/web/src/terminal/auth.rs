@@ -9,19 +9,83 @@ use std::sync::Arc;
 /// had already accepted). Re-export instead of duplicating.
 pub(crate) use moltis_auth::locality::is_local_connection;
 
-pub(crate) async fn websocket_header_authenticated(
+/// Outcome of authenticating and authorizing a host terminal WebSocket upgrade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TerminalAuthOutcome {
+    /// Authenticated caller with `operator.admin` scope (or unrestricted session/loopback).
+    Allowed,
+    /// Missing or invalid credentials.
+    Unauthorized,
+    /// Authenticated caller lacking `operator.admin` scope.
+    Forbidden,
+}
+
+/// Authenticate a terminal WebSocket upgrade request and enforce
+/// `operator.admin` scope (or unrestricted session/loopback auth).
+///
+/// Preserves the `AuthIdentity` returned by `check_auth` (or injected by
+/// `auth_gate`) so low-privilege scoped API keys (e.g. `operator.read`,
+/// `operator.write`) are rejected with [`TerminalAuthOutcome::Forbidden`]
+/// instead of being granted an unsandboxed host shell.
+pub(crate) async fn authorize_terminal_websocket(
     headers: &axum::http::HeaderMap,
+    existing_identity: Option<&moltis_gateway::auth::AuthIdentity>,
     credential_store: Option<&Arc<moltis_gateway::auth::CredentialStore>>,
     is_local: bool,
-) -> bool {
+) -> TerminalAuthOutcome {
+    if let Some(identity) = existing_identity {
+        return if moltis_httpd::auth_middleware::require_admin_scope(Some(identity)).is_ok() {
+            TerminalAuthOutcome::Allowed
+        } else {
+            TerminalAuthOutcome::Forbidden
+        };
+    }
+
     let Some(store) = credential_store else {
-        return false;
+        return TerminalAuthOutcome::Unauthorized;
     };
 
-    matches!(
-        moltis_httpd::auth_middleware::check_auth(store, headers, is_local).await,
-        moltis_httpd::auth_middleware::AuthResult::Allowed(_)
-    )
+    match moltis_httpd::auth_middleware::check_auth(store, headers, is_local).await {
+        moltis_httpd::auth_middleware::AuthResult::Allowed(identity) => {
+            if moltis_httpd::auth_middleware::require_admin_scope(Some(&identity)).is_ok() {
+                TerminalAuthOutcome::Allowed
+            } else {
+                TerminalAuthOutcome::Forbidden
+            }
+        },
+        moltis_httpd::auth_middleware::AuthResult::SetupRequired
+        | moltis_httpd::auth_middleware::AuthResult::Unauthorized => {
+            TerminalAuthOutcome::Unauthorized
+        },
+    }
+}
+
+/// Resolve the host header used for WebSocket `Origin` verification.
+///
+/// Mirrors `websocket_origin_host` in `moltis-httpd`: when running behind a
+/// reverse proxy, prefers the first `X-Forwarded-Host` entry before falling
+/// back to `Host`.
+pub(crate) fn terminal_origin_host(
+    headers: &axum::http::HeaderMap,
+    behind_proxy: bool,
+) -> Option<String> {
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned);
+    if !behind_proxy {
+        return host;
+    }
+    headers
+        .get("x-forwarded-host")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+        .or(host)
 }
 
 /// Check whether a WebSocket `Origin` header matches the request `Host`.
@@ -71,4 +135,88 @@ pub(crate) fn is_same_origin(origin: &str, host: &str) -> bool {
         |h: &str| matches!(h, "localhost" | "127.0.0.1" | "::1") || h.ends_with(".localhost");
 
     (oh == hh || (is_loopback(oh) && is_loopback(hh))) && origin_port == host_port
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use {super::*, axum::http::HeaderMap, moltis_gateway::auth::CredentialStore};
+
+    #[tokio::test]
+    async fn terminal_ws_auth_rejects_non_admin_api_keys_and_allows_admin_and_session() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let store = Arc::new(CredentialStore::new(pool).await.unwrap());
+        let test_password = format!("test-{}", uuid::Uuid::new_v4());
+        store.set_initial_password(&test_password).await.unwrap();
+
+        let (_, read_key) = store
+            .create_api_key("readonly", Some(&["operator.read".to_string()]))
+            .await
+            .unwrap();
+        let (_, write_key) = store
+            .create_api_key("writeonly", Some(&["operator.write".to_string()]))
+            .await
+            .unwrap();
+        let (_, admin_key) = store
+            .create_api_key("admin", Some(&["operator.admin".to_string()]))
+            .await
+            .unwrap();
+        let session_token = store.create_session().await.unwrap();
+
+        // Unauthenticated -> Unauthorized
+        assert_eq!(
+            authorize_terminal_websocket(&HeaderMap::new(), None, Some(&store), false).await,
+            TerminalAuthOutcome::Unauthorized
+        );
+
+        // No credential store -> Unauthorized (fail closed)
+        assert_eq!(
+            authorize_terminal_websocket(&HeaderMap::new(), None, None, false).await,
+            TerminalAuthOutcome::Unauthorized
+        );
+
+        // operator.read API key -> Forbidden
+        let mut read_headers = HeaderMap::new();
+        read_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {read_key}").parse().unwrap(),
+        );
+        assert_eq!(
+            authorize_terminal_websocket(&read_headers, None, Some(&store), false).await,
+            TerminalAuthOutcome::Forbidden
+        );
+
+        // operator.write API key -> Forbidden
+        let mut write_headers = HeaderMap::new();
+        write_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {write_key}").parse().unwrap(),
+        );
+        assert_eq!(
+            authorize_terminal_websocket(&write_headers, None, Some(&store), false).await,
+            TerminalAuthOutcome::Forbidden
+        );
+
+        // operator.admin API key -> Allowed
+        let mut admin_headers = HeaderMap::new();
+        admin_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {admin_key}").parse().unwrap(),
+        );
+        assert_eq!(
+            authorize_terminal_websocket(&admin_headers, None, Some(&store), false).await,
+            TerminalAuthOutcome::Allowed
+        );
+
+        // Valid browser session cookie -> Allowed
+        let mut cookie_headers = HeaderMap::new();
+        cookie_headers.insert(
+            axum::http::header::COOKIE,
+            format!("moltis_session={session_token}").parse().unwrap(),
+        );
+        assert_eq!(
+            authorize_terminal_websocket(&cookie_headers, None, Some(&store), false).await,
+            TerminalAuthOutcome::Allowed
+        );
+    }
 }

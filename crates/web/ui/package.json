@@ -17,7 +17,8 @@
   },
   "dependencies": {
     "@preact/signals": "^2.0.0",
-    "i18next": "^24.2.2",
+    "entities": "^4.5.0",
+    "i18next": "^26.3.4",
     "luxon": "^3.5.0",
     "marked": "^18.0.2",
     "preact": "^10.25.0",
@@ -36,6 +37,6 @@
     "shiki": "^3.0.0",
     "tailwindcss": "^4.1.0",
     "typescript": "^5.7.0",
-    "vite": "^8.1.4"
+    "vite": "^8.1.6"
   }
 }

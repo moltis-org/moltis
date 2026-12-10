@@ -1295,8 +1295,22 @@ pub(super) fn register(reg: &mut MethodRegistry) {
                     ErrorShape::new(error_codes::INVALID_REQUEST, "hook not found")
                 })?;
 
-                // Write the content to HOOK.md.
-                let hook_md_path = PathBuf::from(&source_path).join("HOOK.md");
+                // Reject symlinks when writing HOOK.md.
+                let hook_dir = PathBuf::from(&source_path);
+                let hook_md_path = hook_dir.join("HOOK.md");
+                for check_path in [&hook_dir, &hook_md_path] {
+                    if let Ok(meta) = std::fs::symlink_metadata(check_path)
+                        && meta.file_type().is_symlink()
+                    {
+                        return Err(ErrorShape::new(
+                            error_codes::INVALID_REQUEST,
+                            format!(
+                                "refusing to write symlinked hook path: {}",
+                                check_path.display()
+                            ),
+                        ));
+                    }
+                }
                 std::fs::write(&hook_md_path, content).map_err(|e| {
                     ErrorShape::new(
                         error_codes::UNAVAILABLE,

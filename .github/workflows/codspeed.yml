@@ -54,7 +54,7 @@ jobs:
         run: cargo codspeed build -p benchmarks --bench boot
 
       - name: Run benchmarks
-        uses: CodSpeedHQ/action@4deb3275dd364fb96fb074c953133d29ec96f80f # v4
+        uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
         with:
           mode: simulation
           run: cargo codspeed run

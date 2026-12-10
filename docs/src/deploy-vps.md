@@ -49,6 +49,7 @@ services:
     command: ["--bind", "0.0.0.0", "--port", "13131", "--no-tls"]
     environment:
       - MOLTIS_BEHIND_PROXY=true
+      - MOLTIS_TRUSTED_PROXIES=172.18.0.2/32  # Replace with your reverse proxy container IP/CIDR
       - MOLTIS_EXTERNAL_URL=https://chat.example.com
 ```
 

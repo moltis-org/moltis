@@ -126,6 +126,16 @@ impl McpRegistry {
 
         let data = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read MCP registry: {}", path.display()))?;
+        if data.trim().is_empty() {
+            debug!(
+                path = %path.display(),
+                "MCP registry file is empty, using empty registry"
+            );
+            return Ok(Self {
+                path: Some(path.to_path_buf()),
+                ..Default::default()
+            });
+        }
         let mut registry: Self = serde_json::from_str(&data)
             .with_context(|| format!("failed to parse MCP registry: {}", path.display()))?;
         registry.path = Some(path.to_path_buf());
@@ -366,5 +376,14 @@ mod tests {
             .and_then(|oauth| oauth.client_secret.as_ref())
             .map(ExposeSecret::expose_secret);
         assert_eq!(secret.map(String::as_str), Some("secret"));
+    }
+
+    #[test]
+    fn test_registry_load_treats_empty_file_as_empty_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp-servers.json");
+        std::fs::write(&path, "").unwrap();
+        let reg = McpRegistry::load(&path).unwrap();
+        assert!(reg.servers.is_empty());
     }
 }

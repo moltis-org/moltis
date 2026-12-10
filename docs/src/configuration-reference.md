@@ -86,6 +86,7 @@
 - **Scheduling & Webhooks**
   - [`heartbeat`](#heartbeat)
   - [`heartbeat.active_hours`](#heartbeatactive-hours)
+  - [`heartbeat.tool_controls`](#heartbeattool-controls)
   - [`cron`](#cron)
   - [`caldav`](#caldav)
   - [`caldav.accounts.<name>`](#caldavaccountsname)
@@ -137,6 +138,7 @@ Gateway server configuration.
 | `rpc_timeout_ms` | integer | `5000` | Milliseconds the web UI waits for a WebSocket RPC reply before failing with a `TIMEOUT` error. |
 | `shiki_cdn_url` | optional string | — | Base URL for the Shiki syntax-highlighting library loaded by the web UI. Defaults to `https://esm.sh/shiki@3.2.1?bundle` when unset. |
 | `terminal_enabled` | bool | `true` | Enable or disable the host terminal in the web UI. Set to `false` to prevent an unsandboxed shell. The `MOLTIS_TERMINAL_DISABLED` env var (`1` or `true`) takes precedence. |
+| `trusted_proxies` | array | `[]` | Trusted reverse-proxy IPs or CIDRs whose forwarding headers (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`) are honored when `MOLTIS_BEHIND_PROXY=true`. When unset, only loopback peers (`127.0.0.0/8`, `::1`) are trusted by default; **required** when running behind a non-loopback proxy (e.g. a separate Docker container or load balancer) so clients do not share a single rate-limit bucket or fail webhook `allowed_cidrs`. Ensure trusted proxies append `X-Forwarded-For` and overwrite or strip `X-Real-IP` / `CF-Connecting-IP`. The `MOLTIS_TRUSTED_PROXIES` env var (comma-separated IPs/CIDRs) takes precedence. |
 
 
 ### `auth` — AuthConfig
@@ -320,7 +322,8 @@ User profile collected during onboarding.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `model` | optional string | `null` | Optional model override for this preset. |
+| `model` | optional string | `null` | Optional model override for this preset. When set without `fallback_models`, `spawn_agent` keeps the pin exact and does not silently fail over to global providers. |
+| `fallback_models` | array | `[]` | Ordered list of fallback model IDs tried by `spawn_agent` when the primary fails with a retryable error. Overrides global `[failover]` when non-empty. |
 | `tools.allow` | array | `[]` | Tools to allow (whitelist). If empty, all tools are allowed. |
 | `tools.deny` | array | `[]` | Tools to deny (blacklist). Applied after `allow`. |
 | `delegate_only` | bool | `false` | Restrict sub-agent to delegation/session/task tools only. |
@@ -400,6 +403,9 @@ not create chat agents, change memory, or affect `spawn_agent` presets.
 | `approval_mode` | string | `"on-miss"` | When operator approval is required (`"always"`, `"on-miss"`, `"never"`). |
 | `security_level` | string | `"allowlist"` | Security enforcement level (`"allowlist"`, `"sandbox"`, etc.). |
 | `allowlist` | array | `[]` | List of command globs permitted without sandboxing. |
+| `strict_allowlist` | bool | `false` | Opt-in strict allowlist mode (alias: `disable_safe_bin_bypass`): disables the built-in `SAFE_BINS` auto-approval bypass and fails closed in `approval_mode = "off"` when `allowlist` is empty. |
+| `fs_deny_paths` | array | `[]` | Glob patterns for host paths denied to container-less `exec` commands (e.g. `["/data/secrets/**", "**/.env*"]`). Evaluated pre-spawn after path normalization and symlink canonicalization; when non-empty on a host without container isolation, host `process` (tmux) tool actions fail closed (use `exec` or a container sandbox). |
+| `on_opaque` | enum: `"allow"`, `"warn"`, `"deny"` | `"deny"` | How to handle opaque shell constructs (`$(...)`, backticks, `<(...)`, `$VAR`, `${VAR}`, `base64 -d`, unquoted globs `*`/`?`/`[...]`, braces `{...}`, `~user`) and delegated shells/interpreters (`sh`, `bash`, `python3`, `node`, `perl`, `ruby`, `xargs`, `env`, `eval`, `find -exec`) when `fs_deny_paths` is non-empty. |
 | `host` | string | `"local"` | Where to run commands: `"local"`, `"node"`, or `"ssh"`. |
 | `node` | optional string | `null` | Default node id or display name for remote execution (when `host = "node"`). |
 | `ssh_target` | optional string | `null` | Default SSH target for remote execution (when `host = "ssh"`). |
@@ -428,6 +434,7 @@ not create chat agents, change memory, or affect `spawn_agent` presets.
 | `packages` | array | *(~130 packages)* | Packages to install via `apt-get` in the sandbox image. Empty list to skip. |
 | `wasm_fuel_limit` | optional integer | `null` | Fuel limit for WASM sandbox execution (instructions). |
 | `wasm_epoch_interval_ms` | optional integer | `null` | Epoch interruption interval in milliseconds for WASM sandbox. |
+| `fs_allow_paths` | array | `[]` | Linux-only Landlock VFS allowlist for the `restricted-host` sandbox backend. Empty disables Landlock; when non-empty, listed paths receive read/write/exec access while system runtime paths receive read/exec-only access and all other host paths are denied by the kernel (fails closed if Landlock LSM is unavailable, when paired with `backend = "cgroup"`, and for host `process`/tmux tool actions; use `exec` or a container sandbox). |
 
 
 ### `tools.exec.sandbox.resource_limits` — ResourceLimitsConfig
@@ -494,7 +501,7 @@ Default `tool_overrides` entries:
 | `user_agent` | optional string | `null` | Custom user agent string (uses Chrome default if not set). |
 | `chrome_args` | array | `[]` | Additional Chrome command-line arguments. |
 | `sandbox_image` | string | `"docker.io/browserless/chrome"` | Docker image for sandboxed browser instances. Must match `browserless_api_version`; use a pinned `ghcr.io/browserless/chromium:v2.x` image for v2. |
-| `allowed_domains` | array | `[]` | Allowed navigation domains (empty = all allowed). Supports wildcards (`"*.example.com"`). |
+| `allowed_domains` | array | `[]` | Allowed `http`/`https` navigation domains. When empty, public hosts are allowed while private, loopback, link-local, cloud-metadata, and IPv6-transition targets are blocked by default. Supports exact hosts (including explicit internal opt-ins such as `"localhost"` or `"127.0.0.1"`) and wildcards (`"*.example.com"`). |
 | `low_memory_threshold_mb` | integer | `2048` | System RAM threshold (MB) below which memory-saving Chrome flags are injected (0 to disable). |
 | `persist_profile` | bool | `true` | Persist Chrome user profile (cookies, auth, local storage) across sessions. |
 | `profile_dir` | optional string | `null` | Custom path for persistent Chrome profile directory. Implies `persist_profile = true`. |
@@ -813,6 +820,7 @@ Each channel account (`channels.<channel_type>.<account_name>`) is an arbitrary 
 | `sandbox_enabled` | bool | `true` | Whether heartbeat runs inside a sandbox. |
 | `sandbox_image` | optional string | — | Override sandbox image for heartbeat. |
 | `wake_cooldown` | string | `"5m"` | Minimum duration between exec-triggered heartbeat wakes. Use `"0"` to disable the guard. |
+| `tool_controls` | map (see `heartbeat.tool_controls`) | — | Per-turn tool visibility (`active_tools`) and provider tool-choice controls (`tool_choice`) for heartbeat turns. |
 
 
 ### `heartbeat.active_hours`
@@ -821,9 +829,19 @@ Each channel account (`channels.<channel_type>.<account_name>`) is an arbitrary 
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `start` | string | `"08:00"` | Start time in HH:MM format. |
-| `end` | string | `"24:00"` | End time in HH:MM format. |
+| `start` | string | `"08:00"` | Start time in `HH:MM` format (inclusive). |
+| `end` | string | `"24:00"` | End time in `HH:MM` format (exclusive). `"24:00"` means end of day (`[start, 24:00)`). Use `start = "00:00"`, `end = "24:00"` for 24/7 operation. Supports overnight windows where `start > end` (e.g. `22:00`–`06:00`). |
 | `timezone` | string | `"local"` | IANA timezone (e.g. `"Europe/Paris"`) or `"local"`. |
+
+
+### `heartbeat.tool_controls`
+
+**Struct:** `AgentToolControls`
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `active_tools` | optional list of strings | — | Restrict the tools advertised to the model during heartbeat turns to this explicit allowlist. |
+| `tool_choice` | optional map (`{ type = "auto" \| "any" \| "none" \| "tool", name = "..." }`) | — | Provider tool-choice directive for heartbeat turns (`name` is required when `type = "tool"` and must be included in `active_tools` if set). |
 
 
 ### `cron`
@@ -868,6 +886,7 @@ Each channel account (`channels.<channel_type>.<account_name>`) is an arbitrary 
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
+| `allow_unauthenticated` | bool | `false` | Explicitly opt in to allowing generic webhooks with `auth_mode = "none"` (unsigned requests). Disabled by default. |
 | `rate_limit` | map (see `webhooks.rate_limit`) | — | Per-account rate limiting settings. |
 
 
@@ -907,10 +926,10 @@ Each channel account (`channels.<channel_type>.<account_name>`) is an arbitrary 
 | `models` | array of string | `[]` | Preferred model IDs shown first in model pickers. |
 | `fetch_models` | bool | `true` | Whether to fetch provider model catalogs dynamically. |
 | `stream_transport` | enum (`sse`, `websocket`, `auto`) | `"sse"` | Streaming transport for this provider. |
-| `wire_api` | enum (`chat-completions`, `responses`) | `"chat-completions"` | Wire format for this provider's HTTP API. |
+| `wire_api` | enum (`chat-completions`, `responses`) | `"chat-completions"` | Wire format for OpenAI, OpenAI-compatible, and `custom-*` provider HTTP APIs. |
 | `alias` | optional string | — | Alias used in metrics labels instead of the provider name. |
 | `tool_mode` | enum (`auto`, `native`, `text`, `off`) | `"auto"` | How tool calling is handled for this provider. |
-| `cache_retention` | enum (`none`, `short`, `long`) | `"short"` | Prompt cache retention policy. |
+| `cache_retention` | enum (`none`, `short`, `long`) | `"short"` | Prompt cache retention policy. Honoured by `anthropic` (`cache_control` TTL), `openrouter` for `anthropic/*` models (`cache_control` passthrough), and `openai` / `openai-codex` Responses API requests (sends per-session `prompt_cache_key` unless set to `"none"`). Ignored by other providers. |
 | `policy` | optional `ToolPolicyConfig` (see below) | — | Tool policy override merged on top of global `[tools.policy]`. |
 | `model_overrides` | map of `ModelOverride` | `{}` | Per-model context window overrides. Keys are model IDs. |
 

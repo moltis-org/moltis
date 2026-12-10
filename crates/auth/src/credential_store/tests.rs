@@ -169,6 +169,53 @@ async fn test_credential_store_api_keys_with_scopes() {
     assert!(store.verify_api_key(&raw_key2).await.unwrap().is_some());
 }
 
+#[test]
+fn auth_identity_scope_and_grant_checks() {
+    use crate::credential_store::{AuthIdentity, AuthMethod};
+
+    let read = AuthIdentity {
+        method: AuthMethod::ApiKey,
+        scopes: vec!["operator.read".to_string()],
+    };
+    assert!(read.has_scope("operator.read"));
+    assert!(!read.has_scope("operator.write"));
+    assert!(!read.has_scope("operator.admin"));
+    assert!(!read.has_scope("operator.approvals"));
+    assert!(!read.has_scope("operator.pairing"));
+    assert!(read.can_grant_scopes(Some(&["operator.read".to_string()])));
+    assert!(!read.can_grant_scopes(Some(&["operator.write".to_string()])));
+    assert!(!read.can_grant_scopes(Some(&["operator.admin".to_string()])));
+    assert!(!read.can_grant_scopes(None));
+    assert!(!read.can_grant_scopes(Some(&[])));
+
+    let admin = AuthIdentity {
+        method: AuthMethod::ApiKey,
+        scopes: vec!["operator.admin".to_string()],
+    };
+    for scope in crate::credential_store::VALID_SCOPES {
+        assert!(admin.has_scope(scope), "admin must satisfy {scope}");
+    }
+    assert!(admin.can_grant_scopes(Some(&["operator.admin".to_string()])));
+    assert!(admin.can_grant_scopes(Some(&["operator.read".to_string()])));
+    assert!(admin.can_grant_scopes(None));
+
+    for method in [
+        AuthMethod::Password,
+        AuthMethod::Passkey,
+        AuthMethod::Loopback,
+    ] {
+        let session = AuthIdentity {
+            method,
+            scopes: Vec::new(),
+        };
+        for scope in crate::credential_store::VALID_SCOPES {
+            assert!(session.has_scope(scope));
+        }
+        assert!(session.can_grant_scopes(Some(&["operator.admin".to_string()])));
+        assert!(session.can_grant_scopes(None));
+    }
+}
+
 #[tokio::test]
 async fn test_credential_store_reset_all() {
     let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();

@@ -941,4 +941,175 @@ mod tests {
             "webhook skill should not reference Hermes CLI"
         );
     }
+
+    #[test]
+    fn bundled_skills_exclude_expiring_elevenlabs_default_voices() {
+        // The 19 ElevenLabs Default voices expiring on December 31, 2026 and
+        // their official Infinity voice replacements:
+        // https://elevenlabs.io/docs/help-center/product/voices/my-voices/what-are-default-voices
+        const EXPIRING_TO_REPLACEMENT: &[(&str, &str, &str, &str)] = &[
+            (
+                "CwhRBWXzGAHq8TQ4Fs17",
+                "Roger",
+                "gOupLcAkjEnguROwi4oS",
+                "Darian",
+            ),
+            (
+                "EXAVITQu4vr4xnSDxMaL",
+                "Sarah",
+                "OZ0L6eISlOejga3XjDFt",
+                "Talia",
+            ),
+            (
+                "FGY2WhTYpPnrIDTdsKH5",
+                "Laura",
+                "WQP7cQUF5aAS6Axh5yaa",
+                "Elara",
+            ),
+            (
+                "IKne3meq5aSn9XLyUdCD",
+                "Charlie",
+                "jSuBIjxMKhqIfb0wCK1F",
+                "Baxter",
+            ),
+            (
+                "JBFqnCBsd6RMkjVDRZzb",
+                "George",
+                "6WwXjDDEMyNmFG95zycZ",
+                "Eldrin",
+            ),
+            (
+                "N2lVS1w4EtoT3dr4eOWO",
+                "Callum",
+                "fs2OqxduwXgp9foh2xjK",
+                "Callum",
+            ),
+            (
+                "SAz9YHcvj6GT2YYXdXww",
+                "River",
+                "dvbL7qkNGZY1IqPGZAjM",
+                "Elowen",
+            ),
+            (
+                "SOYHLrjzK2X1ezoPC6cr",
+                "Harry",
+                "10NkTYmU7tSz3Kkl3Lex",
+                "Kaelen",
+            ),
+            (
+                "TX3LPaxmHKxFdv7VOQHJ",
+                "Liam",
+                "ktkP7Nsj67dw2zcplQYt",
+                "Lawrence",
+            ),
+            (
+                "Xb7hH8MSUJpSbSDYk0k2",
+                "Alice",
+                "BFd5oBc2DDna33pSi4Gf",
+                "Alicia",
+            ),
+            (
+                "XrExE9yKIg1WjnnlVkGX",
+                "Matilda",
+                "QtY3JBOUKEB5xzrRfOKc",
+                "Maisie",
+            ),
+            (
+                "bIHbv24MWmeRgasZH58o",
+                "Will",
+                "7QN34D2r3hCNwbOYIeK0",
+                "Warren",
+            ),
+            (
+                "cgSgspJ2msm6clMCkdW9",
+                "Jessica",
+                "g7LVvkPWALzPxOQbF6OE",
+                "Jade",
+            ),
+            (
+                "cjVigY5qzO86Huf0OWal",
+                "Eric",
+                "l7kNoIfnJKPg7779LI2t",
+                "Eddie",
+            ),
+            (
+                "iP95p4xoKVk53GoZ742B",
+                "Chris",
+                "AaOhDHYJ1XLZk74lXhdE",
+                "Caleb",
+            ),
+            (
+                "nPczCjzI2devNBz1zQrb",
+                "Brian",
+                "8dEUmyPMdDdK91vboYih",
+                "Sawyer",
+            ),
+            (
+                "onwK4e9ZLuTAKqWW03F9",
+                "Daniel",
+                "fnYMz3F5gMEDGMWcH1ex",
+                "Finley",
+            ),
+            (
+                "pFZP5JQG7iQjIQuC4Bku",
+                "Lily",
+                "22N9cF8z0o7y23njdyaY",
+                "Florence",
+            ),
+            (
+                "pqHfZKP75CvOlQylNhV4",
+                "Bill",
+                "FrS6cKLB1wg4WYgPa9GW",
+                "Wyatt",
+            ),
+        ];
+
+        fn check_embedded_dir(dir: &include_dir::Dir<'_>, expiring: &[(&str, &str, &str, &str)]) {
+            for file in dir.files() {
+                if let Some(text) = file.contents_utf8() {
+                    for &(expired_id, old_name, ..) in expiring {
+                        assert!(
+                            !text.contains(expired_id),
+                            "bundled skill asset '{}' still contains expiring ElevenLabs Default voice {} ({})",
+                            file.path().display(),
+                            old_name,
+                            expired_id
+                        );
+                    }
+                }
+            }
+            for subdir in dir.dirs() {
+                check_embedded_dir(subdir, expiring);
+            }
+        }
+
+        // 1. Scan all embedded bundled skill assets (SKILL.md + all sidecars).
+        check_embedded_dir(&BUNDLED_ASSETS, EXPIRING_TO_REPLACEMENT);
+
+        // 2. Specifically verify ascii-video/references/inputs.md via the store
+        //    (filesystem in dev mode) contains none of the 19 expiring IDs and
+        //    includes all 19 official Infinity replacements.
+        let s = store();
+        let (bytes, is_utf8) = s
+            .read_sidecar("ascii-video", "references/inputs.md")
+            .expect("ascii-video/references/inputs.md should exist");
+        assert!(is_utf8, "ascii-video/references/inputs.md must be UTF-8");
+        let inputs_md = String::from_utf8(bytes).expect("valid UTF-8");
+
+        for &(expired_id, old_name, replacement_id, new_name) in EXPIRING_TO_REPLACEMENT {
+            assert!(
+                !inputs_md.contains(expired_id),
+                "ascii-video/references/inputs.md still contains expiring voice {} ({})",
+                old_name,
+                expired_id
+            );
+            assert!(
+                inputs_md.contains(replacement_id),
+                "ascii-video/references/inputs.md is missing official Infinity replacement {} ({}) for {}",
+                new_name,
+                replacement_id,
+                old_name
+            );
+        }
+    }
 }

@@ -41,7 +41,7 @@ pub(super) struct VaultInitializeRequest {
 
 #[cfg(feature = "vault")]
 pub(super) async fn vault_initialize_handler(
-    _session: crate::auth_middleware::AuthSession,
+    _admin: crate::auth_middleware::RequireAdmin,
     State(state): State<AuthState>,
     Json(body): Json<VaultInitializeRequest>,
 ) -> impl IntoResponse {
@@ -92,14 +92,14 @@ pub(super) struct VaultUnlockRequest {
 
 /// Unseal the vault with the vault password.
 ///
-/// Requires an authenticated session: unsealing decrypts every stored
+/// Requires an authenticated admin session: unsealing decrypts every stored
 /// secret (provider keys, SSH private keys, env vars, channel tokens), so
-/// an unauthenticated caller must never be able to attempt it. `/api/auth/*`
-/// is allowlisted in `is_public_path()`, so the `AuthSession` extractor is
-/// what enforces auth here.
+/// an unauthenticated or non-admin caller must never be able to attempt it.
+/// `/api/auth/*` is allowlisted in `is_public_path()`, so the `RequireAdmin`
+/// extractor is what enforces auth and scope here.
 #[cfg(feature = "vault")]
 pub(super) async fn vault_unlock_handler(
-    _session: crate::auth_middleware::AuthSession,
+    _admin: crate::auth_middleware::RequireAdmin,
     State(state): State<AuthState>,
     Json(body): Json<VaultUnlockRequest>,
 ) -> impl IntoResponse {
@@ -135,7 +135,7 @@ pub(super) struct VaultRecoveryRequest {
 /// to decrypt stored secrets over the network.
 #[cfg(feature = "vault")]
 pub(super) async fn vault_recovery_handler(
-    _session: crate::auth_middleware::AuthSession,
+    _admin: crate::auth_middleware::RequireAdmin,
     State(state): State<AuthState>,
     Json(body): Json<VaultRecoveryRequest>,
 ) -> impl IntoResponse {
@@ -166,7 +166,7 @@ pub(super) struct VaultDisableRequest {
 
 #[cfg(feature = "vault")]
 pub(super) async fn vault_disable_handler(
-    _session: crate::auth_middleware::AuthSession,
+    _admin: crate::auth_middleware::RequireAdmin,
     State(state): State<AuthState>,
     Json(body): Json<VaultDisableRequest>,
 ) -> impl IntoResponse {

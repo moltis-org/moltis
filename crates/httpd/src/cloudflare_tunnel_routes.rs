@@ -5,6 +5,7 @@ use {
         Json, Router,
         extract::State,
         http::StatusCode,
+        middleware::from_fn,
         response::IntoResponse,
         routing::{get, post},
     },
@@ -12,7 +13,13 @@ use {
     serde::Deserialize,
 };
 
-use {crate::server::AppState, moltis_config::schema::CloudflareTunnelConfig};
+use {
+    crate::{
+        auth_middleware::{require_admin_middleware, require_read_middleware},
+        server::AppState,
+    },
+    moltis_config::schema::CloudflareTunnelConfig,
+};
 
 fn tunnel_error(code: &str, error: impl Into<String>) -> serde_json::Value {
     serde_json::json!({ "code": code, "error": error.into() })
@@ -82,8 +89,14 @@ struct SaveCloudflareTunnelConfigRequest {
 
 pub fn cloudflare_tunnel_router() -> Router<AppState> {
     Router::new()
-        .route("/status", get(status_handler))
-        .route("/config", post(save_config_handler))
+        .route(
+            "/status",
+            get(status_handler).route_layer(from_fn(require_read_middleware)),
+        )
+        .route(
+            "/config",
+            post(save_config_handler).route_layer(from_fn(require_admin_middleware)),
+        )
 }
 
 async fn status_handler(State(state): State<AppState>) -> impl IntoResponse {

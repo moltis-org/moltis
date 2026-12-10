@@ -232,6 +232,26 @@ impl ChannelRegistry {
         p.account_config(account_id).await
     }
 
+    /// Evaluate whether outbound delivery to `target` is permitted by the
+    /// target account's chat access policy. Fails closed when the account is
+    /// missing, inactive, or bound to a different channel type.
+    pub async fn check_chat_access(
+        &self,
+        target: &crate::plugin::ChannelReplyTarget,
+    ) -> std::result::Result<(), crate::chat_access::ChannelChatAccessDenial> {
+        let resolved = self
+            .resolve_known_channel_type(&target.account_id)
+            .ok()
+            .flatten();
+        if resolved != Some(target.channel_type) {
+            return Err(crate::chat_access::ChannelChatAccessDenial::AccountNotConfigured);
+        }
+        let Some(config) = self.account_config(&target.account_id).await else {
+            return Err(crate::chat_access::ChannelChatAccessDenial::AccountNotConfigured);
+        };
+        crate::chat_access::check_channel_chat_access(target, config.as_ref())
+    }
+
     /// Get the raw JSON config for an account via the registry.
     pub async fn account_config_json(&self, account_id: &str) -> Option<serde_json::Value> {
         let channel_type = self.resolve_channel_type(account_id)?;

@@ -176,6 +176,65 @@ fn proxy_tls_validation_allows_explicit_tls_override() {
 }
 
 #[test]
+fn behind_proxy_trusted_proxies_allows_non_proxy_and_loopback_binds() {
+    use moltis_config::schema::TrustedProxyPolicy;
+
+    assert!(
+        crate::server::helpers::validate_behind_proxy_trusted_proxies(
+            false,
+            "0.0.0.0",
+            &TrustedProxyPolicy::DefaultLoopback,
+        )
+        .is_ok()
+    );
+    for loopback in ["127.0.0.1", "::1", "localhost"] {
+        assert!(
+            crate::server::helpers::validate_behind_proxy_trusted_proxies(
+                true,
+                loopback,
+                &TrustedProxyPolicy::DefaultLoopback,
+            )
+            .is_ok(),
+            "loopback bind {loopback} should work without explicit trusted_proxies"
+        );
+    }
+}
+
+#[test]
+fn behind_proxy_trusted_proxies_rejects_non_loopback_bind_without_explicit_list() {
+    use moltis_config::schema::TrustedProxyPolicy;
+
+    for bind in ["0.0.0.0", "::", "10.0.0.5"] {
+        let err = crate::server::helpers::validate_behind_proxy_trusted_proxies(
+            true,
+            bind,
+            &TrustedProxyPolicy::DefaultLoopback,
+        )
+        .expect_err("non-loopback bind behind proxy without trusted_proxies must fail startup");
+        assert!(err.to_string().contains("MOLTIS_TRUSTED_PROXIES"));
+    }
+
+    let err = crate::server::helpers::validate_behind_proxy_trusted_proxies(
+        true,
+        "0.0.0.0",
+        &TrustedProxyPolicy::Explicit(Vec::new()),
+    )
+    .expect_err("non-loopback bind behind proxy with empty explicit list must fail startup");
+    assert!(err.to_string().contains("no valid entries"));
+}
+
+#[test]
+fn behind_proxy_trusted_proxies_allows_non_loopback_bind_with_explicit_cidrs() {
+    use moltis_config::schema::TrustedProxyPolicy;
+
+    let policy = TrustedProxyPolicy::Explicit(vec!["172.16.0.0/12".parse().unwrap()]);
+    assert!(
+        crate::server::helpers::validate_behind_proxy_trusted_proxies(true, "0.0.0.0", &policy)
+            .is_ok()
+    );
+}
+
+#[test]
 fn env_value_with_overrides_uses_override_when_process_env_missing() {
     let unique_key = format!("MOLTIS_TEST_LOOKUP_{}", std::process::id());
     let overrides = HashMap::from([(unique_key.clone(), "override-value".to_string())]);

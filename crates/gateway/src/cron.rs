@@ -108,4 +108,13 @@ impl CronServiceTrait for LiveCronService {
             .map_err(ServiceError::message)?;
         Ok(serde_json::to_value(runs)?)
     }
+
+    #[tracing::instrument(skip(self))]
+    async fn set_heartbeat_active_hours(
+        &self,
+        active_hours: Option<moltis_config::schema::ActiveHoursConfig>,
+    ) -> ServiceResult {
+        self.inner.set_heartbeat_active_hours(active_hours).await;
+        Ok(serde_json::json!({ "updated": true }))
+    }
 }

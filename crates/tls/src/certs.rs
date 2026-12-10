@@ -304,7 +304,8 @@ fn issue_server_cert(
 
 /// Load cert + key PEM files into a `rustls::ServerConfig`.
 pub(crate) fn load_rustls_config(cert_path: &Path, key_path: &Path) -> Result<ServerConfig> {
-    // Ensure a crypto provider is installed (ring via feature flag).
+    // Ensure a crypto provider is installed (ring via feature flag; deprecated in rustls 0.23.48).
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cert_file = std::fs::File::open(cert_path).context("open server cert")?;
     let key_file = std::fs::File::open(key_path).context("open server key")?;
@@ -321,7 +322,10 @@ pub(crate) fn load_rustls_config(cert_path: &Path, key_path: &Path) -> Result<Se
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .context("build rustls ServerConfig")?;
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    // WebSocket upgrades over HTTP/2 require RFC 8441 (Extended CONNECT), which
+    // is not yet supported. Advertise only HTTP/1.1 so browsers do not negotiate
+    // h2 on fresh TLS connections and fail WebSocket upgrades with 405.
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(config)
 }
 
@@ -377,6 +381,7 @@ mod tests {
             client::{WebPkiServerVerifier, danger::ServerCertVerifier},
             pki_types::{ServerName, UnixTime},
         };
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut roots = rustls::RootCertStore::empty();
         for der in rustls_pemfile::certs(&mut BufReader::new(std::fs::read(ca).unwrap().as_slice()))
@@ -430,8 +435,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mgr = FsCertManager::with_dir(tmp.path().to_path_buf());
         let (_ca, cert, key) = mgr.ensure_certs(&[]).unwrap();
-        let config = mgr.build_rustls_config(&cert, &key);
-        assert!(config.is_ok());
+        let config = mgr.build_rustls_config(&cert, &key).unwrap();
+        assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
     }
 
     #[test]

@@ -33,7 +33,8 @@ use crate::{
     model_capabilities::*, model_catalogs::*, model_id::*, ollama::*, openai, opencode_zen,
 };
 
-const CUSTOM_REASONING_CONTENT_MODEL_PREFIXES: &[&str] = &["kimi-", "deepseek-v4"];
+pub(super) const CUSTOM_REASONING_CONTENT_MODEL_PREFIXES: &[&str] =
+    &["kimi-", "deepseek-v4", "deepseek-flash"];
 const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 
 fn resolve_openai_base_url(
@@ -130,6 +131,14 @@ impl ProviderRegistry {
                 .get("openai")
                 .map(|entry| entry.stream_transport)
                 .unwrap_or(ProviderStreamTransport::Sse);
+            let wire_api = config
+                .get("openai")
+                .map(|entry| entry.wire_api)
+                .unwrap_or(moltis_config::WireApi::ChatCompletions);
+            let cache_retention = config
+                .get("openai")
+                .map(|entry| entry.cache_retention)
+                .unwrap_or(moltis_config::CacheRetention::Short);
 
             for model in models {
                 let caps = model
@@ -146,6 +155,8 @@ impl ProviderRegistry {
                         provider_label.clone(),
                     )
                     .with_stream_transport(stream_transport)
+                    .with_wire_api(wire_api)
+                    .with_cache_retention(cache_retention)
                     .with_capabilities(capabilities)
                     .with_model_capabilities(caps)
                     .with_context_window_overrides(
@@ -259,6 +270,10 @@ impl ProviderRegistry {
                 .get(def.config_name)
                 .map(|e| e.cache_retention)
                 .unwrap_or(moltis_config::CacheRetention::Short);
+            let wire_api = config
+                .get(def.config_name)
+                .map(|e| e.wire_api)
+                .unwrap_or(moltis_config::WireApi::ChatCompletions);
             let config_tool_mode = config
                 .get(def.config_name)
                 .map(|e| e.tool_mode)
@@ -300,6 +315,7 @@ impl ProviderRegistry {
                     provider_label.clone(),
                 )
                 .with_stream_transport(stream_transport)
+                .with_wire_api(wire_api)
                 .with_capabilities(def.capabilities)
                 .with_model_capabilities(caps)
                 .with_cache_retention(cache_retention)
@@ -841,6 +857,14 @@ impl ProviderRegistry {
                 .get("openai")
                 .map(|entry| entry.stream_transport)
                 .unwrap_or(ProviderStreamTransport::Sse);
+            let wire_api = config
+                .get("openai")
+                .map(|entry| entry.wire_api)
+                .unwrap_or(moltis_config::WireApi::ChatCompletions);
+            let cache_retention = config
+                .get("openai")
+                .map(|entry| entry.cache_retention)
+                .unwrap_or(moltis_config::CacheRetention::Short);
             let preferred = configured_models_for_provider(config, "openai");
             let discovered = if should_fetch_models(config, "openai") {
                 // Use pre-fetched live models from parallel discovery.
@@ -879,6 +903,8 @@ impl ProviderRegistry {
                         provider_label.clone(),
                     )
                     .with_stream_transport(stream_transport)
+                    .with_wire_api(wire_api)
+                    .with_cache_retention(cache_retention)
                     .with_capabilities(capabilities)
                     .with_model_capabilities(caps)
                     .with_context_window_overrides(
@@ -944,6 +970,10 @@ impl ProviderRegistry {
                 .get(def.config_name)
                 .map(|e| e.cache_retention)
                 .unwrap_or(moltis_config::CacheRetention::Short);
+            let wire_api = config
+                .get(def.config_name)
+                .map(|e| e.wire_api)
+                .unwrap_or(moltis_config::WireApi::ChatCompletions);
             let stream_transport = config
                 .get(def.config_name)
                 .map(|entry| entry.stream_transport)
@@ -1039,6 +1069,7 @@ impl ProviderRegistry {
                     provider_label.clone(),
                 )
                 .with_stream_transport(stream_transport)
+                .with_wire_api(wire_api)
                 .with_capabilities(def.capabilities)
                 .with_model_capabilities(caps)
                 .with_cache_retention(cache_retention)

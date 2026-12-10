@@ -31,13 +31,34 @@ pub(super) struct RpcHttpRequest {
 
 pub(super) async fn rpc_handler(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    connect_info: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
     identity: Option<axum::Extension<auth::AuthIdentity>>,
     Json(request): Json<RpcHttpRequest>,
 ) -> impl IntoResponse {
-    let scopes = identity
+    let remote_addr = connect_info.map(|axum::Extension(ConnectInfo(addr))| addr);
+    let resolved_identity = match crate::auth_middleware::resolve_request_identity(
+        &state.gateway,
+        identity.as_ref().map(|axum::Extension(id)| id),
+        &headers,
+        remote_addr,
+    )
+    .await
+    {
+        Ok(id) => id,
+        Err(()) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "not authenticated" })),
+            )
+                .into_response();
+        },
+    };
+
+    let scopes = resolved_identity
         .as_ref()
-        .and_then(|axum::Extension(auth)| match auth.method {
-            auth::AuthMethod::ApiKey => Some(auth.scopes.clone()),
+        .and_then(|auth| match auth.method {
+            auth::AuthMethod::ApiKey if !auth.scopes.is_empty() => Some(auth.scopes.clone()),
             _ => None,
         })
         .unwrap_or_else(|| {
@@ -65,7 +86,7 @@ pub(super) async fn rpc_handler(
         })
         .await;
 
-    Json(response)
+    Json(response).into_response()
 }
 
 pub(super) async fn ws_upgrade_handler(
@@ -132,7 +153,7 @@ pub(super) async fn ws_upgrade_handler(
     .into_response()
 }
 
-pub(super) fn websocket_origin_host(
+pub(crate) fn websocket_origin_host(
     headers: &axum::http::HeaderMap,
     behind_proxy: bool,
 ) -> Option<String> {
@@ -742,5 +763,171 @@ mod tests {
         drop(ngrok_controller);
         assert!(weak.upgrade().is_some());
         assert!(app_state.ngrok_controller_owner.is_some());
+    }
+
+    #[tokio::test]
+    async fn rpc_handler_fails_closed_without_auth_gate_and_enforces_api_key_scopes() {
+        use axum::http::header;
+
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let store = Arc::new(
+            auth::CredentialStore::with_config(pool, &moltis_config::AuthConfig::default())
+                .await
+                .unwrap(),
+        );
+        let test_password = format!("test-{}", uuid::Uuid::new_v4());
+        store.set_initial_password(&test_password).await.unwrap();
+        let (_, read_key) = store
+            .create_api_key("readonly", Some(&["operator.read".to_string()]))
+            .await
+            .unwrap();
+        let (_, admin_key) = store
+            .create_api_key("admin", Some(&["operator.admin".to_string()]))
+            .await
+            .unwrap();
+        let (_, legacy_unscoped_key) = store.create_api_key("legacy", None).await.unwrap();
+
+        let gateway = GatewayState::with_options(
+            auth::resolve_auth(None, None),
+            moltis_gateway::services::GatewayServices::noop(),
+            moltis_config::MoltisConfig::default(),
+            None,
+            Some(Arc::clone(&store)),
+            None,
+            false,
+            true,
+            false,
+            false,
+            None,
+            None,
+            Arc::new(moltis_code_index::CodeIndex::config_only(
+                moltis_code_index::CodeIndexConfig::default(),
+            )),
+            18789,
+            false,
+            None,
+            None,
+            #[cfg(feature = "metrics")]
+            None,
+            #[cfg(feature = "metrics")]
+            None,
+            #[cfg(feature = "vault")]
+            None,
+        );
+        let mut methods = MethodRegistry::new();
+        methods.register(
+            "config.set",
+            Box::new(|_ctx| Box::pin(async { Ok(serde_json::json!({ "ok": true })) })),
+        );
+        let methods = Arc::new(methods);
+        #[cfg(feature = "push-notifications")]
+        let (_router, app_state) = build_gateway_base(gateway, methods, None, None);
+        #[cfg(not(feature = "push-notifications"))]
+        let (_router, app_state) = build_gateway_base(gateway, methods, None);
+
+        let remote = Some(axum::Extension(ConnectInfo(SocketAddr::from((
+            [203, 0, 113, 10],
+            44321,
+        )))));
+
+        // Unauthenticated headless call (no AuthIdentity extension) -> 401.
+        let unauthed = rpc_handler(
+            State(app_state.clone()),
+            axum::http::HeaderMap::new(),
+            remote,
+            None,
+            Json(RpcHttpRequest {
+                method: "config.set".to_string(),
+                params: serde_json::json!({}),
+                id: Some("1".to_string()),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(unauthed.status(), StatusCode::UNAUTHORIZED);
+
+        // Read-only API key authenticates via check_auth fallback but cannot call admin RPC.
+        let mut read_headers = axum::http::HeaderMap::new();
+        read_headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {read_key}").parse().unwrap(),
+        );
+        let read_resp = rpc_handler(
+            State(app_state.clone()),
+            read_headers,
+            remote,
+            None,
+            Json(RpcHttpRequest {
+                method: "config.set".to_string(),
+                params: serde_json::json!({}),
+                id: Some("2".to_string()),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(read_resp.status(), StatusCode::OK);
+        let read_body = axum::body::to_bytes(read_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let read_json: serde_json::Value = serde_json::from_slice(&read_body).unwrap();
+        assert_eq!(read_json["ok"], false);
+        assert!(
+            read_json["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("missing scope")
+        );
+
+        // Admin API key succeeds.
+        let mut admin_headers = axum::http::HeaderMap::new();
+        admin_headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {admin_key}").parse().unwrap(),
+        );
+        let admin_resp = rpc_handler(
+            State(app_state.clone()),
+            admin_headers,
+            remote,
+            None,
+            Json(RpcHttpRequest {
+                method: "config.set".to_string(),
+                params: serde_json::json!({}),
+                id: Some("3".to_string()),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(admin_resp.status(), StatusCode::OK);
+        let admin_body = axum::body::to_bytes(admin_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let admin_json: serde_json::Value = serde_json::from_slice(&admin_body).unwrap();
+        assert_eq!(admin_json["ok"], true);
+
+        // Legacy unscoped API key preserves full operator RPC access.
+        let mut legacy_headers = axum::http::HeaderMap::new();
+        legacy_headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {legacy_unscoped_key}").parse().unwrap(),
+        );
+        let legacy_resp = rpc_handler(
+            State(app_state),
+            legacy_headers,
+            remote,
+            None,
+            Json(RpcHttpRequest {
+                method: "config.set".to_string(),
+                params: serde_json::json!({}),
+                id: Some("4".to_string()),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(legacy_resp.status(), StatusCode::OK);
+        let legacy_body = axum::body::to_bytes(legacy_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let legacy_json: serde_json::Value = serde_json::from_slice(&legacy_body).unwrap();
+        assert_eq!(legacy_json["ok"], true);
     }
 }

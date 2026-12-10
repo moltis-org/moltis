@@ -17,26 +17,34 @@ use tracing::{debug, info, warn};
 use tokio::sync::{Mutex, RwLock};
 
 #[cfg(target_os = "macos")]
+use super::container_proxy::{
+    apple_container_trusted_proxy_prefix, collect_host_proxy_env, collect_sandbox_dns_servers,
+};
+#[cfg(target_os = "macos")]
 use super::containers::{
-    ContainerRunState, apple_container_exec_args, apple_container_run_args,
+    ContainerRunState, apple_container_exec_args, apple_container_run_args_with_network,
     apple_container_run_state_from_inspect, is_apple_container_daemon_stale_error,
     is_apple_container_exists_error, is_apple_container_service_error,
     rebuildable_sandbox_image_tag, sandbox_image_exists, unmark_zombie,
     validate_apple_container_resource_limits,
 };
 #[cfg(target_os = "macos")]
-use super::host::provision_packages;
-#[cfg(target_os = "macos")]
-use super::paths::{
-    ManagedFilesPath, ensure_managed_files_host_dir, ensure_managed_files_none_mask_host_dir,
-    ensure_sandbox_home_persistence_host_dir, resolve_home_persistence_guest_path_on_host,
-    resolve_managed_files_guest_path_on_host, resolve_workspace_guest_path_on_host,
-};
+use super::host::provision_packages_with_env_prefix;
 #[cfg(target_os = "macos")]
 use super::types::{
     BuildImageResult, DEFAULT_SANDBOX_IMAGE, ManagedFilesMount, NetworkPolicy, ResourceLimits,
     SANDBOX_FILES_DIR, SANDBOX_HOME_DIR, Sandbox, SandboxConfig, SandboxId,
     truncate_output_for_display,
+};
+#[cfg(target_os = "macos")]
+use super::{
+    host_write::native_host_write_file_within_root,
+    paths::{
+        ManagedFilesPath, MountedHostPath, check_sandbox_host_write_policy,
+        ensure_managed_files_host_dir, ensure_managed_files_none_mask_host_dir,
+        ensure_sandbox_home_persistence_host_dir, resolve_home_persistence_guest_path_rooted,
+        resolve_managed_files_guest_path_on_host, resolve_workspace_guest_path_rooted,
+    },
 };
 #[cfg(target_os = "macos")]
 use crate::error::{Error, Result};
@@ -45,8 +53,8 @@ use crate::exec::{ExecOpts, ExecResult};
 #[cfg(target_os = "macos")]
 use crate::sandbox::file_system::{
     SandboxListFilesResult, SandboxReadResult, command_list_files, command_read_file,
-    command_write_file, native_host_list_files, native_host_read_file, native_host_write_file,
-    permission_denied_payload, remap_host_list_result_to_guest,
+    command_write_file, native_host_list_files, native_host_read_file, permission_denied_payload,
+    remap_host_list_result_to_guest,
 };
 
 /// Apple Container sandbox using the `container` CLI (macOS 26+, Apple Silicon).
@@ -112,6 +120,15 @@ impl AppleContainerSandbox {
         }
 
         gateway
+    }
+
+    #[tracing::instrument(skip(self), fields(container = %container_name))]
+    async fn trusted_proxy_shell_prefix(&self, container_name: &str) -> Option<String> {
+        if self.config.network != NetworkPolicy::Trusted {
+            return None;
+        }
+        let gateway = self.detect_host_gateway(container_name).await;
+        Some(apple_container_trusted_proxy_prefix(&gateway))
     }
 
     fn image(&self) -> &str {
@@ -200,11 +217,11 @@ impl AppleContainerSandbox {
         Ok(volumes)
     }
 
-    fn mounted_host_path(&self, id: &SandboxId, guest_path: &str) -> Option<std::path::PathBuf> {
+    fn mounted_host_target(&self, id: &SandboxId, guest_path: &str) -> Option<MountedHostPath> {
         let guest_path = std::path::Path::new(guest_path);
-        resolve_workspace_guest_path_on_host(&self.config, Some("container"), guest_path).or_else(
+        resolve_workspace_guest_path_rooted(&self.config, Some("container"), guest_path).or_else(
             || {
-                resolve_home_persistence_guest_path_on_host(
+                resolve_home_persistence_guest_path_rooted(
                     &self.config,
                     Some("container"),
                     id,
@@ -212,6 +229,11 @@ impl AppleContainerSandbox {
                 )
             },
         )
+    }
+
+    fn mounted_host_path(&self, id: &SandboxId, guest_path: &str) -> Option<std::path::PathBuf> {
+        self.mounted_host_target(id, guest_path)
+            .map(|target| target.full)
     }
 
     fn managed_files_path(&self, guest_path: &str) -> ManagedFilesPath {
@@ -470,9 +492,28 @@ impl AppleContainerSandbox {
         tz: Option<&str>,
         volumes: &[String],
         resource_limits: &ResourceLimits,
+        network: NetworkPolicy,
     ) -> std::result::Result<(), CreateError> {
-        let args = apple_container_run_args(name, image, tz, volumes, resource_limits)
-            .map_err(|error| CreateError::Other(error.to_string()))?;
+        // In Blocked mode, inject no network env or DNS.
+        // In Trusted mode, traffic routes through Moltis's host filtering proxy
+        // (which itself chains through any host corporate proxy on the host side),
+        // so host corporate proxy env vars are never placed inside the container.
+        // In Bypass mode, forward sanitized (credential-free) host proxy env vars.
+        let (proxy_env, dns_servers) = match network {
+            NetworkPolicy::Blocked => (Vec::new(), Vec::new()),
+            NetworkPolicy::Trusted => (Vec::new(), collect_sandbox_dns_servers()),
+            NetworkPolicy::Bypass => (collect_host_proxy_env(), collect_sandbox_dns_servers()),
+        };
+        let args = apple_container_run_args_with_network(
+            name,
+            image,
+            tz,
+            volumes,
+            resource_limits,
+            &proxy_env,
+            &dns_servers,
+        )
+        .map_err(|error| CreateError::Other(error.to_string()))?;
 
         let output = tokio::process::Command::new("container")
             .args(&args)
@@ -878,8 +919,15 @@ impl Sandbox for AppleContainerSandbox {
 
             // Phase 2: Create a new container.
             info!(name, image = %image, attempt, "creating apple container");
-            match Self::run_container(&name, &image, tz, &volumes, &self.config.resource_limits)
-                .await
+            match Self::run_container(
+                &name,
+                &image,
+                tz,
+                &volumes,
+                &self.config.resource_limits,
+                self.config.network,
+            )
+            .await
             {
                 Ok(()) => {},
                 Err(CreateError::AlreadyExists) => {
@@ -941,7 +989,14 @@ impl Sandbox for AppleContainerSandbox {
                     // Skip provisioning for pre-built sandbox images.
                     let is_prebuilt = image.starts_with(&format!("{}:", self.image_repo()));
                     if !is_prebuilt {
-                        provision_packages("container", &name, &self.config.packages).await?;
+                        let proxy_prefix = self.trusted_proxy_shell_prefix(&name).await;
+                        provision_packages_with_env_prefix(
+                            "container",
+                            &name,
+                            &self.config.packages,
+                            proxy_prefix.as_deref(),
+                        )
+                        .await?;
                     }
 
                     fingerprints.insert(name.clone(), desired_fingerprint.clone());
@@ -969,10 +1024,13 @@ impl Sandbox for AppleContainerSandbox {
                                     let is_prebuilt =
                                         image.starts_with(&format!("{}:", self.image_repo()));
                                     if !is_prebuilt {
-                                        provision_packages(
+                                        let proxy_prefix =
+                                            self.trusted_proxy_shell_prefix(&name).await;
+                                        provision_packages_with_env_prefix(
                                             "container",
                                             &name,
                                             &self.config.packages,
+                                            proxy_prefix.as_deref(),
                                         )
                                         .await?;
                                     }
@@ -1087,22 +1145,9 @@ impl Sandbox for AppleContainerSandbox {
         let mut prefix = String::new();
 
         // Inject proxy env vars so traffic routes through the trusted-network
-        // proxy running on the host.
-        if self.config.network == NetworkPolicy::Trusted {
-            let gateway = self.detect_host_gateway(&name).await;
-            let proxy_url = format!(
-                "http://{}:{}",
-                gateway,
-                moltis_network_filter::DEFAULT_PROXY_PORT
-            );
-            let escaped_proxy = proxy_url.replace('\'', "'\\''");
-            for key in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"] {
-                prefix.push_str(&format!("export {key}='{escaped_proxy}'; "));
-            }
-            let no_proxy = "localhost,127.0.0.1,::1";
-            for key in ["NO_PROXY", "no_proxy"] {
-                prefix.push_str(&format!("export {key}='{no_proxy}'; "));
-            }
+        // proxy running on the host (which chains to any corporate proxy).
+        if let Some(proxy_prefix) = self.trusted_proxy_shell_prefix(&name).await {
+            prefix.push_str(&proxy_prefix);
         }
 
         for (k, v) in &opts.env {
@@ -1222,11 +1267,17 @@ impl Sandbox for AppleContainerSandbox {
             ManagedFilesPath::Unmanaged => {},
         }
 
-        if let Some(host_path) = self.mounted_host_path(id, file_path) {
-            return native_host_write_file(
-                host_path
-                    .to_str()
-                    .ok_or_else(|| Error::message("mounted host path contains invalid UTF-8"))?,
+        if let Some(payload) =
+            check_sandbox_host_write_policy(&self.config, Some("container"), file_path)
+        {
+            return Ok(Some(payload));
+        }
+
+        if let Some(target) = self.mounted_host_target(id, file_path) {
+            return native_host_write_file_within_root(
+                &target.root,
+                &target.relative,
+                file_path,
                 content,
             )
             .await;

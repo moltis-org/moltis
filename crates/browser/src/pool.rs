@@ -110,12 +110,22 @@ struct BrowserInstance {
     child_process: Option<tokio::process::Child>,
     /// The browser kind used for this instance.
     kind: Option<BrowserKind>,
+    /// Per-instance SSRF proxy credentials (set for container browsers so CDP
+    /// `Fetch.authRequired` answers `407 Proxy Authentication Required`).
+    proxy_credentials: Option<crate::ssrf_proxy::ProxyCredentials>,
 }
 
 /// Pool of browser instances for reuse.
 pub struct BrowserPool {
     config: BrowserConfig,
     instances: RwLock<HashMap<String, Arc<Mutex<BrowserInstance>>>>,
+    /// Localhost SSRF-enforcing HTTP/CONNECT proxy that resolves DNS once,
+    /// validates every target IP, and connects directly to validated
+    /// `SocketAddr`s so host browsers cannot suffer DNS-rebinding TOCTOU races.
+    ssrf_proxy: tokio::sync::OnceCell<crate::ssrf_proxy::BrowserSsrfProxy>,
+    /// Container-reachable SSRF proxy (bound to `0.0.0.0:0` with a local/private
+    /// peer IP check) for sandboxed Docker/Podman/Apple Container browsers.
+    container_ssrf_proxy: tokio::sync::OnceCell<crate::ssrf_proxy::BrowserSsrfProxy>,
     #[cfg(feature = "metrics")]
     active_count: std::sync::atomic::AtomicUsize,
 }
@@ -126,9 +136,36 @@ impl BrowserPool {
         Self {
             config,
             instances: RwLock::new(HashMap::new()),
+            ssrf_proxy: tokio::sync::OnceCell::new(),
+            container_ssrf_proxy: tokio::sync::OnceCell::new(),
             #[cfg(feature = "metrics")]
             active_count: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Lazily start and return the URL of the pool's localhost SSRF proxy.
+    #[tracing::instrument(level = "debug", skip(self))]
+    async fn ssrf_proxy_url(&self) -> Result<String, Error> {
+        let allowed = self.config.allowed_domains.clone();
+        let proxy = self
+            .ssrf_proxy
+            .get_or_try_init(|| crate::ssrf_proxy::BrowserSsrfProxy::start(allowed))
+            .await?;
+        Ok(proxy.proxy_url())
+    }
+
+    /// Lazily start and return the listening port and credentials of the
+    /// container-reachable SSRF proxy.
+    #[tracing::instrument(level = "debug", skip(self))]
+    async fn container_ssrf_proxy_info(
+        &self,
+    ) -> Result<(u16, Option<crate::ssrf_proxy::ProxyCredentials>), Error> {
+        let allowed = self.config.allowed_domains.clone();
+        let proxy = self
+            .container_ssrf_proxy
+            .get_or_try_init(|| crate::ssrf_proxy::BrowserSsrfProxy::start_for_containers(allowed))
+            .await?;
+        Ok((proxy.port(), proxy.credentials()))
     }
 
     /// Get or create a browser instance for the given session ID.
@@ -241,6 +278,19 @@ impl BrowserPool {
             .new_page("about:blank")
             .await
             .map_err(|e| Error::LaunchFailed(e.to_string()))?;
+
+        // Install pre-request CDP Fetch interception before any navigation so
+        // HTTP redirects, link clicks, JS navigations, and subresources are
+        // validated against the URL/SSRF policy before transmission. Always
+        // fail closed so no browser engine can navigate without pre-request
+        // interception.
+        crate::request_guard::install_request_interceptor(
+            &page,
+            self.config.allowed_domains.clone(),
+            session_id,
+            inst.proxy_credentials.clone(),
+        )
+        .await?;
 
         // Explicitly set viewport on page to ensure it matches config
         // (browser-level viewport may not always be applied to new pages)
@@ -389,8 +439,15 @@ impl BrowserPool {
     }
 
     /// Launch a browser inside a container (sandboxed mode).
+    #[tracing::instrument(skip(self))]
     async fn launch_sandboxed_browser(&self, session_id: &str) -> Result<BrowserInstance, Error> {
         use crate::container;
+
+        // Start the container-reachable SSRF proxy so containerized Chromium
+        // resolves DNS and dials upstream targets strictly through our
+        // authenticated, DNS-pinning validator (closes DNS rebinding and
+        // popup/OOPIF gaps without exposing an unauthenticated LAN proxy).
+        let (ssrf_proxy_port, proxy_credentials) = self.container_ssrf_proxy_info().await?;
 
         // All container operations (CLI checks, image pulls, container start +
         // readiness polling) use synchronous `std::process::Command` and
@@ -460,18 +517,19 @@ impl BrowserPool {
             }
 
             // Start the container (includes readiness polling)
-            BrowserContainer::start_with_api_version(
-                &image,
-                &prefix,
-                vw,
-                vh,
-                low_mem,
+            BrowserContainer::start_with_options(&container::ContainerStartOptions {
+                image: &image,
+                container_prefix: &prefix,
+                viewport_width: vw,
+                viewport_height: vh,
+                low_memory_threshold_mb: low_mem,
                 session_timeout_ms,
-                profile_dir.as_deref(),
-                host_data_dir.as_deref(),
-                &container_host,
+                profile_dir: profile_dir.as_deref(),
+                host_data_dir: host_data_dir.as_deref(),
+                container_host: &container_host,
                 browserless_api_version,
-            )
+                ssrf_proxy_port: Some(ssrf_proxy_port),
+            })
             .map_err(|e| Error::LaunchFailed(format!("failed to start browser container: {e}")))
         })
         .await
@@ -563,6 +621,7 @@ impl BrowserPool {
             container: Some(container),
             child_process: None,
             kind: None,
+            proxy_credentials,
         })
     }
 
@@ -657,8 +716,22 @@ impl BrowserPool {
         }
         builder = builder.chrome_executable(selected.path.clone());
 
+        let mut has_custom_proxy = false;
         for arg in &self.config.chrome_args {
+            if arg.starts_with("--proxy-server") {
+                has_custom_proxy = true;
+            }
             builder = builder.arg(arg);
+        }
+
+        // Route all host browser connections through the local SSRF-enforcing
+        // proxy (including loopback via `<-loopback>`) so DNS is resolved and
+        // pinned once per connection, closing DNS-rebinding TOCTOU races.
+        if !has_custom_proxy {
+            let proxy_url = self.ssrf_proxy_url().await?;
+            builder = builder
+                .arg(format!("--proxy-server={proxy_url}"))
+                .arg("--proxy-bypass-list=<-loopback>");
         }
 
         // Set persistent profile directory if configured
@@ -738,6 +811,7 @@ impl BrowserPool {
             container: None,
             child_process: None,
             kind: Some(selected.kind),
+            proxy_credentials: None,
         })
     }
 
@@ -805,6 +879,7 @@ impl BrowserPool {
     }
 
     /// Single attempt to spawn a sidecar browser on a given port and connect via CDP.
+    #[tracing::instrument(level = "debug", skip(self, browser_path))]
     async fn try_launch_sidecar(
         &self,
         session_id: &str,
@@ -812,13 +887,24 @@ impl BrowserPool {
         browser_path: &std::path::Path,
         port: u16,
     ) -> Result<BrowserInstance, Error> {
+        let proxy_url = self.ssrf_proxy_url().await?;
+        let serve_args = spec.serve_args(&self.config, port, &proxy_url)?;
         let mut command = tokio::process::Command::new(browser_path);
         command
             .arg("serve")
+            .env("HTTP_PROXY", &proxy_url)
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .env("https_proxy", &proxy_url)
+            .env("all_proxy", &proxy_url)
+            .env("OBSCURA_PROXY", &proxy_url)
+            .env("NO_PROXY", "")
+            .env("no_proxy", "")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        for arg in spec.serve_args(&self.config, port) {
+        for arg in serve_args {
             command.arg(arg);
         }
         let mut child = command.spawn().map_err(|e| {
@@ -942,6 +1028,7 @@ impl BrowserPool {
             container: None,
             child_process: Some(child),
             kind: Some(spec.kind),
+            proxy_credentials: None,
         })
     }
 }
@@ -965,23 +1052,37 @@ impl SidecarBrowserSpec {
         }
     }
 
-    fn serve_args(self, config: &BrowserConfig, port: u16) -> Vec<String> {
+    fn serve_args(
+        self,
+        config: &BrowserConfig,
+        port: u16,
+        proxy_url: &str,
+    ) -> Result<Vec<String>, Error> {
         match self.kind {
             BrowserKind::Obscura => {
-                let mut args = Vec::with_capacity(3);
+                let mut args = Vec::with_capacity(5);
                 if config.obscura_stealth {
                     args.push("--stealth".to_string());
                 }
-                args.extend(["--port".to_string(), port.to_string()]);
-                args
+                args.extend([
+                    "--port".to_string(),
+                    port.to_string(),
+                    "--proxy".to_string(),
+                    proxy_url.to_string(),
+                ]);
+                Ok(args)
             },
-            BrowserKind::Lightpanda => vec![
+            BrowserKind::Lightpanda => Ok(vec![
                 "--host".to_string(),
                 "127.0.0.1".to_string(),
                 "--port".to_string(),
                 port.to_string(),
-            ],
-            _ => Vec::new(),
+                "--http_proxy".to_string(),
+                proxy_url.to_string(),
+            ]),
+            other => Err(Error::LaunchFailed(format!(
+                "sidecar browser {other} does not support process-level SSRF proxy enforcement"
+            ))),
         }
     }
 
@@ -1232,29 +1333,41 @@ mod tests {
     }
 
     #[test]
-    fn lightpanda_sidecar_uses_host_port_args_and_root_ws_endpoint() {
+    fn lightpanda_sidecar_uses_host_port_proxy_args_and_root_ws_endpoint() {
         let spec = sidecar_browser_spec(BrowserPreference::Lightpanda)
             .unwrap_or_else(|| panic!("expected Lightpanda sidecar spec"));
 
-        assert_eq!(spec.serve_args(&test_config(), 9222), vec![
-            "--host".to_string(),
-            "127.0.0.1".to_string(),
-            "--port".to_string(),
-            "9222".to_string(),
-        ]);
+        assert_eq!(
+            spec.serve_args(&test_config(), 9222, "http://127.0.0.1:45678")
+                .unwrap_or_else(|e| panic!("serve_args: {e}")),
+            vec![
+                "--host".to_string(),
+                "127.0.0.1".to_string(),
+                "--port".to_string(),
+                "9222".to_string(),
+                "--http_proxy".to_string(),
+                "http://127.0.0.1:45678".to_string(),
+            ]
+        );
         assert_eq!(spec.websocket_url(9222), "ws://127.0.0.1:9222");
     }
 
     #[test]
-    fn obscura_sidecar_enables_stealth_and_uses_browser_ws_endpoint() {
+    fn obscura_sidecar_enables_stealth_proxy_and_uses_browser_ws_endpoint() {
         let spec = sidecar_browser_spec(BrowserPreference::Obscura)
             .unwrap_or_else(|| panic!("expected Obscura sidecar spec"));
 
-        assert_eq!(spec.serve_args(&test_config(), 9222), vec![
-            "--stealth".to_string(),
-            "--port".to_string(),
-            "9222".to_string()
-        ]);
+        assert_eq!(
+            spec.serve_args(&test_config(), 9222, "http://127.0.0.1:45678")
+                .unwrap_or_else(|e| panic!("serve_args: {e}")),
+            vec![
+                "--stealth".to_string(),
+                "--port".to_string(),
+                "9222".to_string(),
+                "--proxy".to_string(),
+                "http://127.0.0.1:45678".to_string(),
+            ]
+        );
         assert_eq!(
             spec.websocket_url(9222),
             "ws://127.0.0.1:9222/devtools/browser"
@@ -1270,10 +1383,16 @@ mod tests {
             ..test_config()
         };
 
-        assert_eq!(spec.serve_args(&config, 9222), vec![
-            "--port".to_string(),
-            "9222".to_string()
-        ]);
+        assert_eq!(
+            spec.serve_args(&config, 9222, "http://127.0.0.1:45678")
+                .unwrap_or_else(|e| panic!("serve_args: {e}")),
+            vec![
+                "--port".to_string(),
+                "9222".to_string(),
+                "--proxy".to_string(),
+                "http://127.0.0.1:45678".to_string(),
+            ]
+        );
     }
 
     #[test]

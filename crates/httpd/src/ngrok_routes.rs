@@ -5,6 +5,7 @@ use {
         Json, Router,
         extract::State,
         http::StatusCode,
+        middleware::from_fn,
         response::IntoResponse,
         routing::{get, post},
     },
@@ -12,7 +13,10 @@ use {
     serde::Deserialize,
 };
 
-use crate::server::AppState;
+use crate::{
+    auth_middleware::{require_admin_middleware, require_read_middleware},
+    server::AppState,
+};
 
 const NGROK_CONFIG_INVALID: &str = "NGROK_CONFIG_INVALID";
 const NGROK_SAVE_FAILED: &str = "NGROK_SAVE_FAILED";
@@ -94,8 +98,14 @@ struct SaveNgrokConfigRequest {
 /// Build the ngrok API router.
 pub fn ngrok_router() -> Router<AppState> {
     Router::new()
-        .route("/status", get(status_handler))
-        .route("/config", post(save_config_handler))
+        .route(
+            "/status",
+            get(status_handler).route_layer(from_fn(require_read_middleware)),
+        )
+        .route(
+            "/config",
+            post(save_config_handler).route_layer(from_fn(require_admin_middleware)),
+        )
 }
 
 async fn status_handler(State(state): State<AppState>) -> impl IntoResponse {

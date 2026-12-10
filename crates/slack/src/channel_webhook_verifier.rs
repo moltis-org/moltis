@@ -56,29 +56,59 @@ fn is_trigger_id(value: &str) -> bool {
     !value.is_empty() && !value.contains(['%', char::REPLACEMENT_CHARACTER])
 }
 
+/// Maximum webhook body size scanned for JSON idempotency fields (matches the
+/// global 2 MiB HTTP request limit). Larger bodies fall back to a SHA-256
+/// digest key so oversized deliveries are still deduplicated.
+const MAX_IDEMPOTENCY_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum accepted deduplication key length.
+const MAX_IDEMPOTENCY_KEY_LEN: usize = 256;
+
+fn is_valid_idempotency_key(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_IDEMPOTENCY_KEY_LEN
+        && !value.bytes().any(|b| b.is_ascii_control())
+}
+
 /// Derive a dedupe key for a Slack callback.
 ///
 /// Each endpoint carries its own unique id, in decreasing order of specificity:
 /// Events API envelopes have `event_id` (JSON), slash commands have a top-level
 /// `trigger_id` (form), and interactions nest `trigger_id` inside the JSON
-/// `payload` field (form). Returning `None` means the callback cannot be
-/// deduplicated and will be admitted on every delivery.
+/// `payload` field (form). Bodies exceeding `MAX_IDEMPOTENCY_BODY_BYTES` fall
+/// back to a deterministic SHA-256 body digest so large deliveries cannot bypass
+/// deduplication.
 fn idempotency_key(body: &[u8]) -> Option<String> {
-    if let Some(event_id) = serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|value| value["event_id"].as_str().map(ToOwned::to_owned))
+    if body.len() > MAX_IDEMPOTENCY_BODY_BYTES {
+        return Some(moltis_channels::webhook_body_digest_key(body));
+    }
+
+    if let Some(event_id) = moltis_channels::extract_top_level_json_string_field(
+        body,
+        "event_id",
+        MAX_IDEMPOTENCY_BODY_BYTES,
+        MAX_IDEMPOTENCY_KEY_LEN,
+    )
+    .filter(|value| is_valid_idempotency_key(value))
     {
         return Some(event_id);
     }
 
-    if let Some(trigger_id) = form_value(body, "trigger_id").filter(|value| is_trigger_id(value)) {
+    if let Some(trigger_id) = form_value(body, "trigger_id")
+        .filter(|value| is_trigger_id(value) && is_valid_idempotency_key(value))
+    {
         return Some(trigger_id);
     }
 
     form_value(body, "payload")
-        .and_then(|payload| serde_json::from_str::<serde_json::Value>(&payload).ok())
-        .and_then(|value| value["trigger_id"].as_str().map(ToOwned::to_owned))
-        .filter(|value| is_trigger_id(value))
+        .and_then(|payload| {
+            moltis_channels::extract_top_level_json_string_field(
+                payload.as_bytes(),
+                "trigger_id",
+                MAX_IDEMPOTENCY_BODY_BYTES,
+                MAX_IDEMPOTENCY_KEY_LEN,
+            )
+        })
+        .filter(|value| is_trigger_id(value) && is_valid_idempotency_key(value))
 }
 
 impl ChannelWebhookVerifier for SlackChannelWebhookVerifier {
@@ -276,6 +306,26 @@ mod tests {
 
         let envelope = verifier.verify(&headers, body).unwrap();
         assert!(envelope.idempotency_key.is_none());
+    }
+
+    #[test]
+    fn oversized_or_invalid_idempotency_key_returns_none() {
+        let verifier = SlackChannelWebhookVerifier::new(Secret::new(TEST_SECRET.into()));
+        let long_id = "e".repeat(MAX_IDEMPOTENCY_KEY_LEN + 1);
+        let body = format!(r#"{{"type":"event_callback","event_id":"{long_id}"}}"#);
+        let headers = make_signed_headers(TEST_SECRET, "1700000000", body.as_bytes());
+        let envelope = verifier.verify(&headers, body.as_bytes()).unwrap();
+        assert!(envelope.idempotency_key.is_none());
+
+        let control_body = br#"{"type":"event_callback","event_id":"ev\n123"}"#;
+        let headers = make_signed_headers(TEST_SECRET, "1700000000", control_body);
+        let envelope = verifier.verify(&headers, control_body).unwrap();
+        assert!(envelope.idempotency_key.is_none());
+
+        let huge = vec![b' '; MAX_IDEMPOTENCY_BODY_BYTES + 1];
+        let digest_key = idempotency_key(&huge).unwrap();
+        assert!(digest_key.starts_with("sha256:"));
+        assert_eq!(idempotency_key(&huge).as_deref(), Some(digest_key.as_str()));
     }
 
     #[test]

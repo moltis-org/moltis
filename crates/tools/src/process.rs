@@ -15,8 +15,9 @@ use moltis_metrics::{counter, histogram, labels, tools as tools_metrics};
 use moltis_agents::tool_registry::AgentTool;
 
 use crate::{
-    exec::ExecOpts,
-    sandbox::{SandboxId, SandboxRouter},
+    approval::{ApprovalAction, ApprovalDecision, ApprovalManager},
+    exec::{ApprovalBroadcaster, ExecOpts},
+    sandbox::{Sandbox, SandboxId, SandboxRouter},
 };
 
 /// Regex pattern for valid tmux session names: only `[a-zA-Z0-9_-]`.
@@ -93,6 +94,26 @@ impl ProcessResult {
     }
 }
 
+enum ExecutionTarget {
+    IsolatedSandbox {
+        id: SandboxId,
+        backend: Arc<dyn Sandbox>,
+        image: String,
+    },
+    HostViaBackend {
+        id: SandboxId,
+        backend: Arc<dyn Sandbox>,
+        image: String,
+    },
+    HostDirect,
+}
+
+impl ExecutionTarget {
+    fn runs_on_host(&self) -> bool {
+        !matches!(self, Self::IsolatedSandbox { .. })
+    }
+}
+
 /// Tool for managing interactive/TUI processes via tmux inside the sandbox.
 ///
 /// The LLM can start long-running or interactive programs (htop, vim, etc.)
@@ -101,6 +122,9 @@ impl ProcessResult {
 #[derive(Default)]
 pub struct ProcessTool {
     sandbox_router: Option<Arc<SandboxRouter>>,
+    approval_manager: Option<Arc<ApprovalManager>>,
+    broadcaster: Option<Arc<dyn ApprovalBroadcaster>>,
+    fs_deny_policy: Option<Arc<crate::exec::ExecFsDenyPolicy>>,
 }
 
 impl ProcessTool {
@@ -114,35 +138,165 @@ impl ProcessTool {
         self
     }
 
-    /// Run a tmux command inside the sandbox container.
-    async fn run_tmux(
+    /// Attach approval gating for non-sandboxed (host) tmux execution.
+    pub fn with_approval(
+        mut self,
+        manager: Arc<ApprovalManager>,
+        broadcaster: Arc<dyn ApprovalBroadcaster>,
+    ) -> Self {
+        self.approval_manager = Some(manager);
+        self.broadcaster = Some(broadcaster);
+        self
+    }
+
+    /// Attach an argv-based path deny policy (`[tools.exec].fs_deny_paths`) for
+    /// container-less host tmux execution.
+    pub fn with_fs_deny_policy(mut self, policy: Arc<crate::exec::ExecFsDenyPolicy>) -> Self {
+        self.fs_deny_policy = Some(policy);
+        self
+    }
+
+    fn check_host_fs_policy(&self, target: &ExecutionTarget) -> anyhow::Result<()> {
+        if !target.runs_on_host() {
+            return Ok(());
+        }
+        if self
+            .sandbox_router
+            .as_ref()
+            .is_some_and(|r| !r.config().fs_allow_paths.is_empty())
+        {
+            return Err(anyhow::anyhow!(
+                "host tmux process tool is disabled when tools.exec.sandbox.fs_allow_paths is \
+                 configured because tmux delegates execution to a persistent server daemon \
+                 outside per-command Landlock confinement; use the exec tool or a container \
+                 sandbox instead"
+            ));
+        }
+        if self.fs_deny_policy.is_some() {
+            return Err(anyhow::anyhow!(
+                "host tmux process tool is disabled when tools.exec.fs_deny_paths is configured \
+                 because stateful tmux panes can assemble commands across separate keystrokes; \
+                 use the exec tool or a container sandbox instead"
+            ));
+        }
+        Ok(())
+    }
+
+    async fn resolve_target(&self, session_key: &str) -> ExecutionTarget {
+        if let Some(ref router) = self.sandbox_router
+            && router.is_sandboxed(session_key).await
+        {
+            let id = router.sandbox_id_for(session_key);
+            let backend = router.resolve_backend(session_key).await;
+            let image = router
+                .resolve_image_for_backend_nowait(session_key, None, backend.backend_name())
+                .await;
+            if backend.provides_fs_isolation() {
+                return ExecutionTarget::IsolatedSandbox { id, backend, image };
+            }
+            return ExecutionTarget::HostViaBackend { id, backend, image };
+        }
+        ExecutionTarget::HostDirect
+    }
+
+    /// Gate unsandboxed/host execution through the approval manager.
+    ///
+    /// Fails closed when no approval manager is attached so non-container
+    /// sessions can never spawn host commands without approval.
+    async fn require_host_approval(
         &self,
+        approval_command: &str,
+        inner_command: Option<&str>,
         session_key: &str,
+    ) -> anyhow::Result<()> {
+        let Some(manager) = &self.approval_manager else {
+            return Err(anyhow::anyhow!(
+                "host process execution denied: no approval manager configured; \
+                 enable sandbox or configure exec approval"
+            ));
+        };
+
+        let inner_needs = if let Some(inner) = inner_command {
+            manager.check_command(inner).await? == ApprovalAction::NeedsApproval
+        } else {
+            false
+        };
+        let outer_needs =
+            manager.check_command(approval_command).await? == ApprovalAction::NeedsApproval;
+
+        if !inner_needs && !outer_needs {
+            return Ok(());
+        }
+
+        info!(
+            command_bytes = approval_command.len(),
+            session_key, "host process command needs approval, waiting..."
+        );
+        let (request_id, receiver) = manager
+            .create_request(approval_command, Some(session_key))
+            .await;
+        if let Some(broadcaster) = &self.broadcaster
+            && let Err(error) = broadcaster
+                .broadcast_request(&request_id, approval_command, Some(session_key))
+                .await
+        {
+            warn!(%error, "failed to broadcast process approval request");
+        }
+
+        match manager.wait_for_decision(receiver).await {
+            ApprovalDecision::Approved => {
+                info!(
+                    command_bytes = approval_command.len(),
+                    "host process command approved"
+                );
+                Ok(())
+            },
+            ApprovalDecision::Denied => Err(anyhow::anyhow!(
+                "process command denied by user: {approval_command}"
+            )),
+            ApprovalDecision::Timeout => Err(anyhow::anyhow!(
+                "approval timed out for process command: {approval_command}"
+            )),
+        }
+    }
+
+    /// Run a tmux command against the resolved execution target.
+    async fn run_tmux_with_target(
+        &self,
+        target: &ExecutionTarget,
         tmux_args: &str,
         timeout_secs: u64,
     ) -> anyhow::Result<crate::exec::ExecResult> {
+        self.check_host_fs_policy(target)?;
         let command = format!("tmux {tmux_args}");
+        let working_dir = if target.runs_on_host() {
+            let dir = moltis_config::home_dir().unwrap_or_else(moltis_config::data_dir);
+            dir.is_dir().then_some(dir)
+        } else {
+            Some(std::path::PathBuf::from("/home/sandbox"))
+        };
         let opts = ExecOpts {
             timeout: std::time::Duration::from_secs(timeout_secs),
-            working_dir: Some(std::path::PathBuf::from("/home/sandbox")),
+            working_dir,
             ..Default::default()
         };
 
-        if let Some(ref router) = self.sandbox_router {
-            let is_sandboxed = router.is_sandboxed(session_key).await;
-            if is_sandboxed {
-                let id = router.sandbox_id_for(session_key);
-                let backend = router.resolve_backend(session_key).await;
-                let image = router
-                    .resolve_image_for_backend_nowait(session_key, None, backend.backend_name())
-                    .await;
-                backend.ensure_ready(&id, Some(&image)).await?;
-                return Ok(backend.exec(&id, &command, &opts).await?);
-            }
+        match target {
+            ExecutionTarget::IsolatedSandbox { id, backend, image } => {
+                backend.ensure_ready(id, Some(image)).await?;
+                if !backend.provides_fs_isolation() {
+                    return Err(anyhow::anyhow!(
+                        "sandbox backend changed isolation mode during preparation; retry the command"
+                    ));
+                }
+                Ok(backend.exec(id, &command, &opts).await?)
+            },
+            ExecutionTarget::HostViaBackend { id, backend, image } => {
+                backend.ensure_ready(id, Some(image)).await?;
+                Ok(backend.exec(id, &command, &opts).await?)
+            },
+            ExecutionTarget::HostDirect => Ok(crate::exec::exec_command(&command, &opts).await?),
         }
-
-        // Fallback: run directly on host (for non-sandboxed or no router).
-        Ok(crate::exec::exec_command(&command, &opts).await?)
     }
 
     /// Resolve the sandbox ID for a session key (for logging).
@@ -175,7 +329,21 @@ impl ProcessTool {
         let escaped_command = command.replace('\'', "'\\''");
         let tmux_cmd = format!("new-session -d -s '{name}' -x 200 -y 50 '{escaped_command}'");
 
-        match self.run_tmux(session_key, &tmux_cmd, 10).await {
+        let target = self.resolve_target(session_key).await;
+        if target.runs_on_host() {
+            if let Err(e) = self.check_host_fs_policy(&target) {
+                return ProcessResult::err(format!("failed to start tmux session: {e}"));
+            }
+            let approval_cmd = format!("tmux {tmux_cmd}");
+            if let Err(e) = self
+                .require_host_approval(&approval_cmd, Some(command), session_key)
+                .await
+            {
+                return ProcessResult::err(format!("failed to start tmux session: {e}"));
+            }
+        }
+
+        match self.run_tmux_with_target(&target, &tmux_cmd, 10).await {
             Ok(result) if result.exit_code == 0 => {
                 info!(session_name = %name, command, "tmux session started");
                 ProcessResult::ok(Some(name), Some("session started".into()))
@@ -201,8 +369,18 @@ impl ProcessTool {
         }
 
         let tmux_cmd = format!("capture-pane -t '{session_name}' -p");
+        let target = self.resolve_target(session_key).await;
+        if target.runs_on_host() {
+            let approval_cmd = format!("tmux {tmux_cmd}");
+            if let Err(e) = self
+                .require_host_approval(&approval_cmd, None, session_key)
+                .await
+            {
+                return ProcessResult::err(format!("failed to poll session: {e}"));
+            }
+        }
 
-        match self.run_tmux(session_key, &tmux_cmd, 10).await {
+        match self.run_tmux_with_target(&target, &tmux_cmd, 10).await {
             Ok(result) if result.exit_code == 0 => {
                 ProcessResult::ok(Some(session_name.into()), Some(result.stdout))
             },
@@ -234,8 +412,21 @@ impl ProcessTool {
         // Escape single quotes in key strings.
         let escaped_keys = keys.replace('\'', "'\\''");
         let tmux_cmd = format!("send-keys -t '{session_name}' '{escaped_keys}'");
+        let target = self.resolve_target(session_key).await;
+        if target.runs_on_host() {
+            if let Err(e) = self.check_host_fs_policy(&target) {
+                return ProcessResult::err(format!("failed to send keys: {e}"));
+            }
+            let approval_cmd = format!("tmux {tmux_cmd}");
+            if let Err(e) = self
+                .require_host_approval(&approval_cmd, Some(keys), session_key)
+                .await
+            {
+                return ProcessResult::err(format!("failed to send keys: {e}"));
+            }
+        }
 
-        match self.run_tmux(session_key, &tmux_cmd, 10).await {
+        match self.run_tmux_with_target(&target, &tmux_cmd, 10).await {
             Ok(result) if result.exit_code == 0 => {
                 debug!(session_name, keys, "keys sent");
                 ProcessResult::ok(Some(session_name.into()), Some("keys sent".into()))
@@ -267,12 +458,26 @@ impl ProcessTool {
         // Use tmux set-buffer + paste-buffer to avoid shell interpolation.
         let escaped_text = text.replace('\'', "'\\''");
         let set_cmd = format!("set-buffer '{escaped_text}'");
+        let paste_cmd = format!("paste-buffer -t '{session_name}'");
 
-        match self.run_tmux(session_key, &set_cmd, 10).await {
+        let target = self.resolve_target(session_key).await;
+        if target.runs_on_host() {
+            if let Err(e) = self.check_host_fs_policy(&target) {
+                return ProcessResult::err(format!("failed to paste: {e}"));
+            }
+            let approval_cmd = format!("tmux {set_cmd} && tmux {paste_cmd}");
+            if let Err(e) = self
+                .require_host_approval(&approval_cmd, Some(text), session_key)
+                .await
+            {
+                return ProcessResult::err(format!("failed to paste: {e}"));
+            }
+        }
+
+        match self.run_tmux_with_target(&target, &set_cmd, 10).await {
             Ok(result) if result.exit_code == 0 => {
                 // Now paste the buffer into the target session.
-                let paste_cmd = format!("paste-buffer -t '{session_name}'");
-                match self.run_tmux(session_key, &paste_cmd, 10).await {
+                match self.run_tmux_with_target(&target, &paste_cmd, 10).await {
                     Ok(r) if r.exit_code == 0 => {
                         debug!(session_name, "text pasted");
                         ProcessResult::ok(Some(session_name.into()), Some("text pasted".into()))
@@ -308,8 +513,18 @@ impl ProcessTool {
         }
 
         let tmux_cmd = format!("kill-session -t '{session_name}'");
+        let target = self.resolve_target(session_key).await;
+        if target.runs_on_host() {
+            let approval_cmd = format!("tmux {tmux_cmd}");
+            if let Err(e) = self
+                .require_host_approval(&approval_cmd, None, session_key)
+                .await
+            {
+                return ProcessResult::err(format!("failed to kill session: {e}"));
+            }
+        }
 
-        match self.run_tmux(session_key, &tmux_cmd, 10).await {
+        match self.run_tmux_with_target(&target, &tmux_cmd, 10).await {
             Ok(result) if result.exit_code == 0 => {
                 info!(session_name, "tmux session killed");
                 ProcessResult::ok(Some(session_name.into()), Some("session killed".into()))
@@ -327,7 +542,19 @@ impl ProcessTool {
     }
 
     async fn handle_list(&self, session_key: &str) -> ProcessResult {
-        match self.run_tmux(session_key, "list-sessions", 10).await {
+        let target = self.resolve_target(session_key).await;
+        if target.runs_on_host()
+            && let Err(e) = self
+                .require_host_approval("tmux list-sessions", None, session_key)
+                .await
+        {
+            return ProcessResult::err(format!("failed to list sessions: {e}"));
+        }
+
+        match self
+            .run_tmux_with_target(&target, "list-sessions", 10)
+            .await
+        {
             Ok(result) if result.exit_code == 0 => ProcessResult::ok(None, Some(result.stdout)),
             Ok(result) => {
                 // "no server running" is normal when there are no sessions.
@@ -486,371 +713,6 @@ impl AgentTool for ProcessTool {
     }
 }
 
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_valid_session_names() {
-        assert!(is_valid_session_name("my-session"));
-        assert!(is_valid_session_name("my_session"));
-        assert!(is_valid_session_name("session123"));
-        assert!(is_valid_session_name("a"));
-        assert!(is_valid_session_name("ABC-123_xyz"));
-    }
-
-    #[test]
-    fn test_invalid_session_names() {
-        assert!(!is_valid_session_name(""));
-        assert!(!is_valid_session_name("has space"));
-        assert!(!is_valid_session_name("has;semicolon"));
-        assert!(!is_valid_session_name("has'quote"));
-        assert!(!is_valid_session_name("has\"dquote"));
-        assert!(!is_valid_session_name("has$dollar"));
-        assert!(!is_valid_session_name("has`backtick"));
-        assert!(!is_valid_session_name("has|pipe"));
-        assert!(!is_valid_session_name("has&amp"));
-        assert!(!is_valid_session_name("path/traversal"));
-        assert!(!is_valid_session_name("dot.not.allowed"));
-    }
-
-    #[test]
-    fn test_session_name_too_long() {
-        let long_name: String = "a".repeat(65);
-        assert!(!is_valid_session_name(&long_name));
-        let max_name: String = "a".repeat(64);
-        assert!(is_valid_session_name(&max_name));
-    }
-
-    #[test]
-    fn test_generate_session_name() {
-        let name = generate_session_name();
-        assert!(name.starts_with("proc-"));
-        assert_eq!(name.len(), 13); // "proc-" (5) + 8 hex chars
-        assert!(is_valid_session_name(&name));
-
-        // Names are unique.
-        let name2 = generate_session_name();
-        assert_ne!(name, name2);
-    }
-
-    #[test]
-    fn test_process_result_ok() {
-        let result = ProcessResult::ok(Some("my-sess".into()), Some("output".into()));
-        assert!(result.success);
-        assert_eq!(result.session_name.as_deref(), Some("my-sess"));
-        assert_eq!(result.output.as_deref(), Some("output"));
-        assert!(result.error.is_none());
-    }
-
-    #[test]
-    fn test_process_result_err() {
-        let result = ProcessResult::err("something went wrong");
-        assert!(!result.success);
-        assert!(result.session_name.is_none());
-        assert!(result.output.is_none());
-        assert_eq!(result.error.as_deref(), Some("something went wrong"));
-    }
-
-    #[test]
-    fn test_process_result_serialization() {
-        // Ensure None fields are omitted from JSON.
-        let result = ProcessResult::ok(None, Some("output".into()));
-        let json = serde_json::to_value(&result).unwrap();
-        assert!(json.get("session_name").is_none());
-        assert!(json.get("error").is_none());
-        assert_eq!(json["success"], true);
-        assert_eq!(json["output"], "output");
-    }
-
-    #[test]
-    fn test_process_action_deserialize_start() {
-        let json = serde_json::json!({
-            "action": "start",
-            "command": "htop",
-            "session_name": "my-htop"
-        });
-        let action: ProcessAction = serde_json::from_value(json).unwrap();
-        match action {
-            ProcessAction::Start {
-                command,
-                session_name,
-            } => {
-                assert_eq!(command, "htop");
-                assert_eq!(session_name.as_deref(), Some("my-htop"));
-            },
-            _ => panic!("expected Start action"),
-        }
-    }
-
-    #[test]
-    fn test_process_action_deserialize_start_no_name() {
-        let json = serde_json::json!({
-            "action": "start",
-            "command": "python3"
-        });
-        let action: ProcessAction = serde_json::from_value(json).unwrap();
-        match action {
-            ProcessAction::Start {
-                command,
-                session_name,
-            } => {
-                assert_eq!(command, "python3");
-                assert!(session_name.is_none());
-            },
-            _ => panic!("expected Start action"),
-        }
-    }
-
-    #[test]
-    fn test_process_action_deserialize_start_empty_name() {
-        // LLMs often send "" instead of omitting — should deserialize as Some("").
-        let json = serde_json::json!({
-            "action": "start",
-            "command": "htop",
-            "session_name": ""
-        });
-        let action: ProcessAction = serde_json::from_value(json).unwrap();
-        match action {
-            ProcessAction::Start {
-                command,
-                session_name,
-            } => {
-                assert_eq!(command, "htop");
-                assert_eq!(session_name.as_deref(), Some(""));
-            },
-            _ => panic!("expected Start action"),
-        }
-    }
-
-    #[test]
-    fn test_process_action_deserialize_poll() {
-        let json = serde_json::json!({
-            "action": "poll",
-            "session_name": "my-htop"
-        });
-        let action: ProcessAction = serde_json::from_value(json).unwrap();
-        match action {
-            ProcessAction::Poll { session_name } => {
-                assert_eq!(session_name, "my-htop");
-            },
-            _ => panic!("expected Poll action"),
-        }
-    }
-
-    #[test]
-    fn test_process_action_deserialize_send_keys() {
-        let json = serde_json::json!({
-            "action": "send_keys",
-            "session_name": "repl",
-            "keys": "C-c"
-        });
-        let action: ProcessAction = serde_json::from_value(json).unwrap();
-        match action {
-            ProcessAction::SendKeys { session_name, keys } => {
-                assert_eq!(session_name, "repl");
-                assert_eq!(keys, "C-c");
-            },
-            _ => panic!("expected SendKeys action"),
-        }
-    }
-
-    #[test]
-    fn test_process_action_deserialize_paste() {
-        let json = serde_json::json!({
-            "action": "paste",
-            "session_name": "editor",
-            "text": "print('hello')\n"
-        });
-        let action: ProcessAction = serde_json::from_value(json).unwrap();
-        match action {
-            ProcessAction::Paste { session_name, text } => {
-                assert_eq!(session_name, "editor");
-                assert_eq!(text, "print('hello')\n");
-            },
-            _ => panic!("expected Paste action"),
-        }
-    }
-
-    #[test]
-    fn test_process_action_deserialize_kill() {
-        let json = serde_json::json!({
-            "action": "kill",
-            "session_name": "old-session"
-        });
-        let action: ProcessAction = serde_json::from_value(json).unwrap();
-        match action {
-            ProcessAction::Kill { session_name } => {
-                assert_eq!(session_name, "old-session");
-            },
-            _ => panic!("expected Kill action"),
-        }
-    }
-
-    #[test]
-    fn test_process_action_deserialize_list() {
-        let json = serde_json::json!({ "action": "list" });
-        let action: ProcessAction = serde_json::from_value(json).unwrap();
-        assert!(matches!(action, ProcessAction::List));
-    }
-
-    #[test]
-    fn test_process_action_invalid_action() {
-        let json = serde_json::json!({ "action": "invalid" });
-        let result: Result<ProcessAction, _> = serde_json::from_value(json);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_process_action_missing_required_field() {
-        // start without command
-        let json = serde_json::json!({ "action": "start" });
-        let result: Result<ProcessAction, _> = serde_json::from_value(json);
-        assert!(result.is_err());
-
-        // poll without session_name
-        let json = serde_json::json!({ "action": "poll" });
-        let result: Result<ProcessAction, _> = serde_json::from_value(json);
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_process_tool_schema() {
-        let tool = ProcessTool::new();
-        assert_eq!(tool.name(), "process");
-        assert!(!tool.description().is_empty());
-
-        let schema = tool.parameters_schema();
-        assert_eq!(schema["type"], "object");
-        assert!(schema["properties"]["action"].is_object());
-        assert!(schema["properties"]["command"].is_object());
-        assert!(schema["properties"]["session_name"].is_object());
-        assert!(schema["properties"]["keys"].is_object());
-        assert!(schema["properties"]["text"].is_object());
-    }
-
-    #[tokio::test]
-    async fn test_process_tool_invalid_params() {
-        let tool = ProcessTool::new();
-        let result = tool
-            .execute(serde_json::json!({ "action": "bogus" }))
-            .await
-            .unwrap();
-        assert!(!result["success"].as_bool().unwrap());
-        assert!(
-            result["error"]
-                .as_str()
-                .unwrap()
-                .contains("invalid parameters")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_process_tool_invalid_session_name_on_poll() {
-        let tool = ProcessTool::new();
-        let result = tool
-            .execute(serde_json::json!({
-                "action": "poll",
-                "session_name": "bad;name"
-            }))
-            .await
-            .unwrap();
-        assert!(!result["success"].as_bool().unwrap());
-        assert!(
-            result["error"]
-                .as_str()
-                .unwrap()
-                .contains("invalid session_name")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_process_tool_invalid_session_name_on_send_keys() {
-        let tool = ProcessTool::new();
-        let result = tool
-            .execute(serde_json::json!({
-                "action": "send_keys",
-                "session_name": "has space",
-                "keys": "Enter"
-            }))
-            .await
-            .unwrap();
-        assert!(!result["success"].as_bool().unwrap());
-        assert!(
-            result["error"]
-                .as_str()
-                .unwrap()
-                .contains("invalid session_name")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_process_tool_invalid_session_name_on_paste() {
-        let tool = ProcessTool::new();
-        let result = tool
-            .execute(serde_json::json!({
-                "action": "paste",
-                "session_name": "a|b",
-                "text": "hello"
-            }))
-            .await
-            .unwrap();
-        assert!(!result["success"].as_bool().unwrap());
-        assert!(
-            result["error"]
-                .as_str()
-                .unwrap()
-                .contains("invalid session_name")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_process_tool_invalid_session_name_on_kill() {
-        let tool = ProcessTool::new();
-        let result = tool
-            .execute(serde_json::json!({
-                "action": "kill",
-                "session_name": "$(whoami)"
-            }))
-            .await
-            .unwrap();
-        assert!(!result["success"].as_bool().unwrap());
-        assert!(
-            result["error"]
-                .as_str()
-                .unwrap()
-                .contains("invalid session_name")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_process_tool_list_no_sandbox() {
-        // Without a sandbox router, list runs tmux on the host.
-        // This may or may not have tmux installed, so we just check
-        // the result is valid JSON with success or error.
-        let tool = ProcessTool::new();
-        let result = tool
-            .execute(serde_json::json!({ "action": "list" }))
-            .await
-            .unwrap();
-        // Should always return valid JSON with a success field.
-        assert!(result.get("success").is_some());
-    }
-
-    #[tokio::test]
-    async fn test_process_tool_start_without_command() {
-        let tool = ProcessTool::new();
-        let result = tool
-            .execute(serde_json::json!({ "action": "start" }))
-            .await
-            .unwrap();
-        assert!(!result["success"].as_bool().unwrap());
-        assert!(
-            result["error"]
-                .as_str()
-                .unwrap()
-                .contains("invalid parameters")
-        );
-    }
-}
+#[path = "process_tests.rs"]
+mod tests;

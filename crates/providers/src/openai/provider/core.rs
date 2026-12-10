@@ -255,13 +255,15 @@ impl OpenAiProvider {
         use moltis_agents::model::ReasoningEffort;
         match self.capabilities.reasoning_effort_policy {
             ReasoningEffortPolicy::Unsupported => None,
-            ReasoningEffortPolicy::DeepSeek => self.reasoning_effort.map(|e| match e {
-                ReasoningEffort::Minimal
-                | ReasoningEffort::Low
-                | ReasoningEffort::Medium
-                | ReasoningEffort::High => "high",
-                ReasoningEffort::ExtraHigh | ReasoningEffort::Max => "max",
-            }),
+            ReasoningEffortPolicy::DeepSeek | ReasoningEffortPolicy::Zai => {
+                self.reasoning_effort.map(|e| match e {
+                    ReasoningEffort::Minimal | ReasoningEffort::Low => "low",
+                    ReasoningEffort::Medium
+                    | ReasoningEffort::High
+                    | ReasoningEffort::ExtraHigh => "high",
+                    ReasoningEffort::Max => "max",
+                })
+            },
             ReasoningEffortPolicy::KimiMax => self.reasoning_effort.map(|_| "max"),
             ReasoningEffortPolicy::MiniMax if capability_model_id(&self.model) == "MiniMax-M4" => {
                 self.reasoning_effort.map(|effort| match effort {
@@ -303,7 +305,7 @@ impl OpenAiProvider {
             body["reasoning_effort"] = serde_json::json!(effort);
             if matches!(
                 self.capabilities.reasoning_effort_policy,
-                ReasoningEffortPolicy::DeepSeek
+                ReasoningEffortPolicy::DeepSeek | ReasoningEffortPolicy::Zai
             ) {
                 body["thinking"] = serde_json::json!({ "type": "enabled" });
             }
@@ -344,9 +346,11 @@ impl OpenAiProvider {
 
     fn wire_api_for_request(&self, has_tools: bool) -> WireApi {
         if matches!(self.wire_api, WireApi::Responses)
+            || self.model_capabilities.requires_responses_api
             || (self.capabilities.responses_required_for_reasoning_tools
-                && self.reasoning_effort.is_some()
-                && has_tools)
+                && has_tools
+                && (self.reasoning_effort.is_some()
+                    || crate::model_capabilities::is_gpt6_or_newer(&self.model)))
         {
             WireApi::Responses
         } else {
@@ -720,19 +724,51 @@ mod tests {
     }
 
     #[test]
-    fn compatible_provider_does_not_switch_wire_api_implicitly() {
-        let mut provider = OpenAiProvider::new_with_name(
-            secrecy::Secret::new("test-key".to_string()),
-            "gpt-5.6-sol".to_string(),
-            "https://example.com/v1".to_string(),
-            "custom-openai".to_string(),
-        );
-        provider.reasoning_effort = Some(ReasoningEffort::High);
+    fn openai_gpt_6_with_tools_uses_responses_api_even_without_explicit_effort() {
+        for model in ["gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astra"] {
+            let provider = OpenAiProvider::new(
+                secrecy::Secret::new("test-key".to_string()),
+                model.to_string(),
+                "https://api.openai.com/v1".to_string(),
+            );
 
-        assert_eq!(
-            provider.wire_api_for_request(true),
-            WireApi::ChatCompletions
-        );
+            assert_eq!(
+                provider.wire_api_for_request(true),
+                WireApi::Responses,
+                "{model} with tools should route to Responses API"
+            );
+            assert_eq!(
+                provider.wire_api_for_request(false),
+                WireApi::ChatCompletions,
+                "{model} without tools keeps default ChatCompletions"
+            );
+
+            let explicit_responses = provider.with_wire_api(WireApi::Responses);
+            assert_eq!(
+                explicit_responses.wire_api_for_request(false),
+                WireApi::Responses,
+                "{model} with explicit wire_api=responses always uses Responses"
+            );
+        }
+    }
+
+    #[test]
+    fn compatible_provider_does_not_switch_wire_api_implicitly() {
+        for model in ["gpt-5.6-sol", "gpt-6-luna"] {
+            let mut provider = OpenAiProvider::new_with_name(
+                secrecy::Secret::new("test-key".to_string()),
+                model.to_string(),
+                "https://example.com/v1".to_string(),
+                "custom-openai".to_string(),
+            );
+            provider.reasoning_effort = Some(ReasoningEffort::High);
+
+            assert_eq!(
+                provider.wire_api_for_request(true),
+                WireApi::ChatCompletions,
+                "{model}"
+            );
+        }
     }
 
     #[test]

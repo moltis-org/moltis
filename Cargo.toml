@@ -198,7 +198,7 @@ version      = "0.1.0"
 
 [workspace.dependencies]
 # APNS
-a2 = { default-features = false, features = ["ring"], version = "0.10" }
+apns-h2 = { default-features = false, features = ["aws-lc-rs"], version = "0.11" }
 # Async runtime
 agent-client-protocol = "0.10.2"
 tokio                 = { features = ["full"], version = "1" }
@@ -256,7 +256,7 @@ serde_yaml        = "0.9"
 tokio-tungstenite = "0.26"
 toml              = "0.8"
 toml_edit         = "0.22"
-zip               = { default-features = false, features = ["deflate"], version = "2" }
+zip               = { default-features = false, features = ["deflate"], version = "9.9" }
 # LLM provider crates (optional, behind feature flags)
 async-openai    = { features = ["chat-completion"], version = "0.32" }
 base64          = "0.22"
@@ -287,10 +287,10 @@ regex               = "1"
 ring                = "0.17"
 rustix              = { features = ["fs"], version = "1.1" }
 secrecy             = { features = ["serde"], version = "0.8" }
-serenity            = { features = ["cache", "client", "gateway", "model", "rustls_backend"], version = "0.12" }
+serenity            = { default-features = false, features = ["cache", "client", "gateway", "model", "native_tls_backend"], version = "0.12" }
 sha1                = "0.10"
 sha2                = "0.10"
-slack-morphism      = { features = ["axum", "hyper"], version = "2.20" }
+slack-morphism      = { features = ["axum", "hyper"], version = "2.28" }
 sled                = "0.34"
 sysinfo             = "0.34"
 teloxide            = { features = ["macros"], version = "0.17" }
@@ -307,7 +307,7 @@ qrcode = "0.14"
 # TLS / certificate generation
 axum-server              = { features = ["tls-rustls"], version = "0.7" }
 rcgen                    = "0.13"
-rustls                   = { features = ["ring"], version = "0.23" }
+rustls                   = { features = ["ring"], version = "0.23.46" }
 rustls-pemfile           = "2"
 rustls-platform-verifier = "0.6"
 time                     = { features = ["serde-human-readable"], version = "0.3" }
@@ -381,9 +381,10 @@ grep-searcher         = "0.1"
 ignore                = "0.4"
 include_dir           = "0.7"
 json5                 = "0.4"
+landlock              = "0.4.8"
 mail-parser           = "0.11.6"
 notify-debouncer-full = "0.7"
-pdf-extract           = "0.10"
+pdf-extract           = "0.12"
 portable-pty          = "0.9"
 rstest                = "0.25"
 serial_test           = "3"
@@ -391,8 +392,8 @@ shell-words           = "1"
 tar                   = "0.4"
 tempfile              = "3"
 walkdir               = "2"
-wasmtime              = { features = ["component-model"], version = "36" }
-wasmtime-wasi         = "36"
+wasmtime              = { features = ["component-model"], version = "36.0.24" }
+wasmtime-wasi         = "36.0.24"
 which                 = "8"
 wiremock              = "0.6"
 wit-bindgen           = "0.41"

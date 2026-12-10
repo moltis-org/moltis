@@ -67,6 +67,15 @@ pub(crate) async fn deliver_channel_replies(
     }
 }
 
+/// Whether `session_key` uses a known channel prefix (`<channel_type>:...`).
+pub(crate) fn is_channel_session_key(session_key: &str) -> bool {
+    session_key.split_once(':').is_some_and(|(prefix, _)| {
+        moltis_channels::ChannelType::ALL
+            .iter()
+            .any(|ct| ct.as_str() == prefix)
+    })
+}
+
 async fn deliver_channel_replies_inner(
     state: &Arc<dyn ChatRuntime>,
     activity_id: &str,
@@ -92,9 +101,8 @@ async fn deliver_channel_replies_inner(
     } else {
         targets = drained_targets;
     }
-    let is_channel_session = session_key.starts_with("telegram:")
-        || session_key.starts_with("msteams:")
-        || session_key.starts_with("discord:");
+    let is_channel_session =
+        is_channel_session_key(session_key) || !targets.is_empty() || !streamed_targets.is_empty();
     if targets.is_empty() && streamed_targets.is_empty() {
         let _ = state.drain_channel_status_log(session_key).await;
         if is_channel_session {

@@ -34,12 +34,60 @@ pub(crate) fn managed_container_name(
     router: Option<&SandboxRouter>,
     name: &str,
 ) -> bool {
+    if !moltis_tools::sandbox::is_valid_container_name(name) {
+        return false;
+    }
     managed_container_prefixes(config, router)
         .iter()
         .any(|prefix| {
             name.starts_with(prefix)
                 || moltis_tools::sandbox::has_apple_container_prefix(name, prefix)
         })
+}
+
+pub(crate) enum ManagedContainerError {
+    NotFound,
+    Runtime(String),
+}
+
+/// Resolve a caller-supplied container name against live managed containers
+/// reported by the local runtime so container CLI commands never receive
+/// raw HTTP path strings.
+async fn resolve_managed_container_name(
+    config: &moltis_config::MoltisConfig,
+    router: Option<&SandboxRouter>,
+    name: &str,
+) -> Result<Option<String>, ManagedContainerError> {
+    let prefixes = managed_container_prefixes(config, router);
+    moltis_tools::sandbox::find_managed_container_name(&prefixes, name)
+        .await
+        .map_err(|e| ManagedContainerError::Runtime(e.to_string()))
+}
+
+pub(crate) async fn stop_managed_container(
+    config: &moltis_config::MoltisConfig,
+    router: Option<&SandboxRouter>,
+    name: &str,
+) -> Result<(), ManagedContainerError> {
+    let Some(resolved) = resolve_managed_container_name(config, router, name).await? else {
+        return Err(ManagedContainerError::NotFound);
+    };
+    moltis_tools::sandbox::stop_container(&resolved)
+        .await
+        .map_err(|e| ManagedContainerError::Runtime(e.to_string()))
+}
+
+pub(crate) async fn remove_managed_container(
+    config: &moltis_config::MoltisConfig,
+    router: Option<&SandboxRouter>,
+    name: &str,
+) -> Result<(), ManagedContainerError> {
+    let Some(resolved) = resolve_managed_container_name(config, router, name).await? else {
+        return Ok(());
+    };
+    moltis_tools::sandbox::remove_container(&resolved)
+        .await
+        .map_err(|e| ManagedContainerError::Runtime(e.to_string()))
 }
 
 #[cfg(test)]
@@ -79,5 +127,26 @@ mod tests {
         assert_eq!(managed_container_prefixes(&config, None), vec![
             "moltis-browser"
         ]);
+    }
+
+    #[test]
+    fn rejects_invalid_container_names_even_with_valid_prefix() {
+        let config = moltis_config::MoltisConfig::default();
+        assert!(managed_container_name(
+            &config,
+            None,
+            "moltis-sandbox-session-1"
+        ));
+        for bad in [
+            "-moltis-sandbox",
+            "moltis-sandbox --all",
+            "moltis-sandbox\n--force",
+            "moltis-sandbox;id",
+        ] {
+            assert!(
+                !managed_container_name(&config, None, bad),
+                "should reject {bad:?}"
+            );
+        }
     }
 }

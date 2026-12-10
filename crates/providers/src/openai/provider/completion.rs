@@ -165,7 +165,8 @@ impl OpenAiProvider {
         let mut body = serde_json::json!({
             "model": self.model,
             "input": input,
-            "max_output_tokens": 1,
+            // OpenAI's Responses API enforces a minimum of 16 for max_output_tokens.
+            "max_output_tokens": 16,
         });
 
         if let Some(instructions) = instructions {
@@ -295,14 +296,20 @@ impl OpenAiProvider {
         self.timed_probe_chat_completions().await
     }
 
-    /// Run `probe_chat_completions()` with the configured `probe_timeout()`.
+    /// Run the configured wire API probe with the configured `probe_timeout()`.
     async fn timed_probe_chat_completions(&self) -> anyhow::Result<()> {
         let timeout = self.probe_timeout_duration();
-        tokio::time::timeout(timeout, self.probe_chat_completions())
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!("Connection timed out after {} seconds", timeout.as_secs())
-            })?
+        let fut = async {
+            match self.wire_api {
+                moltis_config::schema::WireApi::Responses => self.probe_responses().await,
+                moltis_config::schema::WireApi::ChatCompletions => {
+                    self.probe_chat_completions().await
+                },
+            }
+        };
+        tokio::time::timeout(timeout, fut).await.map_err(|_| {
+            anyhow::anyhow!("Connection timed out after {} seconds", timeout.as_secs())
+        })?
     }
 
     pub(crate) fn probe_timeout_duration(&self) -> Duration {
@@ -384,14 +391,15 @@ impl OpenAiProvider {
 
         let message = &resp["choices"][0]["message"];
 
-        let text = message["content"].as_str().and_then(|s| {
-            let (visible, _thinking) = strip_think_tags(s);
-            if visible.is_empty() {
-                None
-            } else {
-                Some(visible)
-            }
-        });
+        let (visible, thinking) = message["content"]
+            .as_str()
+            .map(strip_think_tags)
+            .unwrap_or_default();
+        let text = (!visible.is_empty()).then_some(visible);
+        let reasoning = message["reasoning_content"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| (!thinking.is_empty()).then_some(thinking));
         let mut tool_calls = parse_tool_calls(message);
         normalize_tool_call_arguments_from_schemas(&mut tool_calls, tools);
 
@@ -399,6 +407,7 @@ impl OpenAiProvider {
 
         Ok(CompletionResponse {
             text,
+            reasoning,
             tool_calls,
             usage,
         })
@@ -551,6 +560,7 @@ impl OpenAiProvider {
             .collect();
 
         Ok(CompletionResponse {
+            reasoning: None,
             text,
             tool_calls,
             usage: Usage::from_input_tokens(

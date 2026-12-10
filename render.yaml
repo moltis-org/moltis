@@ -3,7 +3,7 @@ services:
     name: moltis
     runtime: image
     image:
-      url: ghcr.io/moltis-org/moltis:20261019.01
+      url: ghcr.io/moltis-org/moltis:20261023.01
     plan: free
     healthCheckPath: /health
     envVars:
@@ -15,6 +15,10 @@ services:
         value: /tmp/moltis
       - key: MOLTIS_BEHIND_PROXY
         value: "true"
+      # Required: set in the Render dashboard to your reverse proxy IP/CIDR.
+      # Do not trust all of 10.0.0.0/8 when other services share your Render private network.
+      - key: MOLTIS_TRUSTED_PROXIES
+        sync: false
       - key: MOLTIS_DEPLOY_PLATFORM
         value: render
     dockerCommand: moltis --bind 0.0.0.0 --port 10000 --no-tls

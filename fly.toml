@@ -1,5 +1,5 @@
 [build]
-image = 'ghcr.io/moltis-org/moltis:20261019.01'
+image = 'ghcr.io/moltis-org/moltis:20261023.01'
 
 [env]
 MOLTIS_BEHIND_PROXY    = 'true'
@@ -7,6 +7,10 @@ MOLTIS_CONFIG_DIR      = '/data/config'
 MOLTIS_DATA_DIR        = '/data'
 MOLTIS_DEPLOY_PLATFORM = 'flyio'
 MOLTIS_NO_TLS          = 'true'
+# Required before deploy: set MOLTIS_TRUSTED_PROXIES via
+# `fly secrets set MOLTIS_TRUSTED_PROXIES=<proxy-ip-or-cidr>` to the exact proxy IP/CIDR
+# fronting this machine. Startup fails closed when MOLTIS_BEHIND_PROXY=true on 0.0.0.0
+# without explicit trusted proxies, rather than trusting entire shared subnets (172.16.0.0/12, fdaa::/16).
 
 [processes]
 app = '--bind 0.0.0.0 --port 8080 --no-tls'

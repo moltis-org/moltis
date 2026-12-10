@@ -13,13 +13,11 @@ use {
 
 use moltis_agents::model::{
     AgentToolControls, ChatMessage, CompletionResponse, InputTokenAccounting, LlmProvider,
-    ReasoningEffort, StreamEvent, ToolCall, Usage, UserContent,
-    decode_tool_call_arguments_from_str,
+    ReasoningEffort, StreamEvent, ToolCall, Usage, decode_tool_call_arguments_from_str,
 };
 
-use crate::openai_compat::to_responses_api_tools;
-
 mod catalog;
+mod request;
 
 pub use catalog::{
     available_models, default_model_catalog, has_stored_tokens, live_models, start_model_discovery,
@@ -40,6 +38,7 @@ pub struct OpenAiCodexProvider {
     token_store: TokenStore,
     stream_transport: ProviderStreamTransport,
     reasoning_effort: Option<ReasoningEffort>,
+    cache_retention: moltis_config::CacheRetention,
 }
 
 fn codex_done_arguments(evt: &serde_json::Value) -> Option<&str> {
@@ -86,6 +85,7 @@ impl OpenAiCodexProvider {
             token_store: TokenStore::new(),
             stream_transport,
             reasoning_effort: None,
+            cache_retention: moltis_config::CacheRetention::Short,
         }
     }
 
@@ -100,10 +100,17 @@ impl OpenAiCodexProvider {
         }
     }
 
+    #[must_use]
+    pub fn with_cache_retention(mut self, cache_retention: moltis_config::CacheRetention) -> Self {
+        self.cache_retention = cache_retention;
+        self
+    }
+
     /// Add `reasoning.effort` to a Responses-API request body when an effort
-    /// is configured. GPT-5 family models accept `minimal`, `low`, `medium`,
-    /// `high`, `xhigh`, and `max` (matching the current Codex model catalog).
-    fn apply_reasoning(&self, body: &mut serde_json::Value) {
+    /// is configured. GPT-5 and GPT-6 family models accept `minimal`, `low`,
+    /// `medium`, `high`, `xhigh`, and `max` (matching the current Codex model
+    /// catalog).
+    pub(super) fn apply_reasoning(&self, body: &mut serde_json::Value) {
         if let Some(effort) = self.reasoning_effort {
             body["reasoning"]["effort"] = serde_json::json!(effort.as_str());
         }
@@ -258,107 +265,9 @@ impl OpenAiCodexProvider {
         anyhow::bail!("missing chatgpt account id in OAuth tokens")
     }
 
+    #[cfg(test)]
     fn convert_messages(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
-        messages
-            .iter()
-            .flat_map(|msg| {
-                match msg {
-                    ChatMessage::System { .. } => {
-                        // System messages are extracted as instructions; skip here
-                        vec![]
-                    },
-                    ChatMessage::User { content, .. } => {
-                        let content_blocks = match content {
-                            UserContent::Text(t) => {
-                                vec![serde_json::json!({"type": "input_text", "text": t})]
-                            },
-                            UserContent::Multimodal(parts) => {
-                                debug!(
-                                    parts = parts.len(),
-                                    "codex convert_messages: multimodal user content"
-                                );
-                                parts
-                                    .iter()
-                                    .map(|p| match p {
-                                        moltis_agents::model::ContentPart::Text(t) => {
-                                            serde_json::json!({"type": "input_text", "text": t})
-                                        },
-                                        moltis_agents::model::ContentPart::Image {
-                                            media_type,
-                                            data,
-                                        } => {
-                                            let data_uri =
-                                                format!("data:{media_type};base64,{data}");
-                                            debug!(
-                                                media_type,
-                                                data_len = data.len(),
-                                                "codex convert_messages: including input_image"
-                                            );
-                                            serde_json::json!({
-                                                "type": "input_image",
-                                                "image_url": data_uri,
-                                            })
-                                        },
-                                    })
-                                    .collect()
-                            },
-                        };
-                        vec![serde_json::json!({
-                            "role": "user",
-                            "content": content_blocks,
-                        })]
-                    },
-                    ChatMessage::Assistant {
-                        content,
-                        tool_calls,
-                        ..
-                    } => {
-                        if !tool_calls.is_empty() {
-                            let mut items: Vec<serde_json::Value> = vec![];
-                            for tc in tool_calls {
-                                items.push(serde_json::json!({
-                                    "type": "function_call",
-                                    "call_id": tc.id,
-                                    "name": tc.name,
-                                    "arguments": tc.arguments.to_string(),
-                                }));
-                            }
-                            // Also include text content if present
-                            if let Some(text) = content
-                                && !text.is_empty()
-                            {
-                                items.insert(
-                                    0,
-                                    serde_json::json!({
-                                        "type": "message",
-                                        "role": "assistant",
-                                        "content": [{"type": "output_text", "text": text}]
-                                    }),
-                                );
-                            }
-                            items
-                        } else {
-                            let text = content.as_deref().unwrap_or("");
-                            vec![serde_json::json!({
-                                "type": "message",
-                                "role": "assistant",
-                                "content": [{"type": "output_text", "text": text}]
-                            })]
-                        }
-                    },
-                    ChatMessage::Tool {
-                        tool_call_id,
-                        content,
-                    } => {
-                        vec![serde_json::json!({
-                            "type": "function_call_output",
-                            "call_id": tool_call_id,
-                            "output": content,
-                        })]
-                    },
-                }
-            })
-            .collect()
+        crate::openai_compat::to_responses_input(messages)
     }
 
     async fn post_responses_request(
@@ -439,6 +348,7 @@ impl LlmProvider for OpenAiCodexProvider {
             token_store: self.token_store.clone(),
             stream_transport: self.stream_transport,
             reasoning_effort: Some(effort),
+            cache_retention: self.cache_retention,
         }))
     }
 
@@ -463,37 +373,7 @@ impl LlmProvider for OpenAiCodexProvider {
         let token = tokens.access_token.expose_secret().clone();
         let account_id = Self::resolve_account_id(&tokens)?;
 
-        // Extract system message as instructions; pass the rest as input
-        let instructions = messages
-            .iter()
-            .find_map(|m| match m {
-                ChatMessage::System { content } => Some(content.as_str()),
-                _ => None,
-            })
-            .unwrap_or("You are a helpful assistant.");
-        let non_system: Vec<ChatMessage> = messages
-            .iter()
-            .filter(|m| !matches!(m, ChatMessage::System { .. }))
-            .cloned()
-            .collect();
-        let input = Self::convert_messages(&non_system);
-
-        // The Codex API requires stream=true, so we stream and collect.
-        let mut body = serde_json::json!({
-            "model": self.model,
-            "store": false,
-            "stream": true,
-            "input": input,
-            "instructions": instructions,
-            "text": {"verbosity": "medium"},
-            "include": ["reasoning.encrypted_content"],
-        });
-        self.apply_reasoning(&mut body);
-
-        if !tools.is_empty() {
-            body["tools"] = serde_json::Value::Array(to_responses_api_tools(tools));
-        }
-        crate::openai::provider::core::apply_openai_responses_tool_choice(&mut body, options)?;
+        let body = self.build_responses_request_body(messages, tools, options)?;
 
         trace!(
             body_bytes = serde_json::to_vec(&body).map_or(0, |value| value.len()),
@@ -607,6 +487,7 @@ impl LlmProvider for OpenAiCodexProvider {
         };
 
         Ok(CompletionResponse {
+            reasoning: None,
             text,
             tool_calls,
             usage: Usage::from_input_tokens(
@@ -669,38 +550,13 @@ impl LlmProvider for OpenAiCodexProvider {
             };
             let token = tokens.access_token.expose_secret().clone();
 
-            let instructions = messages
-                .iter()
-                .find_map(|m| match m {
-                    ChatMessage::System { content } => Some(content.clone()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "You are a helpful assistant.".to_string());
-            let non_system: Vec<ChatMessage> = messages
-                .iter()
-                .filter(|m| !matches!(m, ChatMessage::System { .. }))
-                .cloned()
-                .collect();
-            let input = Self::convert_messages(&non_system);
-
-            let mut body = serde_json::json!({
-                "model": self.model,
-                "store": false,
-                "stream": true,
-                "input": input,
-                "instructions": instructions,
-                "text": {"verbosity": "medium"},
-                "include": ["reasoning.encrypted_content"],
-            });
-            self.apply_reasoning(&mut body);
-
-            if !tools.is_empty() {
-                body["tools"] = serde_json::Value::Array(to_responses_api_tools(&tools));
-            }
-            if let Err(error) = crate::openai::provider::core::apply_openai_responses_tool_choice(&mut body, &options) {
-                yield StreamEvent::Error(error.to_string());
-                return;
-            }
+            let body = match self.build_responses_request_body(&messages, &tools, &options) {
+                Ok(body) => body,
+                Err(error) => {
+                    yield StreamEvent::Error(error.to_string());
+                    return;
+                }
+            };
 
             info!(
                 model = %self.model,
@@ -1377,7 +1233,14 @@ mod tests {
     #[test]
     fn default_codex_models_includes_latest() {
         let ids: Vec<&str> = DEFAULT_CODEX_MODELS.iter().map(|(id, _)| *id).collect();
-        for model_id in ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"] {
+        for model_id in [
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6-luna",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
+        ] {
             assert!(ids.contains(&model_id), "missing {model_id} in defaults");
         }
         assert!(ids.contains(&"gpt-5.4"), "missing gpt-5.4 in defaults");

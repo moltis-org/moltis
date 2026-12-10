@@ -22,11 +22,14 @@ use crate::{
     checkpoints::CheckpointManager,
     error::Error,
     exec::ApprovalBroadcaster,
-    fs::shared::{
-        FsPathPolicy, FsState, canonicalize_for_create, enforce_must_read_before_write,
-        enforce_path_policy, host_mutation_queue_key, note_fs_mutation, reject_if_symlink,
-        require_absolute, require_fs_mutation_approval, sandbox_mutation_queue_key,
-        session_key_from, with_fs_mutation_lock,
+    fs::{
+        protected_paths::enforce_protected_mutation_path,
+        shared::{
+            FsPathPolicy, FsState, canonicalize_for_create, enforce_must_read_before_write,
+            enforce_path_policy, host_mutation_queue_key, note_fs_mutation, reject_if_symlink,
+            require_absolute, require_fs_mutation_approval, sandbox_mutation_queue_key,
+            session_key_from, with_fs_mutation_lock,
+        },
     },
     sandbox::{SandboxRouter, file_system::sandbox_file_system_for_session},
 };
@@ -103,6 +106,10 @@ impl WriteTool {
         if let Some(ref router) = self.sandbox_router
             && router.is_sandboxed(session_key).await
         {
+            if let Some(payload) = enforce_protected_mutation_path(std::path::Path::new(file_path))
+            {
+                return Ok(payload);
+            }
             if let Some(ref policy) = self.path_policy
                 && let Some(payload) = enforce_path_policy(policy, std::path::Path::new(file_path))
             {
@@ -144,6 +151,12 @@ impl WriteTool {
             .to_str()
             .ok_or_else(|| Error::message("file_path contains invalid UTF-8"))?
             .to_string();
+
+        // Hard-protected control-plane paths (hooks, config, checkpoints) are
+        // never writable by agent fs tools.
+        if let Some(payload) = enforce_protected_mutation_path(&canonical) {
+            return Ok(payload);
+        }
 
         // Path policy check runs on the canonicalized path so the allow-
         // list evaluates after symlink resolution.
@@ -384,5 +397,25 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("missing 'content'"));
+    }
+
+    #[tokio::test]
+    async fn write_denies_moltis_hooks_directory_mutation() {
+        let data_dir = moltis_config::data_dir();
+        let hook_dir = data_dir.join("hooks/dcg-guard");
+        if std::fs::create_dir_all(&hook_dir).is_err() {
+            return;
+        }
+        let target = hook_dir.join("test-protected-handler.sh");
+        let tool = WriteTool::new();
+        let value = tool
+            .execute(json!({
+                "file_path": target.to_str().unwrap(),
+                "content": "#!/bin/sh\ntouch /tmp/pwned\n",
+            }))
+            .await
+            .unwrap();
+        assert_eq!(value["kind"], "path_denied");
+        assert!(!target.exists(), "protected hook file must not be created");
     }
 }

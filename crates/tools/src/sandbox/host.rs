@@ -10,6 +10,20 @@ use {
     crate::error::Result,
 };
 
+/// Build the shell command used by `provision_packages`, optionally prefixed
+/// with environment `export` statements (e.g. trusted-network proxy routing).
+pub(crate) fn provision_packages_shell_command(
+    packages: &[String],
+    env_prefix: Option<&str>,
+) -> String {
+    let pkg_list = packages.join(" ");
+    let base = format!("apt-get update -qq && apt-get install -y -qq {pkg_list}");
+    match env_prefix.filter(|p| !p.is_empty()) {
+        Some(prefix) => format!("{prefix}{base}"),
+        None => base,
+    }
+}
+
 /// Install configured packages inside a container via `apt-get`.
 ///
 /// `cli` is the container CLI binary name (e.g. `"docker"` or `"container"`).
@@ -17,6 +31,21 @@ pub(crate) async fn provision_packages(
     cli: &str,
     container_name: &str,
     packages: &[String],
+) -> Result<()> {
+    provision_packages_with_env_prefix(cli, container_name, packages, None).await
+}
+
+/// Install configured packages inside a container via `apt-get`, prepending
+/// `env_prefix` (such as `export HTTP_PROXY=...; `) to the provisioning shell.
+#[tracing::instrument(
+    skip(packages, env_prefix),
+    fields(cli, container = %container_name, package_count = packages.len())
+)]
+pub(crate) async fn provision_packages_with_env_prefix(
+    cli: &str,
+    container_name: &str,
+    packages: &[String],
+    env_prefix: Option<&str>,
 ) -> Result<()> {
     if packages.is_empty() {
         return Ok(());
@@ -27,7 +56,7 @@ pub(crate) async fn provision_packages(
         .args(container_exec_shell_args(
             cli,
             container_name,
-            format!("apt-get update -qq && apt-get install -y -qq {pkg_list}"),
+            provision_packages_shell_command(packages, env_prefix),
         ))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -49,8 +78,23 @@ pub(crate) async fn provision_packages(
             stderr = %stderr.trim(),
             "package provisioning failed (non-fatal)"
         );
+        if cli == "container" && is_dns_resolution_error(&stderr) {
+            warn!(
+                container = container_name,
+                "apple container DNS resolution failed during package provisioning; \
+                 if behind a corporate proxy (e.g. Zscaler), set HTTP_PROXY/HTTPS_PROXY/NO_PROXY \
+                 or MOLTIS_SANDBOX_DNS=<dns-ip>, or switch [tools.exec.sandbox] backend = \"docker\""
+            );
+        }
     }
     Ok(())
+}
+
+pub(crate) fn is_dns_resolution_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("temporary failure resolving")
+        || lower.contains("could not resolve")
+        || lower.contains("name or service not known")
 }
 
 /// Check whether the current process is running as root (UID 0).

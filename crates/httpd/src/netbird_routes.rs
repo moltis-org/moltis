@@ -5,13 +5,17 @@ use {
         Json, Router,
         extract::State,
         http::StatusCode,
+        middleware::from_fn,
         response::IntoResponse,
         routing::{get, post},
     },
     serde::Deserialize,
 };
 
-use crate::server::AppState;
+use crate::{
+    auth_middleware::{require_admin_middleware, require_read_middleware},
+    server::AppState,
+};
 
 #[cfg(feature = "netbird")]
 use crate::server::NetbirdRuntimeStatus;
@@ -27,8 +31,14 @@ struct ConfigureNetbirdRequest {
 
 pub fn netbird_router() -> Router<AppState> {
     Router::new()
-        .route("/status", get(status_handler))
-        .route("/configure", post(configure_handler))
+        .route(
+            "/status",
+            get(status_handler).route_layer(from_fn(require_read_middleware)),
+        )
+        .route(
+            "/configure",
+            post(configure_handler).route_layer(from_fn(require_admin_middleware)),
+        )
 }
 
 async fn status_handler(State(state): State<AppState>) -> impl IntoResponse {

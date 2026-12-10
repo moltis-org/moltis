@@ -67,6 +67,39 @@ container run --rm ubuntu echo "hello from VM"
 Once installed, restart `moltis gateway` — the startup banner will show
 `sandbox: apple-container backend`.
 
+### Corporate proxies and DNS
+
+Apple Container runs each sandbox inside a lightweight VM connected over a
+`vmnet` bridge. Behind corporate HTTPS proxies or VPN DNS interceptors (such as
+Zscaler), default VM DNS forwarding can fail with `Temporary failure resolving`.
+
+Moltis supports corporate proxy environments safely:
+
+- In `trusted` network mode (the default), Moltis's host-side filtering proxy
+  enforces your domain allowlist first and then transparently chains allowed
+  connections through the host's `http://` `HTTP_PROXY`, `HTTPS_PROXY`, and
+  `NO_PROXY` settings (keeping any proxy credentials strictly on the host;
+  `https://` proxy transport is rejected rather than downgraded to plaintext).
+  Package provisioning inside Apple Container also routes through this host
+  filtering proxy.
+- For container image builds and `bypass`-mode Apple Container runs, Moltis
+  forwards host proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, and
+  lowercase variants) after stripping any embedded `user:pass@` credentials.
+- To override container DNS servers explicitly, set `MOLTIS_SANDBOX_DNS` to a
+  comma-separated list of non-loopback DNS IP addresses before starting Moltis:
+
+```bash
+export HTTP_PROXY="http://proxy.corp.example:8080"
+export HTTPS_PROXY="http://proxy.corp.example:8080"
+export NO_PROXY="localhost,127.0.0.1"
+export MOLTIS_SANDBOX_DNS="10.0.0.53,1.1.1.1"
+moltis gateway
+```
+
+If your corporate VPN blocks all vmnet egress from Apple Container VMs, switch
+to Docker Desktop (`backend = "docker"` in `[tools.exec.sandbox]`), which
+tunnels DNS through the host network stack.
+
 ## Podman
 
 [Podman](https://podman.io/) is a daemonless, rootless container engine that
@@ -305,18 +338,60 @@ When the restricted-host sandbox runs a command, it:
    - `ulimit -t` (CPU seconds) from `cpu_quota` config (default: 300s)
    - `ulimit -v` (virtual memory) from `memory_limit` config (default: 512M)
 5. **Enforces a timeout** via `tokio::time::timeout`
+6. **Optional Linux Landlock VFS isolation** when `fs_allow_paths` is configured
 
 User-specified environment variables from `opts.env` are re-applied after the
 environment is cleared, so the LLM tool can still pass required variables.
 
+### Optional Linux Landlock Filesystem Isolation
+
+On Linux (kernel 5.13+ with the Landlock LSM enabled), you can restrict
+filesystem access for `restricted-host` commands at the kernel VFS layer by
+setting `fs_allow_paths`:
+
+```toml
+[tools.exec.sandbox]
+backend = "restricted-host"
+fs_allow_paths = ["/data/workspace", "/tmp/moltis-work"]
+```
+
+When `fs_allow_paths` is non-empty:
+
+- Listed paths receive read, write, and execute access.
+- Minimal system runtime directories (`/usr`, `/bin`, `/sbin`, `/lib*`,
+  `/nix/store`) receive read/execute-only access (never write) so `sh` and
+  standard CLI utilities can run.
+- Minimal runtime metadata (`/etc/ld.so.cache`, `/etc/resolv.conf`, `/etc/ssl`)
+  and device nodes (`/dev/null`, `/dev/zero`, `/dev/urandom`) are permitted so
+  dynamic linking and redirects like `2>/dev/null` succeed.
+- Everything outside the allowlist (such as `/etc/shadow`, `/root`, `/home`,
+  `/proc/<gateway_pid>`, or `/data/secrets` directories) is denied by the kernel
+  VFS regardless of shell variable expansion, command substitution, or symlinks.
+
+Across Linux 5.13+ kernels, Landlock uses best-effort ABI compatibility so older
+Landlock ABIs work smoothly. If `fs_allow_paths` is non-empty on a host without
+Landlock LSM support (Linux < 5.13, Landlock disabled, or non-Linux OS) or on
+`backend = "cgroup"` (where `systemd-run` spawns commands via PID 1 outside the
+caller's Landlock domain), execution fails closed and refuses `exec` rather than
+silently running unrestricted. Likewise, host `process` (tmux) tool actions
+(`start`, `poll`, `send_keys`, `paste`, `kill`, `list`) fail closed whenever
+`fs_allow_paths` or `[tools.exec].fs_deny_paths` is configured because tmux
+delegates commands to a persistent server daemon outside per-command Landlock
+confinement; use the `exec` tool or a container sandbox instead. Leave
+`fs_allow_paths` empty when Landlock is not available, or use
+`backend = "restricted-host"` or a container backend.
+
 ### Limitations
 
-- No filesystem isolation — commands run on the host filesystem
+- Without `fs_allow_paths` (or on non-Linux / pre-5.13 kernels), commands run on
+  the host filesystem without VFS isolation
 - No network isolation — commands can make network requests
 - `ulimit` enforcement is best-effort
 - No image building — `moltis sandbox build` returns immediately
 
-For production use with untrusted workloads, prefer Apple Container or Docker.
+For production use with untrusted workloads, prefer Apple Container, Docker, or
+Podman. When a container runtime is unavailable, combine `fs_allow_paths`
+(Landlock) with `[tools.exec].strict_allowlist` and `[tools.exec].fs_deny_paths`.
 
 ## No sandbox
 

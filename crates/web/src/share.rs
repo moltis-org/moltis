@@ -24,6 +24,36 @@ fn share_cookie_name(share_id: &str) -> String {
     format!("moltis_share_{}", share_id)
 }
 
+fn parse_share_id(raw: &str) -> Option<uuid::Uuid> {
+    if raw.is_empty()
+        || raw.contains(['/', '\\', '\0'])
+        || raw.contains("..")
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    uuid::Uuid::parse_str(raw).ok()
+}
+
+async fn resolve_static_share_path(
+    shares_dir: &std::path::Path,
+    share_id: uuid::Uuid,
+    suffix: &str,
+) -> Option<std::path::PathBuf> {
+    let canonical_shares_dir = tokio::fs::canonicalize(shares_dir).await.ok()?;
+    let filename = format!("{}{suffix}", share_id.hyphenated());
+    let candidate = canonical_shares_dir.join(filename);
+    let canonical_candidate = tokio::fs::canonicalize(&candidate).await.ok()?;
+    if canonical_candidate.parent() != Some(canonical_shares_dir.as_path())
+        || !canonical_candidate.starts_with(&canonical_shares_dir)
+    {
+        return None;
+    }
+    Some(canonical_candidate)
+}
+
 fn request_origin(headers: &axum::http::HeaderMap, tls_active: bool) -> Option<String> {
     let host = headers
         .get(axum::http::header::HOST)
@@ -63,14 +93,16 @@ pub async fn share_page_handler(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
-    if uuid::Uuid::parse_str(&share_id).is_err() {
+    let Some(parsed_share_id) = parse_share_id(&share_id) else {
         return not_found_share_response();
-    }
+    };
+    let share_id = parsed_share_id.hyphenated().to_string();
 
-    let static_path = moltis_config::data_dir()
-        .join("shares")
-        .join(format!("{share_id}.html"));
-    if let Ok(html) = tokio::fs::read_to_string(&static_path).await {
+    let shares_dir = moltis_config::data_dir().join("shares");
+    if let Some(static_path) =
+        resolve_static_share_path(&shares_dir, parsed_share_id, ".html").await
+        && let Ok(html) = tokio::fs::read_to_string(&static_path).await
+    {
         return serve_static_share_html(html);
     }
 
@@ -201,14 +233,16 @@ pub async fn share_social_image_handler(
     jar: CookieJar,
     State(state): State<AppState>,
 ) -> axum::response::Response {
-    if uuid::Uuid::parse_str(&share_id).is_err() {
+    let Some(parsed_share_id) = parse_share_id(&share_id) else {
         return not_found_share_response();
-    }
+    };
+    let share_id = parsed_share_id.hyphenated().to_string();
 
-    let static_path = moltis_config::data_dir()
-        .join("shares")
-        .join(format!("{share_id}-og.svg"));
-    if let Ok(svg) = tokio::fs::read_to_string(&static_path).await {
+    let shares_dir = moltis_config::data_dir().join("shares");
+    if let Some(static_path) =
+        resolve_static_share_path(&shares_dir, parsed_share_id, "-og.svg").await
+        && let Ok(svg) = tokio::fs::read_to_string(&static_path).await
+    {
         return serve_static_share_svg(svg);
     }
 
@@ -285,4 +319,77 @@ fn serve_static_share_svg(svg: String) -> axum::response::Response {
         headers.insert(axum::http::header::CONTENT_SECURITY_POLICY, value);
     }
     response
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_share_id_accepts_valid_uuid_and_rejects_traversal() {
+        let valid = "550e8400-e29b-41d4-a716-446655440000";
+        assert_eq!(
+            parse_share_id(valid).unwrap().hyphenated().to_string(),
+            valid
+        );
+        assert_eq!(
+            parse_share_id("550E8400-E29B-41D4-A716-446655440000")
+                .unwrap()
+                .hyphenated()
+                .to_string(),
+            valid
+        );
+
+        for bad in [
+            "",
+            "../550e8400-e29b-41d4-a716-446655440000",
+            "550e8400/e29b-41d4-a716-446655440000",
+            "550e8400\\e29b-41d4-a716-446655440000",
+            "550e8400-e29b-41d4-a716-446655440000\0",
+            " 550e8400-e29b-41d4-a716-446655440000",
+            "not-a-uuid",
+        ] {
+            assert!(parse_share_id(bad).is_none(), "should reject {bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_static_share_path_enforces_base_directory_containment() {
+        let dir = tempfile::tempdir().unwrap();
+        let shares_dir = dir.path().join("shares");
+        std::fs::create_dir_all(&shares_dir).unwrap();
+
+        let id = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
+        let valid_file = shares_dir.join(format!("{}.html", id.hyphenated()));
+        std::fs::write(&valid_file, "<html>ok</html>").unwrap();
+
+        let resolved = resolve_static_share_path(&shares_dir, id, ".html").await;
+        assert_eq!(
+            resolved.unwrap(),
+            tokio::fs::canonicalize(&valid_file).await.unwrap()
+        );
+
+        let missing_id = uuid::Uuid::parse_str("660e8400-e29b-41d4-a716-446655440000").unwrap();
+        assert!(
+            resolve_static_share_path(&shares_dir, missing_id, ".html")
+                .await
+                .is_none()
+        );
+
+        #[cfg(unix)]
+        {
+            let outside_file = dir.path().join("secret.html");
+            std::fs::write(&outside_file, "secret").unwrap();
+            let symlink_id = uuid::Uuid::parse_str("770e8400-e29b-41d4-a716-446655440000").unwrap();
+            let symlink_path = shares_dir.join(format!("{}.html", symlink_id.hyphenated()));
+            std::os::unix::fs::symlink(&outside_file, &symlink_path).unwrap();
+            assert!(
+                resolve_static_share_path(&shares_dir, symlink_id, ".html")
+                    .await
+                    .is_none(),
+                "symlink pointing outside shares directory must be rejected"
+            );
+        }
+    }
 }

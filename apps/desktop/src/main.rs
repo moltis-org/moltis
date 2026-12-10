@@ -16,6 +16,7 @@ mod logging;
 mod markdown;
 #[cfg(feature = "mockup")]
 mod mockup;
+mod models;
 mod runtime;
 mod servers;
 mod servers_view;

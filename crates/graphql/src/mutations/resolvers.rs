@@ -6,6 +6,7 @@
 use async_graphql::{Context, Object, Result};
 
 use crate::{
+    context::{require_admin, require_scope, require_write, scopes},
     error::{from_service, from_service_json, from_service_ok, gql_err, parse_err},
     scalars::Json,
     services,
@@ -21,100 +22,122 @@ pub struct MutationRoot;
 
 #[Object]
 impl MutationRoot {
-    async fn system(&self) -> SystemMutation {
-        SystemMutation
+    async fn system(&self, ctx: &Context<'_>) -> Result<SystemMutation> {
+        require_write(ctx)?;
+        Ok(SystemMutation)
     }
 
     async fn node(&self) -> NodeMutation {
         NodeMutation
     }
 
-    async fn device(&self) -> DeviceMutation {
-        DeviceMutation
+    async fn device(&self, ctx: &Context<'_>) -> Result<DeviceMutation> {
+        require_scope(ctx, scopes::PAIRING)?;
+        Ok(DeviceMutation)
     }
 
-    async fn chat(&self) -> ChatMutation {
-        ChatMutation
+    async fn chat(&self, ctx: &Context<'_>) -> Result<ChatMutation> {
+        require_write(ctx)?;
+        Ok(ChatMutation)
     }
 
-    async fn sessions(&self) -> SessionMutation {
-        SessionMutation
+    async fn sessions(&self, ctx: &Context<'_>) -> Result<SessionMutation> {
+        require_write(ctx)?;
+        Ok(SessionMutation)
     }
 
-    async fn channels(&self) -> ChannelMutation {
-        ChannelMutation
+    async fn channels(&self, ctx: &Context<'_>) -> Result<ChannelMutation> {
+        require_write(ctx)?;
+        Ok(ChannelMutation)
     }
 
-    async fn config(&self) -> ConfigMutation {
-        ConfigMutation
+    async fn config(&self, ctx: &Context<'_>) -> Result<ConfigMutation> {
+        require_admin(ctx)?;
+        Ok(ConfigMutation)
     }
 
-    async fn cron(&self) -> CronMutation {
-        CronMutation
+    async fn cron(&self, ctx: &Context<'_>) -> Result<CronMutation> {
+        require_write(ctx)?;
+        Ok(CronMutation)
     }
 
-    async fn heartbeat(&self) -> HeartbeatMutation {
-        HeartbeatMutation
+    async fn heartbeat(&self, ctx: &Context<'_>) -> Result<HeartbeatMutation> {
+        require_write(ctx)?;
+        Ok(HeartbeatMutation)
     }
 
-    async fn tts(&self) -> TtsMutation {
-        TtsMutation
+    async fn tts(&self, ctx: &Context<'_>) -> Result<TtsMutation> {
+        require_write(ctx)?;
+        Ok(TtsMutation)
     }
 
-    async fn stt(&self) -> SttMutation {
-        SttMutation
+    async fn stt(&self, ctx: &Context<'_>) -> Result<SttMutation> {
+        require_write(ctx)?;
+        Ok(SttMutation)
     }
 
-    async fn voice(&self) -> VoiceMutation {
-        VoiceMutation
+    async fn voice(&self, ctx: &Context<'_>) -> Result<VoiceMutation> {
+        require_write(ctx)?;
+        Ok(VoiceMutation)
     }
 
-    async fn skills(&self) -> SkillsMutation {
-        SkillsMutation
+    async fn skills(&self, ctx: &Context<'_>) -> Result<SkillsMutation> {
+        require_write(ctx)?;
+        Ok(SkillsMutation)
     }
 
-    async fn models(&self) -> ModelMutation {
-        ModelMutation
+    async fn models(&self, ctx: &Context<'_>) -> Result<ModelMutation> {
+        require_write(ctx)?;
+        Ok(ModelMutation)
     }
 
-    async fn providers(&self) -> ProviderMutation {
-        ProviderMutation
+    async fn providers(&self, ctx: &Context<'_>) -> Result<ProviderMutation> {
+        require_write(ctx)?;
+        Ok(ProviderMutation)
     }
 
-    async fn mcp(&self) -> McpMutation {
-        McpMutation
+    async fn mcp(&self, ctx: &Context<'_>) -> Result<McpMutation> {
+        require_admin(ctx)?;
+        Ok(McpMutation)
     }
 
-    async fn projects(&self) -> ProjectMutation {
-        ProjectMutation
+    async fn projects(&self, ctx: &Context<'_>) -> Result<ProjectMutation> {
+        require_write(ctx)?;
+        Ok(ProjectMutation)
     }
 
     async fn exec_approvals(&self) -> ExecApprovalMutation {
         ExecApprovalMutation
     }
 
-    async fn logs(&self) -> LogsMutation {
-        LogsMutation
+    async fn logs(&self, ctx: &Context<'_>) -> Result<LogsMutation> {
+        require_write(ctx)?;
+        Ok(LogsMutation)
     }
 
-    async fn memory(&self) -> MemoryMutation {
-        MemoryMutation
+    async fn memory(&self, ctx: &Context<'_>) -> Result<MemoryMutation> {
+        require_write(ctx)?;
+        Ok(MemoryMutation)
     }
 
-    async fn hooks(&self) -> HooksMutation {
-        HooksMutation
+    async fn hooks(&self, ctx: &Context<'_>) -> Result<HooksMutation> {
+        require_admin(ctx)?;
+        Ok(HooksMutation)
     }
 
-    async fn agents(&self) -> AgentMutation {
-        AgentMutation
+    async fn agents(&self, ctx: &Context<'_>) -> Result<AgentMutation> {
+        require_write(ctx)?;
+        Ok(AgentMutation)
     }
 
-    async fn voicewake(&self) -> VoicewakeMutation {
-        VoicewakeMutation
+    async fn voicewake(&self, ctx: &Context<'_>) -> Result<VoicewakeMutation> {
+        require_write(ctx)?;
+        Ok(VoicewakeMutation)
     }
 
-    async fn browser(&self) -> BrowserMutation {
-        BrowserMutation
+    async fn browser(&self, ctx: &Context<'_>) -> Result<BrowserMutation> {
+        require_write(ctx)?;
+        Ok(BrowserMutation)
     }
 }
 
@@ -161,6 +184,7 @@ impl SystemMutation {
 
     /// Check for and run updates.
     async fn update_run(&self, ctx: &Context<'_>) -> Result<BoolResult> {
+        require_admin(ctx)?;
         let s = services!(ctx);
         from_service(s.update.run(serde_json::json!({})).await)
     }
@@ -175,8 +199,9 @@ pub struct NodeMutation;
 impl NodeMutation {
     /// Forward RPC request to a node.
     async fn invoke(&self, ctx: &Context<'_>, input: Json) -> Result<Json> {
+        require_admin(ctx)?;
         // Node invoke is gateway-level; return placeholder.
-        let _ = (ctx, input);
+        let _ = input;
         from_service_json(Ok(serde_json::json!({ "ok": true })))
     }
 
@@ -187,31 +212,36 @@ impl NodeMutation {
         node_id: String,
         display_name: String,
     ) -> Result<BoolResult> {
-        let _ = (ctx, node_id, display_name);
+        require_scope(ctx, scopes::PAIRING)?;
+        let _ = (node_id, display_name);
         from_service(Ok(serde_json::json!({ "ok": true })))
     }
 
     /// Request pairing with a new node.
     async fn pair_request(&self, ctx: &Context<'_>, input: Json) -> Result<BoolResult> {
-        let _ = (ctx, input);
+        require_scope(ctx, scopes::PAIRING)?;
+        let _ = input;
         from_service(Ok(serde_json::json!({ "ok": true })))
     }
 
     /// Approve node pairing.
     async fn pair_approve(&self, ctx: &Context<'_>, request_id: String) -> Result<BoolResult> {
-        let _ = (ctx, request_id);
+        require_scope(ctx, scopes::PAIRING)?;
+        let _ = request_id;
         from_service(Ok(serde_json::json!({ "ok": true })))
     }
 
     /// Reject node pairing.
     async fn pair_reject(&self, ctx: &Context<'_>, request_id: String) -> Result<BoolResult> {
-        let _ = (ctx, request_id);
+        require_scope(ctx, scopes::PAIRING)?;
+        let _ = request_id;
         from_service(Ok(serde_json::json!({ "ok": true })))
     }
 
     /// Verify node pairing signature.
     async fn pair_verify(&self, ctx: &Context<'_>, input: Json) -> Result<BoolResult> {
-        let _ = (ctx, input);
+        require_scope(ctx, scopes::PAIRING)?;
+        let _ = input;
         from_service(Ok(serde_json::json!({ "ok": true })))
     }
 }
@@ -800,46 +830,55 @@ pub struct McpMutation;
 #[Object]
 impl McpMutation {
     async fn add(&self, ctx: &Context<'_>, input: Json) -> Result<BoolResult> {
+        require_admin(ctx)?;
         let s = services!(ctx);
         from_service(s.mcp.add(input.0).await)
     }
 
     async fn remove(&self, ctx: &Context<'_>, name: String) -> Result<BoolResult> {
+        require_admin(ctx)?;
         let s = services!(ctx);
         from_service(s.mcp.remove(serde_json::json!({ "name": name })).await)
     }
 
     async fn enable(&self, ctx: &Context<'_>, name: String) -> Result<BoolResult> {
+        require_admin(ctx)?;
         let s = services!(ctx);
         from_service(s.mcp.enable(serde_json::json!({ "name": name })).await)
     }
 
     async fn disable(&self, ctx: &Context<'_>, name: String) -> Result<BoolResult> {
+        require_admin(ctx)?;
         let s = services!(ctx);
         from_service(s.mcp.disable(serde_json::json!({ "name": name })).await)
     }
 
     async fn restart(&self, ctx: &Context<'_>, name: String) -> Result<BoolResult> {
+        require_admin(ctx)?;
         let s = services!(ctx);
         from_service(s.mcp.restart(serde_json::json!({ "name": name })).await)
     }
 
     async fn reauth(&self, ctx: &Context<'_>, name: String) -> Result<BoolResult> {
+        require_admin(ctx)?;
         let s = services!(ctx);
         from_service(s.mcp.reauth(serde_json::json!({ "name": name })).await)
     }
 
     async fn update(&self, ctx: &Context<'_>, input: Json) -> Result<BoolResult> {
+        require_admin(ctx)?;
         let s = services!(ctx);
         from_service(s.mcp.update(input.0).await)
     }
 
     async fn oauth_start(&self, ctx: &Context<'_>, name: String) -> Result<McpOAuthStartResult> {
+        require_admin(ctx)?;
         let s = services!(ctx);
         from_service(s.mcp.oauth_start(serde_json::json!({ "name": name })).await)
     }
 
     async fn oauth_complete(&self, ctx: &Context<'_>, input: Json) -> Result<BoolResult> {
+        require_admin(ctx)?;
         let s = services!(ctx);
         from_service(s.mcp.oauth_complete(input.0).await)
     }
@@ -876,21 +915,25 @@ pub struct ExecApprovalMutation;
 #[Object]
 impl ExecApprovalMutation {
     async fn set(&self, ctx: &Context<'_>, input: Json) -> Result<BoolResult> {
+        require_admin(ctx)?;
         let s = services!(ctx);
         from_service(s.exec_approval.set(input.0).await)
     }
 
     async fn set_node_config(&self, ctx: &Context<'_>, input: Json) -> Result<BoolResult> {
+        require_admin(ctx)?;
         let s = services!(ctx);
         from_service(s.exec_approval.node_set(input.0).await)
     }
 
     async fn request(&self, ctx: &Context<'_>, input: Json) -> Result<BoolResult> {
+        require_scope(ctx, scopes::APPROVALS)?;
         let s = services!(ctx);
         from_service(s.exec_approval.request(input.0).await)
     }
 
     async fn resolve(&self, ctx: &Context<'_>, input: Json) -> Result<BoolResult> {
+        require_scope(ctx, scopes::APPROVALS)?;
         let s = services!(ctx);
         from_service(s.exec_approval.resolve(input.0).await)
     }

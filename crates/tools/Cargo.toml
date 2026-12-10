@@ -14,7 +14,6 @@ vercel-sandbox        = []
 # See moltis-org/moltis#657. Default-on; build with
 # --no-default-features to omit them from minimal builds.
 fs-tools = [
-  "dep:globset",
   "dep:grep-matcher",
   "dep:grep-regex",
   "dep:grep-searcher",
@@ -31,7 +30,7 @@ base64                = { workspace = true }
 bytes                 = { workspace = true }
 flate2                = { workspace = true }
 futures               = { workspace = true }
-globset               = { optional = true, workspace = true }
+globset               = { workspace = true }
 grep-matcher          = { optional = true, workspace = true }
 grep-regex            = { optional = true, workspace = true }
 grep-searcher         = { optional = true, workspace = true }
@@ -71,6 +70,12 @@ uuid                  = { workspace = true }
 wasmtime              = { optional = true, workspace = true }
 wasmtime-wasi         = { optional = true, workspace = true }
 which                 = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = { workspace = true }
 
 [dev-dependencies]
 mockito      = { workspace = true }

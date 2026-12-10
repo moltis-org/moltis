@@ -12,6 +12,91 @@ fn profile() -> ServerProfile {
 }
 
 #[gpui::test]
+fn base_model_and_reasoning_effort_selection_round_trip(cx: &mut TestAppContext) {
+    let daemon = cx.new(|cx| Daemon::disconnected_for_test(profile(), cx));
+    daemon.update(cx, |daemon, cx| {
+        daemon.models = vec![
+            ModelEntry {
+                id: "deepseek::deepseek-flash".into(),
+                provider: "deepseek".into(),
+                display_name: Some("DeepSeek V4.1 Flash".into()),
+                supports_reasoning: true,
+                ..Default::default()
+            },
+            ModelEntry {
+                id: "deepseek::deepseek-flash@reasoning-low".into(),
+                provider: "deepseek".into(),
+                display_name: Some("DeepSeek V4.1 Flash (low reasoning)".into()),
+                supports_reasoning: true,
+                ..Default::default()
+            },
+            ModelEntry {
+                id: "deepseek::deepseek-flash@reasoning-high".into(),
+                provider: "deepseek".into(),
+                display_name: Some("DeepSeek V4.1 Flash (high reasoning)".into()),
+                supports_reasoning: true,
+                ..Default::default()
+            },
+            ModelEntry {
+                id: "anthropic::claude-opus-4-6".into(),
+                provider: "anthropic".into(),
+                display_name: Some("Claude Opus 4.6".into()),
+                supports_reasoning: true,
+                ..Default::default()
+            },
+            ModelEntry {
+                id: "anthropic::claude-opus-4-6@reasoning-high".into(),
+                provider: "anthropic".into(),
+                display_name: Some("Claude Opus 4.6 (high reasoning)".into()),
+                supports_reasoning: true,
+                ..Default::default()
+            },
+            ModelEntry {
+                id: "openai::gpt-4o".into(),
+                provider: "openai".into(),
+                display_name: Some("GPT-4o".into()),
+                supports_reasoning: false,
+                ..Default::default()
+            },
+        ];
+
+        daemon.set_base_model("deepseek::deepseek-flash", cx);
+        assert_eq!(daemon.model(), Some("deepseek::deepseek-flash"));
+
+        daemon.set_reasoning_effort(Some("high"), cx);
+        assert_eq!(
+            daemon.model(),
+            Some("deepseek::deepseek-flash@reasoning-high")
+        );
+
+        // Switching to another reasoning model that supports `high` preserves the effort.
+        daemon.set_base_model("anthropic::claude-opus-4-6", cx);
+        assert_eq!(
+            daemon.model(),
+            Some("anthropic::claude-opus-4-6@reasoning-high")
+        );
+
+        // Switching to a non-reasoning model clears the `@reasoning-*` suffix.
+        daemon.set_base_model("openai::gpt-4o", cx);
+        assert_eq!(daemon.model(), Some("openai::gpt-4o"));
+
+        // Unsupported effort changes on a non-reasoning model are ignored.
+        daemon.set_reasoning_effort(Some("high"), cx);
+        assert_eq!(daemon.model(), Some("openai::gpt-4o"));
+
+        // Turning reasoning off restores the plain base ID.
+        daemon.set_base_model("deepseek::deepseek-flash", cx);
+        daemon.set_reasoning_effort(Some("low"), cx);
+        assert_eq!(
+            daemon.model(),
+            Some("deepseek::deepseek-flash@reasoning-low")
+        );
+        daemon.set_reasoning_effort(None, cx);
+        assert_eq!(daemon.model(), Some("deepseek::deepseek-flash"));
+    });
+}
+
+#[gpui::test]
 fn offline_send_does_not_start_an_rpc(cx: &mut TestAppContext) {
     let daemon = cx.new(|cx| Daemon::disconnected_for_test(profile(), cx));
     daemon.update(cx, |daemon, cx| {

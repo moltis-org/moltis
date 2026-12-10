@@ -3,7 +3,13 @@ use std::collections::{HashMap, HashSet};
 use tracing::warn;
 
 use {
-    crate::{openai_compat::split_responses_instructions_and_input, raw_model_id},
+    crate::{
+        model_id::capability_model_id,
+        openai_compat::{
+            derive_prompt_cache_key, split_responses_instructions_and_input_for_model,
+        },
+        raw_model_id,
+    },
     moltis_agents::model::{AgentToolControls, ChatMessage},
 };
 
@@ -12,6 +18,14 @@ use {
     crate::openai::{CacheControlPolicy, SystemMessageRewriteStrategy},
 };
 
+fn matches_model_prefix(model: &str, prefixes: &[&str]) -> bool {
+    let raw = raw_model_id(model).to_ascii_lowercase();
+    let capability = capability_model_id(model).to_ascii_lowercase();
+    prefixes
+        .iter()
+        .any(|prefix| raw.starts_with(prefix) || capability.starts_with(prefix))
+}
+
 impl OpenAiProvider {
     pub(super) fn prepare_responses_sse_body(
         &self,
@@ -19,7 +33,8 @@ impl OpenAiProvider {
         tools: &[serde_json::Value],
         options: &AgentToolControls,
     ) -> anyhow::Result<serde_json::Value> {
-        let (instructions, input) = split_responses_instructions_and_input(messages);
+        let (instructions, input) =
+            split_responses_instructions_and_input_for_model(&self.model, messages);
         let mut body = serde_json::json!({
             "model": self.model,
             "input": input,
@@ -27,6 +42,14 @@ impl OpenAiProvider {
         });
         if let Some(instructions) = instructions {
             body["instructions"] = serde_json::Value::String(instructions);
+        }
+        if !matches!(self.cache_retention, moltis_config::CacheRetention::None)
+            && let Some(cache_key) = options
+                .session_key
+                .as_deref()
+                .and_then(derive_prompt_cache_key)
+        {
+            body["prompt_cache_key"] = serde_json::Value::String(cache_key);
         }
         if !tools.is_empty() {
             body["tools"] =
@@ -137,11 +160,10 @@ impl OpenAiProvider {
         if self.capabilities.default_reasoning_content_on_tool_messages {
             return true;
         }
-        let raw_model = raw_model_id(&self.model).to_ascii_lowercase();
-        self.capabilities
-            .reasoning_content_model_prefixes
-            .iter()
-            .any(|prefix| raw_model.starts_with(prefix))
+        matches_model_prefix(
+            &self.model,
+            self.capabilities.reasoning_content_model_prefixes,
+        )
     }
 
     fn requires_gemini_tool_call_extra_content(&self) -> bool {
@@ -311,6 +333,11 @@ impl OpenAiProvider {
         messages: &[ChatMessage],
     ) -> Vec<serde_json::Value> {
         let needs_reasoning_content = self.requires_reasoning_content_on_tool_messages();
+        let replays_optional_reasoning = self.reasoning_content_override != Some(false)
+            && matches_model_prefix(
+                &self.model,
+                self.capabilities.optional_reasoning_content_model_prefixes,
+            );
         let needs_gemini_tool_call_extra_content = self.requires_gemini_tool_call_extra_content();
         let strip_name = !self.capabilities.supports_user_name;
         let mut remapped_tool_call_ids = HashMap::new();
@@ -373,6 +400,12 @@ impl OpenAiProvider {
                 value["tool_call_id"] = serde_json::Value::String(mapped_id);
             }
 
+            if replays_optional_reasoning
+                && let Some(reasoning) = assistant_reasoning.filter(|text| !text.is_empty())
+            {
+                value["reasoning_content"] = serde_json::Value::String(reasoning.to_owned());
+            }
+
             if needs_reasoning_content {
                 let is_assistant =
                     value.get("role").and_then(serde_json::Value::as_str) == Some("assistant");
@@ -383,7 +416,6 @@ impl OpenAiProvider {
 
                 if is_assistant && has_tool_calls {
                     let reasoning_content = assistant_reasoning
-                        .filter(|reasoning| !reasoning.trim().is_empty())
                         .map(str::to_string)
                         .or_else(|| {
                             value
@@ -553,6 +585,49 @@ mod tests {
         assert_eq!(body["tools"][0]["name"], "get_weather");
         assert_eq!(body["tool_choice"], "auto");
         assert_eq!(body["instructions"], "Be concise");
+        assert!(body.get("prompt_cache_key").is_none());
+    }
+
+    #[test]
+    fn responses_sse_body_for_gpt6_2_uses_developer_message_and_prompt_cache_key() {
+        let mut provider = provider("gpt-6.2-sol", "openai", "https://api.openai.com/v1");
+        provider.reasoning_effort = Some(moltis_agents::model::ReasoningEffort::High);
+        let options = AgentToolControls {
+            session_key: Some("session:openai-gpt62".to_string()),
+            ..Default::default()
+        };
+
+        let Ok(body) = provider.prepare_responses_sse_body(
+            vec![
+                ChatMessage::system("Be concise"),
+                ChatMessage::user("Weather?"),
+            ],
+            &[],
+            &options,
+        ) else {
+            panic!("responses request body should be valid");
+        };
+
+        assert!(
+            body.get("instructions").is_none(),
+            "gpt-6.2+ on /v1/responses must omit top-level instructions when moved to developer message"
+        );
+        assert_eq!(body["input"][0]["role"], "developer");
+        assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
+        assert_eq!(body["input"][0]["content"][0]["text"], "Be concise");
+        assert_eq!(body["input"][1]["role"], "user");
+        assert_eq!(
+            body["prompt_cache_key"],
+            derive_prompt_cache_key("session:openai-gpt62").unwrap_or_default()
+        );
+
+        let no_cache = provider.with_cache_retention(moltis_config::CacheRetention::None);
+        let Ok(body_no_cache) =
+            no_cache.prepare_responses_sse_body(vec![ChatMessage::user("Weather?")], &[], &options)
+        else {
+            panic!("responses request body should be valid");
+        };
+        assert!(body_no_cache.get("prompt_cache_key").is_none());
     }
 
     #[test]
@@ -932,33 +1007,42 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_v4_auto_detects_reasoning_content() {
-        let p = provider("deepseek-v4-flash", "deepseek", "https://api.deepseek.com")
-            .with_capabilities(OpenAiProviderCapabilities {
-                reasoning_content_model_prefixes: &["deepseek-v4"],
-                ..OpenAiProviderCapabilities::DEFAULT
-            });
-        assert!(
-            p.requires_reasoning_content_on_tool_messages(),
-            "DeepSeek V4 thinking-mode tool calls require reasoning_content replay (issue #959)"
-        );
+    fn deepseek_v4_and_flash_auto_detect_reasoning_content() {
+        let caps = OpenAiProviderCapabilities {
+            reasoning_content_model_prefixes: &["deepseek-v4", "deepseek-flash"],
+            ..OpenAiProviderCapabilities::DEFAULT
+        };
+        for model in [
+            "deepseek-v4-flash",
+            "deepseek-flash",
+            "deepseek-flash-preview",
+            "DeepSeek-V4.1-Flash",
+            "deepseek-ai/DeepSeek-V4.1-Flash",
+            "deepseek-ai/deepseek-flash",
+        ] {
+            let p = provider(model, "deepseek", "https://api.deepseek.com").with_capabilities(caps);
+            assert!(
+                p.requires_reasoning_content_on_tool_messages(),
+                "DeepSeek thinking model `{model}` requires reasoning_content replay"
+            );
+        }
     }
 
     #[test]
     fn deepseek_non_v4_does_not_auto_detect_reasoning_content() {
         let p = provider("deepseek-chat", "deepseek", "https://api.deepseek.com")
             .with_capabilities(OpenAiProviderCapabilities {
-                reasoning_content_model_prefixes: &["deepseek-v4"],
+                reasoning_content_model_prefixes: &["deepseek-v4", "deepseek-flash"],
                 ..OpenAiProviderCapabilities::DEFAULT
             });
         assert!(
             !p.requires_reasoning_content_on_tool_messages(),
-            "DeepSeek reasoning_content replay should stay scoped to V4 thinking models"
+            "DeepSeek reasoning_content replay should stay scoped to V4/Flash thinking models"
         );
     }
 
     #[test]
-    fn minimax_m4_uses_native_efforts_and_replays_tool_reasoning() {
+    fn minimax_m4_uses_native_efforts() {
         use moltis_agents::model::ReasoningEffort;
 
         let minimax = crate::model_catalogs::OPENAI_COMPAT_PROVIDERS
@@ -967,7 +1051,6 @@ mod tests {
             .expect("MiniMax provider");
         let mut p = provider("MiniMax-M4", minimax.config_name, minimax.default_base_url)
             .with_capabilities(minimax.capabilities);
-        assert!(p.requires_reasoning_content_on_tool_messages());
         assert_eq!(p.reasoning_effort_str(), None);
         for (effort, expected) in ReasoningEffort::ALL
             .iter()
@@ -981,10 +1064,10 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_v4_reasoning_effort_enables_thinking_and_maps_top_levels_to_max() {
-        for effort in [
-            moltis_agents::model::ReasoningEffort::ExtraHigh,
-            moltis_agents::model::ReasoningEffort::Max,
+    fn deepseek_v4_reasoning_effort_enables_thinking_with_documented_mapping() {
+        for (effort, expected) in [
+            (moltis_agents::model::ReasoningEffort::ExtraHigh, "high"),
+            (moltis_agents::model::ReasoningEffort::Max, "max"),
         ] {
             let mut p = provider("deepseek-v4-pro", "deepseek", "https://api.deepseek.com")
                 .with_capabilities(OpenAiProviderCapabilities {
@@ -999,18 +1082,18 @@ mod tests {
 
             p.apply_reasoning_effort_chat(&mut body);
 
-            assert_eq!(body["reasoning_effort"], "max");
+            assert_eq!(body["reasoning_effort"], expected);
             assert_eq!(body["thinking"], serde_json::json!({ "type": "enabled" }));
         }
     }
 
     #[test]
-    fn deepseek_v4_reasoning_effort_maps_lower_levels_to_high() {
-        for effort in [
-            moltis_agents::model::ReasoningEffort::Minimal,
-            moltis_agents::model::ReasoningEffort::Low,
-            moltis_agents::model::ReasoningEffort::Medium,
-            moltis_agents::model::ReasoningEffort::High,
+    fn deepseek_v4_reasoning_effort_maps_lower_levels_as_documented() {
+        for (effort, expected) in [
+            (moltis_agents::model::ReasoningEffort::Minimal, "low"),
+            (moltis_agents::model::ReasoningEffort::Low, "low"),
+            (moltis_agents::model::ReasoningEffort::Medium, "high"),
+            (moltis_agents::model::ReasoningEffort::High, "high"),
         ] {
             let mut p = provider("deepseek-v4-flash", "deepseek", "https://api.deepseek.com")
                 .with_capabilities(OpenAiProviderCapabilities {
@@ -1018,7 +1101,7 @@ mod tests {
                     ..OpenAiProviderCapabilities::DEFAULT
                 });
             p.reasoning_effort = Some(effort);
-            assert_eq!(p.reasoning_effort_str(), Some("high"));
+            assert_eq!(p.reasoning_effort_str(), Some(expected));
         }
     }
 
@@ -1173,6 +1256,29 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_explicit_empty_reasoning_is_not_replaced_by_visible_text() {
+        let p = provider("deepseek-flash", "deepseek", "https://api.deepseek.com")
+            .with_capabilities(OpenAiProviderCapabilities {
+                reasoning_content_model_prefixes: &["deepseek-flash"],
+                ..OpenAiProviderCapabilities::DEFAULT
+            });
+        let messages = [ChatMessage::Assistant {
+            content: Some("Checking weather".into()),
+            reasoning: Some(String::new()),
+            tool_calls: vec![moltis_agents::model::ToolCall {
+                id: "call_weather".into(),
+                name: "get_weather".into(),
+                arguments: serde_json::json!({"location":"Lisbon"}),
+                argument_diagnostic: None,
+                metadata: None,
+            }],
+        }];
+        let serialized = p.serialize_messages_for_request(&messages);
+        assert_eq!(serialized[0]["reasoning_content"], "");
+        assert_eq!(serialized[0]["content"], "Checking weather");
+    }
+
+    #[test]
     fn deepseek_v4_replays_persisted_tool_reasoning_content() {
         let p = provider("deepseek-v4-flash", "deepseek", "https://api.deepseek.com")
             .with_capabilities(OpenAiProviderCapabilities {
@@ -1219,6 +1325,71 @@ mod tests {
             "Need live weather before answering."
         );
         assert_eq!(assistant_tool_message["content"], "");
+    }
+
+    #[test]
+    fn minimax_flash_and_m4_replay_optional_tool_reasoning_without_affecting_m3() {
+        let Some(definition) = crate::model_catalogs::OPENAI_COMPAT_PROVIDERS
+            .iter()
+            .find(|definition| definition.config_name == "minimax")
+        else {
+            panic!("MiniMax provider definition is missing");
+        };
+        let capabilities = definition.capabilities;
+        let mut messages = vec![ChatMessage::Assistant {
+            content: Some("Checking the weather.".into()),
+            tool_calls: vec![moltis_agents::model::ToolCall {
+                id: "call_minimax".into(),
+                name: "get_weather".into(),
+                arguments: serde_json::json!({"location": "London"}),
+                argument_diagnostic: None,
+                metadata: None,
+            }],
+            reasoning: Some("I need the current weather from the tool.".into()),
+        }];
+
+        for model in ["MiniMax-M3.1-Flash", "MiniMax-M4"] {
+            let p = provider(model, "minimax", "https://api.minimax.io/v1")
+                .with_capabilities(capabilities);
+            let serialized = p.serialize_messages_for_request(&messages);
+            assert_eq!(
+                serialized[0]["reasoning_content"],
+                "I need the current weather from the tool."
+            );
+            assert_eq!(serialized[0]["content"], "Checking the weather.");
+        }
+
+        let disabled = provider("MiniMax-M3.1-Flash", "minimax", "https://api.minimax.io/v1")
+            .with_capabilities(capabilities)
+            .with_reasoning_content(false);
+        assert!(
+            disabled.serialize_messages_for_request(&messages)[0]
+                .get("reasoning_content")
+                .is_none()
+        );
+
+        let m3 = provider("MiniMax-M3", "minimax", "https://api.minimax.io/v1")
+            .with_capabilities(capabilities);
+        assert!(
+            m3.serialize_messages_for_request(&messages)[0]
+                .get("reasoning_content")
+                .is_none()
+        );
+
+        // Simple Flash and M4 tool calls may omit thinking; do not substitute visible
+        // assistant text for reasoning or fabricate an empty thinking field.
+        for missing in [None, Some(String::new())] {
+            if let ChatMessage::Assistant { reasoning, .. } = &mut messages[0] {
+                *reasoning = missing;
+            }
+            for model in ["MiniMax-M3.1-Flash", "MiniMax-M4"] {
+                let p = provider(model, "minimax", "https://api.minimax.io/v1")
+                    .with_capabilities(capabilities);
+                let serialized = p.serialize_messages_for_request(&messages);
+                assert!(serialized[0].get("reasoning_content").is_none());
+                assert_eq!(serialized[0]["content"], "Checking the weather.");
+            }
+        }
     }
 
     /// Mistral provider must strip the `name` field from user messages.

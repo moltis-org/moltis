@@ -435,10 +435,14 @@ impl DynamicModelDiscovery for OpenAiCodexDiscovery {
             .get(self.provider_name())
             .map(|entry| entry.stream_transport)
             .unwrap_or(ProviderStreamTransport::Sse);
-        Arc::new(openai_codex::OpenAiCodexProvider::new_with_transport(
-            model_id,
-            stream_transport,
-        ))
+        let cache_retention = config
+            .get(self.provider_name())
+            .map(|entry| entry.cache_retention)
+            .unwrap_or(moltis_config::CacheRetention::Short);
+        Arc::new(
+            openai_codex::OpenAiCodexProvider::new_with_transport(model_id, stream_transport)
+                .with_cache_retention(cache_retention),
+        )
     }
 
     fn build_provider_with_capabilities(
@@ -452,11 +456,18 @@ impl DynamicModelDiscovery for OpenAiCodexDiscovery {
             .get(self.provider_name())
             .map(|entry| entry.stream_transport)
             .unwrap_or(ProviderStreamTransport::Sse);
-        Arc::new(openai_codex::OpenAiCodexProvider::new_with_capabilities(
-            model_id,
-            stream_transport,
-            capabilities,
-        ))
+        let cache_retention = config
+            .get(self.provider_name())
+            .map(|entry| entry.cache_retention)
+            .unwrap_or(moltis_config::CacheRetention::Short);
+        Arc::new(
+            openai_codex::OpenAiCodexProvider::new_with_capabilities(
+                model_id,
+                stream_transport,
+                capabilities,
+            )
+            .with_cache_retention(cache_retention),
+        )
     }
 
     fn display_name(&self, _model_id: &str, discovered: &str) -> String {

@@ -21,8 +21,13 @@ pub mod terminal;
 pub use error::{Error, Result};
 
 use {
-    axum::{Router, routing::get},
-    moltis_httpd::AppState,
+    axum::{Router, handler::Handler, middleware::from_fn, routing::get},
+    moltis_httpd::{
+        AppState,
+        auth_middleware::{
+            require_admin_middleware, require_read_middleware, require_write_middleware,
+        },
+    },
 };
 
 /// Build the web-UI router: pages, API routes, assets, and SPA fallback.
@@ -60,9 +65,9 @@ pub fn web_routes() -> Router<AppState> {
         .fallback(spa::spa_fallback)
 }
 
-/// API routes served behind auth.
+/// API routes served behind auth, with per-tier API-key scope enforcement.
 fn build_api_routes() -> Router<AppState> {
-    let protected = Router::new()
+    let read_routes = Router::new()
         .route("/api/bootstrap", get(api::api_bootstrap_handler))
         .route("/api/gon", get(gon::api_gon_handler))
         .route("/api/skills", get(api::api_skills_handler))
@@ -70,9 +75,81 @@ fn build_api_routes() -> Router<AppState> {
         .route("/api/mcp", get(api::api_mcp_handler))
         .route("/api/hooks", get(api::api_hooks_handler))
         .route(
-            "/api/images/cached",
-            get(api::api_cached_images_handler).delete(api::api_prune_cached_images_handler),
+            "/api/sandbox/containers",
+            get(api::api_list_containers_handler),
         )
+        .route(
+            "/api/sandbox/available-backends",
+            get(api::api_available_backends_handler),
+        )
+        .route("/api/sandbox/disk-usage", get(api::api_disk_usage_handler))
+        .route("/api/sessions", get(api::api_sessions_handler))
+        .route(
+            "/api/sessions/{session_key}/history",
+            get(api::api_session_history_handler),
+        )
+        .route(
+            "/api/sessions/{session_key}/media/{filename}",
+            get(api::api_session_media_handler),
+        )
+        .route("/api/logs/download", get(api::api_logs_download_handler));
+
+    // Add metrics API routes (read-scoped).
+    #[cfg(feature = "metrics")]
+    let read_routes = read_routes
+        .route(
+            "/api/metrics",
+            get(moltis_httpd::metrics_routes::api_metrics_handler),
+        )
+        .route(
+            "/api/metrics/summary",
+            get(moltis_httpd::metrics_routes::api_metrics_summary_handler),
+        )
+        .route(
+            "/api/metrics/history",
+            get(moltis_httpd::metrics_routes::api_metrics_history_handler),
+        )
+        .route(
+            "/api/metrics/insights",
+            get(moltis_httpd::metrics_routes::api_metrics_insights_handler),
+        );
+
+    let read_routes = read_routes.route_layer(from_fn(require_read_middleware));
+
+    // Routes sharing a path between read (GET) and admin mutation (PUT/DELETE).
+    let mixed_routes = Router::new()
+        .route(
+            "/api/images/cached",
+            get(api::api_cached_images_handler.layer(from_fn(require_read_middleware))).delete(
+                api::api_prune_cached_images_handler.layer(from_fn(require_admin_middleware)),
+            ),
+        )
+        .route(
+            "/api/images/default",
+            get(api::api_get_default_image_handler.layer(from_fn(require_read_middleware)))
+                .put(api::api_set_default_image_handler.layer(from_fn(require_admin_middleware))),
+        )
+        .route(
+            "/api/sandbox/shared-home",
+            get(api::api_get_shared_home_handler.layer(from_fn(require_read_middleware)))
+                .put(api::api_set_shared_home_handler.layer(from_fn(require_admin_middleware))),
+        )
+        .route(
+            "/api/sandbox/remote-backends",
+            get(api::api_get_remote_backends_handler.layer(from_fn(require_read_middleware)))
+                .put(api::api_set_remote_backend_handler.layer(from_fn(require_admin_middleware))),
+        );
+
+    let write_routes = Router::new()
+        .route(
+            "/api/sessions/{session_key}/upload",
+            axum::routing::post(moltis_httpd::upload_routes::session_upload).layer(
+                axum::extract::DefaultBodyLimit::max(moltis_httpd::upload_routes::MAX_UPLOAD_SIZE),
+            ),
+        )
+        .route_layer(from_fn(require_write_middleware));
+
+    let admin_routes = Router::new()
         .route(
             "/api/images/cached/{tag}",
             axum::routing::delete(api::api_delete_cached_image_handler),
@@ -86,18 +163,6 @@ fn build_api_routes() -> Router<AppState> {
             axum::routing::post(api::api_check_packages_handler),
         )
         .route(
-            "/api/images/default",
-            get(api::api_get_default_image_handler).put(api::api_set_default_image_handler),
-        )
-        .route(
-            "/api/sandbox/shared-home",
-            get(api::api_get_shared_home_handler).put(api::api_set_shared_home_handler),
-        )
-        .route(
-            "/api/sandbox/containers",
-            get(api::api_list_containers_handler),
-        )
-        .route(
             "/api/sandbox/containers/clean",
             axum::routing::post(api::api_clean_all_containers_handler),
         )
@@ -109,15 +174,6 @@ fn build_api_routes() -> Router<AppState> {
             "/api/sandbox/containers/{name}",
             axum::routing::delete(api::api_remove_container_handler),
         )
-        .route(
-            "/api/sandbox/available-backends",
-            get(api::api_available_backends_handler),
-        )
-        .route(
-            "/api/sandbox/remote-backends",
-            get(api::api_get_remote_backends_handler).put(api::api_set_remote_backend_handler),
-        )
-        .route("/api/sandbox/disk-usage", get(api::api_disk_usage_handler))
         .route(
             "/api/sandbox/daemon/restart",
             axum::routing::post(api::api_restart_daemon_handler),
@@ -207,46 +263,15 @@ fn build_api_routes() -> Router<AppState> {
             "/api/system/update",
             axum::routing::post(moltis_httpd::tools_routes::update),
         )
-        .route("/api/sessions", get(api::api_sessions_handler))
-        .route(
-            "/api/sessions/{session_key}/history",
-            get(api::api_session_history_handler),
-        )
-        .route(
-            "/api/sessions/{session_key}/upload",
-            axum::routing::post(moltis_httpd::upload_routes::session_upload).layer(
-                axum::extract::DefaultBodyLimit::max(moltis_httpd::upload_routes::MAX_UPLOAD_SIZE),
-            ),
-        )
-        .route(
-            "/api/sessions/{session_key}/media/{filename}",
-            get(api::api_session_media_handler),
-        )
-        .route("/api/logs/download", get(api::api_logs_download_handler))
+        .route_layer(from_fn(require_admin_middleware));
+
+    Router::new()
+        .merge(read_routes)
+        .merge(mixed_routes)
+        .merge(write_routes)
+        .merge(admin_routes)
         .nest("/api/files", moltis_httpd::files_routes::files_router())
-        .nest("/api/data", moltis_httpd::data_routes::data_router());
-
-    // Add metrics API routes (protected).
-    #[cfg(feature = "metrics")]
-    let protected = protected
-        .route(
-            "/api/metrics",
-            get(moltis_httpd::metrics_routes::api_metrics_handler),
-        )
-        .route(
-            "/api/metrics/summary",
-            get(moltis_httpd::metrics_routes::api_metrics_summary_handler),
-        )
-        .route(
-            "/api/metrics/history",
-            get(moltis_httpd::metrics_routes::api_metrics_history_handler),
-        )
-        .route(
-            "/api/metrics/insights",
-            get(moltis_httpd::metrics_routes::api_metrics_insights_handler),
-        );
-
-    protected
+        .nest("/api/data", moltis_httpd::data_routes::data_router())
 }
 
 /// Add feature-specific routes to API routes.

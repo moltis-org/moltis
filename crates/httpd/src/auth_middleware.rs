@@ -3,14 +3,14 @@ use std::{net::SocketAddr, sync::Arc};
 use axum::{
     extract::{ConnectInfo, FromRef, FromRequestParts},
     http::{HeaderMap, StatusCode, request::Parts},
+    middleware::Next,
+    response::{IntoResponse, Json},
 };
 
-#[cfg(any(feature = "web-ui", feature = "vault"))]
-use axum::{
-    extract::State,
-    middleware::Next,
-    response::{IntoResponse, Json, Redirect},
-};
+#[cfg(all(feature = "vault", not(feature = "web-ui")))]
+use axum::extract::State;
+#[cfg(feature = "web-ui")]
+use axum::{extract::State, response::Redirect};
 #[cfg(feature = "web-ui")]
 use tracing::{debug, warn};
 
@@ -96,6 +96,38 @@ pub async fn check_auth(
     }
 
     AuthResult::Unauthorized
+}
+
+/// Resolve caller [`AuthIdentity`] from request extensions (inserted by
+/// `auth_gate`) or fall back to [`check_auth`] in headless builds where
+/// `auth_gate` (`web-ui`) is not mounted.
+///
+/// Returns `Ok(Some(identity))` when authenticated, `Ok(None)` when no
+/// credential store is configured, or `Err(())` when authentication fails.
+pub(crate) async fn resolve_request_identity(
+    gateway: &GatewayState,
+    identity: Option<&AuthIdentity>,
+    headers: &HeaderMap,
+    remote_addr: Option<SocketAddr>,
+) -> Result<Option<AuthIdentity>, ()> {
+    if let Some(id) = identity {
+        return Ok(Some(id.clone()));
+    }
+    let Some(ref store) = gateway.credential_store else {
+        return Ok(None);
+    };
+    let is_local = remote_addr.is_some_and(|addr| {
+        is_local_connection(
+            headers,
+            addr,
+            gateway.behind_proxy,
+            gateway.trust_docker_loopback,
+        )
+    });
+    match check_auth(store, headers, is_local).await {
+        AuthResult::Allowed(id) => Ok(Some(id)),
+        AuthResult::SetupRequired | AuthResult::Unauthorized => Err(()),
+    }
 }
 
 // ── auth_gate — covers the entire router ────────────────────────────────────
@@ -367,13 +399,18 @@ pub async fn vault_guard(
 
 // ── AuthSession extractor ───────────────────────────────────────────────────
 
-/// Axum extractor that validates the session cookie and produces an
-/// `AuthIdentity`. Returns 401 if the session is missing or invalid.
+/// Axum extractor that verifies the caller is authenticated (via session
+/// cookie, loopback tier-2 access, or Bearer API key) and produces an
+/// `AuthIdentity`. Returns 401 if authentication is missing or invalid.
+///
+/// NOTE: `AuthSession` checks authentication only, NOT scopes. For credential
+/// management, vault management, config, or any privileged operation, use
+/// [`RequireAdmin`] (or an explicit scope check) instead.
 ///
 /// When `auth_gate` has already run, it reads the [`AuthIdentity`] the
 /// middleware inserted into extensions. For auth routes (on the public
-/// allowlist, where `auth_gate` skips auth), it falls back to validating
-/// the session cookie directly.
+/// allowlist, where `auth_gate` skips auth), it falls back to calling
+/// [`check_auth()`] directly.
 pub struct AuthSession(pub AuthIdentity);
 
 impl<S> FromRequestParts<S> for AuthSession
@@ -433,7 +470,7 @@ where
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let AuthSession(identity) = AuthSession::from_request_parts(parts, state).await?;
-        if identity.has_scope("operator.admin") {
+        if identity.has_scope(moltis_protocol::scopes::ADMIN) {
             Ok(RequireAdmin(identity))
         } else {
             Err((
@@ -442,6 +479,104 @@ where
             ))
         }
     }
+}
+
+// ── Scope enforcement helpers & middleware ───────────────────────────────────
+
+/// Check whether an optional `AuthIdentity` (from `auth_gate` extensions)
+/// satisfies any of `allowed` scopes (or `operator.admin` / unrestricted auth).
+///
+/// When `identity` is `None` (no credential store / auth disabled), access is
+/// allowed. Scoped API keys without a matching scope receive `403 Forbidden`.
+pub fn require_any_scope(
+    identity: Option<&AuthIdentity>,
+    allowed: &[&str],
+    required_label: &str,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let Some(id) = identity else {
+        return Ok(());
+    };
+    if id.has_scope(moltis_protocol::scopes::ADMIN)
+        || allowed.iter().any(|scope| id.has_scope(scope))
+    {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "code": "INSUFFICIENT_SCOPE",
+                "error": format!("{required_label} scope required"),
+            })),
+        ))
+    }
+}
+
+/// Require a specific scope (or `operator.admin` / unrestricted auth).
+pub fn require_scope(
+    identity: Option<&AuthIdentity>,
+    scope: &str,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    require_any_scope(identity, &[scope], scope)
+}
+
+/// Require `operator.admin` scope (or unrestricted session/loopback auth).
+pub fn require_admin_scope(
+    identity: Option<&AuthIdentity>,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    require_scope(identity, moltis_protocol::scopes::ADMIN)
+}
+
+/// Require `operator.read` (or `operator.write` / `operator.admin`).
+pub fn require_read_scope(
+    identity: Option<&AuthIdentity>,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    require_any_scope(
+        identity,
+        &[
+            moltis_protocol::scopes::READ,
+            moltis_protocol::scopes::WRITE,
+        ],
+        moltis_protocol::scopes::READ,
+    )
+}
+
+/// Axum middleware requiring `operator.admin` scope on all wrapped routes.
+///
+/// Must run inside `auth_gate` so `AuthIdentity` is already present in request
+/// extensions.
+pub async fn require_admin_middleware(
+    request: axum::http::Request<axum::body::Body>,
+    next: Next,
+) -> axum::response::Response {
+    if let Err(resp) = require_admin_scope(request.extensions().get::<AuthIdentity>()) {
+        return resp.into_response();
+    }
+    next.run(request).await
+}
+
+/// Axum middleware requiring `operator.write` (or `operator.admin`) scope.
+pub async fn require_write_middleware(
+    request: axum::http::Request<axum::body::Body>,
+    next: Next,
+) -> axum::response::Response {
+    if let Err(resp) = require_scope(
+        request.extensions().get::<AuthIdentity>(),
+        moltis_protocol::scopes::WRITE,
+    ) {
+        return resp.into_response();
+    }
+    next.run(request).await
+}
+
+/// Axum middleware requiring `operator.read` (or `operator.write`/`operator.admin`) scope.
+pub async fn require_read_middleware(
+    request: axum::http::Request<axum::body::Body>,
+    next: Next,
+) -> axum::response::Response {
+    if let Err(resp) = require_read_scope(request.extensions().get::<AuthIdentity>()) {
+        return resp.into_response();
+    }
+    next.run(request).await
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────

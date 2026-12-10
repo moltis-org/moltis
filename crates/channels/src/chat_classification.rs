@@ -47,7 +47,7 @@ pub(crate) fn classify_chat_with_hint(
         ),
         ChannelType::Nostr => Some("dm".to_string()),
         ChannelType::Telephony => Some("call".to_string()),
-        ChannelType::Discord if direct_chat => Some("direct".to_string()),
+        ChannelType::Discord | ChannelType::Matrix if direct_chat => Some("direct".to_string()),
         ChannelType::MsTeams | ChannelType::Discord | ChannelType::Matrix => None,
     }
 }
@@ -100,13 +100,15 @@ pub(crate) fn is_shared_chat_with_hint(
             .any(|suffix| chat_id.ends_with(suffix)),
         // Nostr DMs are addressed to a pubkey the sender must hold the key for.
         ChannelType::Nostr => false,
-        // Discord channel ids do not encode conversation kind, so the adapter
-        // forwards it: a message without a `guild_id` (bots cannot join group
-        // DMs) or an interaction whose context is the bot's own DM.
-        ChannelType::Discord => !direct_chat,
-        // Telephony: caller-ID only, see above. Teams/Matrix ids do not encode
-        // conversation kind and the adapters do not yet forward it.
-        ChannelType::Telephony | ChannelType::MsTeams | ChannelType::Matrix => true,
+        // Discord and Matrix IDs do not encode conversation kind, so their
+        // adapters forward it: for Discord, a message without a `guild_id`
+        // (bots cannot join group DMs) or a `BotDm` interaction; for Matrix,
+        // a 1:1 room with `room.is_direct() == Ok(true)` and at most two
+        // active/joined members.
+        ChannelType::Discord | ChannelType::Matrix => !direct_chat,
+        // Telephony: caller-ID only, see above. Teams ids do not encode
+        // conversation kind and the adapter does not yet forward it.
+        ChannelType::Telephony | ChannelType::MsTeams => true,
     }
 }
 
@@ -179,10 +181,33 @@ mod tests {
         assert!(classify_chat_with_hint(ChannelType::Discord, "123", false).is_none());
     }
 
+    /// Matrix room ids carry no conversation kind, so only the adapter's 1:1 DM
+    /// evidence makes a Matrix chat direct; group rooms and failed `is_direct`
+    /// lookups stay shared.
+    #[test]
+    fn matrix_dm_is_direct_only_with_adapter_evidence() {
+        assert!(!is_shared_chat_with_hint(
+            ChannelType::Matrix,
+            "!room:example.org",
+            true
+        ));
+        assert!(is_shared_chat_with_hint(
+            ChannelType::Matrix,
+            "!room:example.org",
+            false
+        ));
+        assert!(is_shared_chat(ChannelType::Matrix, "!room:example.org"));
+        assert_eq!(
+            classify_chat_with_hint(ChannelType::Matrix, "!room:example.org", true).as_deref(),
+            Some("direct")
+        );
+        assert!(classify_chat_with_hint(ChannelType::Matrix, "!room:example.org", false).is_none());
+    }
+
     /// The hint must not widen channels that classify by id, or channels whose
     /// adapters do not forward conversation kind.
     #[test]
-    fn direct_hint_is_ignored_outside_discord() {
+    fn direct_hint_is_ignored_outside_hint_classified_channels() {
         assert!(is_shared_chat_with_hint(
             ChannelType::Telegram,
             "-123",
@@ -205,11 +230,6 @@ mod tests {
             true
         ));
         assert!(is_shared_chat_with_hint(
-            ChannelType::Matrix,
-            "!room:example.org",
-            true
-        ));
-        assert!(is_shared_chat_with_hint(
             ChannelType::Telephony,
             "+15551234567",
             true
@@ -218,7 +238,7 @@ mod tests {
             classify_chat_with_hint(ChannelType::Slack, "C123", true).as_deref(),
             Some("channel")
         );
-        assert!(classify_chat_with_hint(ChannelType::Matrix, "!room:example.org", true).is_none());
+        assert!(classify_chat_with_hint(ChannelType::MsTeams, "19:abc", true).is_none());
     }
 
     /// A phone number is a claim, not an authenticated identity: caller ID is

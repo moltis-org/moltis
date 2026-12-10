@@ -23,9 +23,7 @@ use crate::{
     error::{Context, Error, Result},
     remote::{ResolvedRemoteConfig, sanitize_reqwest_error},
     traits::McpTransport,
-    types::{
-        JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpTransportError, PROTOCOL_VERSION,
-    },
+    types::{JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpTransportError},
 };
 
 const MCP_PROTOCOL_VERSION_HEADER: &str = "MCP-Protocol-Version";
@@ -43,6 +41,8 @@ pub struct SseTransport {
     auth: Option<SharedAuthProvider>,
     /// Session identifier used by streamable HTTP servers.
     session_id: RwLock<Option<String>>,
+    /// Negotiated MCP protocol version sent in `MCP-Protocol-Version` after `initialize`.
+    protocol_version: RwLock<Option<String>>,
 }
 
 impl SseTransport {
@@ -81,6 +81,7 @@ impl SseTransport {
             next_id: AtomicU64::new(1),
             auth: None,
             session_id: RwLock::new(None),
+            protocol_version: RwLock::new(None),
         }))
     }
 
@@ -124,21 +125,34 @@ impl SseTransport {
             next_id: AtomicU64::new(1),
             auth: Some(auth),
             session_id: RwLock::new(None),
+            protocol_version: RwLock::new(None),
         }))
     }
 
-    /// Build a request builder with optional Bearer token.
-    async fn build_post(&self) -> Result<reqwest::RequestBuilder> {
+    async fn apply_protocol_version_header(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> reqwest::RequestBuilder {
+        if let Some(version) = self.protocol_version.read().await.clone() {
+            req.header(MCP_PROTOCOL_VERSION_HEADER, version)
+        } else {
+            req
+        }
+    }
+
+    /// Build a POST request builder along with the exact session ID attached to it.
+    async fn build_post(&self) -> Result<(reqwest::RequestBuilder, Option<String>)> {
         let mut req = self
             .client
             .post(self.request_url.expose_secret())
             .header("Content-Type", "application/json")
-            .header("Accept", STREAMABLE_ACCEPT_HEADER)
-            .header(MCP_PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION);
+            .header("Accept", STREAMABLE_ACCEPT_HEADER);
 
+        req = self.apply_protocol_version_header(req).await;
         req = self.apply_default_headers(req);
 
-        if let Some(session_id) = self.session_id.read().await.clone() {
+        let session_id = self.session_id.read().await.clone();
+        if let Some(session_id) = session_id.as_deref() {
             req = req.header(MCP_SESSION_ID_HEADER, session_id);
         }
 
@@ -149,7 +163,7 @@ impl SseTransport {
             req = req.header("Authorization", format!("Bearer {}", token.expose_secret()));
         }
 
-        Ok(req)
+        Ok((req, session_id))
     }
 
     async fn store_session_id_from_response(&self, response: &reqwest::Response) {
@@ -172,6 +186,13 @@ impl SseTransport {
                 "updated MCP streamable HTTP session id"
             );
             *slot = Some(session_id);
+        }
+    }
+
+    async fn clear_session_if_matches(&self, session_id: &str) {
+        let mut slot = self.session_id.write().await;
+        if slot.as_deref() == Some(session_id) {
+            *slot = None;
         }
     }
 
@@ -230,14 +251,15 @@ impl SseTransport {
     }
 
     /// Send a POST request and handle 401 with auth retry.
-    /// Returns the HTTP response or a typed `McpTransportError`.
+    /// Returns the HTTP response along with the exact `Mcp-Session-Id` that was
+    /// attached to the request producing that response.
     async fn send_with_auth_retry(
         &self,
         method: &str,
         body: &impl serde::Serialize,
-    ) -> Result<reqwest::Response> {
+    ) -> Result<(reqwest::Response, Option<String>)> {
         // First attempt
-        let req = self.build_post().await?;
+        let (req, sent_session_id) = self.build_post().await?;
         let http_resp = req
             .json(body)
             .send()
@@ -267,7 +289,7 @@ impl SseTransport {
                         "received 401 with session header, replaying request before OAuth re-auth"
                     );
 
-                    let req = self.build_post().await?;
+                    let (req, replay_session_id) = self.build_post().await?;
                     let replay_resp = req
                         .json(body)
                         .send()
@@ -281,8 +303,10 @@ impl SseTransport {
                         })?;
 
                     if replay_resp.status() != reqwest::StatusCode::UNAUTHORIZED {
-                        self.store_session_id_from_response(&replay_resp).await;
-                        return Ok(replay_resp);
+                        if replay_resp.status() != reqwest::StatusCode::NOT_FOUND {
+                            self.store_session_id_from_response(&replay_resp).await;
+                        }
+                        return Ok((replay_resp, replay_session_id));
                     }
 
                     self.store_session_id_from_response(&replay_resp).await;
@@ -300,7 +324,7 @@ impl SseTransport {
 
                     if auth.handle_unauthorized(replay_www_auth.as_deref()).await? {
                         // Retry with new token
-                        let req = self.build_post().await?;
+                        let (req, retry_session_id) = self.build_post().await?;
                         let retry_resp = req
                             .json(body)
                             .send()
@@ -324,8 +348,10 @@ impl SseTransport {
                             .into());
                         }
 
-                        self.store_session_id_from_response(&retry_resp).await;
-                        return Ok(retry_resp);
+                        if retry_resp.status() != reqwest::StatusCode::NOT_FOUND {
+                            self.store_session_id_from_response(&retry_resp).await;
+                        }
+                        return Ok((retry_resp, retry_session_id));
                     }
 
                     return Err(McpTransportError::Unauthorized {
@@ -343,7 +369,7 @@ impl SseTransport {
 
                 if auth.handle_unauthorized(first_www_auth.as_deref()).await? {
                     // Retry with new token
-                    let req = self.build_post().await?;
+                    let (req, retry_session_id) = self.build_post().await?;
                     let retry_resp = req
                         .json(body)
                         .send()
@@ -367,8 +393,10 @@ impl SseTransport {
                         .into());
                     }
 
-                    self.store_session_id_from_response(&retry_resp).await;
-                    return Ok(retry_resp);
+                    if retry_resp.status() != reqwest::StatusCode::NOT_FOUND {
+                        self.store_session_id_from_response(&retry_resp).await;
+                    }
+                    return Ok((retry_resp, retry_session_id));
                 }
             }
 
@@ -383,8 +411,10 @@ impl SseTransport {
             .into());
         }
 
-        self.store_session_id_from_response(&http_resp).await;
-        Ok(http_resp)
+        if http_resp.status() != reqwest::StatusCode::NOT_FOUND {
+            self.store_session_id_from_response(&http_resp).await;
+        }
+        Ok((http_resp, sent_session_id))
     }
 }
 
@@ -400,14 +430,22 @@ impl McpTransport for SseTransport {
 
         debug!(method = %method, id = %id, url = %self.display_url, "SSE client -> server");
 
-        let http_resp = self.send_with_auth_retry(method, &req).await?;
+        let (http_resp, sent_session_id) = self.send_with_auth_retry(method, &req).await?;
 
         if !http_resp.status().is_success() {
             let status = http_resp.status();
             let body = http_resp.text().await.unwrap_or_default();
-            return Err(Error::message(format!(
-                "MCP SSE server returned HTTP {status} for '{method}': {body}"
-            )));
+            if status == reqwest::StatusCode::NOT_FOUND
+                && let Some(session_id) = sent_session_id.as_deref()
+            {
+                self.clear_session_if_matches(session_id).await;
+                return Err(McpTransportError::SessionLost.into());
+            }
+            return Err(McpTransportError::HttpError {
+                status: status.as_u16(),
+                body,
+            }
+            .into());
         }
 
         let resp: JsonRpcResponse = if Self::response_is_event_stream(&http_resp) {
@@ -424,10 +462,12 @@ impl McpTransport for SseTransport {
         };
 
         if let Some(ref err) = resp.error {
-            return Err(Error::message(format!(
-                "MCP SSE error on '{method}': code={} message={}",
-                err.code, err.message
-            )));
+            return Err(McpTransportError::JsonRpcError {
+                method: method.to_string(),
+                code: err.code,
+                message: err.message.clone(),
+            }
+            .into());
         }
 
         Ok(resp)
@@ -446,10 +486,16 @@ impl McpTransport for SseTransport {
             "SSE client -> server (notification)"
         );
 
-        let http_resp = self.send_with_auth_retry(method, &notif).await?;
+        let (http_resp, sent_session_id) = self.send_with_auth_retry(method, &notif).await?;
 
         if !http_resp.status().is_success() {
             let status = http_resp.status();
+            if status == reqwest::StatusCode::NOT_FOUND
+                && let Some(session_id) = sent_session_id.as_deref()
+            {
+                self.clear_session_if_matches(session_id).await;
+                return Err(McpTransportError::SessionLost.into());
+            }
             warn!(method = %method, %status, "SSE notification returned non-success");
         }
 
@@ -458,16 +504,17 @@ impl McpTransport for SseTransport {
 
     async fn is_alive(&self) -> bool {
         // Try a lightweight GET request to check connectivity and session continuity.
+        let session_id = self.session_id.read().await.clone();
         let mut req = self
             .client
             .get(self.request_url.expose_secret())
             .timeout(std::time::Duration::from_secs(5))
-            .header("Accept", STREAMABLE_ACCEPT_HEADER)
-            .header(MCP_PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION);
+            .header("Accept", STREAMABLE_ACCEPT_HEADER);
 
+        req = self.apply_protocol_version_header(req).await;
         req = self.apply_default_headers(req);
 
-        if let Some(session_id) = self.session_id.read().await.clone() {
+        if let Some(session_id) = session_id.as_deref() {
             req = req.header(MCP_SESSION_ID_HEADER, session_id);
         }
 
@@ -481,12 +528,17 @@ impl McpTransport for SseTransport {
 
         match req.send().await {
             Ok(resp) => {
-                self.store_session_id_from_response(&resp).await;
+                if resp.status() != reqwest::StatusCode::NOT_FOUND {
+                    self.store_session_id_from_response(&resp).await;
+                }
                 // Any HTTP response proves the server is reachable.
-                // Non-success statuses (401, 403, 405) are common for
+                // Non-success statuses (401, 403, 404, 405) are common for
                 // Streamable HTTP servers where GET is optional (MCP spec)
-                // or auth headers differ between GET and POST. Only true
-                // network errors (connection refused, timeout, DNS) mean dead.
+                // or auth headers differ between GET and POST. A 404 here
+                // cannot distinguish an unsupported GET route from session
+                // expiry; the next POST will surface SessionLost and recover.
+                // Only true network errors (connection refused, timeout, DNS)
+                // mean dead.
                 true
             },
             Err(_) => false,
@@ -507,9 +559,9 @@ impl McpTransport for SseTransport {
             .client
             .delete(self.request_url.expose_secret())
             .timeout(std::time::Duration::from_secs(5))
-            .header(MCP_PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION)
             .header(MCP_SESSION_ID_HEADER, session_id);
 
+        req = self.apply_protocol_version_header(req).await;
         req = self.apply_default_headers(req);
 
         if let Some(token) = match &self.auth {
@@ -526,6 +578,24 @@ impl McpTransport for SseTransport {
                 "failed to close MCP streamable HTTP session"
             );
         }
+    }
+
+    async fn set_protocol_version(&self, version: Option<String>) {
+        let normalized = version.and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if reqwest::header::HeaderValue::from_str(trimmed).is_err() {
+                warn!(
+                    url = %self.display_url,
+                    "ignoring invalid MCP protocol version header value"
+                );
+                return None;
+            }
+            Some(trimmed.to_string())
+        });
+        *self.protocol_version.write().await = normalized;
     }
 }
 
@@ -805,6 +875,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_sse_transport_protocol_version_header_lifecycle() {
+        let mut server = mockito::Server::new_async().await;
+
+        let init = server
+            .mock("POST", "/")
+            .match_header("mcp-protocol-version", mockito::Matcher::Missing)
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_header("mcp-session-id", "session-proto")
+            .with_body(r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#)
+            .create_async()
+            .await;
+
+        let post_negotiated = server
+            .mock("POST", "/")
+            .match_header("mcp-protocol-version", "2025-06-18")
+            .match_header("mcp-session-id", "session-proto")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"jsonrpc":"2.0","id":2,"result":{"ok":true}}"#)
+            .create_async()
+            .await;
+
+        let alive = server
+            .mock("GET", "/")
+            .match_header("mcp-protocol-version", "2025-06-18")
+            .match_header("mcp-session-id", "session-proto")
+            .with_status(200)
+            .create_async()
+            .await;
+
+        let delete = server
+            .mock("DELETE", "/")
+            .match_header("mcp-protocol-version", "2025-06-18")
+            .match_header("mcp-session-id", "session-proto")
+            .with_status(204)
+            .create_async()
+            .await;
+
+        let transport = SseTransport::new(&server.url()).unwrap();
+        transport.request("initialize", None).await.unwrap();
+        transport
+            .set_protocol_version(Some("2025-06-18".to_string()))
+            .await;
+        transport.request("tools/list", None).await.unwrap();
+        assert!(transport.is_alive().await);
+        transport.kill().await;
+
+        init.assert_async().await;
+        post_negotiated.assert_async().await;
+        alive.assert_async().await;
+        delete.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_sse_transport_404_with_session_returns_session_lost() {
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("POST", "/")
+            .match_header("mcp-session-id", "expired-session")
+            .with_status(404)
+            .with_body("Session not found")
+            .create_async()
+            .await;
+
+        let transport = SseTransport::new(&server.url()).unwrap();
+        *transport.session_id.write().await = Some("expired-session".to_string());
+
+        let err = transport.request("tools/list", None).await.unwrap_err();
+
+        assert!(matches!(
+            err,
+            Error::Transport(McpTransportError::SessionLost)
+        ));
+        assert!(transport.session_id.read().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_sse_transport_404_without_session_returns_http_error() {
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("POST", "/")
+            .match_header("mcp-session-id", mockito::Matcher::Missing)
+            .with_status(404)
+            .with_body("Not found")
+            .create_async()
+            .await;
+
+        let transport = SseTransport::new(&server.url()).unwrap();
+        let err = transport.request("initialize", None).await.unwrap_err();
+
+        assert!(matches!(
+            err,
+            Error::Transport(McpTransportError::HttpError { status: 404, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_sse_notification_404_with_session_returns_session_lost() {
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("POST", "/")
+            .match_header("mcp-session-id", "expired-session")
+            .with_status(404)
+            .with_body("Session not found")
+            .create_async()
+            .await;
+
+        let transport = SseTransport::new(&server.url()).unwrap();
+        *transport.session_id.write().await = Some("expired-session".to_string());
+
+        let err = transport
+            .notify("notifications/initialized", None)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            err,
+            Error::Transport(McpTransportError::SessionLost)
+        ));
+        assert!(transport.session_id.read().await.is_none());
+    }
+
+    #[tokio::test]
     async fn test_sse_transport_401_with_session_replays_before_reauth() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -976,6 +1170,26 @@ mod tests {
 
         let transport = SseTransport::new(&server.url()).unwrap();
         assert!(transport.is_alive().await);
+    }
+
+    #[tokio::test]
+    async fn test_is_alive_404_with_session_is_reachable_and_preserves_session() {
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("GET", "/")
+            .match_header("mcp-session-id", "active-session")
+            .with_status(404)
+            .create_async()
+            .await;
+
+        let transport = SseTransport::new(&server.url()).unwrap();
+        *transport.session_id.write().await = Some("active-session".to_string());
+
+        assert!(transport.is_alive().await);
+        assert_eq!(
+            transport.session_id.read().await.as_deref(),
+            Some("active-session")
+        );
     }
 
     #[tokio::test]

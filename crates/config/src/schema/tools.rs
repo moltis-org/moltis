@@ -557,6 +557,23 @@ impl Default for BrowserConfig {
     }
 }
 
+/// Policy for handling opaque shell constructs (command substitution `$(...)`,
+/// backticks, process substitution, variable expansion, `base64 -d`/`eval`, or
+/// shell/interpreter delegation such as `sh -c`, `python3 -c`, `xargs`, `env`)
+/// when `[tools.exec].fs_deny_paths` is configured.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ExecOpaquePolicy {
+    /// Proceed after checking statically extracted path tokens.
+    Allow,
+    /// Log a warning and proceed after checking statically extracted tokens.
+    Warn,
+    /// Reject commands containing opaque constructs that static scanning cannot
+    /// resolve (default when `fs_deny_paths` is configured).
+    #[default]
+    Deny,
+}
+
 /// Exec tool configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -566,6 +583,20 @@ pub struct ExecConfig {
     pub approval_mode: String,
     pub security_level: String,
     pub allowlist: Vec<String>,
+    /// Opt-in strict allowlist mode: disables the built-in `SAFE_BINS`
+    /// auto-approval bypass so only explicitly allowlisted binaries auto-approve.
+    /// In `approval_mode = "off"` with an empty `allowlist`, all host commands
+    /// are denied rather than allowed.
+    #[serde(default, alias = "disable_safe_bin_bypass")]
+    pub strict_allowlist: bool,
+    /// Glob patterns for host paths denied to `exec` commands when running
+    /// without container filesystem isolation (e.g. `["/data/secrets/**", "**/.env*"]`).
+    #[serde(default)]
+    pub fs_deny_paths: Vec<String>,
+    /// Handling of opaque shell constructs when `fs_deny_paths` is non-empty:
+    /// `"allow"` (default), `"warn"`, or `"deny"`.
+    #[serde(default)]
+    pub on_opaque: ExecOpaquePolicy,
     pub sandbox: SandboxConfig,
     /// Where to run commands: `"local"` (default), `"node"`, or `"ssh"`.
     pub host: String,
@@ -585,6 +616,9 @@ impl Default for ExecConfig {
             approval_mode: "on-miss".into(),
             security_level: "allowlist".into(),
             allowlist: Vec::new(),
+            strict_allowlist: false,
+            fs_deny_paths: Vec::new(),
+            on_opaque: ExecOpaquePolicy::default(),
             sandbox: SandboxConfig::default(),
             host: "local".into(),
             node: None,
@@ -750,6 +784,12 @@ pub struct SandboxConfig {
     /// Acts as layer 6 in the policy resolution chain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools_policy: Option<ToolPolicyConfig>,
+    /// Optional host paths allowed for read/write/exec under Linux Landlock
+    /// when using the `restricted-host` sandbox backend. Empty (default) leaves
+    /// Landlock disabled. System runtime paths (`/usr`, `/bin`, `/lib`, etc.)
+    /// are automatically granted read/execute-only access when non-empty.
+    #[serde(default)]
+    pub fs_allow_paths: Vec<String>,
 
     // ── Remote sandbox backends ─────────────────────────────────────────
     /// Vercel API token for the Vercel Sandbox backend.
@@ -1019,6 +1059,7 @@ impl Default for SandboxConfig {
             wasm_epoch_interval_ms: None,
             wasm_tool_limits: None,
             tools_policy: None,
+            fs_allow_paths: Vec::new(),
             vercel_token: None,
             vercel_project_id: None,
             vercel_team_id: None,
