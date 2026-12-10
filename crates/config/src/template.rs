@@ -527,7 +527,7 @@ loopback_http = true                # Plain HTTP on loopback binds: http://local
 # timeout_seconds = 30              # HTTP request timeout
 # cache_ttl_minutes = 15            # Cache results (0 = no cache)
 # duckduckgo_fallback = false       # Enable DDG fallback without API keys
-# api_key = "..."                   # Search API key (or selected provider env var)
+# api_key = "..."                   # Brave/Context.dev/Firecrawl key (or provider env var)
 
 # [tools.web.search.perplexity]
 # api_key = "..."                   # Or set PERPLEXITY_API_KEY env var
