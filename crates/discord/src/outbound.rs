@@ -414,9 +414,14 @@ impl ChannelOutbound for DiscordOutbound {
             reply_ref = reference.is_some(),
             "discord outbound text send"
         );
-        send_discord_message(&http, channel_id, text, reference)
+        let result = send_discord_message(&http, channel_id, text, reference)
             .await
-            .map_err(|e| ChannelError::external("Discord send", std::io::Error::other(e)))?;
+            .map_err(|e| ChannelError::external("Discord send", std::io::Error::other(e)));
+
+        // Always remove the ack reaction, even if sending failed.
+        self.remove_ack_reaction(account_id, &http, channel_id, reply_to)
+            .await;
+        result?;
 
         #[cfg(feature = "metrics")]
         moltis_metrics::counter!(
@@ -439,9 +444,14 @@ impl ChannelOutbound for DiscordOutbound {
         let http = self.resolve_http(account_id)?;
         let channel_id = Self::parse_channel_id(to)?;
         let reference = self.resolve_reference(account_id, reply_to);
-        let sent = send_discord_message_all(&http, channel_id, text, reference)
+        let result = send_discord_message_all(&http, channel_id, text, reference)
             .await
-            .map_err(|e| ChannelError::external("Discord send", std::io::Error::other(e)))?;
+            .map_err(|e| ChannelError::external("Discord send", std::io::Error::other(e)));
+
+        // Always remove the ack reaction, even if sending failed.
+        self.remove_ack_reaction(account_id, &http, channel_id, reply_to)
+            .await;
+        let sent = result?;
 
         #[cfg(feature = "metrics")]
         moltis_metrics::counter!(

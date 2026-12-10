@@ -89,7 +89,7 @@ impl MatrixOutbound {
             .ok_or_else(|| ChannelError::unknown_account(account_id))?;
 
         Ok((
-            state.config.stream_mode.clone(),
+            state.config.stream_mode,
             Duration::from_millis(state.config.edit_throttle_ms),
             state.config.stream_min_initial_chars,
         ))

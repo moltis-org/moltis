@@ -10,6 +10,8 @@ use {
     serde::{Deserialize, Serialize, ser::SerializeStruct},
 };
 
+pub use moltis_channels::config_view::StreamMode;
+
 /// Per-channel model/provider override.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChannelOverride {
@@ -78,17 +80,6 @@ pub enum OnlineStatus {
     Idle,
     Dnd,
     Invisible,
-}
-
-/// How streaming responses are delivered.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StreamMode {
-    /// Edit a placeholder message in place as tokens arrive.
-    #[default]
-    EditInPlace,
-    /// Disable streaming and send only the final response.
-    Off,
 }
 
 /// Configuration for a single Discord bot account.
@@ -532,21 +523,6 @@ mod tests {
         assert_eq!(cfg.activity.as_deref(), Some("with AI"));
         assert_eq!(cfg.activity_type, Some(ActivityType::Playing));
         assert_eq!(cfg.status, Some(OnlineStatus::Dnd));
-    }
-
-    #[test]
-    fn stream_mode_serde_round_trip() {
-        for (s, expected) in [
-            ("\"edit_in_place\"", StreamMode::EditInPlace),
-            ("\"off\"", StreamMode::Off),
-        ] {
-            let parsed: StreamMode =
-                serde_json::from_str(s).unwrap_or_else(|e| panic!("parse {s}: {e}"));
-            assert_eq!(parsed, expected);
-            let serialized = serde_json::to_string(&parsed)
-                .unwrap_or_else(|e| panic!("serialize {expected:?}: {e}"));
-            assert_eq!(serialized, s);
-        }
     }
 
     #[test]
