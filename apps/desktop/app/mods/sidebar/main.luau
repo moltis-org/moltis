@@ -1,40 +1,11 @@
--- Sidebar: workspace navigation (Chat, Agents, Projects, Skills, MCP, Terminal),
--- New Chat action, local filter + server-side session search, Today/Earlier
--- grouped sessions, and server footer.
+-- Session navigation for the main chat window.
 
 type State = {
-	page: string,
 	query: string,
 	focus_search: boolean,
 	searching: boolean,
 	search_results: { any }?,
 	search_error: string?,
-}
-
-local NAV_ITEMS: { { id: string, label: string, icon: string } } = {
-	{ id = "chat", label = "Chat", icon = "message-square" },
-	{ id = "agents", label = "Agents", icon = "bot" },
-	{ id = "projects", label = "Projects", icon = "folder-git-2" },
-	{ id = "skills", label = "Skills", icon = "sparkles" },
-	{ id = "mcp", label = "MCP Servers", icon = "plug" },
-	{ id = "terminal", label = "Terminal", icon = "terminal" },
-}
-
-local INTEGRATIONS_NAV: { { id: string, label: string, icon: string } } = {
-	{ id = "channels", label = "Channels", icon = "radio" },
-	{ id = "providers", label = "LLMs & Models", icon = "layers" },
-	{ id = "crons", label = "Crons & Heartbeat", icon = "clock" },
-	{ id = "connectors", label = "Connectors", icon = "cable" },
-	{ id = "webhooks", label = "Webhooks", icon = "webhook" },
-	{ id = "hooks", label = "Hooks", icon = "wrench" },
-}
-
-local SYSTEM_NAV: { { id: string, label: string, icon: string } } = {
-	{ id = "monitoring", label = "Monitoring", icon = "activity" },
-	{ id = "logs", label = "Logs", icon = "scroll-text" },
-	{ id = "audit", label = "Network Audit", icon = "shield-check" },
-	{ id = "nodes", label = "Nodes & Sandboxes", icon = "box" },
-	{ id = "settings", label = "Settings", icon = "settings" },
 }
 
 local function matches(session: any, query: string): boolean
@@ -45,28 +16,6 @@ local function matches(session: any, query: string): boolean
 	local title = string.lower(session.title or "")
 	local preview = string.lower(session.preview or "")
 	return string.find(title, q, 1, true) ~= nil or string.find(preview, q, 1, true) ~= nil
-end
-
-local function nav_row(item: { id: string, label: string, icon: string }, active: boolean): any
-	return ui.row {
-		key = "nav-" .. item.id,
-		class = "sb-nav",
-		state = if active then "active" else nil,
-		align = "center",
-		gap = "small",
-		to = "shell",
-		msg = { page = item.id },
-		ui.icon {
-			name = item.icon :: any,
-			size = "small",
-			class = if active then "sb-nav-icon-active" else "sb-session-icon",
-		},
-		ui.text {
-			item.label,
-			size = "small",
-			weight = if active then "semibold" else "medium",
-		},
-	}
 end
 
 local function safe_key(raw: string): string
@@ -104,15 +53,9 @@ end
 
 return mod {
 	title = "Sidebar",
-	subscribe = { "nav/page" },
 
 	styles = {
 		[".sb"] = { padding = { 10, 10 }, gap = 8 },
-		[".sb-nav-group"] = { gap = 2, padding = { 0, 0, 6, 0 }, border = "bottom", border_color = "border" },
-		[".sb-nav"] = { radius = 8, padding = { 6, 8 } },
-		[".sb-nav:hover"] = { background = "row-hover" },
-		[".sb-nav:active"] = { background = "row-active" },
-		[".sb-nav-icon-active"] = { color = "accent" },
 		[".sb-search"] = {
 			background = "background",
 			border = true,
@@ -135,13 +78,10 @@ return mod {
 			padding = { 10, 8, 4, 8 },
 			gap = 8,
 		},
-		[".sb-footer-btn"] = { radius = 8, padding = { 6, 8 }, gap = 8 },
-		[".sb-footer-btn:hover"] = { background = "row-hover" },
 	},
 
 	init = function(): State
 		return {
-			page = "chat",
 			query = "",
 			focus_search = false,
 			searching = false,
@@ -151,9 +91,7 @@ return mod {
 	end,
 
 	update = function(state: State, msg: any)
-		if type(msg) == "table" and msg.topic == "nav/page" then
-			state.page = msg.value or "chat"
-		elseif msg == "focus-search" then
+		if msg == "focus-search" then
 			state.focus_search = true
 		elseif type(msg) == "table" and msg.msg == "search" then
 			state.query = msg.value or ""
@@ -198,12 +136,10 @@ return mod {
 		elseif type(msg) == "table" and msg.open_session then
 			return state, {
 				{ to = "provider:moltis", msg = { select_session = msg.open_session } },
-				{ to = "shell", msg = { page = "chat" } },
 			}
 		elseif msg == "new-chat" then
 			return state, {
 				{ to = "provider:moltis", msg = { new_session = true } },
-				{ to = "shell", msg = { page = "chat" } },
 			}
 		end
 	end,
@@ -213,19 +149,6 @@ return mod {
 		local sessions = (m and m.sessions) or {}
 		local selected = m and m.selected_session or "main"
 		local connected = m and m.connected == true
-
-		local nav_rows: { any } = {}
-		for _, item in NAV_ITEMS do
-			table.insert(nav_rows, nav_row(item, state.page == item.id))
-		end
-		table.insert(nav_rows, ui.text { "Automation & Integrations", size = "small", weight = "medium", class = "sb-group" })
-		for _, item in INTEGRATIONS_NAV do
-			table.insert(nav_rows, nav_row(item, state.page == item.id))
-		end
-		table.insert(nav_rows, ui.text { "System", size = "small", weight = "medium", class = "sb-group" })
-		for _, item in SYSTEM_NAV do
-			table.insert(nav_rows, nav_row(item, state.page == item.id))
-		end
 
 		local list_children: { any } = {}
 		if state.search_results ~= nil then
@@ -270,7 +193,7 @@ return mod {
 			local earlier_rows: { any } = {}
 			for _, session in sessions do
 				if matches(session, state.query) then
-					local row = session_row(session, state.page == "chat" and session.key == selected)
+					local row = session_row(session, session.key == selected)
 					if session.recency == "today" then
 						table.insert(today_rows, row)
 					else
@@ -307,78 +230,52 @@ return mod {
 			end
 		end
 
-		local owner_name = m and m.identity and m.identity.owner_name
-		local server_name = m and m.active_server and m.active_server.name or "Choose server"
-		local dot_state = if connected then "connected" else "offline"
-
 		return ui.column {
 			class = "sb",
 			grow = true,
-			ui.column {
-				grow = true,
-				scroll = true,
-				gap = "small",
-				ui.column {
-					class = "sb-nav-group",
-					shrink = false,
-					table.unpack(nav_rows),
+			ui.button {
+				"New Chat",
+				icon = "plus",
+				variant = "primary",
+				msg = "new-chat",
+				disabled = not connected,
+			},
+			ui.row {
+				class = "sb-search",
+				align = "center",
+				ui.icon {
+					name = if state.searching then "loader-circle" else "search",
+					size = "small",
+					spin = state.searching,
+					class = "sb-session-icon",
 				},
-				ui.button {
-					"New Chat",
-					icon = "plus",
-					variant = "primary",
-					msg = "new-chat",
-					disabled = not connected,
-				},
-				ui.row {
-					class = "sb-search",
-					align = "center",
-					ui.icon {
-						name = if state.searching then "loader-circle" else "search",
-						size = "small",
-						spin = state.searching,
-						class = "sb-session-icon",
-					},
-					ui.input {
-						id = "session-search",
-						value = state.query,
-						placeholder = "Filter or Enter to search…",
-						change = "search",
-						submit = "submit-search",
-						keys = { escape = "clear-search" },
-						focus = state.focus_search,
-						grow = true,
-						class = "sb-search-field",
-					},
-				},
-				state.search_error and ui.text { state.search_error, size = "small", tone = "danger", wrap = true },
-				ui.column {
-					gap = "none",
-					table.unpack(list_children),
+				ui.input {
+					id = "session-search",
+					value = state.query,
+					placeholder = "Filter or Enter to search…",
+					change = "search",
+					submit = "submit-search",
+					keys = { escape = "clear-search" },
+					focus = state.focus_search,
+					grow = true,
+					class = "sb-search-field",
 				},
 			},
+			state.search_error and ui.text { state.search_error, size = "small", tone = "danger", wrap = true },
 			ui.column {
+				scroll = true,
+				grow = true,
+				gap = "none",
+				table.unpack(list_children),
+			},
+			ui.row {
 				class = "sb-footer",
-				shrink = false,
-				ui.row {
-					class = "sb-footer-btn",
-					align = "center",
+				ui.button {
+					"Settings",
+					icon = "settings",
+					variant = "ghost",
 					to = "shell",
-					msg = { page = "servers" },
-					tooltip = "Switch server or connection mode",
-					ui.column { class = "conn-dot", state = dot_state, width = 8, height = 8, shrink = false },
-					ui.column {
-						grow = true,
-						gap = "none",
-						ui.text {
-							owner_name or server_name,
-							size = "small",
-							weight = "medium",
-							truncate = true,
-						},
-						owner_name and ui.text { server_name, size = "small", tone = "muted", truncate = true },
-					},
-					ui.icon { name = "server", size = "small", class = "sb-session-icon" },
+					msg = { page = "settings" },
 				},
 			},
 		}

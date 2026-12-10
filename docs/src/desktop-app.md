@@ -156,6 +156,12 @@ labelled `Moltis Desktop (<hostname>)`, saves it in your OS keychain, and
 discards the password. You can revoke keys at any time under **Settings →
 Security** or sign out from the **Servers** page.
 
+## Desktop windows
+
+The main window shows the session list on the left and the selected conversation beside it. Use **New Chat**, filter recent sessions, or press Enter in the search field to search message history.
+
+Open **Settings** at the bottom of the session list or press **⌘,**. Workspace management, integrations, servers, and diagnostics share this window. Closing it returns you to your conversation. **⌘6** opens Terminal in its own window.
+
 ## Full Workspace Parity
 
 Moltis Desktop includes native views for the entire Moltis Web surface:
@@ -182,10 +188,10 @@ Moltis Desktop includes native views for the entire Moltis Web surface:
     WhatsApp, Signal, MS Teams, and Nostr, plus an Advanced JSON escape hatch,
     and Senders / OTP allowlist approval (settings stored in
     `data_dir()/moltis.db`).
-  - **LLMs & Models (`⌘8`)**: Provider API keys, OAuth flows, custom
+  - **LLMs & Models (`⌘9`)**: Provider API keys, OAuth flows, custom
     OpenAI-compatible providers, filterable model catalog with test/toggle and
     auto-detect, plus local `llama.cpp` models & Hugging Face search.
-  - **Crons (`⌘9`)**, **Connectors**, **Webhooks**, and **Hooks**: Full CRUD,
+  - **Crons (`⌘8`)**, **Connectors**, **Webhooks**, and **Hooks**: Full CRUD,
     manual runs, delivery/run histories, and heartbeat configuration.
 - **Operations & Settings**:
   - **Monitoring**: Live KPI tiles and sparklines over `/api/metrics`,
@@ -204,7 +210,7 @@ Moltis Desktop includes native views for the entire Moltis Web surface:
 | `⌘K` | Open global **Command Palette** (jump to any page, recent session, or action) |
 | `⌘N` | New chat session |
 | `⌘B` | Toggle sidebar |
-| `⌘1` – `⌘9` | Switch primary workspaces (Chat, Agents, Projects, Skills, MCP, Terminal, Channels, LLMs, Crons) |
+| `⌘1` – `⌘9` | Open Chat, Agents, Projects, Skills, MCP, Terminal, Channels, Crons, or LLMs |
 | `⌘,` | Open Settings |
 | `⌘⇧S` | Open Servers & Connection |
 

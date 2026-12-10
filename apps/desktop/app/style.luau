@@ -35,21 +35,6 @@ return style {
 		[".conn-dot:connecting"] = { background = "warning" },
 		[".conn-dot:offline"] = { background = "danger" },
 
-		-- Mode pill
-		[".mode-pill"] = {
-			border = true,
-			border_color = "border",
-			background = "muted",
-			radius = 999,
-			padding = { 2, 8 },
-			color = "muted-foreground",
-		},
-		[".mode-pill:remote"] = {
-			border_color = "accent/40",
-			background = "accent/10",
-			color = "accent",
-		},
-
 		-- Shared feature page containers & cards
 		[".page-shell"] = { padding = { 22, 28 }, gap = 16 },
 		[".page-card"] = {

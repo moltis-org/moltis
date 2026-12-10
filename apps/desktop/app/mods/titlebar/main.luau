@@ -1,6 +1,4 @@
--- Top title bar: macOS traffic-light spacing, sidebar toggle, brand & mode pill
--- (All-in-One vs Remote Assistant), ⌘K Command Palette trigger, active server
--- switcher, and theme switch.
+-- Chat window controls.
 
 return mod {
 	title = "Title bar",
@@ -23,15 +21,6 @@ return mod {
 			color = "muted-foreground",
 		},
 		[".tb-cmd:hover"] = { background = "row-hover", color = "foreground" },
-		[".tb-server"] = {
-			border = true,
-			border_color = "border",
-			background = "background",
-			radius = 999,
-			padding = { 3, 10 },
-			gap = 6,
-		},
-		[".tb-server:hover"] = { background = "row-hover" },
 		[".tb-brand"] = { gap = 6 },
 		[".tb-feedback"] = { width = 26, height = 26, radius = 6 },
 	},
@@ -51,21 +40,8 @@ return mod {
 			then 78
 			else 12
 
-		local connected = m and m.connected == true
-		local phase_kind = m and m.phase and m.phase.kind or "connecting"
-		local dot_state = if connected
-			then "connected"
-			elseif phase_kind == "connecting" or phase_kind == "reconnecting" then "connecting"
-			else "offline"
-
-		local server_label = if m and m.active_server
-			then m.active_server.name
-			else "No server selected"
-
-		local is_remote = m and m.mode == "remote"
 		local is_demo = m and m.demo == true
 		local show_feedback = app.capabilities and app.capabilities.acp == true
-		local mode_label = if is_remote then "Remote Assistant" else "All-in-One"
 
 		return ui.row {
 			class = "tb",
@@ -87,14 +63,6 @@ return mod {
 				align = "center",
 				ui.icon { name = "bot", size = "small" },
 				ui.text { "Moltis", weight = "semibold" },
-			},
-			ui.row {
-				class = "mode-pill",
-				state = if is_remote then "remote" else nil,
-				align = "center",
-				gap = "small",
-				ui.icon { name = if is_remote then "globe" else "cpu", size = "small" },
-				ui.text { mode_label, size = "small", weight = "medium" },
 			},
 			is_demo and ui.row {
 				class = "tag-pill",
@@ -122,16 +90,6 @@ return mod {
 				ui.icon { name = "search", size = "small" },
 				ui.text { "Jump to page or chat…", size = "small" },
 				ui.text { "⌘K", size = "small", tone = "muted" },
-			},
-			ui.row {
-				class = "tb-server",
-				align = "center",
-				to = "shell",
-				msg = { page = "servers" },
-				tooltip = "Manage servers & connection mode (⌘⇧S)",
-				ui.column { class = "conn-dot", state = dot_state, width = 7, height = 7, shrink = false },
-				ui.text { server_label, size = "small", weight = "medium" },
-				ui.icon { name = "chevron-down", size = "small" },
 			},
 			show_feedback and ui.row {
 				class = "tb-feedback",

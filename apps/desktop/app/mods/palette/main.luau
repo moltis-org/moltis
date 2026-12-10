@@ -43,12 +43,13 @@ return mod {
 	end,
 
 	update = function(state: State, msg: any)
-		if msg == "open" then
-			state.open = true
+		if msg == "open" or msg == "toggle" then
+			state.open = msg == "open" or not state.open
+			if state.open then
+				return state, { { to = "app:command", msg = "activate" } }
+			end
 		elseif msg == "close" then
 			state.open = false
-		elseif msg == "toggle" then
-			state.open = not state.open
 		elseif type(msg) == "table" and type(msg.run) == "string" then
 			state.open = false
 			local cmd = msg.run

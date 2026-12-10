@@ -1,30 +1,4 @@
--- Moltis Desktop shell: native titlebar (including Moonframe's live feedback
--- tool), cross-page approval banner, resizable sidebar, main workspace covering
--- full Moltis Web parity, global Command Palette (⌘K), macOS Dock badge & Menu
--- Bar status item, and bottom status bar.
-
-local approval_banner = use "approval-banner"
-
-local VALID_PAGES: { [string]: boolean } = {
-	chat = true,
-	agents = true,
-	projects = true,
-	skills = true,
-	mcp = true,
-	terminal = true,
-	channels = true,
-	connectors = true,
-	crons = true,
-	webhooks = true,
-	hooks = true,
-	providers = true,
-	monitoring = true,
-	logs = true,
-	audit = true,
-	nodes = true,
-	settings = true,
-	servers = true,
-}
+-- Main chat window and native menu routing.
 
 local MENUS: { { title: string, items: { any } } } = {
 	{
@@ -32,10 +6,10 @@ local MENUS: { { title: string, items: { any } } } = {
 		items = {
 			{ label = "Command Palette…", msg = "toggle", to = "palette", shortcut = "secondary-k" },
 			"-",
-			{ label = "New Chat", msg = { new_session = true }, to = "provider:moltis", shortcut = "secondary-n" },
+			{ label = "New Chat", msg = "new-chat", shortcut = "secondary-n" },
 			{ label = "Refresh Sessions", msg = { refresh_sessions = true }, to = "provider:moltis", shortcut = "secondary-r" },
 			"-",
-			{ label = "Focus Session Search", msg = "focus-search", to = "sidebar", shortcut = "secondary-f" },
+			{ label = "Focus Session Search", msg = "focus-search", shortcut = "secondary-f" },
 			"-",
 			{ label = "Settings…", msg = { page = "settings" }, shortcut = "secondary-," },
 		},
@@ -90,7 +64,6 @@ local MENUS: { { title: string, items: { any } } } = {
 
 type State = {
 	sidebar: boolean,
-	page: string,
 }
 
 return mod {
@@ -110,47 +83,38 @@ return mod {
 	menus = MENUS,
 
 	init = function(previous: State?)
-		local page = if previous and previous.page and VALID_PAGES[previous.page] then previous.page else "chat"
-		local state: State = {
-			sidebar = if previous and previous.sidebar ~= nil then previous.sidebar else true,
-			page = page,
-		}
-		return state, { { to = "topic:nav/page", msg = page } }
+		return { sidebar = previous == nil or previous.sidebar ~= false }
 	end,
 
 	update = function(state: State, msg: any)
 		if msg == "toggle-sidebar" then
 			state.sidebar = not state.sidebar
-		elseif type(msg) == "table" and type(msg.page) == "string" and VALID_PAGES[msg.page] then
-			state.page = msg.page
-			local sends: { any } = { { to = "topic:nav/page", msg = state.page } }
-			if state.page ~= "chat" and state.page ~= "servers" and state.page ~= "terminal" then
-				table.insert(sends, { to = state.page, msg = "load" })
+		elseif msg == "new-chat" then
+			return state, {
+				{ to = "app:command", msg = "activate" },
+				{ to = "provider:moltis", msg = { new_session = true } },
+			}
+		elseif msg == "focus-search" then
+			state.sidebar = true
+			return state, {
+				{ to = "app:command", msg = "activate" },
+				{ to = "sidebar", msg = "focus-search" },
+			}
+		elseif type(msg) == "table" and type(msg.page) == "string" then
+			if msg.page == "chat" then
+				return state, { { to = "app:command", msg = "activate" } }
+			elseif msg.page == "terminal" then
+				return state, { { to = "app:window", msg = { open = "terminal" } } }
 			end
-			return state, sends
+			return state, { { to = "app:window", msg = { open = "settings-window", send = { page = msg.page } } } }
 		end
 	end,
 
-	view = function(state: State, app: any)
-		local main_mod = if VALID_PAGES[state.page] then state.page else "chat"
-		local m = app.moltis
-		local approvals = (m and m.approvals) or {}
-		local first_approval = approvals[1]
-		local show_banner = main_mod ~= "chat" and #approvals > 0 and first_approval ~= nil
-
+	view = function(state: State)
 		return ui.column {
 			grow = true,
 			gap = "none",
 			ui.row { height = 36, shrink = false, gap = "none", ui.mount "titlebar" },
-			show_banner and approval_banner {
-				count = #approvals,
-				command = first_approval.command,
-				approve = { answer = first_approval.sessionKey or "main", permission = first_approval.requestId, option = "approved" },
-				deny = { answer = first_approval.sessionKey or "main", permission = first_approval.requestId, option = "denied" },
-				to = "provider:moltis",
-				open = { page = "chat" },
-				open_to = "shell",
-			},
 			ui.hsplit {
 				id = "workspace",
 				divider = false,
@@ -165,10 +129,9 @@ return mod {
 				},
 				ui.pane {
 					class = "moltis-main-pane",
-					ui.mount(main_mod),
+					ui.mount "chat",
 				},
 			},
-			ui.row { height = 26, shrink = false, gap = "none", ui.mount "status" },
 			ui.mount "palette",
 			ui.mount "tray",
 		}
