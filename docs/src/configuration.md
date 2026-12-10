@@ -202,7 +202,7 @@ max_results = 5                  # 1-10
 timeout_seconds = 30
 cache_ttl_minutes = 15
 duckduckgo_fallback = false      # Default: do not use DuckDuckGo fallback
-# api_key = "..."                # Search key, or selected provider env var
+# api_key = "..."                # Brave/Context.dev/Firecrawl key, or env var
 
 [tools.web.search.perplexity]
 # api_key = "..."                # Or use PERPLEXITY_API_KEY / OPENROUTER_API_KEY
