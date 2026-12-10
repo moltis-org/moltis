@@ -3,7 +3,7 @@
 use {
     moltis_channels::{
         config_view::ChannelConfigView,
-        gating::{DmPolicy, GroupPolicy, MentionMode},
+        gating::{DmPolicy, GroupPolicy, MentionMatch, MentionMode},
     },
     moltis_common::secret_serde,
     nostr_sdk::prelude::PublicKey,
@@ -65,8 +65,20 @@ pub struct NostrAccountConfig {
     pub groups: Vec<String>,
 
     /// When the bot should respond in group chats: `mention` (only when its
-    /// pubkey is `p`-tagged — the default), `always`, or `none`.
+    /// pubkey is `p`-tagged — the default), `always`, `none`, or `word`.
     pub group_mention_mode: MentionMode,
+
+    /// Trigger word matched when `group_mention_mode = "word"` (case-insensitive).
+    #[serde(
+        default,
+        alias = "group_mention_word",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mention_word: Option<String>,
+
+    /// How `mention_word` is matched (`"start"` or `"contains"`).
+    #[serde(default, alias = "group_mention_match")]
+    pub mention_match: MentionMatch,
 
     /// Acknowledge inbound group messages with reactions: 👀 on receipt, a phase
     /// glyph per tool the agent runs (🌐 💻 ✏️ …), then ✅ or ❌ when the turn
@@ -117,6 +129,8 @@ impl Default for NostrAccountConfig {
             operators: Vec::new(),
             groups: Vec::new(),
             group_mention_mode: MentionMode::Mention,
+            mention_word: None,
+            mention_match: MentionMatch::default(),
             group_ack_reactions: true,
             group_message_kind: GroupMessageKind::default(),
             enabled: true,
@@ -148,6 +162,8 @@ impl std::fmt::Debug for NostrAccountConfig {
             .field("operators", &self.operators)
             .field("groups", &self.groups)
             .field("group_mention_mode", &self.group_mention_mode)
+            .field("mention_word", &self.mention_word)
+            .field("mention_match", &self.mention_match)
             .field("group_ack_reactions", &self.group_ack_reactions)
             .field("group_message_kind", &self.group_message_kind)
             .field("enabled", &self.enabled)
@@ -169,7 +185,8 @@ impl Serialize for RedactedConfig<'_> {
         let c = self.0;
         // Must equal the number of unconditional `serialize_field` calls below;
         // self-describing formats emit the declared length verbatim.
-        let mut count = 15;
+        let mut count = 16;
+        count += c.mention_word.is_some() as usize;
         count += c.agent_id.is_some() as usize;
         let mut s = serializer.serialize_struct("NostrAccountConfig", count)?;
         s.serialize_field("secret_key", "[REDACTED]")?;
@@ -179,6 +196,10 @@ impl Serialize for RedactedConfig<'_> {
         s.serialize_field("operators", &c.operators)?;
         s.serialize_field("groups", &c.groups)?;
         s.serialize_field("group_mention_mode", &c.group_mention_mode)?;
+        if c.mention_word.is_some() {
+            s.serialize_field("mention_word", &c.mention_word)?;
+        }
+        s.serialize_field("mention_match", &c.mention_match)?;
         s.serialize_field("group_ack_reactions", &c.group_ack_reactions)?;
         s.serialize_field("group_message_kind", &c.group_message_kind)?;
         s.serialize_field("enabled", &c.enabled)?;
@@ -405,7 +426,7 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(
             base.as_object().map(serde_json::Map::len),
-            Some(15),
+            Some(16),
             "keep `count` in RedactedConfig::serialize in sync"
         );
 
@@ -414,7 +435,14 @@ mod tests {
             ..Default::default()
         };
         let json = serde_json::to_value(RedactedConfig(&with_agent)).unwrap_or_default();
-        assert_eq!(json.as_object().map(serde_json::Map::len), Some(16));
+        assert_eq!(json.as_object().map(serde_json::Map::len), Some(17));
+
+        let with_word = NostrAccountConfig {
+            mention_word: Some("@Rio".into()),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(RedactedConfig(&with_word)).unwrap_or_default();
+        assert_eq!(json.as_object().map(serde_json::Map::len), Some(17));
     }
 
     #[test]

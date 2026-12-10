@@ -133,7 +133,9 @@ Each WhatsApp account is a named entry under `[channels.whatsapp]`:
 | `agent_id` | string | — | Default agent ID for this account |
 | `dm_policy` | string | `"open"` | DM access policy: `"open"`, `"allowlist"`, or `"disabled"` |
 | `group_policy` | string | `"open"` | Group access policy: `"open"`, `"allowlist"`, or `"disabled"` |
-| `mention_mode` | string | `"always"` | Group reply mode: `"always"`, `"mention"`, or `"none"` |
+| `mention_mode` | string | `"always"` | Group reply mode: `"always"`, `"mention"`, `"word"`, or `"none"` |
+| `mention_word` | string | — | Case-insensitive trigger word matched when `mention_mode = "word"` (for example `"@Rio"`) |
+| `mention_match` | string | `"start"` | How `mention_word` is matched: `"start"` (start of message) or `"contains"` (anywhere on word boundaries) |
 | `allowlist` | array | `[]` | Users allowed to DM (usernames or phone numbers) |
 | `group_allowlist` | array | `[]` | Group JIDs allowed for bot responses |
 | `otp_self_approval` | bool | `true` | Allow non-allowlisted users to self-approve via OTP |

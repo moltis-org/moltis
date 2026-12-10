@@ -463,12 +463,23 @@ pub(crate) async fn handle_inbound(
     }
 
     // Check activation mode for non-DM channels.
+    let mut word_triggered = false;
     if !is_dm {
         match config.mention_mode {
             moltis_channels::gating::MentionMode::Mention => {
                 if !is_mention {
                     return;
                 }
+            },
+            moltis_channels::gating::MentionMode::Word => {
+                if !moltis_channels::gating::matches_mention_word(
+                    text,
+                    config.mention_word.as_deref(),
+                    config.mention_match,
+                ) {
+                    return;
+                }
+                word_triggered = true;
             },
             moltis_channels::gating::MentionMode::None => return,
             moltis_channels::gating::MentionMode::Always => {},
@@ -502,7 +513,12 @@ pub(crate) async fn handle_inbound(
     // Acknowledge with reactions only when the bot is directly addressed
     // (DM or @mention) — never on general channel chatter — and the account
     // has ack reactions enabled.
-    let ack_message_id = ack_reaction_target(config.ack_reactions, is_dm, is_mention, message_ts);
+    let ack_message_id = ack_reaction_target(
+        config.ack_reactions,
+        is_dm,
+        is_mention || word_triggered,
+        message_ts,
+    );
 
     // Dispatch to chat.
     if let Some(sink) = &event_sink {

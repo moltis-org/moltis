@@ -161,13 +161,14 @@ pub async fn handle_message_direct(
     );
 
     // Access control
-    let access_result = access::check_access(
+    let access_result = access::check_access_with_text(
         &config,
         &chat_type,
         &peer_id,
         username.as_deref(),
         group_id.as_deref(),
         bot_mentioned,
+        text.as_deref(),
     );
     let access_granted = access_result.is_ok();
 

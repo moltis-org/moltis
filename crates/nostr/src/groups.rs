@@ -14,7 +14,7 @@
 //! **not** encrypted; the relay enforces membership and authorization.
 
 use {
-    moltis_channels::gating::MentionMode,
+    moltis_channels::gating::{MentionMatch, MentionMode, matches_mention_word},
     nostr_sdk::prelude::{
         Alphabet, Client, Event, EventBuilder, EventId, Kind, PublicKey, SingleLetterTag, Tag,
         TagKind,
@@ -108,10 +108,25 @@ pub fn is_bot_mentioned(event: &Event, bot: &PublicKey) -> bool {
 /// configured [`MentionMode`].
 #[must_use]
 pub fn should_respond(mode: &MentionMode, event: &Event, bot: &PublicKey) -> bool {
+    should_respond_with_word(mode, event, bot, None, MentionMatch::Start)
+}
+
+/// Decide whether the bot should respond to a group message under the
+/// configured [`MentionMode`], including trigger-word matching for
+/// [`MentionMode::Word`].
+#[must_use]
+pub fn should_respond_with_word(
+    mode: &MentionMode,
+    event: &Event,
+    bot: &PublicKey,
+    mention_word: Option<&str>,
+    mention_match: MentionMatch,
+) -> bool {
     match mode {
         MentionMode::Always => true,
         MentionMode::None => false,
         MentionMode::Mention => is_bot_mentioned(event, bot),
+        MentionMode::Word => matches_mention_word(&event.content, mention_word, mention_match),
     }
 }
 
@@ -594,6 +609,25 @@ mod tests {
         assert!(!should_respond(&MentionMode::None, &mentioned, &bot));
         assert!(should_respond(&MentionMode::Mention, &mentioned, &bot));
         assert!(!should_respond(&MentionMode::Mention, &plain, &bot));
+
+        let keys = Keys::generate();
+        let word_event = EventBuilder::new(group_chat_kind(), "@Rio check this")
+            .sign_with_keys(&keys)
+            .expect("sign");
+        assert!(should_respond_with_word(
+            &MentionMode::Word,
+            &word_event,
+            &bot,
+            Some("@Rio"),
+            MentionMatch::Start,
+        ));
+        assert!(!should_respond_with_word(
+            &MentionMode::Word,
+            &mentioned,
+            &bot,
+            Some("@Rio"),
+            MentionMatch::Start,
+        ));
     }
 
     #[test]

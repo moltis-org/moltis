@@ -446,11 +446,13 @@ async fn handle_group_event(
     };
 
     // Read group config fields (drop the guard before any .await).
-    let (groups, mention_mode, ack_reactions) = {
+    let (groups, mention_mode, mention_word, mention_match, ack_reactions) = {
         let cfg = config.read().await;
         (
             cfg.groups.clone(),
             cfg.group_mention_mode.clone(),
+            cfg.mention_word.clone(),
+            cfg.mention_match,
             cfg.group_ack_reactions,
         )
     };
@@ -470,7 +472,13 @@ async fn handle_group_event(
         return;
     }
 
-    if !crate::groups::should_respond(&mention_mode, event, bot_pubkey) {
+    if !crate::groups::should_respond_with_word(
+        &mention_mode,
+        event,
+        bot_pubkey,
+        mention_word.as_deref(),
+        mention_match,
+    ) {
         tracing::trace!(
             account_id,
             group = group_id,

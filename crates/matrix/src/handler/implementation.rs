@@ -182,6 +182,7 @@ pub async fn handle_room_message(
         active_members,
         joined_members,
         bot_mentioned,
+        Some(&body),
     ) {
         if matches!(chat_type, ChatType::Dm)
             && matches!(reason, access::AccessDenied::NotOnAllowlist)
@@ -535,6 +536,7 @@ pub async fn handle_poll_response(
         active_members,
         joined_members,
         true,
+        config.mention_word.as_deref(),
     ) {
         Ok(chat_type) => chat_type,
         Err(reason) => {
@@ -642,9 +644,17 @@ fn checked_chat_type(
     active_members: u64,
     joined_members: u64,
     bot_mentioned: bool,
+    message_text: Option<&str>,
 ) -> Result<ChatType, access::AccessDenied> {
     let chat_type = infer_chat_type(direct_flag, active_members, joined_members);
-    access::check_access(config, &chat_type, sender_id, room_id, bot_mentioned)?;
+    access::check_access_with_text(
+        config,
+        &chat_type,
+        sender_id,
+        room_id,
+        bot_mentioned,
+        message_text,
+    )?;
     Ok(chat_type)
 }
 

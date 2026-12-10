@@ -7,7 +7,7 @@ use {
         ChannelEvent, ChannelEventSink, ChannelMessageKind, ChannelMessageMeta, ChannelReplyTarget,
         ChannelType,
         commands::{help_text, is_channel_command},
-        gating::{DmPolicy, GroupPolicy, MentionMode, is_allowed},
+        gating::{DmPolicy, GroupPolicy, MentionMode, is_allowed, matches_mention_word},
         otp::{
             OtpInitResult, OtpVerifyResult, approve_sender_via_otp, emit_otp_challenge,
             emit_otp_resolution,
@@ -340,6 +340,9 @@ fn group_access_allowed(
             });
             account_mentioned || uuid_mentioned || bot_mentioned_in_array
         },
+        MentionMode::Word => {
+            matches_mention_word(text, cfg.mention_word.as_deref(), cfg.mention_match)
+        },
     }
 }
 
@@ -597,6 +600,28 @@ mod tests {
             Some("group-id"),
             "hello",
             Some(&bot_mention),
+            &cfg
+        ));
+    }
+
+    #[test]
+    fn group_word_mode_matches_trigger_word() {
+        let cfg = SignalAccountConfig {
+            group_policy: GroupPolicy::Open,
+            mention_mode: MentionMode::Word,
+            mention_word: Some("@Rio".to_string()),
+            ..Default::default()
+        };
+        assert!(crate::inbound::group_access_allowed(
+            Some("group-id"),
+            "@Rio hello",
+            None,
+            &cfg
+        ));
+        assert!(!crate::inbound::group_access_allowed(
+            Some("group-id"),
+            "hello everyone",
+            None,
             &cfg
         ));
     }
