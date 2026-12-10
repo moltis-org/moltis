@@ -23,6 +23,7 @@ use {
 };
 
 use crate::{
+    config::StreamMode,
     handler::{send_discord_message, send_discord_message_all},
     state::AccountStateMap,
 };
@@ -939,8 +940,11 @@ impl ChannelStreamOutbound for DiscordOutbound {
         self.send_stream_ids(account_id, to, reply_to, stream).await
     }
 
-    async fn is_stream_enabled(&self, _account_id: &str) -> bool {
-        true
+    async fn is_stream_enabled(&self, account_id: &str) -> bool {
+        let accounts = self.accounts.read().unwrap_or_else(|e| e.into_inner());
+        accounts
+            .get(account_id)
+            .is_some_and(|s| s.config.stream_mode != StreamMode::Off)
     }
 }
 
@@ -1157,6 +1161,38 @@ mod tests {
     fn truncate_ascii() {
         assert_eq!(truncate_at_char_boundary("hello world", 5), "hello");
         assert_eq!(truncate_at_char_boundary("hi", 10), "hi");
+    }
+
+    #[tokio::test]
+    async fn stream_enabled_follows_account_stream_mode() {
+        for (stream_mode, expected) in [(StreamMode::EditInPlace, true), (StreamMode::Off, false)] {
+            let outbound = DiscordOutbound {
+                accounts: std::sync::Arc::new(std::sync::RwLock::new(
+                    std::collections::HashMap::from([(
+                        "bot".to_string(),
+                        crate::state::AccountState {
+                            account_id: "bot".to_string(),
+                            config: crate::config::DiscordAccountConfig {
+                                stream_mode,
+                                ..Default::default()
+                            },
+                            message_log: None,
+                            event_sink: None,
+                            cancel: tokio_util::sync::CancellationToken::new(),
+                            bot_user_id: None,
+                            http: None,
+                            otp: std::sync::Mutex::new(moltis_channels::otp::OtpState::new(300)),
+                        },
+                    )]),
+                )),
+            };
+            assert_eq!(
+                outbound.is_stream_enabled("bot").await,
+                expected,
+                "stream_mode {stream_mode:?}"
+            );
+            assert!(!outbound.is_stream_enabled("unknown").await);
+        }
     }
 
     #[test]

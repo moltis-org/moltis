@@ -80,6 +80,17 @@ pub enum OnlineStatus {
     Invisible,
 }
 
+/// How streaming responses are delivered.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamMode {
+    /// Edit a placeholder message in place as tokens arrive.
+    #[default]
+    EditInPlace,
+    /// Disable streaming and send only the final response.
+    Off,
+}
+
 /// Configuration for a single Discord bot account.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -123,6 +134,10 @@ pub struct DiscordAccountConfig {
     /// Send bot responses as Discord replies to the user's message.
     /// When false (default), responses are sent as standalone messages.
     pub reply_to_message: bool,
+
+    /// Streaming mode. `off` sends only the final response, so text the model
+    /// writes alongside tool calls never reaches the chat.
+    pub stream_mode: StreamMode,
 
     /// Emoji reaction added to incoming messages while processing.
     /// Set to `null`/omit to disable. Default: disabled.
@@ -191,6 +206,7 @@ impl std::fmt::Debug for DiscordAccountConfig {
             .field("model_provider", &self.model_provider)
             .field("agent_id", &self.agent_id)
             .field("reply_to_message", &self.reply_to_message)
+            .field("stream_mode", &self.stream_mode)
             .field("ack_reaction", &self.ack_reaction)
             .field("activity", &self.activity)
             .field("activity_type", &self.activity_type)
@@ -352,6 +368,7 @@ impl Default for DiscordAccountConfig {
             model_provider: None,
             agent_id: None,
             reply_to_message: false,
+            stream_mode: StreamMode::EditInPlace,
             ack_reaction: None,
             activity: None,
             activity_type: None,
@@ -373,7 +390,7 @@ pub struct RedactedConfig<'a>(pub &'a DiscordAccountConfig);
 impl Serialize for RedactedConfig<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let c = self.0;
-        let mut count = 10; // always-present fields
+        let mut count = 11; // always-present fields
         count += c.model.is_some() as usize;
         count += c.model_provider.is_some() as usize;
         count += c.agent_id.is_some() as usize;
@@ -404,6 +421,7 @@ impl Serialize for RedactedConfig<'_> {
             s.serialize_field("agent_id", &c.agent_id)?;
         }
         s.serialize_field("reply_to_message", &c.reply_to_message)?;
+        s.serialize_field("stream_mode", &c.stream_mode)?;
         if c.ack_reaction.is_some() {
             s.serialize_field("ack_reaction", &c.ack_reaction)?;
         }
@@ -479,6 +497,7 @@ mod tests {
         assert!(cfg.model.is_none());
         assert!(cfg.agent_id.is_none());
         assert!(!cfg.reply_to_message);
+        assert_eq!(cfg.stream_mode, StreamMode::EditInPlace);
         assert!(cfg.ack_reaction.is_none());
         assert!(cfg.activity.is_none());
         assert!(cfg.activity_type.is_none());
@@ -513,6 +532,49 @@ mod tests {
         assert_eq!(cfg.activity.as_deref(), Some("with AI"));
         assert_eq!(cfg.activity_type, Some(ActivityType::Playing));
         assert_eq!(cfg.status, Some(OnlineStatus::Dnd));
+    }
+
+    #[test]
+    fn stream_mode_serde_round_trip() {
+        for (s, expected) in [
+            ("\"edit_in_place\"", StreamMode::EditInPlace),
+            ("\"off\"", StreamMode::Off),
+        ] {
+            let parsed: StreamMode =
+                serde_json::from_str(s).unwrap_or_else(|e| panic!("parse {s}: {e}"));
+            assert_eq!(parsed, expected);
+            let serialized = serde_json::to_string(&parsed)
+                .unwrap_or_else(|e| panic!("serialize {expected:?}: {e}"));
+            assert_eq!(serialized, s);
+        }
+    }
+
+    #[test]
+    fn config_with_stream_mode_off() {
+        let json = serde_json::json!({
+            "token": "Bot test",
+            "stream_mode": "off",
+        });
+        let cfg: DiscordAccountConfig =
+            serde_json::from_value(json).unwrap_or_else(|e| panic!("parse failed: {e}"));
+        assert_eq!(cfg.stream_mode, StreamMode::Off);
+
+        let redacted = serde_json::to_value(RedactedConfig(&cfg))
+            .unwrap_or_else(|e| panic!("redacted serialize failed: {e}"));
+        assert_eq!(redacted["stream_mode"], "off");
+    }
+
+    #[test]
+    fn invalid_stream_mode_rejected() {
+        let json = serde_json::json!({
+            "token": "Bot test",
+            "stream_mode": "native",
+        });
+        let result: Result<DiscordAccountConfig, _> = serde_json::from_value(json);
+        assert!(
+            result.is_err(),
+            "native is a Slack-only stream mode and must fail deserialization"
+        );
     }
 
     #[test]
