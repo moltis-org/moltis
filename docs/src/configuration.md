@@ -197,12 +197,12 @@ Configure the built-in `web_search` tool:
 ```toml
 [tools.web.search]
 enabled = true
-provider = "brave"               # "brave" or "perplexity"
+provider = "brave"               # "brave", "context", "perplexity", or "firecrawl"
 max_results = 5                  # 1-10
 timeout_seconds = 30
 cache_ttl_minutes = 15
 duckduckgo_fallback = false      # Default: do not use DuckDuckGo fallback
-# api_key = "..."                # Brave key, or use BRAVE_API_KEY
+# api_key = "..."                # Search key, or selected provider env var
 
 [tools.web.search.perplexity]
 # api_key = "..."                # Or use PERPLEXITY_API_KEY / OPENROUTER_API_KEY
@@ -210,9 +210,14 @@ duckduckgo_fallback = false      # Default: do not use DuckDuckGo fallback
 # model = "perplexity/sonar-pro" # Optional override
 ```
 
+To use Context.dev, set `provider = "context"` and supply `CONTEXT_DEV_API_KEY`
+or `tools.web.search.api_key`. Results use query-relevant Highlights when available
+and retain the original snippet when Highlights are unavailable. Searches use
+your Context account credits.
+
 If no search API key is configured:
 
-- with `duckduckgo_fallback = false` (default), Moltis returns a clear hint to set `BRAVE_API_KEY` or `PERPLEXITY_API_KEY`
+- with `duckduckgo_fallback = false` (default), configure the selected provider's API key (`CONTEXT_DEV_API_KEY` for Context.dev)
 - with `duckduckgo_fallback = true`, Moltis attempts DuckDuckGo HTML search, which may hit CAPTCHA/rate limits
 
 ## Skills

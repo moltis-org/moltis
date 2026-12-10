@@ -280,6 +280,7 @@ pub struct WebConfig {
 pub enum SearchProvider {
     #[default]
     Brave,
+    Context,
     Perplexity,
     Firecrawl,
 }
@@ -291,7 +292,7 @@ pub struct WebSearchConfig {
     pub enabled: bool,
     /// Search provider.
     pub provider: SearchProvider,
-    /// Brave Search API key (overrides `BRAVE_API_KEY` env var).
+    /// Brave, Context.dev, or Firecrawl key (overrides the provider's environment variable).
     #[serde(
         default,
         serialize_with = "serialize_option_secret",
