@@ -199,22 +199,35 @@ pub(crate) fn parse_input_medium(params: &Value) -> Option<ReplyMedium> {
     }
 }
 
+fn contains_phrase(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(offset) = haystack[start..].find(needle) {
+        let match_start = start + offset;
+        let match_end = match_start + needle.len();
+        let left_ok = haystack[..match_start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = haystack[match_end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        let Some(ch) = haystack[match_start..].chars().next() else {
+            break;
+        };
+        start = match_start + ch.len_utf8();
+    }
+    false
+}
+
 pub(crate) fn explicit_reply_medium_override(text: &str) -> Option<ReplyMedium> {
     let lower = text.to_lowercase();
-    let voice_markers = [
-        "talk to me",
-        "say it",
-        "say this",
-        "speak",
-        "voice message",
-        "respond with voice",
-        "reply with voice",
-        "audio reply",
-    ];
-    if voice_markers.iter().any(|m| lower.contains(m)) {
-        return Some(ReplyMedium::Voice);
-    }
-
     let text_markers = [
         "text only",
         "reply in text",
@@ -222,9 +235,35 @@ pub(crate) fn explicit_reply_medium_override(text: &str) -> Option<ReplyMedium> 
         "don't use voice",
         "do not use voice",
         "no audio",
+        "no voice",
     ];
-    if text_markers.iter().any(|m| lower.contains(m)) {
+    if text_markers.iter().any(|m| contains_phrase(&lower, m)) {
         return Some(ReplyMedium::Text);
+    }
+
+    let voice_markers = [
+        "respond with voice",
+        "reply with voice",
+        "respond in voice",
+        "reply in voice",
+        "voice reply",
+        "audio reply",
+        "send a voice message",
+        "send voice message",
+        "as a voice message",
+        "with a voice message",
+        "speak aloud",
+        "speak out loud",
+        "say it aloud",
+        "say it out loud",
+        "say this aloud",
+        "say this out loud",
+        "read aloud",
+        "read it aloud",
+        "read this aloud",
+    ];
+    if voice_markers.iter().any(|m| contains_phrase(&lower, m)) {
+        return Some(ReplyMedium::Voice);
     }
 
     None
@@ -396,5 +435,64 @@ mod tests {
         });
 
         assert!(user_documents_from_params(&params, "channel:whatsapp:test", &store).is_none());
+    }
+
+    #[test]
+    fn ordinary_text_does_not_trigger_voice_reply_medium() {
+        let cases = [
+            "Speaking of Rust, can you check this warning?",
+            "My Bluetooth speaker disconnected again.",
+            "Why does the compiler say this?",
+            "The docs say it supports HTTP/3.",
+            "Talk to me about async traits in Rust.",
+            "How do I transcribe a voice message on Linux?",
+        ];
+        for text in cases {
+            assert_eq!(
+                explicit_reply_medium_override(text),
+                None,
+                "unexpected override for: {text}"
+            );
+            assert_eq!(
+                infer_reply_medium(&serde_json::json!({}), text),
+                ReplyMedium::Text,
+                "unexpected reply medium for: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_voice_and_text_overrides_match_on_word_boundaries() {
+        assert_eq!(
+            explicit_reply_medium_override("Please reply with voice."),
+            Some(ReplyMedium::Voice)
+        );
+        assert_eq!(
+            explicit_reply_medium_override("Can you send a voice message with the summary?"),
+            Some(ReplyMedium::Voice)
+        );
+        assert_eq!(
+            explicit_reply_medium_override("Read this aloud for me"),
+            Some(ReplyMedium::Voice)
+        );
+        // Explicit opt-out takes precedence over voice markers.
+        assert_eq!(
+            explicit_reply_medium_override("Don't use voice, do not send a voice message"),
+            Some(ReplyMedium::Text)
+        );
+        assert_eq!(
+            infer_reply_medium(
+                &serde_json::json!({ "_input_medium": "voice" }),
+                "Please reply in text",
+            ),
+            ReplyMedium::Text
+        );
+        assert_eq!(
+            infer_reply_medium(
+                &serde_json::json!({ "_input_medium": "voice" }),
+                "What time is it?",
+            ),
+            ReplyMedium::Voice
+        );
     }
 }
