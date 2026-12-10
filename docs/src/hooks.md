@@ -148,11 +148,23 @@ Fires after the LLM response is received but before tool calls execute. For stre
 | `output_tokens` | number | Tokens in the response |
 | `iteration` | number | 1-based loop iteration |
 
+## Tool Call Correlation
+
+`BeforeToolCall`, `AfterToolCall`, and `ToolResultPersist` all include an optional
+`tool_call_id` string populated from the runner's `ToolCall.id` (matching the `id`
+field on each entry in `AfterLLMCall`'s `tool_calls` array). Because shell hooks
+spawn a new process per event, use `tool_call_id` to correlate pre-execution,
+post-execution, and persistence events when a session invokes the same tool
+repeatedly or runs multiple tool calls concurrently.
+
+The field is additive on the JSON wire and omitted when unavailable (for example
+if an upstream provider returns an empty call ID or a synthetic payload omits it).
+
 ## Channel Provenance
 
-`BeforeToolCall`, `AfterToolCall`, `SessionStart`, and `MessageReceived` currently include channel provenance. The fields are optional so hooks keep working for sessions that do not originate from a channel integration.
+`BeforeToolCall`, `AfterToolCall`, `ToolResultPersist`, `SessionStart`, and `MessageReceived` currently include channel provenance. The fields are optional so hooks keep working for sessions that do not originate from a channel integration.
 
-`MessageReceived` keeps its legacy `channel` string field and adds the richer object as `channel_binding`. `BeforeToolCall`, `AfterToolCall`, and `SessionStart` expose the same richer object as `channel`. `ToolResultPersist` has a schema field reserved for the same shape, but that event is not currently dispatched.
+`MessageReceived` keeps its legacy `channel` string field and adds the richer object as `channel_binding`. `BeforeToolCall`, `AfterToolCall`, `ToolResultPersist`, and `SessionStart` expose the same richer object as `channel`.
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -174,6 +186,7 @@ Example `BeforeToolCall` payload excerpt:
   "arguments": {
     "command": "pwd"
   },
+  "tool_call_id": "call_01HXYZ",
   "channel": {
     "surface": "telegram",
     "session_kind": "channel",
@@ -307,6 +320,7 @@ The event payload is passed as JSON on stdin:
   "arguments": {
     "command": "ls -la"
   },
+  "tool_call_id": "call_01HXYZ",
   "channel": {
     "surface": "telegram",
     "session_kind": "channel",
