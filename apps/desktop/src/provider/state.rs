@@ -42,6 +42,8 @@ pub enum ConnectionPhase {
         error: Option<String>,
     },
     UntrustedCertificate {
+        server_id: String,
+        generation: u64,
         fingerprint: String,
         changed: bool,
     },
@@ -191,6 +193,8 @@ impl ProviderState {
     }
 
     pub fn reset_for_server_switch(&mut self) {
+        self.generation += 1;
+        self.phase = ConnectionPhase::Onboarding;
         self.demo = false;
         self.auto_accept = false;
         self.invalidate_data();
@@ -212,6 +216,27 @@ impl ProviderState {
         self.contexts.clear();
         self.identity = None;
         self.approvals.clear();
+    }
+
+    pub fn certificate_prompt_matches(
+        &self,
+        server_id: &str,
+        generation: u64,
+        fingerprint: &str,
+    ) -> bool {
+        let ConnectionPhase::UntrustedCertificate {
+            server_id: shown_server,
+            generation: shown_generation,
+            fingerprint: shown_fingerprint,
+            ..
+        } = &self.phase
+        else {
+            return false;
+        };
+        generation == self.generation
+            && generation == *shown_generation
+            && server_id == shown_server
+            && fingerprint == shown_fingerprint
     }
 
     #[must_use]
@@ -304,10 +329,14 @@ impl ProviderState {
                 "error": error,
             }),
             ConnectionPhase::UntrustedCertificate {
+                server_id,
+                generation,
                 fingerprint,
                 changed,
             } => json!({
                 "kind": "untrusted_cert",
+                "server_id": server_id,
+                "generation": generation,
                 "fingerprint": fingerprint,
                 "changed": changed,
             }),
@@ -366,6 +395,7 @@ impl ProviderState {
 
         json!({
             "mode": self.mode.as_str(),
+            "generation": self.generation,
             "demo": self.demo,
             "allows_local": self.mode.allows_local_daemon(),
             "supports_ssh": cfg!(feature = "ssh"),
@@ -419,8 +449,29 @@ fn initial_server(mode: AppMode, store: &ServerStore) -> Option<ServerProfile> {
 mod tests {
     use crate::{
         mode::AppMode,
-        provider::{demo::DemoBackend, state::ProviderState},
+        provider::{
+            demo::DemoBackend,
+            state::{ConnectionPhase, ProviderState},
+        },
     };
+
+    #[test]
+    fn certificate_trust_requires_the_displayed_server_generation_and_fingerprint() {
+        let mut state = ProviderState::new(AppMode::RemoteAssistant);
+        state.generation = 2;
+        state.phase = ConnectionPhase::UntrustedCertificate {
+            server_id: "home".into(),
+            generation: 2,
+            fingerprint: "AB:CD".into(),
+            changed: false,
+        };
+        assert!(state.certificate_prompt_matches("home", 2, "AB:CD"));
+        assert!(!state.certificate_prompt_matches("work", 2, "AB:CD"));
+        assert!(!state.certificate_prompt_matches("home", 1, "AB:CD"));
+        assert!(!state.certificate_prompt_matches("home", 2, "12:34"));
+        state.reset_for_server_switch();
+        assert!(!state.certificate_prompt_matches("home", 2, "AB:CD"));
+    }
 
     #[test]
     fn switching_from_demo_clears_demo_routing_and_automatic_approval() {

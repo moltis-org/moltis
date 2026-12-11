@@ -193,6 +193,61 @@ fn management_pages_share_a_window_while_chat_stays_mounted()
             .and_then(Data::as_str)
             == Some("/api/sandbox/containers/clean")
     }));
+    let mut reads = Vec::new();
+    for path in ["FIRST.md", "SECOND.md"] {
+        workspace.send("agents", "agents", Data::map([("open_file", path.into())]));
+        let outbox = workspace.take_outbox();
+        reads.push(
+            outbox
+                .iter()
+                .find_map(|(_, _, msg)| msg.get("id").cloned())
+                .ok_or("missing read id")?,
+        );
+    }
+    workspace.send("agents", "agents", "save-file".into());
+    assert!(workspace.take_outbox().is_empty());
+    for (index, content) in [(1, "second"), (0, "first")] {
+        workspace.send(
+            "agents",
+            "agents",
+            Data::map([
+                ("reply", reads[index].clone()),
+                ("ok", true.into()),
+                ("data", Data::map([("content", content.into())])),
+            ]),
+        );
+    }
+    workspace.send("agents", "agents", "save-file".into());
+    let outbox = workspace.take_outbox();
+    let saved = outbox
+        .iter()
+        .find_map(|(_, _, msg)| msg.get("params"))
+        .ok_or("missing file save")?;
+    assert_eq!(saved.get("path").and_then(Data::as_str), Some("SECOND.md"));
+    assert_eq!(saved.get("content").and_then(Data::as_str), Some("second"));
+    workspace.send(
+        "skills",
+        "skills",
+        Data::map([
+            ("reply", "sk-scan".into()),
+            ("ok", true.into()),
+            (
+                "data",
+                Data::map([(
+                    "results",
+                    Data::map([("finding", "manual review required".into())]),
+                )]),
+            ),
+        ]),
+    );
+    let skills = workspace
+        .slot("skills")
+        .and_then(|slot| slot.state())
+        .ok_or("missing skills state")??;
+    assert_eq!(
+        skills.get("scan_summary").and_then(Data::as_str),
+        Some("finding: manual review required")
+    );
     let job = Data::map([
         ("id", "job".into()),
         ("name", "Check".into()),

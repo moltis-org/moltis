@@ -586,10 +586,8 @@ impl DemoBackend {
                 Ok(found)
             },
             "skills.security.scan" => Ok(json!({
-                "status": "clean",
-                "scanned": self.skills.len(),
-                "findings": [],
-                "summary": "All installed skills passed static prompt & command hygiene checks."
+                "ok": true,
+                "results": { "mode": "demo", "scanned": self.skills.len(), "findings": [] },
             })),
             "skills.install" | "skills.clawhub.install" => {
                 let src = params

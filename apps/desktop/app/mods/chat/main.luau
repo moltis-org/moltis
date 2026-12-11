@@ -207,7 +207,7 @@ local function untrusted_cert_view(m: any, phase: any): any
 					icon = "shield-check",
 					variant = "primary",
 					to = "provider:moltis",
-					msg = { trust_certificate = phase.fingerprint },
+					msg = { trust_certificate = phase.fingerprint, server_id = phase.server_id, generation = phase.generation },
 				},
 				ui.button {
 					"Choose Another Server",

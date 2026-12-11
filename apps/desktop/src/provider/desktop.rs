@@ -65,13 +65,12 @@ impl MoltisProvider {
 
     fn enter_demo(&mut self, host: &Handle) {
         self.task = None;
-        if let Some(client) = self.client.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            client.shutdown();
-        }
         *self.demo.lock().unwrap_or_else(|e| e.into_inner()) = demo::DemoBackend::new();
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.generation += 1;
+            if let Some(client) = self.client.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                client.shutdown();
+            }
             demo::DemoBackend::seed_provider_state(&mut guard);
         }
         self.publish(host);
@@ -107,12 +106,15 @@ impl MoltisProvider {
 
     fn start_connection(&mut self, host: &Handle) {
         self.task = None;
-        if let Some(client) = self.client.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            client.shutdown();
-        }
         let (profile, generation) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.generation += 1;
+            if let Some(client) = self.client.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                client.shutdown();
+            }
+            guard.endpoint = None;
+            guard.api_key = None;
+            guard.phase = ConnectionPhase::Connecting { attempt: 1 };
             let Some(profile) = guard.active.clone() else {
                 guard.phase = ConnectionPhase::Onboarding;
                 drop(guard);
@@ -356,6 +358,16 @@ impl MoltisProvider {
         let Some(request_id) = msg.get("permission").and_then(Value::as_str) else {
             return;
         };
+        if !self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .approvals
+            .iter()
+            .any(|a| a.request_id == request_id)
+        {
+            return;
+        }
         let decision = match msg.get("option").and_then(Value::as_str) {
             Some("approved") => ApprovalDecision::Approved,
             _ => ApprovalDecision::Denied,
@@ -514,10 +526,19 @@ impl MoltisProvider {
         }
     }
 
-    fn trust_certificate(&mut self, host: &Handle, fingerprint: &str) {
+    fn trust_certificate(
+        &mut self,
+        host: &Handle,
+        fingerprint: &str,
+        server_id: &str,
+        generation: u64,
+    ) {
         let updated = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(profile) = guard.active.as_mut() {
+            if !guard.certificate_prompt_matches(server_id, generation, fingerprint) {
+                return;
+            }
+            if let Some(profile) = guard.active.as_mut().filter(|p| p.id == server_id) {
                 profile.set_tls(TlsTrust::Fingerprint {
                     sha256: moltis_client::tls::normalize_fingerprint(fingerprint),
                 });
@@ -864,11 +885,17 @@ impl MoltisProvider {
             host.send(from, json_to_data(&payload));
             return;
         }
-        let client = self
-            .client
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let state = Arc::clone(&self.state);
+        let (generation, client) = {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.generation,
+                self.client
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+            )
+        };
         let host = host.clone();
         let origin = host.origin();
         let to = from.to_string();
@@ -886,7 +913,10 @@ impl MoltisProvider {
                     "error": "Not connected to a Moltis daemon",
                 }),
             };
-            host.send_to_origin(origin, &to, json_to_data(&payload));
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.generation == generation {
+                host.send_to_origin(origin, &to, json_to_data(&payload));
+            }
         });
     }
 
@@ -922,9 +952,14 @@ impl MoltisProvider {
             host.send(from, json_to_data(&payload));
             return;
         }
-        let (endpoint, api_key) = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            (guard.endpoint.clone(), guard.api_key.clone())
+        let state = Arc::clone(&self.state);
+        let (generation, endpoint, api_key) = {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.generation,
+                guard.endpoint.clone(),
+                guard.api_key.clone(),
+            )
         };
         let host = host.clone();
         let origin = host.origin();
@@ -952,7 +987,10 @@ impl MoltisProvider {
                     "error": "Not connected to a Moltis daemon",
                 }),
             };
-            host.send_to_origin(origin, &to, json_to_data(&payload));
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.generation == generation {
+                host.send_to_origin(origin, &to, json_to_data(&payload));
+            }
         });
     }
 
@@ -1042,6 +1080,16 @@ impl AsyncNative for MoltisProvider {
             self.handle_tool_output(host, from, &msg).await;
             return;
         }
+        if let Some(expected) = obj.get("expected_generation").and_then(Value::as_u64)
+            && self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .generation
+                != expected
+        {
+            return;
+        }
         if obj.contains_key("answer") && obj.contains_key("permission") {
             self.handle_approval(host, &msg).await;
             return;
@@ -1121,7 +1169,12 @@ impl AsyncNative for MoltisProvider {
             return;
         }
         if let Some(fp) = obj.get("trust_certificate").and_then(Value::as_str) {
-            self.trust_certificate(host, fp);
+            if let (Some(id), Some(generation)) = (
+                obj.get("server_id").and_then(Value::as_str),
+                obj.get("generation").and_then(Value::as_u64),
+            ) {
+                self.trust_certificate(host, fp, id, generation);
+            }
             return;
         }
         if let Some(password) = obj.get("login_password").and_then(Value::as_str) {

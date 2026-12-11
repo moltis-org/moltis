@@ -238,8 +238,12 @@ async fn run(
         let subscriptions: Vec<String> = SUBSCRIPTIONS.iter().map(|s| (*s).to_string()).collect();
         let (client, mut updates) = ManagedClient::spawn(options, subscriptions);
         {
-            let mut slot = ctx.client.lock().unwrap_or_else(|e| e.into_inner());
-            *slot = Some(client.clone());
+            let guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.generation != generation {
+                client.shutdown();
+                return Ok(());
+            }
+            *ctx.client.lock().unwrap_or_else(|e| e.into_inner()) = Some(client.clone());
         }
 
         let should_reconnect = loop {
@@ -302,7 +306,8 @@ async fn run(
         break;
     }
 
-    if is_current(&ctx, generation) {
+    let guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.generation == generation {
         let mut slot = ctx.client.lock().unwrap_or_else(|e| e.into_inner());
         *slot = None;
     }
@@ -389,6 +394,9 @@ async fn handle_update(
     match update {
         ClientUpdate::Connecting { attempt } => {
             let mut guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.generation != generation {
+                return LoopAction::Stop;
+            }
             #[cfg(feature = "local-daemon")]
             let keep_starting = guard
                 .local_starting_until
@@ -405,6 +413,9 @@ async fn handle_update(
         ClientUpdate::Connected { hello } => {
             let (selected_key, data_epoch, check_local_version) = {
                 let mut guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.generation != generation {
+                    return LoopAction::Stop;
+                }
                 guard.phase = ConnectionPhase::Connected;
                 guard.connected_once = true;
                 #[cfg(feature = "local-daemon")]
@@ -452,6 +463,9 @@ async fn handle_update(
                     if let Some(reloaded) = profile.reloaded_local() {
                         *profile = reloaded.clone();
                         let mut guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.generation != generation {
+                            return LoopAction::Stop;
+                        }
                         guard.active = Some(reloaded);
                         drop(guard);
                         ctx.publish();
@@ -473,7 +487,12 @@ async fn handle_update(
                     let changed =
                         matches!(profile.tls(), moltis_client::TlsTrust::Fingerprint { .. });
                     let mut guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.generation != generation {
+                        return LoopAction::Stop;
+                    }
                     guard.phase = ConnectionPhase::UntrustedCertificate {
+                        server_id: profile.id.clone(),
+                        generation,
                         fingerprint: display,
                         changed,
                     };
@@ -488,6 +507,9 @@ async fn handle_update(
                 if let Some(reloaded) = profile.reloaded_local() {
                     *profile = reloaded.clone();
                     let mut guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.generation != generation {
+                        return LoopAction::Stop;
+                    }
                     guard.active = Some(reloaded);
                     drop(guard);
                     ctx.publish();
@@ -504,6 +526,9 @@ async fn handle_update(
                         if let Some(reloaded) = profile.reloaded_local() {
                             *profile = reloaded.clone();
                             let mut guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.generation != generation {
+                                return LoopAction::Stop;
+                            }
                             guard.active = Some(reloaded);
                             drop(guard);
                             ctx.publish();
@@ -513,6 +538,9 @@ async fn handle_update(
                         return LoopAction::Continue;
                     }
                     let mut guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.generation != generation {
+                        return LoopAction::Stop;
+                    }
                     guard.local_starting_until = None;
                     guard.phase = ConnectionPhase::LocalNotRunning {
                         moltis_path: find_moltis_binary(),
@@ -533,6 +561,10 @@ async fn handle_update(
             }
 
             let mut guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+
+            if guard.generation != generation {
+                return LoopAction::Stop;
+            }
             guard.phase = ConnectionPhase::Reconnecting {
                 reason,
                 retry_in_ms: u64::try_from(retry_in.as_millis()).unwrap_or(3_000),
@@ -571,6 +603,9 @@ async fn handle_update(
         ClientUpdate::Lagged(_) => {
             let (selected_key, data_epoch) = {
                 let mut guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.generation != generation {
+                    return LoopAction::Stop;
+                }
                 guard.invalidate_data();
                 let key = guard
                     .sessions
@@ -613,6 +648,9 @@ async fn handle_local_refused(ctx: &RuntimeCtx, generation: u64) -> LoopAction {
     if !already_auto_started && let Some(action) = installed_auto_start() {
         {
             let mut guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.generation != generation {
+                return LoopAction::Stop;
+            }
             guard.auto_started = true;
             guard.local_starting_until = Some(Instant::now() + LOCAL_START_TIMEOUT);
             guard.phase = ConnectionPhase::LocalNotRunning {
@@ -822,6 +860,9 @@ fn handle_event(ctx: &RuntimeCtx, client: &ManagedClient, generation: u64, frame
             let session_key = chat_event.session_key.clone();
             let (unknown_session, data_epoch) = {
                 let mut guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.generation != generation {
+                    return;
+                }
                 let (_, unknown) = guard.sessions.apply_chat_event(&chat_event);
                 guard.transcripts.apply(&chat_event);
                 (unknown, guard.data_epoch)
@@ -861,6 +902,9 @@ fn handle_event(ctx: &RuntimeCtx, client: &ManagedClient, generation: u64, frame
             if let Ok(ev) = serde_json::from_value::<SessionEvent>(payload.clone()) {
                 let changed = {
                     let mut guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.generation != generation {
+                        return;
+                    }
                     guard.sessions.apply_session_event(&ev)
                 };
                 if changed {
@@ -909,6 +953,9 @@ fn handle_event(ctx: &RuntimeCtx, client: &ManagedClient, generation: u64, frame
                 .and_then(serde_json::Value::as_str)
             {
                 let mut guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.generation != generation {
+                    return;
+                }
                 guard.approvals.retain(|a| a.request_id != request_id);
                 drop(guard);
                 ctx.publish();

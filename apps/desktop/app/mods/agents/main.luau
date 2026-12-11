@@ -5,6 +5,7 @@
 local markdown = use "markdown"
 
 type State = {
+	generation: number?,
 	tab: string,
 	loading: boolean,
 	agents: { any },
@@ -26,6 +27,10 @@ type State = {
 	files: { any },
 	selected_file: string?,
 	file_content: string,
+	file_revision: number,
+	file_ready: boolean,
+	file_creating: boolean,
+	file_saving: boolean,
 	file_preview: boolean,
 	new_file_name: string,
 	-- Feedback
@@ -33,8 +38,24 @@ type State = {
 	error: string?,
 }
 
-local function rpc(method: string, params: any, id: string): any
-	return { to = "provider:moltis", msg = { rpc = method, params = params, id = id } }
+local function rpc(method: string, params: any, id: string, generation: number?): any
+	return { to = "provider:moltis", msg = { expected_generation = generation, rpc = method, params = params, id = id } }
+end
+
+local function file_request_id(state: State, action: string): string
+	return `ag-file-{action}:{state.file_revision}:{state.files_agent}:{state.selected_file or ""}`
+end
+
+local function open_file(state: State, path: string, creating: boolean)
+	state.file_revision += 1
+	state.selected_file = path
+	state.file_content = ""
+	state.file_ready = false
+	state.file_creating = creating
+	state.file_saving = false
+	state.file_preview = false
+	state.error = nil
+	return state, { rpc("agents.files.get", { agent_id = state.files_agent, path = path }, file_request_id(state, "get")) }
 end
 
 local function load_all(): { any }
@@ -261,15 +282,15 @@ local function files_tab(state: State): any
 						msg = "toggle-preview",
 					},
 					ui.button {
-						if state.saving then "Saving…" else "Save File",
+						if state.file_saving then "Saving…" else "Save File",
 						icon = "save",
 						small = true,
 						variant = "primary",
-						disabled = state.saving,
+						disabled = not state.file_ready or state.file_saving,
 						msg = "save-file",
 					},
 				} or ui.text { "Select a workspace file on the left to inspect or edit it.", size = "small", tone = "muted" },
-				state.selected_file and not state.file_preview and ui.input {
+				state.file_ready and not state.file_preview and ui.input {
 					id = "ag-file-editor",
 					value = state.file_content,
 					multiline = true,
@@ -278,7 +299,7 @@ local function files_tab(state: State): any
 					change = "file-content",
 					grow = true,
 				},
-				state.selected_file and state.file_preview and ui.column {
+				state.file_ready and state.file_preview and ui.column {
 					class = "page-card",
 					grow = true,
 					scroll = true,
@@ -401,37 +422,43 @@ local function external_tab(state: State): any
 	}
 end
 
+local function initial_state(): State
+	return {
+		tab = "agents",
+		loading = false,
+		agents = {},
+		default_id = "main",
+		presets = {},
+		modes = {},
+		external_agents = {},
+		show_form = false,
+		editing_id = nil,
+		form_id = "",
+		form_name = "",
+		form_emoji = "",
+		form_theme = "",
+		form_soul = "",
+		saving = false,
+		files_agent = "main",
+		files = {},
+		selected_file = nil,
+		file_content = "",
+		file_revision = 0,
+		file_ready = false,
+		file_creating = false,
+		file_saving = false,
+		file_preview = false,
+		new_file_name = "",
+		notice = nil,
+		error = nil,
+	}
+end
+
 return mod {
 	title = "Agents",
 	subscribe = { "provider/moltis" },
 
-	init = function(): State
-		return {
-			tab = "agents",
-			loading = false,
-			agents = {},
-			default_id = "main",
-			presets = {},
-			modes = {},
-			external_agents = {},
-			show_form = false,
-			editing_id = nil,
-			form_id = "",
-			form_name = "",
-			form_emoji = "",
-			form_theme = "",
-			form_soul = "",
-			saving = false,
-			files_agent = "main",
-			files = {},
-			selected_file = nil,
-			file_content = "",
-			file_preview = false,
-			new_file_name = "",
-			notice = nil,
-			error = nil,
-		}
-	end,
+	init = initial_state,
 
 	update = function(state: State, msg: any)
 		if msg == "load" then
@@ -439,6 +466,13 @@ return mod {
 			state.error = nil
 			return state, load_all()
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
+			if msg.value and state.generation ~= msg.value.generation then
+				local tab = state.tab
+				state = initial_state()
+				state.tab = tab
+				state.generation = msg.value.generation
+				if not msg.value.connected then return state end
+			end
 			if msg.value and msg.value.connected and #state.agents == 0 and not state.loading then
 				state.loading = true
 				return state, load_all()
@@ -448,7 +482,7 @@ return mod {
 			state.notice = nil
 			state.error = nil
 			if msg.tab == "files" then
-				return state, { rpc("agents.files.list", { agent_id = state.files_agent }, "ag-files-list") }
+				return state, { rpc("agents.files.list", { agent_id = state.files_agent }, `ag-files-list:{state.files_agent}`) }
 			end
 		elseif msg == "new-agent" then
 			state.tab = "agents"
@@ -513,36 +547,34 @@ return mod {
 		elseif type(msg) == "table" and msg.open_files then
 			state.tab = "files"
 			state.files_agent = msg.open_files
+			state.files = {}
+			state.file_revision += 1
+			state.file_ready = false
 			state.selected_file = nil
 			state.file_content = ""
-			return state, { rpc("agents.files.list", { agent_id = msg.open_files }, "ag-files-list") }
+			return state, { rpc("agents.files.list", { agent_id = msg.open_files }, `ag-files-list:{state.files_agent}`) }
 		elseif type(msg) == "table" and msg.open_file then
-			state.selected_file = msg.open_file
-			state.file_preview = false
-			return state, { rpc("agents.files.get", { agent_id = state.files_agent, path = msg.open_file }, "ag-file-get") }
+			return open_file(state, msg.open_file, false)
 		elseif type(msg) == "table" and msg.msg == "new-file-name" then
 			state.new_file_name = msg.value or ""
 		elseif msg == "create-file" or (type(msg) == "table" and msg.msg == "create-file") then
 			local path = string.gsub(state.new_file_name, "^%s*(.-)%s*$", "%1")
 			if path ~= "" then
 				state.new_file_name = ""
-				state.selected_file = path
-				state.file_content = ""
-				state.file_preview = false
-				return state, { rpc("agents.files.get", { agent_id = state.files_agent, path = path }, "ag-file-get") }
+				return open_file(state, path, true)
 			end
-		elseif type(msg) == "table" and msg.msg == "file-content" then
+		elseif type(msg) == "table" and msg.msg == "file-content" and state.file_ready then
 			state.file_content = msg.value or ""
 		elseif msg == "toggle-preview" then
 			state.file_preview = not state.file_preview
-		elseif msg == "save-file" and state.selected_file then
-			state.saving = true
+		elseif msg == "save-file" and state.selected_file and state.file_ready and not state.file_saving then
+			state.file_saving = true
 			return state, {
 				rpc("agents.files.set", {
 					agent_id = state.files_agent,
 					path = state.selected_file,
 					content = state.file_content,
-				}, "ag-file-set"),
+				}, file_request_id(state, "set"), state.generation),
 			}
 		elseif type(msg) == "table" and msg.reply == "ag-list" then
 			state.loading = false
@@ -593,19 +625,24 @@ return mod {
 			else
 				state.error = msg.error or "Action failed"
 			end
-		elseif type(msg) == "table" and msg.reply == "ag-files-list" then
+		elseif type(msg) == "table" and msg.reply == `ag-files-list:{state.files_agent}` then
 			if msg.ok and type(msg.data) == "table" then
 				state.files = msg.data.files or {}
 			end
-		elseif type(msg) == "table" and msg.reply == "ag-file-get" then
-			if msg.ok and type(msg.data) == "table" then
-				state.file_content = msg.data.content or ""
+		elseif type(msg) == "table" and msg.reply == file_request_id(state, "get") and state.selected_file then
+			if msg.ok and type(msg.data) == "table" and type(msg.data.content) == "string" then
+				state.file_content = msg.data.content
+				state.file_ready = true
+			elseif state.file_creating and msg.error == "RPC error [INVALID_REQUEST]: file not found" then
+				state.file_ready = true
+			else
+				state.error = msg.error or "Failed to read file"
 			end
-		elseif type(msg) == "table" and msg.reply == "ag-file-set" then
-			state.saving = false
+		elseif type(msg) == "table" and msg.reply == file_request_id(state, "set") then
+			state.file_saving = false
 			if msg.ok then
 				state.notice = `Saved {state.selected_file}`
-				return state, { rpc("agents.files.list", { agent_id = state.files_agent }, "ag-files-list") }
+				return state, { rpc("agents.files.list", { agent_id = state.files_agent }, `ag-files-list:{state.files_agent}`) }
 			else
 				state.error = msg.error or "Failed to save file"
 			end

@@ -6,6 +6,7 @@
 local secret_field = use "secret-field"
 
 type State = {
+	generation: number?,
 	section: string,
 	loading: boolean,
 	-- Profile
@@ -38,6 +39,7 @@ type State = {
 	import_report: string?,
 	-- Raw moltis.toml config
 	config_toml: string,
+	config_ready: boolean,
 	config_path: string,
 	saving: boolean,
 	notice: string?,
@@ -59,8 +61,8 @@ local function rpc(method: string, params: any, id: string): any
 	return { to = "provider:moltis", msg = { rpc = method, params = params, id = id } }
 end
 
-local function http_req(method: string, path: string, body: any, id: string): any
-	return { to = "provider:moltis", msg = { http = { method = method, path = path, body = body }, id = id } }
+local function http_req(method: string, path: string, body: any, id: string, generation: number?): any
+	return { to = "provider:moltis", msg = { expected_generation = generation, http = { method = method, path = path, body = body }, id = id } }
 end
 
 local function load_section(section: string): { any }
@@ -98,43 +100,46 @@ local function load_section(section: string): { any }
 	return {}
 end
 
+local function initial_state(): State
+	return {
+		section = "profile",
+		loading = false,
+		agent_name = "",
+		agent_emoji = "",
+		owner_name = "",
+		env_vars = {},
+		new_env_key = "",
+		new_env_val = "",
+		memory_status = nil,
+		memory_query = "",
+		memory_results = {},
+		auth_status = nil,
+		api_keys = {},
+		new_key_label = "",
+		created_key = nil,
+		tailscale = nil,
+		netbird = nil,
+		ngrok = nil,
+		cloudflare = nil,
+		tts_status = nil,
+		stt_status = nil,
+		graphql_enabled = false,
+		instrumentation = nil,
+		import_report = nil,
+		config_toml = "",
+		config_ready = false,
+		config_path = "",
+		saving = false,
+		notice = nil,
+		error = nil,
+	}
+end
+
 return mod {
 	title = "Settings",
 	subscribe = { "provider/moltis" },
 
-	init = function(): State
-		return {
-			section = "profile",
-			loading = false,
-			agent_name = "",
-			agent_emoji = "",
-			owner_name = "",
-			env_vars = {},
-			new_env_key = "",
-			new_env_val = "",
-			memory_status = nil,
-			memory_query = "",
-			memory_results = {},
-			auth_status = nil,
-			api_keys = {},
-			new_key_label = "",
-			created_key = nil,
-			tailscale = nil,
-			netbird = nil,
-			ngrok = nil,
-			cloudflare = nil,
-			tts_status = nil,
-			stt_status = nil,
-			graphql_enabled = false,
-			instrumentation = nil,
-			import_report = nil,
-			config_toml = "",
-			config_path = "",
-			saving = false,
-			notice = nil,
-			error = nil,
-		}
-	end,
+	init = initial_state,
 
 	update = function(state: State, msg: any)
 		if msg == "load" then
@@ -142,11 +147,19 @@ return mod {
 			state.error = nil
 			return state, load_section(state.section)
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
+			if msg.value and state.generation ~= msg.value.generation then
+				local section = state.section
+				state = initial_state()
+				state.section = section
+				state.generation = msg.value.generation
+				if not msg.value.connected then return state end
+			end
 			if msg.value and msg.value.connected and state.agent_name == "" and not state.loading then
 				state.loading = true
 				return state, load_section(state.section)
 			end
 		elseif type(msg) == "table" and msg.section then
+			state.config_ready = false
 			state.section = msg.section
 			state.notice = nil
 			state.error = nil
@@ -209,10 +222,10 @@ return mod {
 		elseif type(msg) == "table" and msg.msg == "cfg-toml" then
 			state.config_toml = msg.value or ""
 		elseif msg == "validate-cfg" then
-			return state, { http_req("POST", "/api/config/validate", { toml = state.config_toml }, "st-cfg-valid") }
-		elseif msg == "save-cfg" then
+			return state, { http_req("POST", "/api/config/validate", { toml = state.config_toml }, "st-cfg-valid", state.generation) }
+		elseif msg == "save-cfg" and state.config_ready and not state.saving then
 			state.saving = true
-			return state, { http_req("POST", "/api/config", { toml = state.config_toml }, "st-cfg-saved") }
+			return state, { http_req("POST", "/api/config", { toml = state.config_toml }, "st-cfg-saved", state.generation) }
 		elseif msg == "restart-daemon" then
 			return state, { http_req("POST", "/api/restart", nil, "st-saved") }
 		-- Replies
@@ -306,6 +319,7 @@ return mod {
 		elseif type(msg) == "table" and msg.reply == "st-cfg" then
 			state.loading = false
 			if msg.ok and type(msg.data) == "table" then
+				state.config_ready = type(msg.data.toml) == "string"
 				state.config_toml = msg.data.toml or ""
 				state.config_path = msg.data.path or ""
 			elseif not msg.ok then
@@ -560,7 +574,7 @@ return mod {
 				ui.row {
 					gap = "small",
 					ui.button { "Validate", icon = "check-circle", variant = "outline", msg = "validate-cfg" },
-					ui.button { if state.saving then "Saving…" else "Save moltis.toml", icon = "save", variant = "primary", disabled = state.saving, msg = "save-cfg" },
+					ui.button { if state.saving then "Saving…" else "Save moltis.toml", icon = "save", variant = "primary", disabled = state.saving or not state.config_ready, msg = "save-cfg" },
 					ui.button { "Restart Daemon", icon = "rotate-cw", variant = "outline", msg = "restart-daemon" },
 				},
 			}

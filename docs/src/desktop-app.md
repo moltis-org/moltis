@@ -172,13 +172,14 @@ Moltis Desktop includes native views for the entire Moltis Web surface:
   switching, fork, compact, share links, context window meter, model picker,
   Slide-in **Session Inspector** (raw prompt & full context), and cross-page
   **Command Approval** banners with macOS Dock badge & Menu Bar status item.
+  Choose **Review in Chat** to see the complete command in its session before approving it.
 - **Workspace**:
   - **Agents (`⌘2`)**: Persona CRUD, workspace file editor (`SOUL.md`,
     `AGENTS.md`, `TOOLS.md`, etc.) with Markdown preview, presets & modes, and
     external ACP agents.
   - **Projects (`⌘3`)**: List, auto-detect, add/edit/delete, and context viewer.
   - **Skills (`⌘4`)**: Installed & bundled skills, category toggles, security
-    scans, git repos, and ClawHub search & install.
+    scans with the scanner’s full report, git repos, and ClawHub search & install.
   - **MCP (`⌘5`)**: Stdio/SSE/HTTP MCP server configuration, live tools
     inspector, restart/enable/disable, and global timeout.
   - **Terminal (`⌘6`)**: Multi-tab native terminal in All-in-One mode (or quick

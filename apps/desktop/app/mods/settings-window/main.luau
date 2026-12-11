@@ -43,6 +43,12 @@ return mod {
 
 	update = function(state, msg)
 		if type(msg) ~= "table" then return end
+		if msg.review_session then
+			return state, {
+				{ to = "provider:moltis", msg = { select_session = msg.review_session, expected_generation = msg.generation } },
+				{ to = "shell", msg = { page = "chat" } },
+			}
+		end
 		local page = msg.page
 		for _, group in groups do
 			for _, item in group.items do
@@ -65,11 +71,10 @@ return mod {
 			first_approval and approval_banner {
 				count = #approvals,
 				command = first_approval.command,
-				approve = { answer = first_approval.sessionKey or "main", permission = first_approval.requestId, option = "approved" },
-				deny = { answer = first_approval.sessionKey or "main", permission = first_approval.requestId, option = "denied" },
+				deny = { answer = first_approval.sessionKey or "main", permission = first_approval.requestId, option = "denied", expected_generation = app.moltis.generation },
 				to = "provider:moltis",
-				open = { page = "chat" },
-				open_to = "shell",
+				open = { review_session = first_approval.sessionKey or app.moltis.selected_session or "main", generation = app.moltis.generation },
+				open_to = "settings-window",
 			},
 			ui.row {
 				grow = true,

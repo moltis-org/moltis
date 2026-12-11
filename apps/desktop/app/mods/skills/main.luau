@@ -5,6 +5,7 @@
 local markdown = use "markdown"
 
 type State = {
+	generation: number?,
 	tab: string,
 	loading: boolean,
 	filter: string,
@@ -25,6 +26,17 @@ type State = {
 	notice: string?,
 	error: string?,
 }
+
+local function report_text(value: any, indent: string): string
+	if type(value) ~= "table" then return tostring(value) end
+	local rows = {}
+	for key, item in value do
+		local nested = type(item) == "table" and next(item) ~= nil
+		table.insert(rows, indent .. tostring(key) .. ": " .. (if nested then "\n" else "") .. report_text(item, indent .. "  "))
+	end
+	table.sort(rows)
+	return if #rows == 0 then "{}" else table.concat(rows, "\n")
+end
 
 local function rpc(method: string, params: any, id: string): any
 	return { to = "provider:moltis", msg = { rpc = method, params = params, id = id } }
@@ -266,30 +278,32 @@ local function clawhub_tab(state: State): any
 	}
 end
 
+local function initial_state(): State
+	return {
+		tab = "installed",
+		loading = false,
+		filter = "",
+		skills = {},
+		repos = {},
+		categories = {},
+		selected_detail = nil,
+		install_source = "",
+		installing = false,
+		clawhub_query = "",
+		clawhub_searching = false,
+		clawhub_results = {},
+		scanning = false,
+		scan_summary = nil,
+		notice = nil,
+		error = nil,
+	}
+end
+
 return mod {
 	title = "Skills",
 	subscribe = { "provider/moltis" },
 
-	init = function(): State
-		return {
-			tab = "installed",
-			loading = false,
-			filter = "",
-			skills = {},
-			repos = {},
-			categories = {},
-			selected_detail = nil,
-			install_source = "",
-			installing = false,
-			clawhub_query = "",
-			clawhub_searching = false,
-			clawhub_results = {},
-			scanning = false,
-			scan_summary = nil,
-			notice = nil,
-			error = nil,
-		}
-	end,
+	init = initial_state,
 
 	update = function(state: State, msg: any)
 		if msg == "load" then
@@ -297,6 +311,13 @@ return mod {
 			state.error = nil
 			return state, load_all()
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
+			if msg.value and state.generation ~= msg.value.generation then
+				local tab = state.tab
+				state = initial_state()
+				state.tab = tab
+				state.generation = msg.value.generation
+				if not msg.value.connected then return state end
+			end
 			if msg.value and msg.value.connected and #state.skills == 0 and not state.loading then
 				state.loading = true
 				return state, load_all()
@@ -379,8 +400,8 @@ return mod {
 			end
 		elseif type(msg) == "table" and msg.reply == "sk-scan" then
 			state.scanning = false
-			if msg.ok then
-				state.scan_summary = "Security scan completed with no blocking issues reported."
+			if msg.ok and type(msg.data) == "table" then
+				state.scan_summary = if msg.data.results ~= nil then report_text(msg.data.results, "") else msg.data.message or "The scanner returned no report."
 			else
 				state.error = msg.error or "Security scan failed"
 			end
@@ -455,7 +476,7 @@ return mod {
 				ui.button { `Repositories ({#state.repos})`, small = true, variant = if state.tab == "repos" then "primary" else "outline", msg = { tab = "repos" } },
 				ui.button { "ClawHub Registry", icon = "globe", small = true, variant = if state.tab == "clawhub" then "primary" else "outline", msg = { tab = "clawhub" } },
 			},
-			state.scan_summary and ui.row { class = "notice-ok", ui.text { state.scan_summary, size = "small" } },
+			state.scan_summary and ui.row { class = "page-card", ui.text { state.scan_summary, size = "small", wrap = true } },
 			state.notice and ui.row { class = "notice-ok", ui.text { state.notice, size = "small" } },
 			state.error and ui.row { class = "error-box", ui.text { state.error, size = "small", wrap = true } },
 			body,
