@@ -1042,6 +1042,28 @@ mod tests {
     }
 
     #[test]
+    fn minimax_m4_uses_native_efforts() {
+        use moltis_agents::model::ReasoningEffort;
+
+        let minimax = crate::model_catalogs::OPENAI_COMPAT_PROVIDERS
+            .iter()
+            .find(|def| def.config_name == "minimax")
+            .expect("MiniMax provider");
+        let mut p = provider("MiniMax-M4", minimax.config_name, minimax.default_base_url)
+            .with_capabilities(minimax.capabilities);
+        assert_eq!(p.reasoning_effort_str(), None);
+        for (effort, expected) in ReasoningEffort::ALL
+            .iter()
+            .zip(["low", "low", "medium", "high", "xhigh", "max"])
+        {
+            p.reasoning_effort = Some(*effort);
+            let mut body = serde_json::json!({});
+            p.apply_reasoning_effort_chat(&mut body);
+            assert_eq!(body, serde_json::json!({"reasoning_effort": expected}));
+        }
+    }
+
+    #[test]
     fn deepseek_v4_reasoning_effort_enables_thinking_with_documented_mapping() {
         for (effort, expected) in [
             (moltis_agents::model::ReasoningEffort::ExtraHigh, "high"),
@@ -1306,7 +1328,7 @@ mod tests {
     }
 
     #[test]
-    fn minimax_flash_replays_optional_tool_reasoning_without_affecting_m3() {
+    fn minimax_flash_and_m4_replay_optional_tool_reasoning_without_affecting_m3() {
         let Some(definition) = crate::model_catalogs::OPENAI_COMPAT_PROVIDERS
             .iter()
             .find(|definition| definition.config_name == "minimax")
@@ -1326,14 +1348,16 @@ mod tests {
             reasoning: Some("I need the current weather from the tool.".into()),
         }];
 
-        let flash = provider("MiniMax-M3.1-Flash", "minimax", "https://api.minimax.io/v1")
-            .with_capabilities(capabilities);
-        let serialized = flash.serialize_messages_for_request(&messages);
-        assert_eq!(
-            serialized[0]["reasoning_content"],
-            "I need the current weather from the tool."
-        );
-        assert_eq!(serialized[0]["content"], "Checking the weather.");
+        for model in ["MiniMax-M3.1-Flash", "MiniMax-M4"] {
+            let p = provider(model, "minimax", "https://api.minimax.io/v1")
+                .with_capabilities(capabilities);
+            let serialized = p.serialize_messages_for_request(&messages);
+            assert_eq!(
+                serialized[0]["reasoning_content"],
+                "I need the current weather from the tool."
+            );
+            assert_eq!(serialized[0]["content"], "Checking the weather.");
+        }
 
         let disabled = provider("MiniMax-M3.1-Flash", "minimax", "https://api.minimax.io/v1")
             .with_capabilities(capabilities)
@@ -1352,15 +1376,19 @@ mod tests {
                 .is_none()
         );
 
-        // Simple Flash tool calls may omit thinking; do not substitute visible
+        // Simple Flash and M4 tool calls may omit thinking; do not substitute visible
         // assistant text for reasoning or fabricate an empty thinking field.
         for missing in [None, Some(String::new())] {
             if let ChatMessage::Assistant { reasoning, .. } = &mut messages[0] {
                 *reasoning = missing;
             }
-            let serialized = flash.serialize_messages_for_request(&messages);
-            assert!(serialized[0].get("reasoning_content").is_none());
-            assert_eq!(serialized[0]["content"], "Checking the weather.");
+            for model in ["MiniMax-M3.1-Flash", "MiniMax-M4"] {
+                let p = provider(model, "minimax", "https://api.minimax.io/v1")
+                    .with_capabilities(capabilities);
+                let serialized = p.serialize_messages_for_request(&messages);
+                assert!(serialized[0].get("reasoning_content").is_none());
+                assert_eq!(serialized[0]["content"], "Checking the weather.");
+            }
         }
     }
 
