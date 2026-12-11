@@ -985,6 +985,7 @@ export function renderAudioPlayer(container: HTMLElement, audioSrc: string, auto
 	wrap.className = "waveform-player mt-2";
 
 	const audio = document.createElement("audio");
+	audio.hidden = true;
 	audio.preload = "auto";
 	audio.src = audioSrc;
 
@@ -1000,6 +1001,7 @@ export function renderAudioPlayer(container: HTMLElement, audioSrc: string, auto
 	durEl.className = "waveform-duration";
 	durEl.textContent = "00:00";
 
+	wrap.appendChild(audio);
 	wrap.appendChild(playBtn);
 	wrap.appendChild(barsWrap);
 	wrap.appendChild(durEl);
