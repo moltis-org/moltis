@@ -37,7 +37,7 @@ fn client() -> crate::Result<&'static reqwest::Client> {
             let mut builder = reqwest::Client::builder()
                 .default_headers(moltis_common::http_client::build_default_headers())
                 .redirect(reqwest::redirect::Policy::none());
-            if let Some(url) = moltis_common::http_client::upstream_proxy_url() {
+            if let Some(url) = crate::client::effective_proxy_url() {
                 let proxy = reqwest::Proxy::all(url)
                     .map_err(|_| ())?
                     .no_proxy(reqwest::NoProxy::from_string("localhost,127.0.0.1,::1"));
