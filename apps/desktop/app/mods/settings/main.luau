@@ -226,7 +226,7 @@ return mod {
 		elseif type(msg) == "table" and msg.reply == "st-env" then
 			state.loading = false
 			if msg.ok and type(msg.data) == "table" then
-				state.env_vars = msg.data.variables or msg.data.env or msg.data
+				state.env_vars = msg.data.env_vars or {}
 			end
 		elseif type(msg) == "table" and msg.reply == "st-env-saved" then
 			if msg.ok then

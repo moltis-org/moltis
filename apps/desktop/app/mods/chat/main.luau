@@ -837,8 +837,12 @@ return mod {
 			state.share_url = nil
 			state.notice = nil
 			state.error = nil
-		elseif type(msg) == "table" and msg.msg == "open-link" and msg.url then
-			return state, { { to = "app:open", msg = msg.url } }
+		elseif type(msg) == "table" and msg.msg == "open-link" then
+			local url = msg.url
+			if type(url) == "string" and string.match(url, "^https?://[^/%s]+") and not string.find(url, "[%c%s]") then
+				return state, { { to = "app:open", msg = url } }
+			end
+			state.error = "Chat links must use HTTP or HTTPS"
 		end
 	end,
 

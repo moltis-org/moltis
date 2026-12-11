@@ -872,6 +872,9 @@ fn handle_event(ctx: &RuntimeCtx, client: &ManagedClient, generation: u64, frame
             if let Ok(req) = serde_json::from_value::<ExecApprovalRequest>(payload.clone()) {
                 let auto_approve = {
                     let mut guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.generation != generation || guard.demo {
+                        return;
+                    }
                     let auto = guard.auto_accept;
                     if !auto
                         && !guard

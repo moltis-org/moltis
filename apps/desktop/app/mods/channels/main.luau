@@ -229,7 +229,7 @@ return mod {
 			state.senders_loading = true
 			return state, {
 				rpc("channels.senders.list", {
-					channel_type = msg.open_senders.type,
+					type = msg.open_senders.type,
 					account_id = msg.open_senders.account_id,
 				}, "ch-senders"),
 			}
@@ -239,7 +239,7 @@ return mod {
 		elseif type(msg) == "table" and msg.approve_sender and state.senders_channel then
 			return state, {
 				rpc("channels.senders.approve", {
-					channel_type = state.senders_channel.type,
+					type = state.senders_channel.type,
 					account_id = state.senders_channel.account_id,
 					identifier = msg.approve_sender,
 				}, "ch-sender-mutated"),
@@ -247,7 +247,7 @@ return mod {
 		elseif type(msg) == "table" and msg.deny_sender and state.senders_channel then
 			return state, {
 				rpc("channels.senders.deny", {
-					channel_type = state.senders_channel.type,
+					type = state.senders_channel.type,
 					account_id = state.senders_channel.account_id,
 					identifier = msg.deny_sender,
 				}, "ch-sender-mutated"),
@@ -288,7 +288,7 @@ return mod {
 				state.notice = "Sender allowlist updated"
 				return state, {
 					rpc("channels.senders.list", {
-						channel_type = state.senders_channel.type,
+						type = state.senders_channel.type,
 						account_id = state.senders_channel.account_id,
 					}, "ch-senders"),
 				}
@@ -430,7 +430,7 @@ return mod {
 								ui.text { if allowed then "Approved" else (s.status or "Pending / OTP"), size = "small" },
 							},
 						},
-						s.otp_code and ui.text { `Pending OTP: {s.otp_code}`, size = "small", tone = "muted" },
+						s.otp_pending and s.otp_pending.code and ui.text { `Pending OTP: {s.otp_pending.code}`, size = "small", tone = "muted" },
 					},
 					not allowed and ui.button { "Approve", icon = "check", small = true, variant = "primary", msg = { approve_sender = ident } },
 					ui.button { "Deny / Revoke", icon = "x", small = true, variant = "outline", msg = { deny_sender = ident } },

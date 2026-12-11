@@ -191,6 +191,8 @@ impl ProviderState {
     }
 
     pub fn reset_for_server_switch(&mut self) {
+        self.demo = false;
+        self.auto_accept = false;
         self.invalidate_data();
         self.connected_once = false;
         self.auto_started = false;
@@ -411,4 +413,23 @@ fn initial_server(mode: AppMode, store: &ServerStore) -> Option<ServerProfile> {
     }
     let _ = mode;
     store.servers().first().cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        mode::AppMode,
+        provider::{demo::DemoBackend, state::ProviderState},
+    };
+
+    #[test]
+    fn switching_from_demo_clears_demo_routing_and_automatic_approval() {
+        let mut state = ProviderState::new(AppMode::RemoteAssistant);
+        DemoBackend::seed_provider_state(&mut state);
+        state.auto_accept = true;
+        state.reset_for_server_switch();
+        assert!(!state.demo);
+        assert!(!state.auto_accept);
+        assert!(state.approvals.is_empty());
+    }
 }

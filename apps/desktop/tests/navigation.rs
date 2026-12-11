@@ -159,5 +159,39 @@ fn management_pages_share_a_window_while_chat_stays_mounted()
             .and_then(Data::as_bool),
         Some(true)
     );
+    workspace.take_requests();
+    for (url, opens) in [
+        ("https://example.test/docs", true),
+        ("file:///example", false),
+        ("custom:example", false),
+    ] {
+        workspace.send(
+            "chat",
+            "chat",
+            Data::map([("msg", "open-link".into()), ("url", url.into())]),
+        );
+        assert_eq!(
+            workspace
+                .take_requests()
+                .iter()
+                .any(|(_, request)| matches!(request, Request::Open(address) if address == url)),
+            opens
+        );
+    }
+    workspace.take_outbox();
+    workspace.send("nodes", "nodes", "ask-clean".into());
+    assert!(workspace.take_outbox().is_empty());
+    workspace.send("nodes", "nodes", "cancel-clean".into());
+    workspace.send("nodes", "nodes", "clean-containers".into());
+    assert!(workspace.take_outbox().is_empty());
+    workspace.send("nodes", "nodes", "ask-clean".into());
+    workspace.send("nodes", "nodes", "clean-containers".into());
+    let cleanup = workspace.take_outbox();
+    assert!(cleanup.iter().any(|(_, _, msg)| {
+        msg.get("http")
+            .and_then(|http| http.get("path"))
+            .and_then(Data::as_str)
+            == Some("/api/sandbox/containers/clean")
+    }));
     Ok(())
 }

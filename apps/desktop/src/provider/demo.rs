@@ -165,8 +165,8 @@ impl DemoBackend {
             ],
             channel_senders: vec![
                 json!({ "channel_type": "telegram", "account_id": "main-bot", "sender_id": "tg:8841209", "display_name": "Alex (Owner)", "status": "approved", "last_seen": "2m ago" }),
-                json!({ "channel_type": "telegram", "account_id": "main-bot", "sender_id": "tg:4410293", "display_name": "@sarah_dev", "status": "pending", "otp_code": "482-915", "last_seen": "4m ago" }),
-                json!({ "channel_type": "discord", "account_id": "eng-guild", "sender_id": "dc:9912041", "display_name": "ops-bot", "status": "pending", "otp_code": "731-044", "last_seen": "19m ago" }),
+                json!({ "channel_type": "telegram", "account_id": "main-bot", "sender_id": "tg:4410293", "display_name": "@sarah_dev", "status": "pending", "otp_pending": { "code": "482-915" }, "last_seen": "4m ago" }),
+                json!({ "channel_type": "discord", "account_id": "eng-guild", "sender_id": "dc:9912041", "display_name": "ops-bot", "status": "pending", "otp_pending": { "code": "731-044" }, "last_seen": "19m ago" }),
             ],
             providers: vec![
                 json!({ "name": "anthropic", "displayName": "Anthropic", "configured": true, "authType": "api-key", "defaultBaseUrl": "https://api.anthropic.com" }),
@@ -738,7 +738,17 @@ impl DemoBackend {
                 Ok(json!({ "ok": true }))
             },
             "channels.retry_ownership" => Ok(json!({ "ok": true })),
-            "channels.senders.list" => Ok(json!({ "senders": self.channel_senders })),
+            "channels.senders.list" => {
+                let senders: Vec<_> = self
+                    .channel_senders
+                    .iter()
+                    .filter(|sender| {
+                        sender["channel_type"] == params["type"]
+                            && sender["account_id"] == params["account_id"]
+                    })
+                    .collect();
+                Ok(json!({ "senders": senders }))
+            },
             "channels.senders.approve" | "channels.senders.deny" => {
                 let sid = params
                     .get("sender_id")
@@ -751,6 +761,8 @@ impl DemoBackend {
                 };
                 for s in &mut self.channel_senders {
                     if s.get("sender_id").and_then(Value::as_str) == Some(sid)
+                        && s["channel_type"] == params["type"]
+                        && s["account_id"] == params["account_id"]
                         && let Some(obj) = s.as_object_mut()
                     {
                         obj.insert("status".into(), Value::String(new_status.into()));
@@ -1052,7 +1064,8 @@ impl DemoBackend {
                 Ok(json!({ "total": self.audit_entries.len(), "allowed": 3, "blocked": 1 }))
             },
             "node.list" => Ok(json!({ "nodes": self.nodes })),
-            "node.pairing.status" => Ok(json!({ "pending": self.pair_requests })),
+            "node.pairing.status" => Ok(json!({ "enabled": true })),
+            "node.pair.list" => Ok(json!(self.pair_requests)),
             "node.pair.approve" | "node.pair.reject" => {
                 let id = params.get("id").and_then(Value::as_str).unwrap_or_default();
                 if method.ends_with("approve")
@@ -1175,8 +1188,7 @@ impl DemoBackend {
                 json!({ "containers_mb": 412, "images_mb": 1024, "total_mb": 1436 }),
             ),
             ("POST", "/api/sandbox/containers/clean") => {
-                self.containers
-                    .retain(|c| c.get("status").and_then(Value::as_str) == Some("running"));
+                self.containers.clear();
                 (200, json!({ "cleaned": true }))
             },
             ("POST", "/api/sandbox/daemon/restart") => (200, json!({ "restarted": true })),
@@ -1184,7 +1196,7 @@ impl DemoBackend {
                 self.cached_images.clear();
                 (200, json!({ "pruned": true }))
             },
-            ("GET", "/api/env") => (200, json!({ "variables": self.env_vars })),
+            ("GET", "/api/env") => (200, json!({ "env_vars": self.env_vars })),
             ("POST", "/api/env") => {
                 let key = body
                     .and_then(|b| b.get("key"))

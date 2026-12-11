@@ -7,6 +7,7 @@ type State = {
 	loading: boolean,
 	nodes: { any },
 	pairing: any,
+	confirm_clean: boolean,
 	containers: { any },
 	images: { any },
 	disk_usage: any,
@@ -25,7 +26,7 @@ end
 local function load_all(): { any }
 	return {
 		rpc("node.list", {}, "nd-list"),
-		rpc("node.pairing.status", {}, "nd-pair"),
+		rpc("node.pair.list", {}, "nd-pair"),
 		http_req("GET", "/api/sandbox/containers", nil, "sb-containers"),
 		http_req("GET", "/api/images/cached", nil, "sb-images"),
 		http_req("GET", "/api/sandbox/disk-usage", nil, "sb-disk"),
@@ -42,6 +43,7 @@ return mod {
 			loading = false,
 			nodes = {},
 			pairing = nil,
+			confirm_clean = false,
 			containers = {},
 			images = {},
 			disk_usage = nil,
@@ -56,11 +58,12 @@ return mod {
 			state.error = nil
 			return state, load_all()
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
-			if msg.value and msg.value.connected and state.pairing == nil and not state.loading then
+			if msg.value and msg.value.connected and state.pairing == nil and not state.loading and not state.error then
 				state.loading = true
 				return state, load_all()
 			end
 		elseif type(msg) == "table" and msg.tab then
+			state.confirm_clean = false
 			state.tab = msg.tab
 			state.notice = nil
 			state.error = nil
@@ -74,7 +77,12 @@ return mod {
 			return state, { http_req("POST", `/api/sandbox/containers/{msg.stop_container}/stop`, nil, "nd-mutated") }
 		elseif type(msg) == "table" and msg.delete_container then
 			return state, { http_req("DELETE", `/api/sandbox/containers/{msg.delete_container}`, nil, "nd-mutated") }
-		elseif msg == "clean-containers" then
+		elseif msg == "ask-clean" then
+			state.confirm_clean = true
+		elseif msg == "cancel-clean" then
+			state.confirm_clean = false
+		elseif msg == "clean-containers" and state.confirm_clean then
+			state.confirm_clean = false
 			return state, { http_req("POST", "/api/sandbox/containers/clean", nil, "nd-mutated") }
 		elseif msg == "restart-sandbox" then
 			return state, { http_req("POST", "/api/sandbox/daemon/restart", nil, "nd-mutated") }
@@ -88,6 +96,8 @@ return mod {
 		elseif type(msg) == "table" and msg.reply == "nd-pair" then
 			if msg.ok then
 				state.pairing = msg.data
+			else
+				state.error = msg.error or "Failed to load pending devices"
 			end
 		elseif type(msg) == "table" and msg.reply == "sb-containers" then
 			state.loading = false
@@ -150,7 +160,7 @@ return mod {
 		end
 
 		local pending_pairs: { any } = {}
-		local pending = type(state.pairing) == "table" and (state.pairing.pending or state.pairing.requests) or {}
+		local pending = state.pairing or {}
 		for _, req in pending do
 			table.insert(pending_pairs, ui.row {
 				key = req.id or "",
@@ -160,7 +170,7 @@ return mod {
 				ui.column {
 					grow = true,
 					gap = "none",
-					ui.text { req.displayName or req.name or req.id, weight = "semibold" },
+					ui.text { req.displayName or req.deviceId or req.name or req.id, weight = "semibold" },
 					req.platform and ui.text { req.platform, size = "small", tone = "muted" },
 				},
 				ui.button { "Approve", icon = "check", small = true, variant = "primary", msg = { approve_pair = req.id } },
@@ -245,7 +255,12 @@ return mod {
 				gap = "normal",
 				ui.row {
 					gap = "small",
-					ui.button { "Clean Unused", icon = "trash-2", small = true, variant = "outline", msg = "clean-containers" },
+					if state.confirm_clean then ui.row {
+						gap = "small",
+						ui.text { "This stops active jobs and removes every managed container.", size = "small", wrap = true },
+						ui.button { "Stop and Remove All", small = true, msg = "clean-containers" },
+						ui.button { "Cancel", small = true, msg = "cancel-clean" },
+					} else ui.button { "Remove All Containers…", icon = "trash-2", small = true, variant = "outline", msg = "ask-clean" },
 					ui.button { "Restart Sandbox Daemon", icon = "rotate-cw", small = true, variant = "outline", msg = "restart-sandbox" },
 				},
 				#container_cards > 0 and ui.column { gap = "small", table.unpack(container_cards) }
