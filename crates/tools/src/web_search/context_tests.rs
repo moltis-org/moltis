@@ -40,25 +40,40 @@ async fn context_public_tool_requests_highlights_and_maps_results() {
 #[tokio::test]
 async fn context_empty_and_partial_results_remain_usable() {
     let mut server = mockito::Server::new_async().await;
-    for (body, expected) in [
-        (r#"{"results":[]}"#, serde_json::json!([])),
+    for (body, expected, partial) in [
+        (r#"{"results":[]}"#, serde_json::json!([]), false),
         (
             r#"{"partial":true,"results":[{"title":"","url":"https://invalid.example"},{"title":"No URL"},{"title":"Valid","url":"https://example.com","description":"fallback","highlights":{"code":"SUCCESS","highlights":[]}}]}"#,
             serde_json::json!([{"title":"Valid","url":"https://example.com","description":"fallback"}]),
+            true,
         ),
     ] {
         let request = server
             .mock("POST", "/v1/web/search")
             .with_status(200)
             .with_body(body)
-            .expect(1)
+            .expect(if partial {
+                2
+            } else {
+                1
+            })
             .create_async()
             .await;
-        let result = tool(format!("{}/v1/web/search", server.url()))
-            .execute(serde_json::json!({"query":"query"}))
-            .await
-            .unwrap();
-        assert_eq!(result["results"], expected);
+        let tool = tool(format!("{}/v1/web/search", server.url()));
+        for _ in 0..2 {
+            let result = tool
+                .execute(serde_json::json!({"query":"query"}))
+                .await
+                .unwrap();
+            assert_eq!(result["results"], expected);
+            assert_eq!(
+                result
+                    .get("partial")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                partial
+            );
+        }
         request.assert_async().await;
     }
 }
