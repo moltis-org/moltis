@@ -276,6 +276,11 @@ pub struct SandboxConfig {
     pub firecracker_vcpus: Option<u32>,
     /// Memory in MiB per Firecracker VM.
     pub firecracker_memory_mb: Option<u32>,
+
+    // ── Restricted-host Landlock configuration (Linux only) ─────────────
+    /// Optional host paths allowed under Linux Landlock for `restricted-host`.
+    /// Empty (default) disables Landlock enforcement.
+    pub fs_allow_paths: Vec<PathBuf>,
 }
 
 impl Default for SandboxConfig {
@@ -320,6 +325,7 @@ impl Default for SandboxConfig {
             firecracker_ssh_key: None,
             firecracker_vcpus: None,
             firecracker_memory_mb: None,
+            fs_allow_paths: Vec::new(),
         }
     }
 }
@@ -400,6 +406,13 @@ impl From<&moltis_config::schema::SandboxConfig> for SandboxConfig {
             firecracker_ssh_key: cfg.firecracker_ssh_key.as_deref().map(PathBuf::from),
             firecracker_vcpus: cfg.firecracker_vcpus,
             firecracker_memory_mb: cfg.firecracker_memory_mb,
+            fs_allow_paths: cfg
+                .fs_allow_paths
+                .iter()
+                .map(|p| p.trim())
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .collect(),
         }
     }
 }

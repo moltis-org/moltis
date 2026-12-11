@@ -70,7 +70,7 @@ fn test_detect_backend_returns_some() {
 
 #[test]
 fn test_build_container_launch_args_without_low_memory() {
-    let args = build_container_launch_args(1920, 1080, 0, None, ContainerBackend::Docker);
+    let args = build_container_launch_args(1920, 1080, 0, None, ContainerBackend::Docker, None);
     assert_eq!(args, vec!["--window-size=1920,1080"]);
 }
 
@@ -82,6 +82,7 @@ fn test_build_container_launch_args_with_profile_dir() {
         0,
         Some("/data/browser-profile"),
         ContainerBackend::Docker,
+        None,
     );
     assert!(args.contains(&"--user-data-dir=/data/browser-profile".to_string()));
     assert!(args.contains(&"--window-size=1920,1080".to_string()));
@@ -89,8 +90,22 @@ fn test_build_container_launch_args_with_profile_dir() {
 
 #[test]
 fn test_build_container_launch_args_without_profile_dir() {
-    let args = build_container_launch_args(1920, 1080, 0, None, ContainerBackend::Docker);
+    let args = build_container_launch_args(1920, 1080, 0, None, ContainerBackend::Docker, None);
     assert!(args.iter().all(|arg| !arg.starts_with("--user-data-dir")));
+}
+
+#[test]
+fn test_build_container_launch_args_with_ssrf_proxy() {
+    let args = build_container_launch_args(
+        1920,
+        1080,
+        0,
+        None,
+        ContainerBackend::Docker,
+        Some("http://host.docker.internal:45678"),
+    );
+    assert!(args.contains(&"--proxy-server=http://host.docker.internal:45678".to_string()));
+    assert!(args.contains(&"--proxy-bypass-list=<-loopback>".to_string()));
 }
 
 #[test]
@@ -265,13 +280,14 @@ fn browser_profile_permission_hint_skips_when_host_data_dir_is_configured() {
 #[cfg(target_os = "macos")]
 #[test]
 fn test_build_container_launch_args_apple_container_has_disable_shm() {
-    let args = build_container_launch_args(1920, 1080, 0, None, ContainerBackend::AppleContainer);
+    let args =
+        build_container_launch_args(1920, 1080, 0, None, ContainerBackend::AppleContainer, None);
     assert!(args.contains(&"--disable-dev-shm-usage".to_string()));
     assert!(args.contains(&"--window-size=1920,1080".to_string()));
 }
 
 #[test]
 fn test_build_container_launch_args_docker_no_disable_shm() {
-    let args = build_container_launch_args(1920, 1080, 0, None, ContainerBackend::Docker);
+    let args = build_container_launch_args(1920, 1080, 0, None, ContainerBackend::Docker, None);
     assert!(!args.contains(&"--disable-dev-shm-usage".to_string()));
 }

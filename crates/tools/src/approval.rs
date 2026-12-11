@@ -13,6 +13,10 @@ use {
     tracing::{debug, warn},
 };
 
+mod shell;
+
+pub use shell::{SAFE_BINS, is_safe_command, matches_allowlist};
+
 use crate::Result;
 
 /// Outcome of an approval request.
@@ -79,70 +83,9 @@ impl SecurityLevel {
     }
 }
 
-/// Well-known safe binaries that don't need approval.
-pub const SAFE_BINS: &[&str] = &[
-    "cat",
-    "echo",
-    "printf",
-    "head",
-    "tail",
-    "wc",
-    "sort",
-    "uniq",
-    "cut",
-    "tr",
-    "grep",
-    "egrep",
-    "fgrep",
-    "awk",
-    "sed",
-    "jq",
-    "yq",
-    "date",
-    "cal",
-    "ls",
-    "pwd",
-    "whoami",
-    "hostname",
-    "uname",
-    "env",
-    "printenv",
-    "basename",
-    "dirname",
-    "realpath",
-    "readlink",
-    "diff",
-    "comm",
-    "paste",
-    "tee",
-    "xargs",
-    "true",
-    "false",
-    "test",
-    "[",
-    "seq",
-    "yes",
-    "rev",
-    "fold",
-    "expand",
-    "unexpand",
-    "md5sum",
-    "sha256sum",
-    "sha1sum",
-    "b2sum",
-    "file",
-    "stat",
-    "du",
-    "df",
-    "free",
-    "which",
-    "type",
-    "command",
-];
-
 /// Environment variable names that can hijack process execution.
 ///
-/// Used by both `DANGEROUS_PATTERN_DEFS` (regex layer) and `extract_first_bin`
+/// Used by both `DANGEROUS_PATTERN_DEFS` (regex layer) and `shell`
 /// (semantic layer) for defense-in-depth against env-var prefix injection
 /// (moltis-org/moltis#814).
 const DANGEROUS_ENV_VARS: &[&str] = &[
@@ -219,35 +162,36 @@ static DANGEROUS_PATTERN_DEFS: &[(&str, &str)] = &[
     ),
     // Inline environment variable injection (moltis-org/moltis#814).
     //
-    // Anchored with `(?:^|[;&|]\s*)` so patterns only fire at command-start
-    // positions (start of string, after `;`, `&`, `|`), not inside grep/sed
-    // arguments like `grep PATH=/usr/bin .env`. Requires `=\S` (non-empty
-    // value) to further reduce false positives.
+    // Anchored with `(?:^|[;&|\n]\s*)` so patterns only fire at command-start
+    // positions (start of string, after `;`, `&`, `|`, or newline), not inside
+    // grep/sed arguments like `grep PATH=/usr/bin .env`. Requires `=\S`
+    // (non-empty value) to further reduce false positives.
     //
     // Chained assignments (`FOO=bar PATH=/evil cat`) are NOT caught here
     // because there is no separator between them — Layer 2 in
-    // `extract_first_bin` handles that case instead. Subshell injection
-    // (`sh -c "LD_PRELOAD=..."`) is covered by `sh`/`bash` not being safe
-    // bins and requiring approval separately.
+    // `shell::has_dangerous_env_var_prefix` handles that case across all
+    // segments instead. Subshell injection (`sh -c "LD_PRELOAD=..."`) is
+    // covered by `sh`/`bash` not being safe bins and requiring approval
+    // separately.
     (
-        r"(?i)(?:^|[;&|]\s*)(LD_PRELOAD|LD_LIBRARY_PATH|LD_AUDIT|LD_CONFIG)=\S",
+        r"(?i)(?:^|[;&|\n]\s*)(LD_PRELOAD|LD_LIBRARY_PATH|LD_AUDIT|LD_CONFIG)=\S",
         "dangerous dynamic linker env var",
     ),
     (
-        r"(?i)(?:^|[;&|]\s*)(DYLD_INSERT_LIBRARIES|DYLD_LIBRARY_PATH|DYLD_FRAMEWORK_PATH)=\S",
+        r"(?i)(?:^|[;&|\n]\s*)(DYLD_INSERT_LIBRARIES|DYLD_LIBRARY_PATH|DYLD_FRAMEWORK_PATH)=\S",
         "dangerous macOS dynamic linker env var",
     ),
-    (r"(?i)(?:^|[;&|]\s*)PATH=\S", "PATH override"),
+    (r"(?i)(?:^|[;&|\n]\s*)PATH=\S", "PATH override"),
     (
-        r"(?i)(?:^|[;&|]\s*)(PYTHONPATH|PYTHONSTARTUP|NODE_OPTIONS|NODE_PATH|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS)=\S",
+        r"(?i)(?:^|[;&|\n]\s*)(PYTHONPATH|PYTHONSTARTUP|NODE_OPTIONS|NODE_PATH|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS)=\S",
         "dangerous language runtime env var",
     ),
     (
-        r"(?i)(?:^|[;&|]\s*)(PERL5OPT|PERL5LIB|RUBYOPT|RUBYLIB|CLASSPATH)=\S",
+        r"(?i)(?:^|[;&|\n]\s*)(PERL5OPT|PERL5LIB|RUBYOPT|RUBYLIB|CLASSPATH)=\S",
         "dangerous language runtime env var",
     ),
     (
-        r"(?i)(?:^|[;&|]\s*)(BASH_ENV|ZDOTDIR)=\S",
+        r"(?i)(?:^|[;&|\n]\s*)(BASH_ENV|ZDOTDIR)=\S",
         "dangerous shell startup env var",
     ),
 ];
@@ -407,77 +351,6 @@ fn parse_heredoc_marker(chars: &[char], i: &mut usize) -> Option<String> {
     }
 }
 
-/// Extract the first command/binary from a shell command string.
-///
-/// Returns `None` when the command is empty **or** when a leading env-var
-/// assignment uses a dangerous variable name (see [`DANGEROUS_ENV_VARS`]).
-/// This prevents attackers from smuggling `LD_PRELOAD=… cat /file` through the
-/// safe-bin / allowlist path (moltis-org/moltis#814).
-///
-/// **Limitation:** Quoted tokens like `"LD_PRELOAD=/evil.so" cat /file` will
-/// not be caught here because `split_once('=')` sees key `"LD_PRELOAD` (with
-/// a leading `"`). The anchored regex layer (Layer 1) also does not match
-/// this case. In practice this is not exploitable: shells treat the quoted
-/// string as a command name, not an assignment. Subshell wrappers like
-/// `sh -c "LD_PRELOAD=..."` are covered by `sh` not being a safe bin.
-fn extract_first_bin(command: &str) -> Option<&str> {
-    let trimmed = command.trim();
-    // Skip env var assignments at the start (e.g. `FOO=bar cmd`).
-    let mut parts = trimmed.split_whitespace();
-    for part in parts.by_ref() {
-        if let Some((key, _)) = part.split_once('=') {
-            // Dangerous env-var prefix — refuse to extract a binary so the
-            // caller falls through to the approval / denial path.
-            if DANGEROUS_ENV_VARS
-                .iter()
-                .any(|d| d.eq_ignore_ascii_case(key))
-            {
-                return None;
-            }
-        } else {
-            // Strip path prefix (e.g. `/usr/bin/jq` → `jq`).
-            return Some(part.rsplit('/').next().unwrap_or(part));
-        }
-    }
-    None
-}
-
-/// Check if a command is on the safe bins list.
-pub fn is_safe_command(command: &str) -> bool {
-    if let Some(bin) = extract_first_bin(command) {
-        SAFE_BINS.contains(&bin)
-    } else {
-        false
-    }
-}
-
-/// Check if a command matches any pattern in an allowlist.
-pub fn matches_allowlist(command: &str, allowlist: &[String]) -> bool {
-    let bin = extract_first_bin(command);
-    let bin_name = bin.unwrap_or("");
-    for pattern in allowlist {
-        if pattern == "*" {
-            return true;
-        }
-        if pattern == bin_name {
-            return true;
-        }
-        // Prefix match with wildcard.
-        if pattern.ends_with('*') {
-            let prefix = &pattern[..pattern.len() - 1];
-            // Only match against the raw command string when we extracted a
-            // valid binary. When extract_first_bin returned None (dangerous
-            // env-var prefix), raw-string matching would let chained
-            // assignments like `MY_APP=1 LD_PRELOAD=/evil.so cat` bypass
-            // the env-var protection (moltis-org/moltis#814).
-            if bin_name.starts_with(prefix) || (bin.is_some() && command.starts_with(prefix)) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Pending approval request waiting for gateway resolution.
 struct PendingApproval {
     command: String,
@@ -499,6 +372,11 @@ pub struct ApprovalManager {
     pub mode: ApprovalMode,
     pub security_level: SecurityLevel,
     pub allowlist: Vec<String>,
+    /// Opt-in strict allowlist mode: disables the built-in `SAFE_BINS`
+    /// auto-approval bypass so only explicitly allowlisted commands auto-approve.
+    /// In `ApprovalMode::Off` with an empty allowlist, all host commands are
+    /// denied rather than allowed.
+    pub strict_allowlist: bool,
     pub timeout: Duration,
     pending: Arc<RwLock<std::collections::HashMap<String, PendingApproval>>>,
     approved_commands: Arc<RwLock<HashSet<String>>>,
@@ -510,6 +388,7 @@ impl Default for ApprovalManager {
             mode: ApprovalMode::OnMiss,
             security_level: SecurityLevel::Allowlist,
             allowlist: Vec::new(),
+            strict_allowlist: false,
             timeout: Duration::from_secs(120),
             pending: Arc::new(RwLock::new(std::collections::HashMap::new())),
             approved_commands: Arc::new(RwLock::new(HashSet::new())),
@@ -547,9 +426,10 @@ impl ApprovalManager {
 
         // Safety floor layer 2: catch dangerous env-var prefixes that the
         // anchored regex missed (e.g. chained assignments like
-        // `FOO=bar LD_PRELOAD=/evil.so cat`). Same deny/escalate logic as
-        // the regex layer above (moltis-org/moltis#814).
-        if !command.trim().is_empty() && extract_first_bin(command).is_none() {
+        // `FOO=bar LD_PRELOAD=/evil.so cat` or chained commands like
+        // `echo ok; FOO=bar LD_PRELOAD=/evil.so cat`). Same deny/escalate
+        // logic as the regex layer above (moltis-org/moltis#814).
+        if shell::has_dangerous_env_var_prefix(command) {
             if !matches_allowlist(command, &self.allowlist) {
                 if self.mode == ApprovalMode::Off {
                     warn!(
@@ -582,28 +462,22 @@ impl ApprovalManager {
 
         match self.mode {
             ApprovalMode::Off => {
-                // With an empty allowlist, Off mode is unrestricted (preserves
-                // historical behavior for deployments that never configured a list).
-                // With a non-empty allowlist, the list is authoritative: the user
-                // explicitly asked for enforcement, and there is no human to prompt
-                // in headless deployments — non-matches must be denied, not silently
-                // proceeded (moltis-org/moltis#654).
+                // With an empty allowlist and strict_allowlist disabled, Off
+                // mode is unrestricted (preserves historical behavior for
+                // deployments that never configured a list).
+                // When strict_allowlist is enabled or allowlist is non-empty,
+                // the explicit allowlist is authoritative: non-matches
+                // (including SAFE_BINS) are denied.
                 if self.allowlist.is_empty() {
+                    if self.strict_allowlist {
+                        return Err(Error::message(format!(
+                            "exec denied: strict_allowlist enabled with empty allowlist \
+                             (approval_mode=off): {command}"
+                        )));
+                    }
                     return Ok(ApprovalAction::Proceed);
                 }
                 if matches_allowlist(command, &self.allowlist) {
-                    return Ok(ApprovalAction::Proceed);
-                }
-                if is_safe_command(command) {
-                    // Safe bins bypass the explicit allowlist so operators don't
-                    // have to enumerate common read-only utilities. Emit a warn
-                    // so strict-posture operators can detect the gap at runtime
-                    // (they can `grep safe-bin` their logs to audit, or file a
-                    // follow-up for an opt-in strict mode that gates safe bins).
-                    warn!(
-                        command,
-                        "exec safe-bin bypassed non-empty allowlist in approval_mode=off",
-                    );
                     return Ok(ApprovalAction::Proceed);
                 }
                 Err(Error::message(format!(
@@ -612,12 +486,13 @@ impl ApprovalManager {
             },
             ApprovalMode::Always => Ok(ApprovalAction::NeedsApproval),
             ApprovalMode::OnMiss => {
-                // Check safe bins.
-                if is_safe_command(command) {
-                    return Ok(ApprovalAction::Proceed);
-                }
-                // Check custom allowlist.
-                if matches_allowlist(command, &self.allowlist) {
+                // When an explicit allowlist is configured, or strict_allowlist
+                // is enabled, SAFE_BINS must not silently bypass policy.
+                if self.allowlist.is_empty() {
+                    if !self.strict_allowlist && is_safe_command(command) {
+                        return Ok(ApprovalAction::Proceed);
+                    }
+                } else if matches_allowlist(command, &self.allowlist) {
                     return Ok(ApprovalAction::Proceed);
                 }
                 // Check previously approved.
@@ -730,7 +605,7 @@ pub enum ApprovalAction {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{shell::extract_first_bin, *};
 
     #[test]
     fn test_extract_first_bin() {
@@ -827,16 +702,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_approval_off_with_allowlist_safe_bin() {
-        // Safe bins are still allowed in Off mode so operators don't have to
-        // enumerate them in every allowlist.
+    async fn test_approval_off_with_allowlist_does_not_bypass_via_safe_bin() {
+        // When a non-empty allowlist is configured, SAFE_BINS must NOT
+        // silently bypass it in Off mode.
         let mgr = ApprovalManager {
             mode: ApprovalMode::Off,
             allowlist: vec!["git *".into()],
             ..Default::default()
         };
-        let action = mgr.check_command("echo hi").await.unwrap();
-        assert_eq!(action, ApprovalAction::Proceed);
+        let err = mgr
+            .check_command("echo hi")
+            .await
+            .expect_err("safe bin must not bypass explicit non-empty allowlist");
+        assert!(
+            err.to_string().contains("not in allowlist"),
+            "unexpected error message: {err}"
+        );
     }
 
     #[tokio::test]
@@ -1185,5 +1066,71 @@ EOF\n";
         );
     }
 
+    #[tokio::test]
+    async fn strict_allowlist_gates_safe_bins_in_on_miss_mode() {
+        let mut mgr = ApprovalManager {
+            mode: ApprovalMode::OnMiss,
+            security_level: SecurityLevel::Allowlist,
+            strict_allowlist: true,
+            ..Default::default()
+        };
+
+        // Empty allowlist + strict_allowlist: SAFE_BINS must NOT auto-approve.
+        for cmd in ["cat foo.txt", "echo hello", "ls -la", "grep foo bar"] {
+            assert_eq!(
+                mgr.check_command(cmd).await.unwrap(),
+                ApprovalAction::NeedsApproval,
+                "strict_allowlist must gate SAFE_BINS command '{cmd}'"
+            );
+        }
+
+        // Explicitly allowlisting git lets git auto-approve while cat still needs approval.
+        mgr.allowlist = vec!["git".into()];
+        assert_eq!(
+            mgr.check_command("git status").await.unwrap(),
+            ApprovalAction::Proceed
+        );
+        assert_eq!(
+            mgr.check_command("cat foo.txt").await.unwrap(),
+            ApprovalAction::NeedsApproval
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_allowlist_denies_empty_allowlist_in_off_mode() {
+        let mut mgr = ApprovalManager {
+            mode: ApprovalMode::Off,
+            security_level: SecurityLevel::Allowlist,
+            strict_allowlist: true,
+            ..Default::default()
+        };
+
+        // Empty allowlist + strict_allowlist + Off mode: fail closed (deny).
+        let err = mgr.check_command("echo hello").await.unwrap_err();
+        assert!(
+            err.to_string().contains("strict_allowlist"),
+            "unexpected error: {err}"
+        );
+
+        // With explicit allowlist, only allowlisted binaries proceed; SAFE_BINS denied.
+        mgr.allowlist = vec!["git".into()];
+        assert_eq!(
+            mgr.check_command("git status").await.unwrap(),
+            ApprovalAction::Proceed
+        );
+        assert!(mgr.check_command("cat /etc/hosts").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn default_strict_allowlist_false_preserves_safe_bins_back_compat() {
+        let mgr = ApprovalManager::default();
+        assert!(!mgr.strict_allowlist);
+        assert_eq!(
+            mgr.check_command("echo hello").await.unwrap(),
+            ApprovalAction::Proceed
+        );
+    }
+
+    mod bypass;
     mod env_prefix;
 }

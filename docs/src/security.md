@@ -76,6 +76,68 @@ approval_mode = "always"  # always require approval
 **Recommendation**: Keep `approval_mode = "smart"` (the default) for most use
 cases. Only use `"never"` in fully automated, sandboxed environments.
 
+When `allowlist` is empty in `"smart"` (`"on-miss"`) mode, Moltis auto-approves
+only strictly read-only built-in utilities (excluding interpreters and
+file-writing tools such as `awk`, `sed`, `xargs`, `tee`, `env`, `command`,
+`sort`, `uniq`, and `yq`) when the command has no shell chaining (`;`, `&&`,
+`||`, `&`, newlines), redirections (`>`, `<`), subshells, or command
+substitutions (`$(...)`, backticks). Simple pipelines (`|`) are auto-approved
+only when every segment is independently safe.
+
+When a non-empty `allowlist` is configured, it is authoritative in both
+`"on-miss"` and `"never"` modes: built-in safe binaries do not bypass the
+explicit allowlist, and chained/redirected commands never match a single-command
+allowlist entry.
+
+#### Strict Allowlist Mode
+
+To disable the built-in safe-binary auto-approval even when `allowlist` is
+empty (for example, to steer agents toward native filesystem tools instead of
+`cat`/`grep`/`ls`, or to fail closed in headless `approval_mode = "never"`
+deployments), enable `strict_allowlist`:
+
+```toml
+[tools.exec]
+strict_allowlist = true
+allowlist = ["git", "cargo"]
+```
+
+#### Container-less Host Path Deny (`fs_deny_paths`)
+
+When running without a container runtime (`NoSandbox` or `restricted-host`),
+you can add pre-spawn argv path deny checks mirroring `[tools.fs].deny_paths`:
+
+```toml
+[tools.exec]
+fs_deny_paths = ["/data/secrets/**", "**/.env*", "**/.ssh/**", "/etc/shadow"]
+on_opaque = "deny" # "deny" (default) | "warn" | "allow"
+```
+
+Moltis inspects `working_dir`, shell arguments (including attached short-option
+paths such as `grep -f/data/secrets/patterns`), and redirection targets (after
+`~` expansion, symlink-aware `..` resolution, and canonicalization) before
+spawning host commands. By default (`on_opaque = "deny"`), Moltis also rejects
+opaque constructs (`$(...)`, backticks, `<(...)`, `$VAR`, `${VAR}`, `base64 -d`,
+unquoted shell globs `*`/`?`/`[...]`, brace expansions `{...}`, and named-user
+tilde expansions `~user`) and delegated shells/interpreters (`sh`, `bash`,
+`python3`, `node`, `perl`, `ruby`, `xargs`, `env`, `eval`, `find -exec`) that
+static argv scanning cannot resolve. Quoted literals (such as `grep "foo*" file`)
+remain allowed. Set `on_opaque = "warn"` or `"allow"` only if you intentionally
+need those constructs alongside `fs_deny_paths`.
+
+**Host `process` (tmux) tool restriction:** When `fs_deny_paths` (or
+`[tools.exec.sandbox].fs_allow_paths`) is non-empty on a container-less host,
+every host `process` tool action (`start`, `poll`, `send_keys`, `paste`,
+`kill`, `list`) fails closed because stateful tmux panes can assemble commands
+across separate keystrokes or delegate execution to an unconfined host tmux
+server. Use the `exec` tool (or a container sandbox) when these host filesystem
+policies are enabled.
+
+**Caveat:** Static argv scanning is defense-in-depth, not a kernel isolation
+boundary against adversarial obfuscation. On Linux without containers, pair it
+with `[tools.exec.sandbox].fs_allow_paths` (Landlock VFS isolation) or run
+inside a container runtime.
+
 ### Built-in Dangerous Command Blocklist
 
 Even with `approval_mode = "never"` or `security_level = "full"`, Moltis
@@ -207,18 +269,24 @@ move privileged work to an operator DM or the authenticated web UI. Adapters
 that cannot prove a chat is direct treat it as shared.
 ```
 
-Microsoft Teams and Matrix currently fall into that conservative category
-even for actual DMs. Their normal chat remains available, but tools,
-private context, `/sh`, location updates, and privileged commands are denied.
+Microsoft Teams currently falls into that conservative category even for actual
+DMs. Its normal chat remains available, but tools, private context, `/sh`,
+location updates, and privileged commands are denied. Discord and Matrix forward
+1:1 DM topology from their adapters while keeping guilds, group rooms, and
+ambiguous rooms fail-closed as shared.
 
 Telephony is in that category permanently: a call's only identifier is the
 caller number, and caller ID is spoofable, so it can never authenticate an
 operator. Adding a phone number to `operators` grants nothing.
 
 Sessions bound to a chat — including a working session an operator moved there
-with `/attach` — are untrusted for *every* non-gateway caller, so cron jobs,
-webhooks, and `sessions_send` also run tool-free against them. Release the
-binding to restore full access; see
+with `/attach` — are untrusted for *every* non-gateway caller, so web UI turns,
+cron jobs, webhooks, and `sessions_send` also run tool-free against them.
+Before delivering a non-gateway turn's reply back to the bound channel, Moltis
+also checks the target channel account's chat access policy (`dm_policy` /
+`allowlist` or `group_policy` / `group_allowlist`) and suppresses outbound
+delivery fail-closed if the chat is not permitted. Release the binding to
+restore full access; see
 [Channels → Channel-bound sessions](./channels.md#channel-bound-sessions).
 
 ### Channel Isolation
@@ -485,9 +553,41 @@ allowed.
 
 ### Reverse Proxy Behavior
 
-When `MOLTIS_BEHIND_PROXY=true`, throttling is keyed by forwarded client IP
-headers (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`) instead of the
-direct socket address.
+When `MOLTIS_BEHIND_PROXY=true`, throttling, login rate limiting, and webhook
+CIDR allowlists resolve the client IP from forwarding headers
+(`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`) **only when the immediate
+TCP peer is a trusted proxy**:
+
+- By default (when `server.trusted_proxies` / `MOLTIS_TRUSTED_PROXIES` is
+  unset), only loopback peers (`127.0.0.0/8`, `::1`) are trusted for a single
+  rightmost `X-Forwarded-For` hop. Arbitrary LAN or container peers cannot
+  spoof forwarding headers.
+- For reverse proxies on another host, container network, or multi-hop proxy
+  chain, configure `server.trusted_proxies` in `moltis.toml` (e.g.
+  `trusted_proxies = ["127.0.0.1/32", "172.18.0.2/32"]`) or set
+  `MOLTIS_TRUSTED_PROXIES="127.0.0.1/32,172.18.0.2/32"` pinned to your reverse
+  proxy's exact IP/CIDR (avoid trusting an entire container or private subnet
+  when other workloads share the host or network). Moltis walks
+  `X-Forwarded-For` right-to-left, stripping trusted proxy hops and using the
+  rightmost untrusted IP (failing closed to the TCP peer on invalid entries).
+
+```admonish warning title="Non-loopback proxies and pass-through header spoofing"
+- **Configure `server.trusted_proxies` / `MOLTIS_TRUSTED_PROXIES` for any non-loopback proxy**
+  (such as a reverse proxy in a separate Docker container or on another host). Moltis
+  **refuses to start** when `MOLTIS_BEHIND_PROXY=true` on a non-loopback bind address
+  (`0.0.0.0`, `::`, or a LAN IP) without valid `server.trusted_proxies` /
+  `MOLTIS_TRUSTED_PROXIES` entries — because ignoring forwarding headers from a
+  non-loopback proxy places every client in a single rate-limit bucket keyed to the
+  proxy IP (allowing one remote attacker to exhaust `/api/auth/login` limits for all
+  users) and causes webhook `allowed_cidrs` to see only the proxy IP.
+- **Never run a pass-through proxy that leaves client forwarding headers intact.**
+  With `MOLTIS_BEHIND_PROXY=true`, your reverse proxy must append the real client IP
+  to `X-Forwarded-For` (e.g. `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`)
+  and overwrite or strip `X-Real-IP` and `CF-Connecting-IP`. If a trusted proxy
+  forwards client-supplied `X-Forwarded-For`, `X-Real-IP`, or `CF-Connecting-IP`
+  headers without appending or stripping them, a client can spoof the rightmost value
+  to bypass login rate limits and webhook `allowed_cidrs`.
+```
 
 ### Production Guidance
 
@@ -533,8 +633,19 @@ no loopback bypass, no exceptions.
 
 ### Deploying behind a proxy
 
-1. **Set `MOLTIS_BEHIND_PROXY=true`** if your proxy does not add
-   forwarding headers (safest option — eliminates any ambiguity).
+1. **Configure proxy forwarding headers and set `MOLTIS_BEHIND_PROXY=true`**:
+   Configure your reverse proxy to append the real client IP to
+   `X-Forwarded-For` (`$proxy_add_x_forwarded_for`) and overwrite or strip
+   `X-Real-IP` and `CF-Connecting-IP` (or strip all three headers completely if
+   you do not forward client IPs — never pass client-supplied forwarding headers
+   through untouched). Setting `MOLTIS_BEHIND_PROXY=true` disables loopback
+   auth bypass unconditionally. If your reverse proxy connects from a
+   non-loopback address (such as a separate Docker container or private load
+   balancer) or traverses multiple proxy hops, you **must** also set
+   `server.trusted_proxies` (or `MOLTIS_TRUSTED_PROXIES`) to your proxy
+   IPs/CIDRs; otherwise all users share a single rate-limit bucket keyed to the
+   proxy IP (enabling login lockout DoS) and webhook `allowed_cidrs` will not
+   match real client IPs.
 
 2. **Set a password or register a passkey** during initial setup.
    Once a password is configured (Tier 1), authentication is required

@@ -201,6 +201,9 @@ mod tests {
 
     #[test]
     fn materializes_bundled_docs_and_config_template() {
+        let _guard = SHARE_DIR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir failed: {error}"));
 
         let reference = resolve_moltis_docs_reference(temp.path(), 18789)

@@ -847,3 +847,214 @@ async fn test_timeout_cancels_long_running_agent() {
     assert!(result.is_err());
     assert!(result.unwrap_err().to_string().contains("timed out"));
 }
+
+// ── Issue #1277: active_tools: [] handling ──────────────────────────────
+
+#[tokio::test]
+async fn test_empty_active_tools_preserves_default_tools() {
+    let (provider, seen_tool_names) = MockProvider::with_capture("done", "mock");
+    let spawn_tool = SpawnAgentTool::new(
+        make_empty_provider_registry(),
+        provider,
+        registry_with_tools(&["spawn_agent", "exec", "web_fetch", "task_list"]),
+    );
+
+    let result = spawn_tool
+        .execute(serde_json::json!({
+            "task": "inspect page",
+            "active_tools": [],
+        }))
+        .await
+        .unwrap();
+
+    assert_eq!(result["text"], "done");
+    let mut seen = seen_tool_names.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(seen, vec![
+        "exec".to_string(),
+        "task_list".to_string(),
+        "web_fetch".to_string(),
+    ]);
+}
+
+#[tokio::test]
+async fn test_empty_active_tools_preserves_preset_allow_and_handles_full_optional_payload() {
+    // Reproduces the DeepSeek-V4-Flash / vLLM tool-call payload from #1277 where
+    // the model populates every optional schema property with empty arrays / nulls.
+    let (provider, seen_tool_names) = MockProvider::with_capture("snapshotted", "mock");
+    let spawn_tool = SpawnAgentTool::new(
+        make_empty_provider_registry(),
+        provider,
+        registry_with_tools(&["spawn_agent", "browser", "exec", "web_fetch", "task_list"]),
+    )
+    .with_agents_config(agents_config_with_presets(None, &[("qa", AgentPreset {
+        tools: PresetToolPolicy {
+            allow: vec!["browser".into(), "exec".into(), "task_list".into()],
+            deny: vec!["task_list".into()],
+        },
+        ..Default::default()
+    })]));
+
+    let result = spawn_tool
+        .execute(serde_json::json!({
+            "task": "navigate to https://example.com and snapshot",
+            "preset": "qa",
+            "context": "smoke test",
+            "active_tools": [],
+            "allow_tools": [],
+            "deny_tools": [],
+            "model": null,
+            "nonblocking": false,
+            "tool_choice": { "type": "auto", "name": null },
+        }))
+        .await
+        .unwrap();
+
+    assert_eq!(result["text"], "snapshotted");
+    let mut seen = seen_tool_names.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(seen, vec!["browser".to_string(), "exec".to_string()]);
+}
+
+#[tokio::test]
+async fn test_empty_or_null_active_tools_preserves_preset_tool_controls() {
+    let (provider, seen_tool_names) = MockProvider::with_capture("routed", "mock");
+    let spawn_tool = SpawnAgentTool::new(
+        make_empty_provider_registry(),
+        provider,
+        registry_with_tools(&["browser", "exec", "web_fetch"]),
+    )
+    .with_agents_config(agents_config_with_presets(None, &[(
+        "router",
+        AgentPreset {
+            tool_controls: moltis_config::schema::AgentToolControls {
+                active_tools: Some(vec!["web_fetch".into()]),
+                tool_choice: Some(moltis_config::schema::ToolChoice::Auto),
+                session_key: None,
+            },
+            ..Default::default()
+        },
+    )]));
+
+    // Empty array keeps preset's active_tools.
+    spawn_tool
+        .execute(serde_json::json!({
+            "task": "fetch",
+            "preset": "router",
+            "active_tools": [],
+            "tool_choice": null,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(seen_tool_names.lock().unwrap().clone(), vec![
+        "web_fetch".to_string()
+    ]);
+
+    // Null active_tools also keeps preset's active_tools.
+    spawn_tool
+        .execute(serde_json::json!({
+            "task": "fetch again",
+            "preset": "router",
+            "active_tools": null,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(seen_tool_names.lock().unwrap().clone(), vec![
+        "web_fetch".to_string()
+    ]);
+
+    // Explicit non-empty active_tools overrides preset's active_tools.
+    spawn_tool
+        .execute(serde_json::json!({
+            "task": "run exec",
+            "preset": "router",
+            "active_tools": ["exec"],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(seen_tool_names.lock().unwrap().clone(), vec![
+        "exec".to_string()
+    ]);
+}
+
+#[tokio::test]
+async fn test_tool_choice_none_still_disables_all_tools() {
+    let (provider, seen_tool_names) = MockProvider::with_capture("text-only", "mock");
+    let spawn_tool = SpawnAgentTool::new(
+        make_empty_provider_registry(),
+        provider,
+        registry_with_tools(&["exec", "web_fetch"]),
+    );
+
+    let result = spawn_tool
+        .execute(serde_json::json!({
+            "task": "summarize without tools",
+            "tool_choice": { "type": "none" },
+        }))
+        .await
+        .unwrap();
+
+    assert_eq!(result["text"], "text-only");
+    assert!(seen_tool_names.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_invalid_active_tools_still_errors() {
+    let (provider, _) = MockProvider::with_capture("ok", "mock");
+    let spawn_tool = SpawnAgentTool::new(
+        make_empty_provider_registry(),
+        provider,
+        registry_with_tools(&["exec"]),
+    );
+
+    let err = spawn_tool
+        .execute(serde_json::json!({
+            "task": "bad type",
+            "active_tools": "exec",
+        }))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("must be an array"));
+}
+
+#[tokio::test]
+async fn test_operator_preset_empty_active_tools_remains_restricted() {
+    let (provider, seen_tool_names) = MockProvider::with_capture("locked", "mock");
+    let spawn_tool = SpawnAgentTool::new(
+        make_empty_provider_registry(),
+        provider,
+        registry_with_tools(&["exec", "web_fetch"]),
+    )
+    .with_agents_config(agents_config_with_presets(None, &[(
+        "summarizer",
+        AgentPreset {
+            tool_controls: moltis_config::schema::AgentToolControls {
+                active_tools: Some(Vec::new()),
+                tool_choice: None,
+                session_key: None,
+            },
+            ..Default::default()
+        },
+    )]));
+
+    // Operator explicitly configured active_tools = [] on the preset:
+    // both omitted and LLM-emitted empty active_tools must keep zero tools.
+    spawn_tool
+        .execute(serde_json::json!({
+            "task": "summarize",
+            "preset": "summarizer",
+        }))
+        .await
+        .unwrap();
+    assert!(seen_tool_names.lock().unwrap().is_empty());
+
+    spawn_tool
+        .execute(serde_json::json!({
+            "task": "summarize again",
+            "preset": "summarizer",
+            "active_tools": [],
+        }))
+        .await
+        .unwrap();
+    assert!(seen_tool_names.lock().unwrap().is_empty());
+}

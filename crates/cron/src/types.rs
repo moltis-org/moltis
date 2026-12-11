@@ -308,6 +308,7 @@ mod tests {
                 tool_choice: Some(moltis_config::schema::ToolChoice::Tool {
                     name: "classify_destination".into(),
                 }),
+                session_key: None,
             },
             deliver: true,
             channel: Some("slack".into()),

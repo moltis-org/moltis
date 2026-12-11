@@ -48,6 +48,8 @@ pub struct ChatViewData {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<PickerView>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<PickerView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageView>,
     pub permissions: Vec<PermissionView>,
     pub queue: Vec<serde_json::Value>,
@@ -211,7 +213,7 @@ pub fn project(input: &ProjectInput<'_>) -> AgentChatProjection {
     let working = !matches!(run_state, RunState::Idle);
     let rows = input
         .transcript
-        .map_or_else(Vec::new, |t| build_rows(t, working));
+        .map_or_else(Vec::new, |t| build_rows(t, working, input.models));
 
     let chat_status = if input.connected {
         "live"
@@ -258,7 +260,7 @@ pub fn project(input: &ProjectInput<'_>) -> AgentChatProjection {
         })
         .collect();
 
-    let model = build_model_picker(input.models, input.active_model);
+    let (model, effort) = build_model_pickers(input.models, input.active_model);
     let usage = input.context.and_then(build_usage);
 
     let commands = SLASH_COMMANDS
@@ -278,6 +280,7 @@ pub fn project(input: &ProjectInput<'_>) -> AgentChatProjection {
             rows,
             hidden: 0,
             model,
+            effort,
             usage,
             permissions,
             queue: Vec::new(),
@@ -323,7 +326,7 @@ fn floor_char_boundary(text: &str, index: usize) -> usize {
     i
 }
 
-fn build_rows(transcript: &Transcript, working: bool) -> Vec<RowView> {
+fn build_rows(transcript: &Transcript, working: bool, models: &[ModelEntry]) -> Vec<RowView> {
     let items = transcript.items();
     let mut rows = Vec::with_capacity(items.len());
     let mut pending_tools: Vec<(u64, &ToolCall)> = Vec::new();
@@ -383,7 +386,13 @@ fn build_rows(transcript: &Transcript, working: bool) -> Vec<RowView> {
                             end: "done",
                             duration_ms: usage.duration_ms,
                             tokens: Some(u64::from(usage.input_tokens + usage.output_tokens)),
-                            text: format_turn_summary(usage, msg.model.as_deref()),
+                            text: format_turn_summary(
+                                usage,
+                                msg.model
+                                    .as_deref()
+                                    .map(|id| crate::models::message_model_label(models, id))
+                                    .as_deref(),
+                            ),
                         });
                     }
                 }
@@ -542,53 +551,89 @@ fn classify_tool_kind(name: &str) -> &'static str {
     }
 }
 
-fn build_model_picker(models: &[ModelEntry], active_model: Option<&str>) -> Option<PickerView> {
-    if models.is_empty() {
-        return None;
-    }
-    let current = active_model
-        .and_then(|id| models.iter().find(|m| m.id == id))
-        .or_else(|| models.iter().find(|m| m.preferred))
-        .or_else(|| models.first())?;
-
-    let mut choices = Vec::with_capacity(models.len());
-    for entry in models {
-        let mut caps = Vec::new();
-        if entry.supports_reasoning {
-            caps.push("reasoning");
-        }
-        if entry.supports_vision {
-            caps.push("vision");
-        }
-        if entry.supports_tools {
-            caps.push("tools");
-        }
-        let description = if caps.is_empty() {
-            None
-        } else {
-            Some(caps.join(" · "))
-        };
-        choices.push(ChoiceView {
-            id: entry.id.clone(),
-            name: entry.name().to_string(),
-            description,
-            group: if entry.provider.is_empty() {
-                None
-            } else {
-                Some(entry.provider.clone())
-            },
-        });
-    }
-
-    Some(PickerView {
+fn build_model_pickers(
+    models: &[ModelEntry],
+    active_model: Option<&str>,
+) -> (Option<PickerView>, Option<PickerView>) {
+    use crate::models::{
+        default_model_id, effort_label, group_models, selected_model_name, split_reasoning_suffix,
+        with_reasoning_effort,
+    };
+    let groups = group_models(models);
+    let default = default_model_id(models);
+    let Some(current) = active_model
+        .filter(|id| models.iter().any(|entry| entry.id == *id))
+        .or(default.as_deref())
+    else {
+        return (None, None);
+    };
+    let (base, effort) = split_reasoning_suffix(current);
+    let choices = groups
+        .iter()
+        .map(|group| {
+            let id = group.select_model_id(effort);
+            let capabilities = models
+                .iter()
+                .find(|entry| entry.id == id)
+                .map(|entry| {
+                    [
+                        (
+                            group.supports_reasoning() || entry.supports_reasoning,
+                            "reasoning",
+                        ),
+                        (entry.supports_vision, "vision"),
+                        (entry.supports_tools, "tools"),
+                    ]
+                    .into_iter()
+                    .filter_map(|(enabled, capability)| enabled.then_some(capability))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+                })
+                .filter(|text| !text.is_empty());
+            ChoiceView {
+                id,
+                name: group.display_name.clone(),
+                description: capabilities,
+                group: (!group.provider.is_empty()).then(|| group.provider.clone()),
+            }
+        })
+        .collect();
+    let model_picker = PickerView {
         id: "model".into(),
         name: "Model".into(),
         send: "setting",
         kind: "select",
-        current: current.id.clone(),
-        current_name: current.name().to_string(),
+        current: current.into(),
+        current_name: selected_model_name(&groups, Some(current)),
         choices,
-    })
+    };
+    let effort_picker = groups
+        .iter()
+        .find(|group| group.id == base && group.supports_reasoning())
+        .map(|group| {
+            let choices = group
+                .has_base
+                .then_some(None)
+                .into_iter()
+                .chain(group.efforts.iter().map(|effort| Some(effort.as_str())))
+                .map(|level| ChoiceView {
+                    id: with_reasoning_effort(base, level),
+                    name: effort_label(level).into_owned(),
+                    description: None,
+                    group: None,
+                })
+                .collect();
+            PickerView {
+                id: "effort".into(),
+                name: "Reasoning".into(),
+                send: "setting",
+                kind: "select",
+                current: current.into(),
+                current_name: effort_label(effort).into_owned(),
+                choices,
+            }
+        });
+    (Some(model_picker), effort_picker)
 }
 
 fn build_usage(context: ContextTokenUsage) -> Option<UsageView> {
@@ -719,7 +764,7 @@ mod tests {
             ..ChatFinal::default()
         }));
 
-        let models = vec![ModelEntry {
+        let base = ModelEntry {
             id: "claude-sonnet".into(),
             provider: "anthropic".into(),
             display_name: Some("Claude Sonnet".into()),
@@ -728,6 +773,11 @@ mod tests {
             supports_reasoning: true,
             preferred: true,
             recommended: true,
+        };
+        let models = vec![base.clone(), ModelEntry {
+            id: "claude-sonnet@reasoning-high".into(),
+            preferred: false,
+            ..base
         }];
         let approvals = vec![ExecApprovalRequest {
             request_id: "req-1".into(),
@@ -773,6 +823,12 @@ mod tests {
         assert!(matches!(projection.view.rows[2], RowView::Tools(_)));
         assert!(matches!(projection.view.rows[3], RowView::Answer { .. }));
         assert!(matches!(projection.view.rows[4], RowView::Turn { .. }));
+
+        let model = projection.view.model.as_ref().unwrap();
+        assert_eq!(model.choices.len(), 1);
+        let effort = projection.view.effort.as_ref().unwrap();
+        assert_eq!(effort.choices.len(), 2);
+        assert_eq!(effort.choices[1].id, "claude-sonnet@reasoning-high");
 
         let (page, more) = tool_output_page(&transcript, "tc-1", 0).unwrap();
         assert!(page.contains("README.md"));

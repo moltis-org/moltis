@@ -1,5 +1,6 @@
 // ── Helpers ──────────────────────────────────────────────────
 
+import { decodeHTMLAttribute } from "entities/lib/decode.js";
 import { Marked, Renderer, type Token } from "marked";
 import * as gon from "./gon";
 import { hasTranslation, t } from "./i18n";
@@ -181,9 +182,9 @@ function buildTableHtml(headerCells: string[], bodyRows: string[][]): string {
 	const headerRow = normalizeTableRow(headerCells, columnCount);
 	const bodyHtml = bodyRows
 		.map((row) => normalizeTableRow(row, columnCount))
-		.map((row) => `<tr>${row.map((cell) => `<td>${cell}</td>`).join("")}</tr>`)
+		.map((row) => `<tr>${row.map((cell) => `<td>${esc(cell)}</td>`).join("")}</tr>`)
 		.join("");
-	const thead = `<thead><tr>${headerRow.map((cell) => `<th>${cell}</th>`).join("")}</tr></thead>`;
+	const thead = `<thead><tr>${headerRow.map((cell) => `<th>${esc(cell)}</th>`).join("")}</tr></thead>`;
 	const tbody = bodyRows.length > 0 ? `<tbody>${bodyHtml}</tbody>` : "";
 	return `<div class="msg-table-wrap"><table class="msg-table">${thead}${tbody}</table></div>`;
 }
@@ -246,6 +247,19 @@ function sanitizeHref(href: string): string {
 	return "#";
 }
 
+/** Only allow safe URL protocols for rendered markdown images (blocking SVG data URLs). */
+function sanitizeImageSrc(href: string): string | null {
+	const trimmed = href.trim();
+	if (/^https?:\/\//i.test(trimmed)) return trimmed;
+	if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return trimmed;
+	if (/^data:image\//i.test(trimmed) && !/^data:image\/svg/i.test(trimmed)) return trimmed;
+	return null;
+}
+
+function escAttr(s: string): string {
+	return esc(decodeHTMLAttribute(s));
+}
+
 /** Custom marked renderer that applies our CSS classes. */
 const mdRenderer = new Renderer();
 mdRenderer.code = ({ text, lang }) => {
@@ -264,8 +278,16 @@ mdRenderer.table = function (token) {
 		.join("");
 	return `<div class="msg-table-wrap"><table class="msg-table"><thead><tr>${header}</tr></thead><tbody>${body}</tbody></table></div>\n`;
 };
-mdRenderer.link = ({ href, text }) => {
-	return `<a href="${sanitizeHref(href)}" target="_blank" rel="noopener noreferrer">${text}</a>`;
+mdRenderer.link = function ({ href, title, tokens }) {
+	const label = this.parser.parseInline(tokens);
+	const titleAttr = title ? ` title="${escAttr(title)}"` : "";
+	return `<a href="${escAttr(sanitizeHref(href))}"${titleAttr} target="_blank" rel="noopener noreferrer">${label}</a>`;
+};
+mdRenderer.image = ({ href, title, text }) => {
+	const safeSrc = sanitizeImageSrc(href);
+	if (!safeSrc) return esc(text);
+	const titleAttr = title ? ` title="${escAttr(title)}"` : "";
+	return `<img src="${escAttr(safeSrc)}" alt="${escAttr(text)}"${titleAttr}>`;
 };
 
 mdRenderer.html = ({ text }) => esc(text);

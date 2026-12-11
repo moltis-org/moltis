@@ -21,12 +21,35 @@ pub struct AuthIdentity {
 
 impl AuthIdentity {
     /// Returns `true` if this identity has the given scope, or has
-    /// unrestricted access (password/passkey/loopback or unscooped API key).
+    /// unrestricted access (password/passkey/loopback, `operator.admin`, or
+    /// legacy unscoped API key).
     pub fn has_scope(&self, scope: &str) -> bool {
         if self.method != AuthMethod::ApiKey {
             return true;
         }
-        self.scopes.is_empty() || self.scopes.iter().any(|s| s == scope)
+        self.scopes.is_empty()
+            || self
+                .scopes
+                .iter()
+                .any(|s| s == "operator.admin" || s == scope)
+    }
+
+    /// Returns `true` if this identity is permitted to mint a new API key with
+    /// the requested scopes.
+    ///
+    /// Interactive sessions (`Password`, `Passkey`, `Loopback`) and
+    /// `operator.admin` (or legacy unscoped) keys may grant any valid scope
+    /// list, including unscoped (`None` / empty). Scoped non-admin API keys
+    /// can never mint unscoped keys and can only grant scopes they already
+    /// hold themselves.
+    pub fn can_grant_scopes(&self, requested: Option<&[String]>) -> bool {
+        if self.has_scope("operator.admin") {
+            return true;
+        }
+        let Some(requested) = requested.filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        requested.iter().all(|scope| self.has_scope(scope))
     }
 }
 

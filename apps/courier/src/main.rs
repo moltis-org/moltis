@@ -1,12 +1,11 @@
 use std::{fs::File, net::SocketAddr, sync::Arc};
 
 use {
-    a2::{
-        DefaultNotificationBuilder, Endpoint, NotificationBuilder, NotificationOptions,
-        client::ClientConfig,
-        request::notification::{Priority, PushType},
-    },
     anyhow::{Context, Result},
+    apns_h2::{
+        ClientConfig, DefaultNotificationBuilder, Endpoint, NotificationBuilder,
+        NotificationOptions, Priority, PushType, request::payload::Payload,
+    },
     axum::{
         Json, Router,
         extract::State,
@@ -57,7 +56,7 @@ struct Args {
 }
 
 struct AppState {
-    apns: a2::Client,
+    apns: apns_h2::Client,
     bundle_id: String,
     auth_token: Option<String>,
 }
@@ -101,7 +100,7 @@ async fn main() -> Result<()> {
     let mut key_file = File::open(&args.key_path).context("failed to open .p8 key file")?;
 
     let client_config = ClientConfig::new(Endpoint::Production);
-    let apns = a2::Client::token(&mut key_file, &args.key_id, &args.team_id, client_config)
+    let apns = apns_h2::Client::token(&mut key_file, &args.key_id, &args.team_id, client_config)
         .context("failed to create APNS client")?;
 
     let state = Arc::new(AppState {
@@ -154,6 +153,20 @@ fn check_auth(expected: &Option<String>, headers: &HeaderMap) -> bool {
     })
 }
 
+fn build_silent_push_payload<'a>(bundle_id: &'a str, device_token: &'a str) -> Payload<'a> {
+    // Build silent notification: content-available: 1, no alert/badge/sound.
+    let builder = DefaultNotificationBuilder::new().content_available();
+
+    let options = NotificationOptions {
+        apns_topic: Some(bundle_id),
+        apns_push_type: Some(PushType::Background),
+        apns_priority: Some(Priority::Normal),
+        ..Default::default()
+    };
+
+    builder.build(device_token, options)
+}
+
 async fn handle_push(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -177,17 +190,7 @@ async fn handle_push(
         ));
     }
 
-    // Build silent notification: content-available: 1, no alert/badge/sound.
-    let builder = DefaultNotificationBuilder::new().set_content_available();
-
-    let options = NotificationOptions {
-        apns_topic: Some(&state.bundle_id),
-        apns_push_type: Some(PushType::Background),
-        apns_priority: Some(Priority::Normal),
-        ..Default::default()
-    };
-
-    let payload = builder.build(&req.device_token, options);
+    let payload = build_silent_push_payload(&state.bundle_id, &req.device_token);
 
     if matches!(req.environment, ApnsEnvironment::Sandbox) {
         return Err((
@@ -326,5 +329,46 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("authorization", "Bearer".parse().unwrap());
         assert!(!check_auth(&expected, &headers));
+    }
+
+    // ── APNS payload tests ──────────────────────────────────────────────────
+
+    #[derive(Deserialize, Debug, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    struct TestApnsPayload {
+        aps: TestAps,
+    }
+
+    #[derive(Deserialize, Debug, PartialEq)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    struct TestAps {
+        content_available: Option<u8>,
+        mutable_content: Option<u8>,
+        alert: Option<String>,
+        badge: Option<u32>,
+        sound: Option<String>,
+    }
+
+    #[test]
+    fn silent_push_payload_sets_background_headers_and_content_available() {
+        use apns_h2::request::payload::PayloadLike;
+
+        let payload = build_silent_push_payload("org.moltis.app", "device-token-123");
+        assert_eq!(payload.get_device_token(), "device-token-123");
+
+        let options = payload.get_options();
+        assert_eq!(options.apns_topic, Some("org.moltis.app"));
+        assert!(matches!(options.apns_push_type, Some(PushType::Background)));
+        assert!(matches!(options.apns_priority, Some(Priority::Normal)));
+
+        let parsed: TestApnsPayload =
+            serde_json::from_str(&payload.to_json_string().unwrap()).unwrap();
+        assert_eq!(parsed.aps, TestAps {
+            content_available: Some(1),
+            mutable_content: Some(0),
+            alert: None,
+            badge: None,
+            sound: None,
+        });
     }
 }

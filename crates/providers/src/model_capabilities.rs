@@ -96,7 +96,7 @@ const GENERIC_CONTEXT_WINDOW_FALLBACKS: &[ContextWindowFallback] = &[
     ContextWindowFallback::Prefix("kimi-k2.7-code", 256_000),
     ContextWindowFallback::Exact("kimi-k2.6", 256_000),
     ContextWindowFallback::Prefix("kimi-", 128_000),
-    ContextWindowFallback::Exact("deepseek-flash", 1_000_000),
+    ContextWindowFallback::Prefix("deepseek-flash", 1_000_000),
     ContextWindowFallback::Prefix("deepseek-v4", 1_000_000),
     ContextWindowFallback::Prefix("glm-5.3", 1_000_000),
     ContextWindowFallback::Exact("glm-5.2", 1_000_000),
@@ -280,6 +280,48 @@ pub fn supports_vision_for_model(model_id: &str) -> bool {
     true
 }
 
+/// Parse the `(major, minor)` version from an OpenAI `gpt-<major>[.<minor>]`
+/// model ID after normalizing provider prefixes and reasoning suffixes.
+fn parse_gpt_major_minor(model_id: &str) -> Option<(u32, u32)> {
+    let id = capability_model_id(model_id);
+    let rest = id.strip_prefix("gpt-")?;
+    let major_end = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if major_end == 0 {
+        return None;
+    }
+    let major: u32 = rest[..major_end].parse().ok()?;
+    let after_major = &rest[major_end..];
+    let minor = if let Some(after_dot) = after_major.strip_prefix('.') {
+        let minor_end = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if minor_end == 0 {
+            0
+        } else {
+            after_dot[..minor_end].parse().ok()?
+        }
+    } else {
+        0
+    };
+    Some((major, minor))
+}
+
+/// Returns `true` for OpenAI GPT-6 and newer models (e.g. `gpt-6-luna`,
+/// `gpt-6.2-sol`, `gpt-6.2-astra`).
+#[must_use]
+pub(crate) fn is_gpt6_or_newer(model_id: &str) -> bool {
+    parse_gpt_major_minor(model_id).is_some_and(|(major, _)| major >= 6)
+}
+
+/// Returns `true` for OpenAI GPT-6.2+ models where top-level `instructions` in
+/// Responses API requests are placed after `input` and billed uncached.
+///
+/// For these models, static system prompts must be sent as a leading
+/// `developer` message in `input` to qualify for prompt caching.
+#[must_use]
+pub fn prefers_developer_message_for_instructions(model_id: &str) -> bool {
+    parse_gpt_major_minor(model_id)
+        .is_some_and(|(major, minor)| major > 6 || (major == 6 && minor >= 2))
+}
+
 /// Check if a model supports reasoning/extended thinking.
 ///
 /// Reasoning-capable models can use the `reasoning_effort` configuration
@@ -291,7 +333,7 @@ pub fn supports_reasoning_for_model(model_id: &str) -> bool {
     if id == "MiniMax-M3.1-Flash" {
         return true;
     }
-    if id == "deepseek-flash" || id.starts_with("glm-5.3") || id == "glm-5.2" {
+    if id.starts_with("glm-5.3") || id == "glm-5.2" {
         return true;
     }
     // Anthropic Claude Opus 4.5+ and Sonnet 4.5+
@@ -314,14 +356,18 @@ pub fn supports_reasoning_for_model(model_id: &str) -> bool {
     if id.starts_with("gemini-2.5") || id.starts_with("gemini-3") {
         return true;
     }
-    // OpenAI GPT-5.x models support reasoning_effort
-    if id.starts_with("gpt-5") {
+    // OpenAI GPT-5+ (GPT-5.x, GPT-6.x, ...) models support reasoning_effort
+    if parse_gpt_major_minor(model_id).is_some_and(|(major, _)| major >= 5) {
         return true;
     }
     // DeepSeek reasoning models and V4 thinking mode.
-    if id.contains("deepseek-r1")
-        || id.contains("deepseek-reasoner")
-        || id.starts_with("deepseek-v4")
+    // `deepseek-flash` is the current API id for DeepSeek-V4.1-Flash; the
+    // legacy alias `deepseek-v4-flash` still resolves to the same model.
+    let id_lower = id.to_ascii_lowercase();
+    if id_lower.contains("deepseek-r1")
+        || id_lower.contains("deepseek-reasoner")
+        || id_lower.starts_with("deepseek-v4")
+        || id_lower.starts_with("deepseek-flash")
     {
         return true;
     }
@@ -542,6 +588,9 @@ mod tests {
 
         // GPT-5 supports vision
         assert!(supports_vision_for_model("gpt-5.2-codex"));
+        // GPT-6 supports vision
+        assert!(supports_vision_for_model("gpt-6-luna"));
+        assert!(supports_vision_for_model("gpt-6.2-sol"));
 
         // MiniMax M3 supports image inputs.
         assert!(supports_vision_for_model("MiniMax-M3"));
@@ -671,6 +720,9 @@ mod tests {
     #[test]
     fn supports_tools_for_chat_models() {
         // Modern chat models support tools
+        assert!(supports_tools_for_model("gpt-6-luna"));
+        assert!(supports_tools_for_model("gpt-6.2-sol"));
+        assert!(supports_tools_for_model("gpt-6.2-astra"));
         assert!(supports_tools_for_model("gpt-5.2"));
         assert!(supports_tools_for_model("gpt-4o"));
         assert!(supports_tools_for_model("gpt-4o-mini"));
@@ -723,14 +775,42 @@ mod tests {
         assert!(supports_reasoning_for_model("gemini-3-flash-preview"));
         assert!(supports_reasoning_for_model("gemini-3.1-pro-preview"));
         assert!(supports_reasoning_for_model("deepseek-r1"));
+        assert!(supports_reasoning_for_model("deepseek-ai/DeepSeek-R1"));
         assert!(supports_reasoning_for_model("deepseek-reasoner"));
         assert!(supports_reasoning_for_model("deepseek-v4-flash"));
         assert!(supports_reasoning_for_model("deepseek-v4-pro"));
+        // Current API id for DeepSeek-V4.1-Flash (see GET /models) and variants.
+        assert!(supports_reasoning_for_model("deepseek-flash"));
+        assert!(supports_reasoning_for_model("deepseek::deepseek-flash"));
+        assert!(supports_reasoning_for_model("deepseek-flash-preview"));
+        assert!(supports_reasoning_for_model("deepseek-v4.1-flash"));
+        assert!(supports_reasoning_for_model("DeepSeek-V4.1-Flash"));
+        assert!(supports_reasoning_for_model(
+            "deepseek-ai/DeepSeek-V4.1-Flash"
+        ));
+        assert_eq!(
+            context_window_for_model("deepseek-flash-preview"),
+            1_000_000
+        );
+        assert!(!supports_reasoning_for_model("deepseek-chat"));
+        assert!(!supports_reasoning_for_model("deepseek-v3"));
         assert!(supports_reasoning_for_model("gpt-5.4"));
         assert!(supports_reasoning_for_model("gpt-5.4-mini"));
         assert!(supports_reasoning_for_model("gpt-5"));
         assert!(supports_reasoning_for_model("gpt-5-mini"));
         assert!(supports_reasoning_for_model("gpt-5.2"));
+        assert!(supports_reasoning_for_model("gpt-6"));
+        assert!(supports_reasoning_for_model("gpt-6-luna"));
+        assert!(supports_reasoning_for_model("gpt-6.2-sol"));
+        assert!(supports_reasoning_for_model("gpt-6.2-astra"));
+        assert!(supports_reasoning_for_model("openai::gpt-6-luna"));
+        assert!(supports_reasoning_for_model(
+            "openai-codex::gpt-6.2-sol@reasoning-high"
+        ));
+        assert!(supports_reasoning_for_model(
+            "custom-openrouter::openai/gpt-6.2-astra"
+        ));
+        assert!(!supports_reasoning_for_model("gpt-oss-120b"));
         assert!(supports_reasoning_for_model("kimi-k3"));
         assert!(supports_reasoning_for_model("kimi-k2.7-code-highspeed"));
         // xAI Grok reasoning models
@@ -969,6 +1049,53 @@ mod tests {
             ),
             256_000,
         );
+    }
+
+    #[test]
+    fn gpt6_capabilities_and_developer_message_detection() {
+        for model in ["gpt-6", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astra"] {
+            let caps = ModelCapabilities::infer(model);
+            assert!(caps.text_generation, "{model}");
+            assert!(caps.tools, "{model}");
+            assert!(caps.vision, "{model}");
+            assert!(caps.reasoning, "{model}");
+        }
+
+        for model in [
+            "gpt-6.2",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.3-codex",
+            "gpt-6.10",
+            "gpt-7",
+            "gpt-7.0-mini",
+            "openai::gpt-6.2-sol",
+            "openai-codex::gpt-6.2-astra@reasoning-high",
+            "custom-openrouter::openai/gpt-6.2-sol",
+        ] {
+            assert!(
+                prefers_developer_message_for_instructions(model),
+                "expected developer message instructions for {model}"
+            );
+        }
+
+        for model in [
+            "gpt-6",
+            "gpt-6-luna",
+            "gpt-6.0",
+            "gpt-6.1-sol",
+            "gpt-5.6-sol",
+            "gpt-5.4",
+            "gpt-4o",
+            "gpt-oss-120b",
+            "o3",
+            "claude-opus-4-6",
+        ] {
+            assert!(
+                !prefers_developer_message_for_instructions(model),
+                "did not expect developer message instructions for {model}"
+            );
+        }
     }
 
     #[test]

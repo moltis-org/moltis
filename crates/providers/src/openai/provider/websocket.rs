@@ -13,8 +13,8 @@ use tracing::{debug, trace};
 
 use crate::{
     openai_compat::{
-        parse_openai_compat_usage, responses_output_index, split_responses_instructions_and_input,
-        to_responses_api_tools,
+        derive_prompt_cache_key, parse_openai_compat_usage, responses_output_index,
+        split_responses_instructions_and_input_for_model, to_responses_api_tools,
     },
     ws_pool,
 };
@@ -120,7 +120,8 @@ impl OpenAiProvider {
                 }
             };
 
-            let (instructions, input) = split_responses_instructions_and_input(messages);
+            let (instructions, input) =
+                split_responses_instructions_and_input_for_model(&self.model, messages);
             let mut response_payload = serde_json::json!({
                 "model": self.model,
                 "stream": true,
@@ -129,6 +130,14 @@ impl OpenAiProvider {
             });
             if let Some(instructions) = instructions {
                 response_payload["instructions"] = serde_json::Value::String(instructions);
+            }
+            if !matches!(self.cache_retention, moltis_config::CacheRetention::None)
+                && let Some(cache_key) = options
+                    .session_key
+                    .as_deref()
+                    .and_then(derive_prompt_cache_key)
+            {
+                response_payload["prompt_cache_key"] = serde_json::Value::String(cache_key);
             }
             if !tools.is_empty() {
                 response_payload["tools"] = serde_json::Value::Array(to_responses_api_tools(&tools));

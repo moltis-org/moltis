@@ -29,6 +29,13 @@ pub(crate) enum ManagedFilesPath {
     ReadWrite(PathBuf),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WorkspaceHostPath {
+    Unmounted,
+    ReadOnly(PathBuf),
+    ReadWrite(PathBuf),
+}
+
 pub(crate) fn configured_host_data_dir(config: &SandboxConfig) -> Option<PathBuf> {
     let guest_data_dir = moltis_config::data_dir();
     let path = config
@@ -192,22 +199,208 @@ pub(crate) fn resolve_managed_files_guest_path_on_host(
     }
 }
 
+fn relative_is_strictly_normal(path: &FsPath) -> bool {
+    use std::path::Component;
+    path.components()
+        .all(|component| matches!(component, Component::Normal(_)))
+}
+
+/// Verify that `candidate` does not escape `root` via symlinks on the host.
+///
+/// When `root` does not exist on disk (e.g. a translated Docker-in-Docker host
+/// path), there are no local symlinks to follow so lexical containment suffices.
+/// When `root` exists, the deepest existing ancestor of `candidate` must
+/// canonicalize inside `canonicalize(root)`, and no intermediate component may
+/// resolve outside `root`.
+pub(crate) fn host_path_stays_within_root(root: &FsPath, candidate: &FsPath) -> bool {
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
+        return candidate.starts_with(root);
+    };
+
+    let mut cur = candidate;
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut resolved = canon;
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved.starts_with(&canon_root);
+        }
+        let Some(name) = cur.file_name() else {
+            return false;
+        };
+        tail.push(name);
+        let Some(parent) = cur.parent() else {
+            return false;
+        };
+        cur = parent;
+    }
+}
+
+pub(crate) fn resolve_workspace_guest_path_policy(
+    config: &SandboxConfig,
+    cli: Option<&str>,
+    guest_path: &FsPath,
+) -> WorkspaceHostPath {
+    if config.workspace_mount == WorkspaceMount::None {
+        return WorkspaceHostPath::Unmounted;
+    }
+    let normalized = normalize_guest_path(guest_path);
+    let guest_workspace_dir = normalize_guest_path(&moltis_config::data_dir());
+    let Ok(relative_path) = normalized.strip_prefix(&guest_workspace_dir) else {
+        return WorkspaceHostPath::Unmounted;
+    };
+    if !relative_is_strictly_normal(relative_path) {
+        return WorkspaceHostPath::Unmounted;
+    }
+    let host_workspace_dir = host_visible_data_dir(config, cli);
+    let host_path = if relative_path.as_os_str().is_empty() {
+        host_workspace_dir.clone()
+    } else {
+        host_workspace_dir.join(relative_path)
+    };
+    if !host_path_stays_within_root(&host_workspace_dir, &host_path) {
+        return WorkspaceHostPath::Unmounted;
+    }
+    match config.workspace_mount {
+        WorkspaceMount::None => WorkspaceHostPath::Unmounted,
+        WorkspaceMount::Ro => WorkspaceHostPath::ReadOnly(host_path),
+        WorkspaceMount::Rw => WorkspaceHostPath::ReadWrite(host_path),
+    }
+}
+
+fn contains_parent_dir(path: &FsPath) -> bool {
+    use std::path::Component;
+    path.components()
+        .any(|component| matches!(component, Component::ParentDir))
+}
+
+/// A guest path resolved to a host bind-mount root plus its strictly-normal
+/// relative path beneath that root, enabling TOCTOU-free `openat(..., O_NOFOLLOW)`
+/// writes that cannot escape the mount root via concurrent symlink swaps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MountedHostPath {
+    pub(crate) root: PathBuf,
+    pub(crate) relative: PathBuf,
+    pub(crate) full: PathBuf,
+}
+
+pub(crate) fn resolve_workspace_guest_path_rooted(
+    config: &SandboxConfig,
+    cli: Option<&str>,
+    guest_path: &FsPath,
+) -> Option<MountedHostPath> {
+    // Do not lexically fold `..` on host bind-mount shortcuts: if a prefix
+    // segment is a symlink inside the container, removing `link/..` lexically
+    // would target a different file than the container kernel. Fall back to
+    // in-container execution instead.
+    if contains_parent_dir(guest_path) {
+        return None;
+    }
+    if config.workspace_mount == WorkspaceMount::None {
+        return None;
+    }
+    let normalized = normalize_guest_path(guest_path);
+    let guest_workspace_dir = normalize_guest_path(&moltis_config::data_dir());
+    let relative_path = normalized.strip_prefix(&guest_workspace_dir).ok()?;
+    if !relative_is_strictly_normal(relative_path) {
+        return None;
+    }
+    let host_workspace_dir = host_visible_data_dir(config, cli);
+    let host_path = if relative_path.as_os_str().is_empty() {
+        host_workspace_dir.clone()
+    } else {
+        host_workspace_dir.join(relative_path)
+    };
+    if !host_path_stays_within_root(&host_workspace_dir, &host_path) {
+        return None;
+    }
+    Some(MountedHostPath {
+        root: host_workspace_dir,
+        relative: relative_path.to_path_buf(),
+        full: host_path,
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn resolve_workspace_guest_path_on_host(
     config: &SandboxConfig,
     cli: Option<&str>,
     guest_path: &FsPath,
 ) -> Option<PathBuf> {
-    if config.workspace_mount == WorkspaceMount::None {
-        return None;
+    resolve_workspace_guest_path_rooted(config, cli, guest_path).map(|target| target.full)
+}
+
+/// Enforce protected control-plane paths and read-only workspace mounts before
+/// any sandbox backend performs a host-side write.
+pub(crate) fn check_sandbox_host_write_policy(
+    config: &SandboxConfig,
+    cli: Option<&str>,
+    file_path: &str,
+) -> Option<serde_json::Value> {
+    if let Some(payload) =
+        crate::fs::protected_paths::enforce_protected_mutation_path(FsPath::new(file_path))
+    {
+        return Some(payload);
     }
-    let guest_workspace_dir = moltis_config::data_dir();
-    let relative_path = guest_path.strip_prefix(&guest_workspace_dir).ok()?;
-    let host_workspace_dir = host_visible_data_dir(config, cli);
-    Some(if relative_path.as_os_str().is_empty() {
-        host_workspace_dir
-    } else {
-        host_workspace_dir.join(relative_path)
-    })
+
+    match resolve_workspace_guest_path_policy(config, cli, FsPath::new(file_path)) {
+        WorkspaceHostPath::ReadOnly(_) => {
+            Some(crate::sandbox::file_system::permission_denied_payload(
+                file_path,
+                "workspace is mounted read-only in this sandbox",
+            ))
+        },
+        WorkspaceHostPath::ReadWrite(host_path) => {
+            crate::fs::protected_paths::enforce_protected_mutation_path(&host_path)
+        },
+        WorkspaceHostPath::Unmounted => None,
+    }
+}
+
+/// Mount arguments that shield host hook/checkpoint directories and existing
+/// control-plane files read-only inside containers when `workspace_mount = "rw"`.
+pub(crate) fn protected_workspace_ro_mask_args(
+    host_workspace_dir: &FsPath,
+    guest_workspace_dir: &FsPath,
+) -> Vec<String> {
+    let mut args = vec![
+        "--tmpfs".to_string(),
+        format!(
+            "{}:ro,nosuid,nodev,noexec,size=64k",
+            guest_workspace_dir.join("hooks").display()
+        ),
+        "--tmpfs".to_string(),
+        format!(
+            "{}:ro,nosuid,nodev,noexec,size=64k",
+            guest_workspace_dir.join(".moltis").join("hooks").display()
+        ),
+        "--tmpfs".to_string(),
+        format!(
+            "{}:ro,nosuid,nodev,noexec,size=64k",
+            guest_workspace_dir.join("checkpoints").display()
+        ),
+    ];
+
+    for file in crate::fs::protected_paths::PROTECTED_DATA_FILES {
+        let guest_file = guest_workspace_dir.join(file);
+        let host_file = host_workspace_dir.join(file);
+        if guest_file.is_file() || host_file.is_file() {
+            args.push("-v".to_string());
+            args.push(format!(
+                "{}:{}:ro",
+                host_file.display(),
+                guest_file.display()
+            ));
+        } else if cfg!(unix) && crate::fs::protected_paths::ALWAYS_MASKED_DATA_FILES.contains(file)
+        {
+            args.push("-v".to_string());
+            args.push(format!("/dev/null:{}:ro", guest_file.display()));
+        }
+    }
+
+    args
 }
 
 pub(crate) fn sandbox_home_persistence_base_dir(
@@ -259,20 +452,50 @@ pub(crate) fn sandbox_home_persistence_host_dir(
     }
 }
 
+pub(crate) fn resolve_home_persistence_guest_path_rooted(
+    config: &SandboxConfig,
+    cli: Option<&str>,
+    id: &SandboxId,
+    guest_path: &FsPath,
+) -> Option<MountedHostPath> {
+    // Reject paths containing `..` from taking the host bind-mount shortcut:
+    // lexical normalization cannot know whether a preceding component is a
+    // symlink inside the container, so falling back to in-container execution
+    // prevents both host-escape traversal and silently targeting the wrong file.
+    if contains_parent_dir(guest_path) {
+        return None;
+    }
+    let normalized = normalize_guest_path(guest_path);
+    let guest_home_dir = FsPath::new(SANDBOX_HOME_DIR);
+    let relative_path = normalized.strip_prefix(guest_home_dir).ok()?;
+    if !relative_is_strictly_normal(relative_path) {
+        return None;
+    }
+    let host_home_dir = sandbox_home_persistence_host_dir(config, cli, id)?;
+    let host_path = if relative_path.as_os_str().is_empty() {
+        host_home_dir.clone()
+    } else {
+        host_home_dir.join(relative_path)
+    };
+    if !host_path_stays_within_root(&host_home_dir, &host_path) {
+        return None;
+    }
+    Some(MountedHostPath {
+        root: host_home_dir,
+        relative: relative_path.to_path_buf(),
+        full: host_path,
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn resolve_home_persistence_guest_path_on_host(
     config: &SandboxConfig,
     cli: Option<&str>,
     id: &SandboxId,
     guest_path: &FsPath,
 ) -> Option<PathBuf> {
-    let guest_home_dir = FsPath::new(SANDBOX_HOME_DIR);
-    let relative_path = guest_path.strip_prefix(guest_home_dir).ok()?;
-    let host_home_dir = sandbox_home_persistence_host_dir(config, cli, id)?;
-    Some(if relative_path.as_os_str().is_empty() {
-        host_home_dir
-    } else {
-        host_home_dir.join(relative_path)
-    })
+    resolve_home_persistence_guest_path_rooted(config, cli, id, guest_path)
+        .map(|target| target.full)
 }
 
 pub(crate) fn guest_visible_sandbox_home_persistence_host_dir(

@@ -409,12 +409,29 @@ fn build_globset(patterns: &[String], field: &str) -> std::result::Result<GlobSe
         .map_err(|e| format!("failed to compile {field}: {e}"))
 }
 
+fn contains_parent_dir(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+}
+
 /// Check path policy and return a typed error payload if the path is
-/// denied. Canonicalize before calling so symlinks can't bypass the
-/// allowlist.
+/// denied. Canonicalize host paths before calling so symlinks can't
+/// bypass the allowlist. Any uncanonicalized path containing `..` is
+/// rejected when a policy is active because a preceding symlink could
+/// make lexical normalization disagree with kernel path resolution.
 #[must_use]
 pub fn enforce_path_policy(policy: &FsPathPolicy, path: &Path) -> Option<Value> {
-    let reason = policy.check(path)?;
+    if policy.is_empty() {
+        return None;
+    }
+    if contains_parent_dir(path) {
+        return Some(path_denied_payload(
+            path,
+            "path traversal ('..') is not permitted under tools.fs path policy",
+        ));
+    }
+    let normalized = crate::fs::protected_paths::normalize_lexical(path);
+    let reason = policy.check(&normalized)?;
     Some(path_denied_payload(path, reason))
 }
 
@@ -425,7 +442,17 @@ pub fn enforce_path_policy(policy: &FsPathPolicy, path: &Path) -> Option<Value> 
 /// file filtering still applies the full policy.
 #[must_use]
 pub fn enforce_path_policy_deny_only(policy: &FsPathPolicy, path: &Path) -> Option<Value> {
-    let reason = policy.check_deny_only(path)?;
+    if policy.is_empty() {
+        return None;
+    }
+    if contains_parent_dir(path) {
+        return Some(path_denied_payload(
+            path,
+            "path traversal ('..') is not permitted under tools.fs path policy",
+        ));
+    }
+    let normalized = crate::fs::protected_paths::normalize_lexical(path);
+    let reason = policy.check_deny_only(&normalized)?;
     Some(path_denied_payload(path, reason))
 }
 

@@ -43,7 +43,8 @@ pub enum ToolChoice {
     Tool { name: String },
 }
 
-/// Per-agent-run controls for tool visibility and provider tool selection.
+/// Per-agent-run controls for tool visibility, provider tool selection, and
+/// request-scoped session affinity (e.g. prompt cache routing).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentToolControls {
@@ -51,6 +52,10 @@ pub struct AgentToolControls {
     pub active_tools: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<ToolChoice>,
+    /// Runtime session identifier used by providers for stable per-session
+    /// prompt cache routing (never persisted to config files).
+    #[serde(skip)]
+    pub session_key: Option<String>,
 }
 
 impl AgentToolControls {
@@ -72,26 +77,61 @@ impl AgentToolControls {
             })
         });
 
-        let tool_choice =
-            context.get("tool_choice").and_then(|value| {
-                match serde_json::from_value::<ToolChoice>(value.clone()) {
+        let tool_choice = context
+            .get("tool_choice")
+            .filter(|value| !value.is_null())
+            .and_then(
+                |value| match serde_json::from_value::<ToolChoice>(value.clone()) {
                     Ok(choice) => Some(choice),
                     Err(error) => {
                         tracing::warn!(%error, "ignoring invalid tool_choice control");
                         None
                     },
-                }
-            });
+                },
+            );
+
+        let session_key = context
+            .get("_session_key")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_string);
 
         Self {
             active_tools,
             tool_choice,
+            session_key,
         }
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.active_tools.is_none() && self.tool_choice.is_none()
+    }
+
+    /// Validate that `tool_choice` and `active_tools` are mutually consistent.
+    ///
+    /// Returns `Err((subpath, message))` where `subpath` is either `""` (referring
+    /// to the `tool_controls` table itself) or a dot-prefixed child field such as
+    /// `".tool_choice.name"`.
+    pub fn validate(&self) -> Result<(), (&'static str, String)> {
+        if let Some(ToolChoice::Tool { name: tool_name }) = &self.tool_choice {
+            if tool_name.trim().is_empty() {
+                return Err((
+                    ".tool_choice.name",
+                    "forced tool_choice requires a non-empty name".into(),
+                ));
+            }
+            if let Some(active_tools) = &self.active_tools
+                && !active_tools.iter().any(|active| active == tool_name)
+            {
+                return Err((
+                    "",
+                    format!("forced tool_choice `{tool_name}` must be included in active_tools"),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -572,6 +612,11 @@ pub struct AgentPreset {
     pub identity: AgentIdentity,
     /// Optional model override for this preset.
     pub model: Option<String>,
+    /// Ordered list of fallback model IDs to try when the primary model fails
+    /// with a retryable error (rate limit, auth, 5xx). When non-empty, takes
+    /// precedence over global `[failover]` settings for this preset.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_models: Vec<String>,
     /// Tool policy for this preset (allow/deny specific tools).
     pub tools: PresetToolPolicy,
     /// Restrict sub-agent to delegation/session/task tools only.
@@ -661,5 +706,67 @@ mod tests {
     fn tool_controls_none_context_returns_default() {
         let controls = AgentToolControls::from_tool_context(None);
         assert!(controls.is_empty());
+        assert!(controls.session_key.is_none());
+    }
+
+    #[test]
+    fn tool_controls_extracts_session_key_and_skips_serialization() {
+        let context = serde_json::json!({
+            "_session_key": "  session:abc-123  "
+        });
+        let controls = AgentToolControls::from_tool_context(Some(&context));
+        assert_eq!(controls.session_key.as_deref(), Some("session:abc-123"));
+        assert!(controls.is_empty());
+
+        let serialized = serde_json::to_string(&controls).unwrap_or_default();
+        assert!(!serialized.contains("session_key"));
+        assert!(!serialized.contains("session:abc-123"));
+    }
+
+    #[test]
+    fn tool_controls_preserves_operator_empty_active_tools_and_ignores_null_tool_choice() {
+        let context = serde_json::json!({
+            "active_tools": [],
+            "tool_choice": null,
+        });
+        let controls = AgentToolControls::from_tool_context(Some(&context));
+        assert_eq!(controls.active_tools, Some(Vec::new()));
+        assert!(controls.tool_choice.is_none());
+        assert!(!controls.is_empty());
+
+        let null_both = serde_json::json!({
+            "active_tools": null,
+            "tool_choice": null,
+        });
+        let null_controls = AgentToolControls::from_tool_context(Some(&null_both));
+        assert!(null_controls.active_tools.is_none());
+        assert!(null_controls.tool_choice.is_none());
+        assert!(null_controls.is_empty());
+    }
+
+    #[test]
+    fn agent_preset_deserializes_fallback_models() {
+        let preset: AgentPreset = toml::from_str(
+            r#"
+model = "openai-codex::gpt-5.4-mini"
+fallback_models = [
+    "github-copilot::gpt-5.4-mini",
+    "openrouter::openai/gpt-4o-mini",
+]
+"#,
+        )
+        .unwrap_or_default();
+
+        assert_eq!(preset.model.as_deref(), Some("openai-codex::gpt-5.4-mini"));
+        assert_eq!(preset.fallback_models, vec![
+            "github-copilot::gpt-5.4-mini".to_string(),
+            "openrouter::openai/gpt-4o-mini".to_string(),
+        ]);
+
+        // Omitting fallback_models defaults to empty and skips serialization.
+        let minimal = AgentPreset::default();
+        assert!(minimal.fallback_models.is_empty());
+        let serialized = toml::to_string(&minimal).unwrap_or_default();
+        assert!(!serialized.contains("fallback_models"));
     }
 }

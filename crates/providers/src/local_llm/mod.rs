@@ -8,6 +8,7 @@
 //! and available hardware.
 
 pub mod backend;
+pub(crate) mod chat_template_sanitize;
 pub mod models;
 mod provider;
 pub mod response_parser;

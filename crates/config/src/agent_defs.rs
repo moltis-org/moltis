@@ -24,6 +24,26 @@ use crate::schema::{
     is_default_agent_preset,
 };
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(untagged)]
+enum StringOrVec {
+    String(String),
+    Vec(Vec<String>),
+}
+
+impl StringOrVec {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::String(s) => csv_list(s),
+            Self::Vec(items) => items
+                .into_iter()
+                .map(|item| item.trim().to_string())
+                .filter(|item| !item.is_empty())
+                .collect(),
+        }
+    }
+}
+
 /// Frontmatter fields parsed from the YAML block.
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(default)]
@@ -33,6 +53,7 @@ struct AgentFrontmatter {
     tools: Option<String>,
     deny_tools: Option<String>,
     model: Option<String>,
+    fallback_models: Option<StringOrVec>,
     emoji: Option<String>,
     theme: Option<String>,
     delegate_only: bool,
@@ -57,6 +78,8 @@ struct AgentFrontmatterOut {
     deny_tools: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fallback_models: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     emoji: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -110,6 +133,10 @@ pub fn parse_agent_md(content: &str) -> anyhow::Result<(String, AgentPreset)> {
             theme: fm.theme,
         },
         model: fm.model,
+        fallback_models: fm
+            .fallback_models
+            .map(StringOrVec::into_vec)
+            .unwrap_or_default(),
         tools: PresetToolPolicy { allow, deny },
         system_prompt_suffix,
         delegate_only: fm.delegate_only,
@@ -152,6 +179,7 @@ pub fn render_agent_md(name: &str, preset: &AgentPreset) -> anyhow::Result<Strin
         tools: non_empty_join(&preset.tools.allow),
         deny_tools: non_empty_join(&preset.tools.deny),
         model: preset.model.clone(),
+        fallback_models: non_empty_join(&preset.fallback_models),
         emoji: preset.identity.emoji.clone(),
         theme: preset.identity.theme.clone(),
         delegate_only: preset.delegate_only,
@@ -688,5 +716,31 @@ Search thoroughly.
         let (_, parsed) = parse_agent_md(&rendered).unwrap();
 
         assert_eq!(parsed.skills.allow, Some(Vec::new()));
+    }
+
+    #[test]
+    fn test_parse_and_render_fallback_models() {
+        let md_csv = "---\nname: scout\nmodel: primary-model\nfallback_models: fallback-a, fallback-b\n---\nRecon agent.\n";
+        let (name, parsed_csv) = parse_agent_md(md_csv).unwrap();
+        assert_eq!(name, "scout");
+        assert_eq!(parsed_csv.model.as_deref(), Some("primary-model"));
+        assert_eq!(parsed_csv.fallback_models, vec![
+            "fallback-a".to_string(),
+            "fallback-b".to_string(),
+        ]);
+
+        let md_yaml_list = "---\nname: scout\nmodel: primary-model\nfallback_models:\n  - fallback-a\n  - fallback-b\n---\nRecon agent.\n";
+        let (_, parsed_list) = parse_agent_md(md_yaml_list).unwrap();
+        assert_eq!(parsed_list.fallback_models, vec![
+            "fallback-a".to_string(),
+            "fallback-b".to_string(),
+        ]);
+
+        let rendered = render_agent_md("scout", &parsed_list).unwrap();
+        let (_, round_tripped) = parse_agent_md(&rendered).unwrap();
+        assert_eq!(round_tripped.fallback_models, vec![
+            "fallback-a".to_string(),
+            "fallback-b".to_string(),
+        ]);
     }
 }

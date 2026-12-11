@@ -77,6 +77,82 @@ async fn active_tools_allows_selected_tool() {
     assert_eq!(result.tool_calls_made, 1);
 }
 
+#[tokio::test]
+async fn empty_active_tools_in_context_hides_tools() {
+    struct SchemaCountProvider {
+        seen_schemas: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::model::LlmProvider for SchemaCountProvider {
+        fn name(&self) -> &str {
+            "schema-count"
+        }
+
+        fn id(&self) -> &str {
+            "schema-count-model"
+        }
+
+        fn supports_tools(&self) -> bool {
+            true
+        }
+
+        async fn complete(
+            &self,
+            _messages: &[crate::model::ChatMessage],
+            tools: &[serde_json::Value],
+        ) -> anyhow::Result<crate::model::CompletionResponse> {
+            self.seen_schemas
+                .store(tools.len(), std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::model::CompletionResponse {
+                reasoning: None,
+                text: Some("no tools".into()),
+                tool_calls: vec![],
+                usage: crate::model::Usage::default(),
+            })
+        }
+
+        fn stream(
+            &self,
+            _messages: Vec<crate::model::ChatMessage>,
+        ) -> std::pin::Pin<
+            Box<dyn tokio_stream::Stream<Item = crate::model::StreamEvent> + Send + '_>,
+        > {
+            Box::pin(tokio_stream::empty())
+        }
+    }
+
+    let seen_schemas = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+    let provider = Arc::new(SchemaCountProvider {
+        seen_schemas: Arc::clone(&seen_schemas),
+    });
+    let mut tools = ToolRegistry::new();
+    tools.register(Box::new(EchoTool));
+
+    // Operator-supplied empty active_tools in tool_context still hides all tool schemas.
+    let tool_context = serde_json::json!({
+        "active_tools": [],
+    });
+
+    let result = run_agent_loop_with_context_and_limits(
+        provider,
+        &tools,
+        "You are a test bot.",
+        &UserContent::text("Hi"),
+        None,
+        None,
+        Some(tool_context),
+        None,
+        None,
+        AgentLoopLimits::default(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(result.text, "no tools");
+    assert_eq!(seen_schemas.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
 // ── tool_choice = none ──────────────────────────────────────────────────
 
 #[tokio::test]

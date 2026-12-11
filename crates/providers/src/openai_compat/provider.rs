@@ -137,7 +137,7 @@ pub fn to_openai_tools(tools: &[serde_json::Value], strict: bool) -> Vec<serde_j
 ///
 /// See: <https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/responses>
 pub fn to_responses_api_tools(tools: &[serde_json::Value]) -> Vec<serde_json::Value> {
-    let result: Vec<serde_json::Value> = tools
+    let mut result: Vec<serde_json::Value> = tools
         .iter()
         .filter_map(|t| {
             // Clone parameters and patch for strict mode
@@ -163,6 +163,20 @@ pub fn to_responses_api_tools(tools: &[serde_json::Value]) -> Vec<serde_json::Va
             serde_json::to_value(tool).ok()
         })
         .collect();
+
+    // Sort deterministically by tool name so the serialized tool prefix stays
+    // byte-identical across turns for prompt caching.
+    result.sort_by(|left, right| {
+        let left_name = left
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let right_name = right
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        left_name.cmp(right_name)
+    });
 
     trace!(
         tools_count = result.len(),
@@ -1011,6 +1025,56 @@ pub fn split_responses_instructions_and_input(
     };
 
     (instructions, to_responses_input(&non_system))
+}
+
+/// Model-aware variant of [`split_responses_instructions_and_input`].
+///
+/// Starting with GPT-6.2, OpenAI Responses API places top-level `instructions`
+/// *after* `input` and bills them at the uncached rate on every request. For
+/// those models, move the joined system prompt into a leading `developer`
+/// message at the start of `input` so the static prefix qualifies for prompt
+/// caching.
+#[must_use]
+pub fn split_responses_instructions_and_input_for_model(
+    model_id: &str,
+    messages: Vec<ChatMessage>,
+) -> (Option<String>, Vec<serde_json::Value>) {
+    let (instructions, mut input) = split_responses_instructions_and_input(messages);
+    if crate::model_capabilities::prefers_developer_message_for_instructions(model_id)
+        && let Some(system_prompt) = instructions
+    {
+        input.insert(
+            0,
+            serde_json::json!({
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": system_prompt }],
+            }),
+        );
+        return (None, input);
+    }
+    (instructions, input)
+}
+
+/// Derive a stable, bounded-length `prompt_cache_key` from a session identifier.
+///
+/// Uses a SHA-256 lowercase hex digest (64 ASCII chars) so the key is:
+/// - deterministic across turns and restarts for the same session,
+/// - always within OpenAI's 64-character `prompt_cache_key` limit, and
+/// - free of raw internal session keys (channel IDs, usernames, phone numbers).
+#[must_use]
+pub fn derive_prompt_cache_key(session_key: &str) -> Option<String> {
+    use {sha2::Digest as _, std::fmt::Write as _};
+
+    let trimmed = session_key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let digest = sha2::Sha256::digest(trimmed.as_bytes());
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Some(out)
 }
 
 /// Resolve the output index from a Responses API event.

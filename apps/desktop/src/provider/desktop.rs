@@ -1047,7 +1047,7 @@ impl AsyncNative for MoltisProvider {
             return;
         }
         if let Some(setting) = obj.get("setting").and_then(Value::as_str) {
-            if setting == "model"
+            if matches!(setting, "model" | "effort")
                 && let Some(model) = obj.get("value").and_then(Value::as_str)
             {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());

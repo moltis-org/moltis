@@ -43,6 +43,10 @@ pub struct ExecCompletionEvent {
 /// and wake the heartbeat.
 pub type ExecCompletionFn = Arc<dyn Fn(ExecCompletionEvent) + Send + Sync>;
 
+pub mod fs_deny;
+
+pub use fs_deny::{ExecFsDenyPolicy, ExecOpaquePolicy};
+
 use crate::{
     approval::{ApprovalAction, ApprovalDecision, ApprovalManager},
     sandbox::{ManagedFilesMount, NoSandbox, Sandbox, SandboxId, SandboxRouter},
@@ -273,6 +277,9 @@ pub struct ExecTool {
     node_provider: Option<Arc<dyn NodeExecProvider>>,
     /// Default node id or display name (from `tools.exec.node` config).
     default_node: Option<String>,
+    /// Optional argv-based path deny policy enforced when running on the host
+    /// without container filesystem isolation (`[tools.exec].fs_deny_paths`).
+    fs_deny_policy: Option<Arc<ExecFsDenyPolicy>>,
 }
 
 impl Default for ExecTool {
@@ -290,6 +297,7 @@ impl Default for ExecTool {
             completion_callback: None,
             node_provider: None,
             default_node: None,
+            fs_deny_policy: None,
         }
     }
 }
@@ -354,6 +362,12 @@ impl ExecTool {
         self
     }
 
+    /// Attach an argv-based filesystem deny policy for container-less host execution.
+    pub fn with_fs_deny_policy(mut self, policy: Arc<ExecFsDenyPolicy>) -> Self {
+        self.fs_deny_policy = Some(policy);
+        self
+    }
+
     /// Check whether any remote nodes are currently connected.
     fn has_connected_nodes(&self) -> bool {
         self.node_provider
@@ -413,7 +427,7 @@ impl AgentTool for ExecTool {
 
     fn description(&self) -> &str {
         if self.has_connected_nodes() {
-            "Execute a shell command on the server or a structured process command on a remote node. Returns stdout, stderr, and exit code."
+            "Execute a shell command on the server or an SSH target, or run a single allowlisted program directly without a shell on a paired remote node. Returns stdout, stderr, and exit code."
         } else {
             "Execute a shell command on the server. Returns stdout, stderr, and exit code."
         }
@@ -421,10 +435,15 @@ impl AgentTool for ExecTool {
 
     fn parameters_schema(&self) -> serde_json::Value {
         let timeout_default = self.default_timeout.as_secs();
+        let command_description = if self.has_connected_nodes() {
+            "The shell command to execute. On a paired remote node (not SSH), it is not run through a shell: it is split into a program and arguments (shell-style quoting only), so pipes, redirects, `&&`, `||`, `;`, globs, variable expansion, and shell builtins like `cd` do not work (use `working_dir` instead), and the program must be allowed by that node."
+        } else {
+            "The shell command to execute"
+        };
         let mut properties = serde_json::json!({
             "command": {
                 "type": "string",
-                "description": "The shell command to execute"
+                "description": command_description
             },
             "timeout": {
                 "type": "integer",
@@ -666,6 +685,28 @@ impl AgentTool for ExecTool {
             "exec tool invoked"
         );
 
+        // Argv-based path deny check for container-less host execution
+        // (`[tools.exec].fs_deny_paths`). Applied before approval gating so
+        // denied host paths fail fast. Expand `~` using the child shell's
+        // effective `HOME` (`/tmp` for `RestrictedHostSandbox`, host home
+        // otherwise).
+        let child_home: Option<PathBuf> = if is_sandboxed && backend_name == "restricted-host" {
+            Some(PathBuf::from("/tmp"))
+        } else {
+            moltis_config::home_dir()
+        };
+        if runs_on_host && let Some(ref policy) = self.fs_deny_policy {
+            let policy = Arc::clone(policy);
+            let cmd_owned = command.to_owned();
+            let wd_owned = working_dir.clone();
+            let home_owned = child_home.clone();
+            tokio::task::spawn_blocking(move || {
+                policy.check_with_home(&cmd_owned, wd_owned.as_deref(), home_owned.as_deref())
+            })
+            .await
+            .map_err(|e| Error::message(format!("fs_deny_paths check task failed: {e}")))??;
+        }
+
         // Approval gating.
         // When the sandbox backend lacks filesystem isolation (restricted-host,
         // cgroup), commands run on the host — treat them the same as unsandboxed
@@ -690,6 +731,23 @@ impl AgentTool for ExecTool {
             .collect();
         inject_moltis_data_dir(&mut env, runs_on_host);
         inject_moltis_files_dir(&mut env, files_dir);
+
+        // If injected environment variables override `HOME`, re-check
+        // `fs_deny_paths` against that effective `HOME` before spawning.
+        if runs_on_host
+            && let Some(ref policy) = self.fs_deny_policy
+            && let Some((_, env_home)) = env.iter().rev().find(|(k, _)| k == "HOME")
+        {
+            let policy = Arc::clone(policy);
+            let cmd_owned = command.to_owned();
+            let wd_owned = working_dir.clone();
+            let home_owned = PathBuf::from(env_home);
+            tokio::task::spawn_blocking(move || {
+                policy.check_with_home(&cmd_owned, wd_owned.as_deref(), Some(&home_owned))
+            })
+            .await
+            .map_err(|e| Error::message(format!("fs_deny_paths check task failed: {e}")))??;
+        }
 
         let opts = ExecOpts {
             timeout: Duration::from_secs(timeout_secs),

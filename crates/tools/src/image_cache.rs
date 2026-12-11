@@ -142,15 +142,11 @@ impl DockerImageBuilder {
         context: &Path,
     ) -> Result<std::process::Output> {
         debug!(cli, tag, context = %context.display(), "spawning image build");
+        let args = crate::sandbox::container_proxy::host_container_build_args(
+            cli, tag, dockerfile, context,
+        );
         tokio::process::Command::new(cli)
-            .args([
-                "build",
-                "-t",
-                tag,
-                "-f",
-                &dockerfile.display().to_string(),
-                &context.display().to_string(),
-            ])
+            .args(&args)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .output()

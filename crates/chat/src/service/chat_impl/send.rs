@@ -708,7 +708,15 @@ impl LiveChatService {
                     // attached a reply target (web-UI-on-bound-session or an
                     // inbound channel message), re-register it so
                     // `deliver_channel_error` has a destination to drain.
-                    if let Some(target) = deferred_channel_target.clone() {
+                    if let Some(target) = deferred_channel_target.clone()
+                        && (!channel_bound_web
+                            || channel_security::allow_channel_bound_delivery(
+                                &self.state,
+                                &session_key,
+                                &target,
+                            )
+                            .await)
+                    {
                         self.state.push_channel_reply(&session_key, target).await;
                         let error_obj = serde_json::json!({
                             "type": "message_rejected",
@@ -1121,7 +1129,15 @@ impl LiveChatService {
             }
             let permit = permit; // hold permit until agent run completes
             let ctx_ref = project_context.as_deref();
-            if let Some(target) = deferred_channel_target {
+            if let Some(target) = deferred_channel_target
+                && (!channel_bound_web
+                    || channel_security::allow_channel_bound_delivery(
+                        &state,
+                        &session_key_clone,
+                        &target,
+                    )
+                    .await)
+            {
                 // Register the channel reply target only after we own the
                 // session permit, so queued messages keep per-message routing.
                 state.push_channel_reply(&session_key_clone, target).await;
@@ -1182,6 +1198,7 @@ impl LiveChatService {
                         (!ephemeral).then(|| Arc::clone(&active_partial_assistant)),
                         &terminal_runs,
                         private_context,
+                        hook_registry.clone(),
                     )
                     .await
                 } else {
@@ -1203,7 +1220,7 @@ impl LiveChatService {
                         Some(&runtime_context),
                         user_message_index,
                         &discovered_skills,
-                        hook_registry,
+                        hook_registry.clone(),
                         accept_language.clone(),
                         conn_id.clone(),
                         (!ephemeral).then_some(&session_store),
@@ -1284,6 +1301,7 @@ impl LiveChatService {
             // a committed assistant message into an aborted run.
             if let Some(mut assistant_output) = assistant_text {
                 let final_payload = assistant_output.final_broadcast.take();
+                let sent_content = assistant_output.text.clone();
                 let assistant_msg = (!ephemeral).then(|| {
                     build_persisted_assistant_message(
                         assistant_output,
@@ -1318,6 +1336,12 @@ impl LiveChatService {
                         if let Some(payload) = final_payload {
                             broadcast(&state, "chat", payload, BroadcastOpts::default()).await;
                         }
+                        crate::message_lifecycle::sent(
+                            hook_registry.as_deref(),
+                            &session_key_clone,
+                            sent_content,
+                        )
+                        .await;
                     },
                 )
                 .await;

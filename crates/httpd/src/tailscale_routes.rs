@@ -5,6 +5,7 @@ use {
         Json, Router,
         extract::State,
         http::StatusCode,
+        middleware::from_fn,
         response::IntoResponse,
         routing::{get, post},
     },
@@ -14,7 +15,10 @@ use {
 
 use moltis_gateway::tailscale::{TailscaleManager, TailscaleMode, validate_tailscale_config};
 
-use crate::server::AppState;
+use crate::{
+    auth_middleware::{require_admin_middleware, require_read_middleware},
+    server::AppState,
+};
 
 const TAILSCALE_STATUS_FAILED: &str = "TAILSCALE_STATUS_FAILED";
 const TAILSCALE_MODE_INVALID: &str = "TAILSCALE_MODE_INVALID";
@@ -36,8 +40,14 @@ struct ConfigureRequest {
 /// Build the tailscale API router.
 pub fn tailscale_router() -> Router<AppState> {
     Router::new()
-        .route("/status", get(status_handler))
-        .route("/configure", post(configure_handler))
+        .route(
+            "/status",
+            get(status_handler).route_layer(from_fn(require_read_middleware)),
+        )
+        .route(
+            "/configure",
+            post(configure_handler).route_layer(from_fn(require_admin_middleware)),
+        )
 }
 
 async fn status_handler(State(state): State<AppState>) -> impl IntoResponse {

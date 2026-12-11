@@ -26,24 +26,20 @@ fn config_error(code: &str, error: impl Into<String>) -> serde_json::Value {
     })
 }
 
-/// Check if the request should be allowed for config operations.
+/// Check if the request should be allowed for config/system operations.
 ///
-/// Config endpoints are ONLY allowed when:
+/// Config and system endpoints require `operator.admin` scope for API keys
+/// (password/passkey/loopback sessions always have full access), AND:
 /// - Running on localhost (loopback interface only), OR
-/// - User is authenticated via session or API key
-///
-/// When `require_admin` is true, API keys must have the `operator.admin`
-/// scope (password/passkey/loopback always have full access).
+/// - User is authenticated via session or admin API key.
 ///
 /// This is a defense-in-depth check on top of the auth middleware.
 async fn require_config_access(
     state: &crate::server::AppState,
     identity: Option<&AuthIdentity>,
-    require_admin: bool,
 ) -> Result<(), impl IntoResponse> {
-    if require_admin
-        && let Some(id) = identity
-        && !id.has_scope("operator.admin")
+    if let Some(id) = identity
+        && !id.has_scope(moltis_protocol::scopes::ADMIN)
     {
         return Err((
             StatusCode::FORBIDDEN,
@@ -105,9 +101,12 @@ async fn require_config_access(
 }
 
 /// Get the current configuration as TOML.
-pub async fn config_get(State(state): State<crate::server::AppState>) -> impl IntoResponse {
-    // Extra security check for config access
-    if let Err(resp) = require_config_access(&state, None, false).await {
+pub async fn config_get(
+    identity: Option<axum::Extension<AuthIdentity>>,
+    State(state): State<crate::server::AppState>,
+) -> impl IntoResponse {
+    let id_ref = identity.as_ref().map(|axum::Extension(id)| id);
+    if let Err(resp) = require_config_access(&state, id_ref).await {
         return resp.into_response();
     }
 
@@ -143,11 +142,12 @@ pub async fn config_get(State(state): State<crate::server::AppState>) -> impl In
 
 /// Validate configuration TOML without saving.
 pub async fn config_validate(
+    identity: Option<axum::Extension<AuthIdentity>>,
     State(state): State<crate::server::AppState>,
     Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
-    // Extra security check for config access
-    if let Err(resp) = require_config_access(&state, None, false).await {
+    let id_ref = identity.as_ref().map(|axum::Extension(id)| id);
+    if let Err(resp) = require_config_access(&state, id_ref).await {
         return resp.into_response();
     }
 
@@ -186,9 +186,12 @@ pub async fn config_validate(
 
 /// Get the default configuration template with all options documented.
 /// Preserves the current port from the existing config.
-pub async fn config_template(State(state): State<crate::server::AppState>) -> impl IntoResponse {
-    // Extra security check for config access
-    if let Err(resp) = require_config_access(&state, None, false).await {
+pub async fn config_template(
+    identity: Option<axum::Extension<AuthIdentity>>,
+    State(state): State<crate::server::AppState>,
+) -> impl IntoResponse {
+    let id_ref = identity.as_ref().map(|axum::Extension(id)| id);
+    if let Err(resp) = require_config_access(&state, id_ref).await {
         return resp.into_response();
     }
 
@@ -206,8 +209,12 @@ pub async fn config_template(State(state): State<crate::server::AppState>) -> im
 ///
 /// Returns info about which config values are built-in defaults, user
 /// overrides, or custom additions.
-pub async fn config_provenance(State(state): State<crate::server::AppState>) -> impl IntoResponse {
-    if let Err(resp) = require_config_access(&state, None, false).await {
+pub async fn config_provenance(
+    identity: Option<axum::Extension<AuthIdentity>>,
+    State(state): State<crate::server::AppState>,
+) -> impl IntoResponse {
+    let id_ref = identity.as_ref().map(|axum::Extension(id)| id);
+    if let Err(resp) = require_config_access(&state, id_ref).await {
         return resp.into_response();
     }
 
@@ -241,7 +248,7 @@ pub async fn config_save(
     Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
     let id_ref = identity.as_ref().map(|axum::Extension(id)| id);
-    if let Err(resp) = require_config_access(&state, id_ref, true).await {
+    if let Err(resp) = require_config_access(&state, id_ref).await {
         return resp.into_response();
     }
 
@@ -299,7 +306,7 @@ pub async fn restart(
     State(state): State<crate::server::AppState>,
 ) -> impl IntoResponse {
     let id_ref = identity.as_ref().map(|axum::Extension(id)| id);
-    if let Err(resp) = require_config_access(&state, id_ref, true).await {
+    if let Err(resp) = require_config_access(&state, id_ref).await {
         return resp.into_response();
     }
 
@@ -404,7 +411,7 @@ pub async fn update(
     body: Option<Json<serde_json::Value>>,
 ) -> impl IntoResponse {
     let id_ref = identity.as_ref().map(|axum::Extension(id)| id);
-    if let Err(resp) = require_config_access(&state, id_ref, true).await {
+    if let Err(resp) = require_config_access(&state, id_ref).await {
         return resp.into_response();
     }
 
@@ -475,7 +482,8 @@ fn validate_config(config: &moltis_config::MoltisConfig) -> Vec<String> {
 
         if config.tools.browser.allowed_domains.is_empty() {
             warnings.push(
-                "No allowed_domains set for browser. All domains are accessible. \
+                "No allowed_domains set for browser. All public http/https domains are accessible \
+                 (private/loopback/metadata addresses are blocked by default). \
                  Consider restricting to trusted domains for security."
                     .to_string(),
             );

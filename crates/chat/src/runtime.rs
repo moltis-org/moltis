@@ -126,6 +126,18 @@ pub trait ChatRuntime: Send + Sync {
     /// Channel stream outbound for edit-in-place streaming.
     fn channel_stream_outbound(&self) -> Option<Arc<dyn moltis_channels::ChannelStreamOutbound>>;
 
+    /// Check whether outbound delivery to `target` is permitted by the target
+    /// channel account's chat access policy.
+    ///
+    /// Fails closed by default so runtimes without a channel registry never
+    /// deliver non-gateway turns to a channel chat.
+    async fn check_channel_chat_access(
+        &self,
+        _target: &ChannelReplyTarget,
+    ) -> Result<(), moltis_channels::ChannelChatAccessDenial> {
+        Err(moltis_channels::ChannelChatAccessDenial::RegistryUnavailable)
+    }
+
     /// TTS service for voice synthesis.
     fn tts_service(&self) -> &dyn moltis_service_traits::TtsService;
 

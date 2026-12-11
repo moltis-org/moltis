@@ -52,6 +52,12 @@ port = {port}                           # Port number (auto-generated for this i
                                                  # Env var MOLTIS_EXTERNAL_URL takes precedence.
 # open_browser = "first-run"             # Open the web UI on start: "first-run" | "always" | "never"
                                          # Interactive desktop sessions only (never over SSH/containers/CI).
+# trusted_proxies = []                   # Trusted reverse-proxy IPs/CIDRs honored when MOLTIS_BEHIND_PROXY=true.
+                                         # When unset, only loopback peers (127.0.0.0/8, ::1) are trusted by default.
+                                         # REQUIRED for non-loopback proxies (e.g. separate container/LB) so clients
+                                         # do not share one rate-limit bucket; proxies must append X-Forwarded-For
+                                         # and overwrite or strip X-Real-IP / CF-Connecting-IP.
+                                         # Env var MOLTIS_TRUSTED_PROXIES (comma-separated) takes precedence.
 
 # ══════════════════════════════════════════════════════════════════════════════
 # UPSTREAM PROXY
@@ -171,9 +177,10 @@ loopback_http = true                # Plain HTTP on loopback binds: http://local
 # [providers.openai]
 # enabled = true
 # api_key = "sk-..."                          # Or set OPENAI_API_KEY env var
-# models = ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"]  # Preferred models shown first
+# models = ["gpt-6.2-sol", "gpt-6-luna", "gpt-5.6-sol"]  # Preferred models shown first
 # fetch_models = true
 # stream_transport = "sse"                     # "sse" | "websocket" | "auto"
+# wire_api = "chat-completions"                # "chat-completions" | "responses"
 # base_url = "https://api.openai.com/v1"     # API endpoint (change for Azure, etc.)
 # alias = "openai"
 
@@ -368,6 +375,8 @@ loopback_http = true                # Plain HTTP on loopback binds: http://local
 # [agents.presets.research]
 # identity.name = "Researcher"
 # identity.theme = "thorough, skeptical, and evidence-oriented"
+# # model = "anthropic::claude-sonnet-4-6"
+# # fallback_models = ["openai::gpt-5.2", "openrouter::google/gemini-2.5-pro"]
 # system_prompt_suffix = "..."
 # max_iterations = 16
 # reasoning_effort = "high"        # minimal | low | medium | high | xhigh | max
@@ -461,6 +470,9 @@ loopback_http = true                # Plain HTTP on loopback binds: http://local
 # approval_mode = "on-miss"         # "always" | "on-miss" | "never"
 # security_level = "allowlist"      # "permissive" | "allowlist" | "strict"
 # allowlist = []                    # Command patterns to allow. Example: ["git *", "npm *"]
+# strict_allowlist = false          # Disable built-in SAFE_BINS auto-approval bypass
+# fs_deny_paths = []                # Host path globs blocked for container-less exec (e.g. ["/data/secrets/**", "**/.env*"])
+# on_opaque = "deny"                # "deny" (default) | "warn" | "allow" — handling of $(...), $VAR, sh -c, interpreters when fs_deny_paths is set
 # host = "local"                    # "local" | "node" | "ssh"
 # node = "mac-mini"                 # Default node when host = "node"
 # ssh_target = "deploy@box"         # SSH target when host = "ssh"
@@ -484,6 +496,7 @@ loopback_http = true                # Plain HTTP on loopback binds: http://local
 # allow_host_podman = false         # DANGEROUS, Linux only: host API removes sandbox boundary
 # allow_nested_podman = false       # DANGEROUS: privileged nested Podman sandbox
                                     # Both require backend = "podman" and are mutually exclusive
+# fs_allow_paths = []               # Linux Landlock VFS allowlist for restricted-host (empty = disabled)
 
 # [tools.exec.sandbox.resource_limits]
 # memory_limit = "512M"             # Memory limit (e.g., "512M", "1G")
@@ -548,7 +561,7 @@ loopback_http = true                # Plain HTTP on loopback binds: http://local
 # device_scale_factor = 2.0         # HiDPI/Retina scaling
 # max_instances = 3                 # Maximum concurrent browser instances
 # idle_timeout_secs = 300           # Close idle browsers after this many seconds
-# allowed_domains = []              # Domain restrictions (empty = all allowed)
+# allowed_domains = []              # Domain allowlist (empty = public http/https allowed; private/loopback/metadata blocked)
 # chrome_path = "/path/to/chrome"   # Custom Chrome binary path
 # obscura_path = "/path/to/obscura" # Custom Obscura binary path for browser = "obscura"
 # obscura_stealth = true             # Pass --stealth (full TLS mode needs a stealth build)
@@ -682,6 +695,13 @@ loopback_http = true                # Plain HTTP on loopback binds: http://local
 # start = "08:00"
 # end = "24:00"
 # timezone = "local"                # "local" or IANA name like "Europe/Paris"
+
+# Optional per-turn tool visibility and tool-choice controls for heartbeat turns:
+# [heartbeat.tool_controls]
+# active_tools = ["send_message", "check_notifications"]
+# [heartbeat.tool_controls.tool_choice]
+# type = "auto"                     # auto | any | none | tool
+# name = "check_notifications"      # Required only when type = "tool"
 
 # ══════════════════════════════════════════════════════════════════════════════
 # FAILOVER
@@ -972,6 +992,13 @@ loopback_http = true                # Plain HTTP on loopback binds: http://local
 
 # See docs or defaults.toml for full channel configuration examples
 # (WhatsApp, Telegram, Teams, Discord, Slack, Matrix, Nostr, Signal).
+
+# ══════════════════════════════════════════════════════════════════════════════
+# WEBHOOKS
+# ══════════════════════════════════════════════════════════════════════════════
+
+# [webhooks]
+# allow_unauthenticated = false     # Opt in to allow webhooks with auth_mode = "none" (unsigned requests)
 
 # ══════════════════════════════════════════════════════════════════════════════
 # HOOKS

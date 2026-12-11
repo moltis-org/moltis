@@ -312,7 +312,7 @@ pub enum ContainerBackend {
 
 impl ContainerBackend {
     /// Get the CLI command name for this backend.
-    fn cli(&self) -> &'static str {
+    pub(crate) fn cli(&self) -> &'static str {
         match self {
             Self::Docker => "docker",
             Self::Podman => "podman",
@@ -348,6 +348,21 @@ pub struct BrowserContainer {
     backend: ContainerBackend,
 }
 
+/// Options for launching a containerized browser instance.
+pub(crate) struct ContainerStartOptions<'a> {
+    pub image: &'a str,
+    pub container_prefix: &'a str,
+    pub viewport_width: u32,
+    pub viewport_height: u32,
+    pub low_memory_threshold_mb: u64,
+    pub session_timeout_ms: u64,
+    pub profile_dir: Option<&'a Path>,
+    pub host_data_dir: Option<&'a Path>,
+    pub container_host: &'a str,
+    pub browserless_api_version: BrowserlessApiVersion,
+    pub ssrf_proxy_port: Option<u16>,
+}
+
 impl BrowserContainer {
     /// Start a new browser container using the auto-detected backend.
     ///
@@ -356,6 +371,7 @@ impl BrowserContainer {
     /// `"127.0.0.1"` on the host, `"host.docker.internal"` from inside Docker).
     /// When `profile_dir` is `Some`, the host directory is mounted into the
     /// container so that browser profile data persists across sessions.
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         image: &str,
         container_prefix: &str,
@@ -382,6 +398,7 @@ impl BrowserContainer {
     }
 
     /// Start a new browser container for a specific Browserless API version.
+    #[allow(clippy::too_many_arguments)]
     pub fn start_with_api_version(
         image: &str,
         container_prefix: &str,
@@ -394,9 +411,7 @@ impl BrowserContainer {
         container_host: &str,
         browserless_api_version: BrowserlessApiVersion,
     ) -> Result<Self> {
-        let backend = detect_backend()?;
-        Self::start_with_backend_and_api_version(
-            backend,
+        Self::start_with_options(&ContainerStartOptions {
             image,
             container_prefix,
             viewport_width,
@@ -407,10 +422,19 @@ impl BrowserContainer {
             host_data_dir,
             container_host,
             browserless_api_version,
-        )
+            ssrf_proxy_port: None,
+        })
+    }
+
+    /// Start a new browser container using the auto-detected backend and the
+    /// supplied options (including optional host SSRF proxy port).
+    pub(crate) fn start_with_options(opts: &ContainerStartOptions<'_>) -> Result<Self> {
+        let backend = detect_backend()?;
+        Self::start_with_backend_options(backend, opts)
     }
 
     /// Start a new browser container with a specific backend.
+    #[allow(clippy::too_many_arguments)]
     pub fn start_with_backend(
         backend: ContainerBackend,
         image: &str,
@@ -423,8 +447,7 @@ impl BrowserContainer {
         host_data_dir: Option<&Path>,
         container_host: &str,
     ) -> Result<Self> {
-        Self::start_with_backend_and_api_version(
-            backend,
+        Self::start_with_backend_options(backend, &ContainerStartOptions {
             image,
             container_prefix,
             viewport_width,
@@ -434,8 +457,9 @@ impl BrowserContainer {
             profile_dir,
             host_data_dir,
             container_host,
-            BrowserlessApiVersion::V1,
-        )
+            browserless_api_version: BrowserlessApiVersion::V1,
+            ssrf_proxy_port: None,
+        })
     }
 
     /// Start a new browser container with a specific backend and API version.
@@ -453,7 +477,40 @@ impl BrowserContainer {
         container_host: &str,
         browserless_api_version: BrowserlessApiVersion,
     ) -> Result<Self> {
+        Self::start_with_backend_options(backend, &ContainerStartOptions {
+            image,
+            container_prefix,
+            viewport_width,
+            viewport_height,
+            low_memory_threshold_mb,
+            session_timeout_ms,
+            profile_dir,
+            host_data_dir,
+            container_host,
+            browserless_api_version,
+            ssrf_proxy_port: None,
+        })
+    }
+
+    fn start_with_backend_options(
+        backend: ContainerBackend,
+        opts: &ContainerStartOptions<'_>,
+    ) -> Result<Self> {
         use std::time::Instant;
+
+        let ContainerStartOptions {
+            image,
+            container_prefix,
+            viewport_width,
+            viewport_height,
+            low_memory_threshold_mb,
+            session_timeout_ms,
+            profile_dir,
+            host_data_dir,
+            container_host,
+            browserless_api_version,
+            ssrf_proxy_port,
+        } = *opts;
 
         if !backend.is_available() {
             return Err(Error::LaunchFailed(format!(
@@ -478,12 +535,22 @@ impl BrowserContainer {
         let profile_mount_dir =
             profile_dir.map(|dir| profile_mount_dir_for_backend(backend, dir, host_data_dir));
         let container_profile_dir = profile_mount_dir.as_ref().map(|_| CONTAINER_PROFILE_PATH);
+        let proxy_endpoint = ssrf_proxy_port
+            .map(|p| {
+                crate::ssrf_proxy::resolve_container_proxy_endpoint(
+                    backend,
+                    p,
+                    is_running_in_container(),
+                )
+            })
+            .transpose()?;
         let launch_args = build_container_launch_args(
             viewport_width,
             viewport_height,
             low_memory_threshold_mb,
             container_profile_dir,
             backend,
+            proxy_endpoint.as_ref().map(|ep| ep.proxy_url.as_str()),
         );
         let websocket_url = browserless::websocket_url(
             container_host,
@@ -520,6 +587,10 @@ impl BrowserContainer {
                 browserless_api_version,
                 &launch_args,
                 profile_mount_dir.as_deref(),
+                proxy_endpoint
+                    .as_ref()
+                    .map(|ep| ep.extra_run_args.as_slice())
+                    .unwrap_or(&[]),
             )?,
             #[cfg(target_os = "macos")]
             ContainerBackend::AppleContainer => start_apple_container(
@@ -682,48 +753,10 @@ impl Drop for BrowserContainer {
 /// Path inside the container where the browser profile is mounted.
 const CONTAINER_PROFILE_PATH: &str = "/data/browser-profile";
 
-/// Build launch arguments for containerised Chrome.
-///
-/// Always includes `--window-size`; appends low-memory flags when the host
-/// system RAM is below the given threshold. Adds `--user-data-dir` when a
-/// container-side profile path is provided.
-fn build_container_launch_args(
-    viewport_width: u32,
-    viewport_height: u32,
-    low_memory_threshold_mb: u64,
-    container_profile_dir: Option<&str>,
-    backend: ContainerBackend,
-) -> Vec<String> {
-    use crate::pool::low_memory_chrome_args;
-
-    let mut args = vec![format!("--window-size={viewport_width},{viewport_height}")];
-
-    if let Some(profile_dir) = container_profile_dir {
-        args.push(format!("--user-data-dir={profile_dir}"));
-    }
-
-    // Apple Container VMs may not provide /dev/shm reliably; tell Chrome to
-    // write shared-memory segments to /tmp instead.
-    #[cfg(target_os = "macos")]
-    if backend == ContainerBackend::AppleContainer {
-        args.push("--disable-dev-shm-usage".to_string());
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = backend;
-
-    if low_memory_threshold_mb > 0 {
-        let mut sys = sysinfo::System::new();
-        sys.refresh_memory();
-        let total_mb = sys.total_memory() / (1024 * 1024);
-        for flag in low_memory_chrome_args(total_mb, low_memory_threshold_mb) {
-            args.push((*flag).to_string());
-        }
-    }
-
-    args
-}
+use crate::browserless::build_container_launch_args;
 
 /// Start a Docker container for the browser.
+#[allow(clippy::too_many_arguments)]
 fn start_oci_container(
     backend: ContainerBackend,
     image: &str,
@@ -733,6 +766,7 @@ fn start_oci_container(
     browserless_api_version: BrowserlessApiVersion,
     launch_args: &[String],
     profile_dir: Option<&Path>,
+    extra_run_args: &[String],
 ) -> Result<String> {
     let cli = backend.cli();
     let container_name = new_browser_container_name(container_prefix);
@@ -749,6 +783,8 @@ fn start_oci_container(
         format!("{}:3000", host_port),
         "--shm-size=2gb".to_string(),
     ];
+
+    run_args.extend(extra_run_args.iter().cloned());
 
     for env in browserless_env {
         run_args.push("-e".to_string());

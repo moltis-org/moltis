@@ -14,7 +14,7 @@ pub(crate) const CHECK_PACKAGES_SCRIPT: &str = r#"for pkg do
 done"#;
 
 #[derive(Debug, serde::Deserialize)]
-struct ImageRequest {
+pub struct ImageRequest {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
@@ -173,14 +173,12 @@ pub(crate) fn package_check_args(request: &ValidatedImageRequest) -> Vec<&str> {
     args
 }
 
-impl TryFrom<serde_json::Value> for ValidatedImageRequest {
-    type Error = ImageInputError;
-
-    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
-        let request: ImageRequest = serde_json::from_value(value)
-            .map_err(|error| ImageInputError::RequestInvalid(error.to_string()))?;
-        Self::try_from(request)
-    }
+pub(crate) fn parse_image_request(
+    body: Result<axum::Json<ImageRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<ValidatedImageRequest, ImageInputError> {
+    let axum::Json(request) =
+        body.map_err(|rejection| ImageInputError::RequestInvalid(rejection.body_text()))?;
+    ValidatedImageRequest::try_from(request)
 }
 
 impl TryFrom<ImageRequest> for ValidatedImageRequest {
@@ -336,13 +334,21 @@ mod tests {
         }
     }
 
+    fn parse_test_request(
+        value: serde_json::Value,
+    ) -> Result<ValidatedImageRequest, ImageInputError> {
+        let request: ImageRequest = serde_json::from_value(value)
+            .map_err(|error| ImageInputError::RequestInvalid(error.to_string()))?;
+        ValidatedImageRequest::try_from(request)
+    }
+
     #[test]
     fn defaults_and_trims_request_values() {
         let request = serde_json::json!({
             "base": "   ",
             "packages": ["  curl  ", "", "   "]
         });
-        let result = ValidatedImageRequest::try_from(request);
+        let result = parse_test_request(request);
         let Ok(request) = result else {
             panic!("expected request to be valid: {result:?}");
         };
@@ -350,7 +356,7 @@ mod tests {
         assert_eq!(request.base().as_str(), DEFAULT_BASE_IMAGE);
         assert_eq!(request.packages(), &[PackageName("curl".to_string())]);
 
-        let missing_values = ValidatedImageRequest::try_from(serde_json::json!({}));
+        let missing_values = parse_test_request(serde_json::json!({}));
         let Ok(missing_values) = missing_values else {
             panic!("expected missing values to use defaults: {missing_values:?}");
         };
@@ -361,11 +367,11 @@ mod tests {
     #[test]
     fn accepts_package_count_boundary_and_rejects_excess() {
         let at_limit = serde_json::json!({ "packages": vec!["curl"; MAX_PACKAGE_COUNT] });
-        assert!(ValidatedImageRequest::try_from(at_limit).is_ok());
+        assert!(parse_test_request(at_limit).is_ok());
 
         let over_limit = serde_json::json!({ "packages": vec!["curl"; MAX_PACKAGE_COUNT + 1] });
         assert_eq!(
-            ValidatedImageRequest::try_from(over_limit),
+            parse_test_request(over_limit),
             Err(ImageInputError::TooManyPackages)
         );
 
@@ -373,7 +379,7 @@ mod tests {
             "packages": vec![" "; MAX_PACKAGE_COUNT + 1]
         });
         assert_eq!(
-            ValidatedImageRequest::try_from(empty_over_limit),
+            parse_test_request(empty_over_limit),
             Err(ImageInputError::TooManyPackages)
         );
     }
@@ -382,14 +388,26 @@ mod tests {
     fn rejects_malformed_package_array() {
         let malformed = serde_json::json!({ "packages": ["curl", 42] });
         assert!(matches!(
-            ValidatedImageRequest::try_from(malformed),
+            parse_test_request(malformed),
+            Err(ImageInputError::RequestInvalid(_))
+        ));
+        assert!(matches!(
+            parse_test_request(serde_json::json!("not-an-object")),
+            Err(ImageInputError::RequestInvalid(_))
+        ));
+        assert!(matches!(
+            parse_test_request(serde_json::json!({ "base": 123 })),
+            Err(ImageInputError::RequestInvalid(_))
+        ));
+        assert!(matches!(
+            parse_test_request(serde_json::json!({ "packages": "curl" })),
             Err(ImageInputError::RequestInvalid(_))
         ));
     }
 
     #[test]
     fn builds_fixed_package_check_arguments_with_shell_sentinel() {
-        let result = ValidatedImageRequest::try_from(serde_json::json!({
+        let result = parse_test_request(serde_json::json!({
             "base": "ubuntu:25.10",
             "packages": ["curl", "git"]
         }));
@@ -438,7 +456,7 @@ mod tests {
             "base": "  ghcr.io/moltis-org/base:v1  ",
             "packages": [" curl ", "git"]
         });
-        let result = ValidatedImageRequest::try_from(input);
+        let result = parse_test_request(input);
         let Ok(request) = result else {
             panic!("expected request to be valid: {result:?}");
         };

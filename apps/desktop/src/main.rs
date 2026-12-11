@@ -15,6 +15,7 @@ mod keychain;
 mod local_daemon;
 mod logging;
 mod mode;
+mod models;
 mod provider;
 mod servers;
 mod sessions;

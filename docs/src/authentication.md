@@ -40,12 +40,13 @@ HTTP headers.
 
 | # | Condition | Result | Auth method |
 |---|-----------|--------|-------------|
-| 1 | `auth_disabled` is true | **Allowed** | Loopback |
-| 2 | Setup not complete + local connection | **Allowed** | Loopback |
-| 3 | Setup not complete + remote connection | **SetupRequired** | — |
-| 4 | Valid session cookie | **Allowed** | Password |
-| 5 | Valid Bearer API key | **Allowed** | ApiKey |
-| 6 | None of the above | **Unauthorized** | — |
+| 1 | `auth_disabled` is true + local connection | **Allowed** | Loopback |
+| 2 | `auth_disabled` is true + remote connection | **SetupRequired** | — |
+| 3 | Setup not complete + local connection | **Allowed** | Loopback |
+| 4 | Setup not complete + remote connection | **SetupRequired** | — |
+| 5 | Valid session cookie | **Allowed** | Password |
+| 6 | Valid Bearer API key | **Allowed** | ApiKey |
+| 7 | None of the above | **Unauthorized** | — |
 
 ```admonish info title="What is 'setup complete'?"
 Setup is complete when at least one credential (password or passkey) has
@@ -224,9 +225,16 @@ registered. If you lose it, restart the server to generate a new one.
 The "Remove all auth" action in Settings:
 
 1. Deletes all passwords, passkeys, sessions, and API keys
-2. Sets `auth_disabled = true` in config
+2. Sets `auth_disabled = true` in config and SQLite
 3. Generates a new setup code for re-setup
-4. All subsequent requests are allowed through (Tier 1 check: `auth_disabled`)
+4. Allows direct local loopback requests through without credentials; remote
+   connections still receive `SetupRequired` and must present an active setup
+   code to configure credentials
+
+If the gateway restarts while setup is incomplete (including after an auth reset
+or `moltis auth reset-password`), startup prints a fresh setup code in the
+banner/logs. Remote setup always requires a valid active setup code and is
+refused if no setup code is active.
 
 To re-enable auth, complete the setup flow again with the new setup code.
 

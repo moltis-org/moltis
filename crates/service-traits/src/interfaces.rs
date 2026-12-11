@@ -237,6 +237,13 @@ pub trait CronService: Send + Sync {
     async fn remove(&self, params: Value) -> ServiceResult;
     async fn run(&self, params: Value) -> ServiceResult;
     async fn runs(&self, params: Value) -> ServiceResult;
+    /// Update the active-hours window enforced on scheduled heartbeat runs.
+    async fn set_heartbeat_active_hours(
+        &self,
+        _active_hours: Option<moltis_config::schema::ActiveHoursConfig>,
+    ) -> ServiceResult {
+        Ok(serde_json::json!({ "updated": false }))
+    }
 }
 
 pub struct NoopCronService;

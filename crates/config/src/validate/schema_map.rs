@@ -108,6 +108,7 @@ pub(super) fn build_schema_map() -> KnownKeys {
             ("wasm_epoch_interval_ms", Leaf),
             ("wasm_tool_limits", wasm_tool_limits()),
             ("tools_policy", tool_policy_entry()),
+            ("fs_allow_paths", Array(Box::new(Leaf))),
         ]))
     };
 
@@ -163,6 +164,10 @@ pub(super) fn build_schema_map() -> KnownKeys {
             ("approval_mode", Leaf),
             ("security_level", Leaf),
             ("allowlist", Leaf),
+            ("strict_allowlist", Leaf),
+            ("disable_safe_bin_bypass", Leaf),
+            ("fs_deny_paths", Array(Box::new(Leaf))),
+            ("on_opaque", Leaf),
             ("sandbox", sandbox()),
             ("host", Leaf),
             ("node", Leaf),
@@ -292,6 +297,16 @@ pub(super) fn build_schema_map() -> KnownKeys {
         ]))
     };
 
+    let tool_controls = || {
+        Struct(HashMap::from([
+            ("active_tools", Leaf),
+            (
+                "tool_choice",
+                Struct(HashMap::from([("type", Leaf), ("name", Leaf)])),
+            ),
+        ]))
+    };
+
     let qmd_collection = || Struct(HashMap::from([("paths", Leaf), ("globs", Leaf)]));
 
     let qmd = || {
@@ -314,21 +329,13 @@ pub(super) fn build_schema_map() -> KnownKeys {
                 ])),
             ),
             ("model", Leaf),
+            ("fallback_models", Leaf),
             (
                 "tools",
                 Struct(HashMap::from([("allow", Leaf), ("deny", Leaf)])),
             ),
             ("delegate_only", Leaf),
-            (
-                "tool_controls",
-                Struct(HashMap::from([
-                    ("active_tools", Leaf),
-                    (
-                        "tool_choice",
-                        Struct(HashMap::from([("type", Leaf), ("name", Leaf)])),
-                    ),
-                ])),
-            ),
+            ("tool_controls", tool_controls()),
             ("system_prompt_suffix", Leaf),
             ("max_iterations", Leaf),
             ("timeout_secs", Leaf),
@@ -385,6 +392,7 @@ pub(super) fn build_schema_map() -> KnownKeys {
                 ("terminal_enabled", Leaf),
                 ("external_url", Leaf),
                 ("open_browser", Leaf),
+                ("trusted_proxies", Array(Box::new(Leaf))),
             ])),
         ),
         ("providers", MapWithFields {
@@ -672,6 +680,7 @@ pub(super) fn build_schema_map() -> KnownKeys {
                 ("sandbox_enabled", Leaf),
                 ("sandbox_image", Leaf),
                 ("wake_cooldown", Leaf),
+                ("tool_controls", tool_controls()),
             ])),
         ),
         (
@@ -719,15 +728,18 @@ pub(super) fn build_schema_map() -> KnownKeys {
         ),
         (
             "webhooks",
-            Struct(HashMap::from([(
-                "rate_limit",
-                Struct(HashMap::from([
-                    ("enabled", Leaf),
-                    ("requests_per_minute", Leaf),
-                    ("burst", Leaf),
-                    ("cleanup_interval_secs", Leaf),
-                ])),
-            )])),
+            Struct(HashMap::from([
+                ("allow_unauthenticated", Leaf),
+                (
+                    "rate_limit",
+                    Struct(HashMap::from([
+                        ("enabled", Leaf),
+                        ("requests_per_minute", Leaf),
+                        ("burst", Leaf),
+                        ("cleanup_interval_secs", Leaf),
+                    ])),
+                ),
+            ])),
         ),
         (
             "auxiliary",

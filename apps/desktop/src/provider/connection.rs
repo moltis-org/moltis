@@ -706,11 +706,7 @@ async fn fetch_initial_state(
         }
         if let Ok(models) = models_res {
             if guard.active_model.is_none() {
-                guard.active_model = models
-                    .iter()
-                    .find(|m| m.preferred)
-                    .or_else(|| models.first())
-                    .map(|m| m.id.clone());
+                guard.active_model = crate::models::default_model_id(&models);
             }
             guard.models = models;
         }

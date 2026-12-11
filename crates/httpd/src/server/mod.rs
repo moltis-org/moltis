@@ -54,6 +54,7 @@ mod builder;
 mod cloudflare_tunnel;
 mod gateway;
 mod handlers;
+mod heartbeat_sync;
 mod launch;
 mod middleware;
 #[cfg(feature = "netbird")]
@@ -64,6 +65,7 @@ mod shutdown;
 #[cfg(feature = "slack")]
 mod slack_callbacks;
 mod types;
+mod webhook_ingest;
 
 // ── Re-exports ───────────────────────────────────────────────────────────────
 //
@@ -87,6 +89,8 @@ use ngrok::NgrokActiveTunnel;
 pub use ngrok::{NgrokController, NgrokRuntimeStatus};
 
 pub use handlers::is_same_origin;
+#[cfg(feature = "graphql")]
+pub(crate) use handlers::websocket_origin_host;
 
 // Bring submodule internals into scope so that `handlers.rs` and `runtime.rs`
 // (which use `use super::*;`) can access peer-module items via glob import.

@@ -196,6 +196,7 @@ struct ChainEntry {
 /// Implements `LlmProvider` itself so callers don't need to know about failover.
 pub struct ProviderChain {
     chain: Vec<ChainEntry>,
+    last_succeeded_index: AtomicUsize,
 }
 
 impl ProviderChain {
@@ -208,12 +209,27 @@ impl ProviderChain {
                 state: ProviderState::new(),
             })
             .collect();
-        Self { chain }
+        Self {
+            chain,
+            last_succeeded_index: AtomicUsize::new(0),
+        }
     }
 
     /// Build a chain with one provider (no failover). Useful as a passthrough.
     pub fn single(provider: Arc<dyn LlmProvider>) -> Self {
         Self::new(vec![provider])
+    }
+
+    /// Model ID of the provider that most recently succeeded in this chain
+    /// (defaults to the primary provider before any completion succeeds).
+    #[must_use]
+    pub fn last_used_model(&self) -> &str {
+        let idx = self.last_succeeded_index.load(Ordering::SeqCst);
+        self.chain
+            .get(idx)
+            .unwrap_or_else(|| self.primary())
+            .provider
+            .id()
     }
 
     fn primary(&self) -> &ChainEntry {
@@ -276,6 +292,7 @@ impl ProviderChain {
                         },
                         StreamEvent::Done(usage) => {
                             entry.state.record_success();
+                            self.last_succeeded_index.store(index, Ordering::SeqCst);
                             yield TrackedStreamEvent::Event(StreamEvent::Done(usage));
                             return;
                         },
@@ -379,6 +396,7 @@ impl LlmProvider for ProviderChain {
             {
                 Ok(resp) => {
                     entry.state.record_success();
+                    self.last_succeeded_index.store(index, Ordering::SeqCst);
 
                     // Record metrics on successful completion
                     #[cfg(feature = "metrics")]
@@ -654,6 +672,8 @@ mod tests {
 
         let resp = chain.complete(&[], &[]).await.unwrap();
         assert_eq!(resp.text.as_deref(), Some("ok"));
+        assert_eq!(chain.id(), "primary");
+        assert_eq!(chain.last_used_model(), "fallback");
     }
 
     #[tokio::test]
@@ -700,6 +720,8 @@ mod tests {
 
         let resp = chain.complete(&[], &[]).await.unwrap();
         assert_eq!(resp.text.as_deref(), Some("ok"));
+        assert_eq!(chain.id(), "primary");
+        assert_eq!(chain.last_used_model(), "fallback");
     }
 
     #[tokio::test]
@@ -714,6 +736,8 @@ mod tests {
 
         let resp = chain.complete(&[], &[]).await.unwrap();
         assert_eq!(resp.text.as_deref(), Some("ok"));
+        assert_eq!(chain.id(), "primary");
+        assert_eq!(chain.last_used_model(), "fallback");
     }
 
     #[tokio::test]

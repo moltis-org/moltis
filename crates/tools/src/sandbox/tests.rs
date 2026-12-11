@@ -17,7 +17,10 @@ use crate::sandbox::file_system::{
 #[cfg(target_os = "macos")]
 use std::env;
 use {
-    super::{containers::*, docker::*, host::*, paths::*, platform::*, router::*, types::*, *},
+    super::{
+        container_proxy::*, containers::*, docker::*, host::*, paths::*, platform::*, router::*,
+        types::*, *,
+    },
     crate::{
         error::{Error, Result},
         exec::{ExecOpts, ExecResult},
@@ -279,5 +282,6 @@ mod linux;
 mod network;
 mod platform;
 mod restricted_host;
+mod security;
 #[cfg(feature = "wasm")]
 mod wasm;

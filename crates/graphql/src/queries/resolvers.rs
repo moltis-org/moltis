@@ -6,6 +6,7 @@
 use async_graphql::{Context, Object, Result};
 
 use crate::{
+    context::{require_admin, require_read, require_scope, require_write, scopes},
     error::{from_service, from_service_json},
     scalars::Json,
     services,
@@ -31,134 +32,160 @@ pub struct QueryRoot;
 impl QueryRoot {
     /// Gateway health check.
     async fn health(&self, ctx: &Context<'_>) -> Result<HealthInfo> {
+        require_read(ctx)?;
         let s = services!(ctx);
         from_service(s.system_info.health().await)
     }
 
     /// Gateway status with hostname, version, connections, uptime.
     async fn status(&self, ctx: &Context<'_>) -> Result<StatusInfo> {
+        require_read(ctx)?;
         let s = services!(ctx);
         from_service(s.system_info.status().await)
     }
 
     /// System queries (presence, heartbeat).
-    async fn system(&self) -> SystemQuery {
-        SystemQuery
+    async fn system(&self, ctx: &Context<'_>) -> Result<SystemQuery> {
+        require_read(ctx)?;
+        Ok(SystemQuery)
     }
 
     /// Node management queries.
-    async fn node(&self) -> NodeQuery {
-        NodeQuery
+    async fn node(&self, ctx: &Context<'_>) -> Result<NodeQuery> {
+        require_read(ctx)?;
+        Ok(NodeQuery)
     }
 
     /// Chat queries (history, context).
-    async fn chat(&self) -> ChatQuery {
-        ChatQuery
+    async fn chat(&self, ctx: &Context<'_>) -> Result<ChatQuery> {
+        require_read(ctx)?;
+        Ok(ChatQuery)
     }
 
     /// Session queries.
-    async fn sessions(&self) -> SessionQuery {
-        SessionQuery
+    async fn sessions(&self, ctx: &Context<'_>) -> Result<SessionQuery> {
+        require_read(ctx)?;
+        Ok(SessionQuery)
     }
 
     /// Channel queries.
-    async fn channels(&self) -> ChannelQuery {
-        ChannelQuery
+    async fn channels(&self, ctx: &Context<'_>) -> Result<ChannelQuery> {
+        require_read(ctx)?;
+        Ok(ChannelQuery)
     }
 
     /// Configuration queries.
-    async fn config(&self) -> ConfigQuery {
-        ConfigQuery
+    async fn config(&self, ctx: &Context<'_>) -> Result<ConfigQuery> {
+        require_admin(ctx)?;
+        Ok(ConfigQuery)
     }
 
     /// Cron job queries.
-    async fn cron(&self) -> CronQuery {
-        CronQuery
+    async fn cron(&self, ctx: &Context<'_>) -> Result<CronQuery> {
+        require_read(ctx)?;
+        Ok(CronQuery)
     }
 
     /// Heartbeat queries.
-    async fn heartbeat(&self) -> HeartbeatQuery {
-        HeartbeatQuery
+    async fn heartbeat(&self, ctx: &Context<'_>) -> Result<HeartbeatQuery> {
+        require_read(ctx)?;
+        Ok(HeartbeatQuery)
     }
 
     /// Log queries.
-    async fn logs(&self) -> LogsQuery {
-        LogsQuery
+    async fn logs(&self, ctx: &Context<'_>) -> Result<LogsQuery> {
+        require_read(ctx)?;
+        Ok(LogsQuery)
     }
 
     /// TTS queries.
-    async fn tts(&self) -> TtsQuery {
-        TtsQuery
+    async fn tts(&self, ctx: &Context<'_>) -> Result<TtsQuery> {
+        require_read(ctx)?;
+        Ok(TtsQuery)
     }
 
     /// STT queries.
-    async fn stt(&self) -> SttQuery {
-        SttQuery
+    async fn stt(&self, ctx: &Context<'_>) -> Result<SttQuery> {
+        require_read(ctx)?;
+        Ok(SttQuery)
     }
 
     /// Voice configuration queries.
-    async fn voice(&self) -> VoiceQuery {
-        VoiceQuery
+    async fn voice(&self, ctx: &Context<'_>) -> Result<VoiceQuery> {
+        require_read(ctx)?;
+        Ok(VoiceQuery)
     }
 
     /// Skills queries.
-    async fn skills(&self) -> SkillsQuery {
-        SkillsQuery
+    async fn skills(&self, ctx: &Context<'_>) -> Result<SkillsQuery> {
+        require_read(ctx)?;
+        Ok(SkillsQuery)
     }
 
     /// Model queries.
-    async fn models(&self) -> ModelQuery {
-        ModelQuery
+    async fn models(&self, ctx: &Context<'_>) -> Result<ModelQuery> {
+        require_read(ctx)?;
+        Ok(ModelQuery)
     }
 
     /// Provider queries.
-    async fn providers(&self) -> ProviderQuery {
-        ProviderQuery
+    async fn providers(&self, ctx: &Context<'_>) -> Result<ProviderQuery> {
+        require_read(ctx)?;
+        Ok(ProviderQuery)
     }
 
     /// MCP server queries.
-    async fn mcp(&self) -> McpQuery {
-        McpQuery
+    async fn mcp(&self, ctx: &Context<'_>) -> Result<McpQuery> {
+        require_read(ctx)?;
+        Ok(McpQuery)
     }
 
     /// Usage and cost queries.
-    async fn usage(&self) -> UsageQuery {
-        UsageQuery
+    async fn usage(&self, ctx: &Context<'_>) -> Result<UsageQuery> {
+        require_read(ctx)?;
+        Ok(UsageQuery)
     }
 
     /// Execution approval queries.
-    async fn exec_approvals(&self) -> ExecApprovalQuery {
-        ExecApprovalQuery
+    async fn exec_approvals(&self, ctx: &Context<'_>) -> Result<ExecApprovalQuery> {
+        require_read(ctx)?;
+        Ok(ExecApprovalQuery)
     }
 
     /// Project queries.
-    async fn projects(&self) -> ProjectQuery {
-        ProjectQuery
+    async fn projects(&self, ctx: &Context<'_>) -> Result<ProjectQuery> {
+        require_read(ctx)?;
+        Ok(ProjectQuery)
     }
 
     /// Memory system queries.
-    async fn memory(&self) -> MemoryQuery {
-        MemoryQuery
+    async fn memory(&self, ctx: &Context<'_>) -> Result<MemoryQuery> {
+        require_read(ctx)?;
+        Ok(MemoryQuery)
     }
 
     /// Hook queries.
-    async fn hooks(&self) -> HooksQuery {
-        HooksQuery
+    async fn hooks(&self, ctx: &Context<'_>) -> Result<HooksQuery> {
+        require_read(ctx)?;
+        Ok(HooksQuery)
     }
 
     /// Agent queries.
-    async fn agents(&self) -> AgentQuery {
-        AgentQuery
+    async fn agents(&self, ctx: &Context<'_>) -> Result<AgentQuery> {
+        require_read(ctx)?;
+        Ok(AgentQuery)
     }
 
     /// Voicewake configuration.
-    async fn voicewake(&self) -> VoicewakeQuery {
-        VoicewakeQuery
+    async fn voicewake(&self, ctx: &Context<'_>) -> Result<VoicewakeQuery> {
+        require_read(ctx)?;
+        Ok(VoicewakeQuery)
     }
 
     /// Device pairing queries.
-    async fn device(&self) -> DeviceQuery {
-        DeviceQuery
+    async fn device(&self, ctx: &Context<'_>) -> Result<DeviceQuery> {
+        require_read(ctx)?;
+        Ok(DeviceQuery)
     }
 }
 
@@ -207,6 +234,7 @@ impl NodeQuery {
 
     /// List pending pairing requests.
     async fn pair_requests(&self, ctx: &Context<'_>) -> Result<Json> {
+        require_scope(ctx, scopes::PAIRING)?;
         // Pairing request shape varies by transport.
         let s = services!(ctx);
         from_service_json(
@@ -300,6 +328,7 @@ impl SessionQuery {
 
     /// Resolve or auto-create a session.
     async fn resolve(&self, ctx: &Context<'_>, key: String) -> Result<SessionEntry> {
+        require_write(ctx)?;
         let s = services!(ctx);
         from_service(s.session.resolve(serde_json::json!({ "key": key })).await)
     }
@@ -556,6 +585,7 @@ impl SkillsQuery {
 
     /// Get skills binaries.
     async fn bins(&self, ctx: &Context<'_>) -> Result<Json> {
+        require_admin(ctx)?;
         let s = services!(ctx);
         // Binary dependency info varies by platform.
         from_service_json(s.skills.bins().await)
@@ -725,12 +755,14 @@ pub struct ExecApprovalQuery;
 impl ExecApprovalQuery {
     /// Get execution approval settings.
     async fn get(&self, ctx: &Context<'_>) -> Result<ExecApprovalConfig> {
+        require_admin(ctx)?;
         let s = services!(ctx);
         from_service(s.exec_approval.get().await)
     }
 
     /// Get node-specific approval settings.
     async fn node_config(&self, ctx: &Context<'_>) -> Result<ExecNodeConfig> {
+        require_admin(ctx)?;
         let s = services!(ctx);
         from_service(s.exec_approval.node_get(serde_json::json!({})).await)
     }
@@ -852,7 +884,8 @@ pub struct DeviceQuery;
 #[Object]
 impl DeviceQuery {
     /// List paired devices.
-    async fn pair_requests(&self, _ctx: &Context<'_>) -> Result<Json> {
+    async fn pair_requests(&self, ctx: &Context<'_>) -> Result<Json> {
+        require_scope(ctx, scopes::PAIRING)?;
         // Device pairing info varies by transport type.
         from_service_json(Ok(serde_json::json!([])))
     }

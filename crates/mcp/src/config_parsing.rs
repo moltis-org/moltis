@@ -173,6 +173,10 @@ pub fn parse_server_config(
         None => existing.and_then(|cfg| cfg.display_name.clone()),
     };
 
+    if matches!(transport, TransportType::Stdio) {
+        crate::stdio_policy::validate_stdio_config(&command, &args, &env)?;
+    }
+
     Ok(McpServerConfig {
         command,
         args,

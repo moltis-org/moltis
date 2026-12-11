@@ -29,8 +29,84 @@ pub(crate) fn seed_example_hook() {
 /// Marker string that must be present in an up-to-date seeded `handler.sh`.
 pub(crate) const DCG_GUARD_HANDLER_FINGERPRINT: &str = "export PATH=";
 
-/// Marker string that must be present in an up-to-date seeded `HOOK.md`.
-pub(crate) const DCG_GUARD_HOOK_MD_FINGERPRINT: &str = "uv tool install destructive-command-guard";
+/// Legacy stale-seed marker that triggers a full refresh of `dcg-guard/HOOK.md`.
+const DCG_GUARD_LEGACY_SEED_MARKER: &str = "cargo install dcg";
+
+/// Ensure an existing `dcg-guard/HOOK.md` that still runs the default bash
+/// `./handler.sh` declares a `[requires].os` constraint without overwriting
+/// any user-customized fields (`timeout`, `command`, `env`, body, etc.).
+/// Returns `Some(updated)` only when `command == "./handler.sh"` and
+/// `requires.os` was absent.
+pub(crate) fn ensure_dcg_guard_os_requirement(existing: &str) -> Option<String> {
+    let parsed =
+        moltis_plugins::hook_metadata::parse_hook_md(existing, std::path::Path::new("HOOK.md"))
+            .ok()?;
+    if !parsed.metadata.requires.os.is_empty() {
+        return None;
+    }
+    if parsed.metadata.command.as_deref() != Some("./handler.sh") {
+        return None;
+    }
+
+    let trimmed = existing.trim_start();
+    let after_open = trimmed.strip_prefix("+++")?;
+    let after_open_nl = after_open
+        .strip_prefix("\r\n")
+        .or_else(|| after_open.strip_prefix('\n'))?;
+    let close_offset = find_frontmatter_close(after_open_nl)?;
+    let frontmatter = &after_open_nl[..close_offset];
+    let rest = &after_open_nl[close_offset..];
+    let leading_ws = &existing[..existing.len() - trimmed.len()];
+    let open_line = &trimmed[..trimmed.len() - after_open_nl.len()];
+
+    let updated_frontmatter = if let Some(req_pos) = find_requires_section_end(frontmatter) {
+        let mut out = String::with_capacity(frontmatter.len() + 32);
+        out.push_str(&frontmatter[..req_pos]);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("os = [\"macos\", \"linux\"]\n");
+        out.push_str(&frontmatter[req_pos..]);
+        out
+    } else {
+        let mut out = String::with_capacity(frontmatter.len() + 48);
+        out.push_str(frontmatter);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str("[requires]\nos = [\"macos\", \"linux\"]\n");
+        out
+    };
+
+    Some(format!(
+        "{leading_ws}{open_line}{updated_frontmatter}{rest}"
+    ))
+}
+
+fn find_frontmatter_close(body: &str) -> Option<usize> {
+    let mut offset = 0;
+    for line in body.split_inclusive('\n') {
+        if line.trim() == "+++" {
+            return Some(offset);
+        }
+        offset += line.len();
+    }
+    None
+}
+
+fn find_requires_section_end(frontmatter: &str) -> Option<usize> {
+    let mut offset = 0;
+    for line in frontmatter.split_inclusive('\n') {
+        offset += line.len();
+        if line.trim() == "[requires]" {
+            return Some(offset);
+        }
+    }
+    None
+}
 
 /// Seed the `dcg-guard` hook into `~/.moltis/hooks/dcg-guard/` on first run,
 /// and refresh on-disk files that predate the PATH-fix in #626.
@@ -39,40 +115,77 @@ pub(crate) async fn seed_dcg_guard_hook() {
     let hook_md = hook_dir.join("HOOK.md");
     let handler = hook_dir.join("handler.sh");
 
-    let dir_ok = match std::fs::create_dir_all(&hook_dir) {
-        Ok(()) => true,
-        Err(e) => {
-            tracing::debug!("could not create dcg-guard hook dir: {e}");
+    let dir_ok = match std::fs::symlink_metadata(&hook_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            warn!(path = %hook_dir.display(), "refusing to seed dcg-guard into symlinked directory");
             false
+        },
+        Ok(_) => true,
+        Err(_) => match std::fs::create_dir_all(&hook_dir) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::debug!("could not create dcg-guard hook dir: {e}");
+                false
+            },
         },
     };
 
-    if dir_ok {
-        let hook_md_needs_write = match std::fs::read_to_string(&hook_md) {
-            Ok(existing) => !existing.contains(DCG_GUARD_HOOK_MD_FINGERPRINT),
-            Err(_) => true,
-        };
-        if hook_md_needs_write && let Err(e) = std::fs::write(&hook_md, DCG_GUARD_HOOK_MD) {
-            tracing::debug!("could not write dcg-guard HOOK.md: {e}");
-        }
+    let is_symlink = |p: &std::path::Path| {
+        std::fs::symlink_metadata(p).is_ok_and(|meta| meta.file_type().is_symlink())
+    };
 
-        let handler_needs_write = match std::fs::read_to_string(&handler) {
-            Ok(existing) => !existing.contains(DCG_GUARD_HANDLER_FINGERPRINT),
-            Err(_) => true,
-        };
-        if handler_needs_write {
-            if let Err(e) = std::fs::write(&handler, DCG_GUARD_HANDLER_SH) {
-                tracing::debug!("could not write dcg-guard handler.sh: {e}");
+    if dir_ok {
+        if is_symlink(&hook_md) {
+            warn!(path = %hook_md.display(), "refusing to overwrite symlinked dcg-guard HOOK.md");
+        } else {
+            let mut hook_md_needs_write = false;
+            match std::fs::read_to_string(&hook_md) {
+                Ok(existing) if existing.contains(DCG_GUARD_LEGACY_SEED_MARKER) => {
+                    hook_md_needs_write = true;
+                    if let Err(e) = std::fs::write(&hook_md, DCG_GUARD_HOOK_MD) {
+                        tracing::debug!("could not write dcg-guard HOOK.md: {e}");
+                    }
+                },
+                Ok(existing) => {
+                    if let Some(patched) = ensure_dcg_guard_os_requirement(&existing)
+                        && let Err(e) = std::fs::write(&hook_md, patched)
+                    {
+                        tracing::debug!("could not patch dcg-guard HOOK.md OS requirement: {e}");
+                    }
+                },
+                Err(_) => {
+                    hook_md_needs_write = true;
+                    if let Err(e) = std::fs::write(&hook_md, DCG_GUARD_HOOK_MD) {
+                        tracing::debug!("could not write dcg-guard HOOK.md: {e}");
+                    }
+                },
             }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&handler, std::fs::Permissions::from_mode(0o755));
-            }
-            if !hook_md_needs_write {
-                tracing::info!(
-                    "dcg-guard: refreshed stale handler.sh to apply PATH augmentation fix"
-                );
+
+            if is_symlink(&handler) {
+                warn!(path = %handler.display(), "refusing to overwrite symlinked dcg-guard handler.sh");
+            } else {
+                let handler_needs_write = match std::fs::read_to_string(&handler) {
+                    Ok(existing) => !existing.contains(DCG_GUARD_HANDLER_FINGERPRINT),
+                    Err(_) => true,
+                };
+                if handler_needs_write {
+                    if let Err(e) = std::fs::write(&handler, DCG_GUARD_HANDLER_SH) {
+                        tracing::debug!("could not write dcg-guard handler.sh: {e}");
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            &handler,
+                            std::fs::Permissions::from_mode(0o755),
+                        );
+                    }
+                    if !hook_md_needs_write {
+                        tracing::info!(
+                            "dcg-guard: refreshed stale handler.sh to apply PATH augmentation fix"
+                        );
+                    }
+                }
             }
         }
     }
@@ -102,13 +215,20 @@ fn resolve_dcg_binary() -> Option<PathBuf> {
         }
     }
 
-    let existing = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
-    for entry in existing.split(':').filter(|s| !s.is_empty()) {
-        dirs.push(PathBuf::from(entry));
+    if let Some(existing) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&existing).filter(|p| !p.as_os_str().is_empty()));
+    } else if cfg!(unix) {
+        dirs.push(PathBuf::from("/usr/bin"));
+        dirs.push(PathBuf::from("/bin"));
     }
 
+    let bin_name = if cfg!(windows) {
+        "dcg.exe"
+    } else {
+        "dcg"
+    };
     for dir in dirs {
-        let candidate = dir.join("dcg");
+        let candidate = dir.join(bin_name);
         if candidate.is_file() {
             #[cfg(unix)]
             {
@@ -132,6 +252,11 @@ fn resolve_dcg_binary() -> Option<PathBuf> {
 
 /// Emit a single startup log line describing whether the dcg-guard is active.
 async fn log_dcg_guard_status() {
+    if cfg!(windows) {
+        tracing::debug!("dcg-guard: skipped on Windows (requires Unix bash handler)");
+        return;
+    }
+
     let Some(path) = resolve_dcg_binary() else {
         tracing::warn!(
             "dcg-guard: 'dcg' not found on PATH; destructive command guard is INACTIVE. \

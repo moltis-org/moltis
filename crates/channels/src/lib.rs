@@ -6,6 +6,7 @@
 
 pub mod activity;
 pub mod channel_webhook_middleware;
+pub mod chat_access;
 mod chat_classification;
 pub mod commands;
 pub mod config_view;
@@ -23,6 +24,7 @@ pub mod registry;
 pub mod slack_api_url;
 pub mod store;
 pub mod trace_link;
+pub mod webhook_json;
 
 pub use {
     activity::{ChannelAckOutcome, ChannelActivity},
@@ -30,6 +32,7 @@ pub use {
         ChannelWebhookDedupeResult, ChannelWebhookRatePolicy, ChannelWebhookRejection,
         ChannelWebhookVerifier, TimestampGuard, VerifiedChannelWebhook,
     },
+    chat_access::{ChannelChatAccessDenial, check_channel_chat_access},
     config_view::ChannelConfigView,
     error::{Error, Result},
     feedback::{FeedbackOutcome, FeedbackService},
@@ -46,4 +49,5 @@ pub use {
     registry::{ChannelRegistry, RegistryOutboundRouter},
     slack_api_url::{normalize_slack_api_base_url, validate_slack_api_base_url},
     trace_link::{TraceLink, TraceLinkStore, WEB_CHANNEL},
+    webhook_json::{extract_top_level_json_string_field, webhook_body_digest_key},
 };

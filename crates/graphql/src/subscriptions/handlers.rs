@@ -11,7 +11,7 @@ use {
 };
 
 use crate::{
-    context::GqlContext,
+    context::{GqlContext, require_admin, require_read, require_scope, scopes},
     types::{GenericEvent, TickEvent},
 };
 
@@ -27,6 +27,7 @@ impl SubscriptionRoot {
         ctx: &Context<'_>,
         session_key: String,
     ) -> Result<impl Stream<Item = GenericEvent>> {
+        require_read(ctx)?;
         let c = ctx.data::<Arc<GqlContext>>()?;
         let mut rx = c.subscribe();
         Ok(async_stream::stream! {
@@ -68,6 +69,7 @@ impl SubscriptionRoot {
 
     /// System tick events (periodic heartbeat with stats).
     async fn tick(&self, ctx: &Context<'_>) -> Result<impl Stream<Item = TickEvent>> {
+        require_read(ctx)?;
         let c = ctx.data::<Arc<GqlContext>>()?;
         let mut rx = c.subscribe();
         Ok(async_stream::stream! {
@@ -96,6 +98,7 @@ impl SubscriptionRoot {
 
     /// Execution approval events.
     async fn approval_event(&self, ctx: &Context<'_>) -> Result<impl Stream<Item = GenericEvent>> {
+        require_scope(ctx, scopes::APPROVALS)?;
         let c = ctx.data::<Arc<GqlContext>>()?;
         let mut rx = c.subscribe();
         Ok(async_stream::stream! {
@@ -109,6 +112,7 @@ impl SubscriptionRoot {
 
     /// Config change events.
     async fn config_changed(&self, ctx: &Context<'_>) -> Result<impl Stream<Item = GenericEvent>> {
+        require_admin(ctx)?;
         event_stream(ctx, "config").await
     }
 
@@ -151,6 +155,7 @@ impl SubscriptionRoot {
 
     /// All events (unfiltered, for debugging).
     async fn all_events(&self, ctx: &Context<'_>) -> Result<impl Stream<Item = GenericEvent>> {
+        require_admin(ctx)?;
         let c = ctx.data::<Arc<GqlContext>>()?;
         let mut rx = c.subscribe();
         Ok(async_stream::stream! {
@@ -166,6 +171,7 @@ async fn event_stream(
     ctx: &Context<'_>,
     event_name: &'static str,
 ) -> Result<impl Stream<Item = GenericEvent>> {
+    require_read(ctx)?;
     let c = ctx.data::<Arc<GqlContext>>()?;
     let mut rx = c.subscribe();
     Ok(async_stream::stream! {

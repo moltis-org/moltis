@@ -480,19 +480,12 @@ pub(super) async fn complete_startup(
         }
     }
 
-    let setup_code_display =
-        if !credential_store.is_setup_complete() && !credential_store.is_auth_disabled() {
-            let code = std::env::var("MOLTIS_E2E_SETUP_CODE")
-                .unwrap_or_else(|_| auth::generate_setup_code());
-            {
-                let mut inner = state.inner.write().await;
-                inner.setup_code = Some(Secret::new(code.clone()));
-                inner.setup_code_created_at = Some(std::time::Instant::now());
-            }
-            Some(code)
-        } else {
-            None
-        };
+    let setup_code_display = auth::ensure_startup_setup_code(
+        &state,
+        &credential_store,
+        std::env::var("MOLTIS_E2E_SETUP_CODE").ok(),
+    )
+    .await;
 
     #[cfg(feature = "tailscale")]
     let tailscale_mode: TailscaleMode = {
@@ -613,7 +606,11 @@ pub(super) async fn complete_startup(
 
     {
         let mut inner = state.inner.write().await;
-        inner.heartbeat_config = config.heartbeat.clone();
+        let mut hb_cfg = config.heartbeat.clone();
+        if hb_cfg.active_hours.validate().is_err() {
+            hb_cfg.active_hours = moltis_config::schema::ActiveHoursConfig::default();
+        }
+        inner.heartbeat_config = hb_cfg;
         inner.channels_offered = config.channels.offered.clone();
     }
     #[cfg(feature = "graphql")]
@@ -672,6 +669,11 @@ pub(super) async fn complete_startup(
             .with_env_provider(Arc::clone(&env_provider))
             .with_completion_callback(exec_cb);
 
+        let fs_deny_policy = super::super::helpers::exec_fs_deny_policy_from_config(&config);
+        if let Some(ref policy) = fs_deny_policy {
+            exec_tool = exec_tool.with_fs_deny_policy(Arc::clone(policy));
+        }
+
         {
             let provider = Arc::new(crate::node_exec::GatewayNodeExecProvider::new(
                 Arc::clone(&state),
@@ -691,8 +693,12 @@ pub(super) async fn complete_startup(
         let cron_tool = moltis_tools::cron_tool::CronTool::new(Arc::clone(&cron_service));
 
         let mut tool_registry = moltis_agents::tool_registry::ToolRegistry::new();
-        let process_tool = moltis_tools::process::ProcessTool::new()
-            .with_sandbox_router(Arc::clone(&sandbox_router));
+        let mut process_tool = moltis_tools::process::ProcessTool::new()
+            .with_sandbox_router(Arc::clone(&sandbox_router))
+            .with_approval(Arc::clone(&approval_manager), Arc::clone(&broadcaster));
+        if let Some(policy) = fs_deny_policy {
+            process_tool = process_tool.with_fs_deny_policy(policy);
+        }
 
         let sandbox_packages_tool = moltis_tools::sandbox_packages::SandboxPackagesTool::new()
             .with_sandbox_router(Arc::clone(&sandbox_router));
@@ -814,18 +820,20 @@ pub(super) async fn complete_startup(
             tool_registry.register(Box::new(crate::mcp_agent_tools::McpListTool::new(
                 Arc::clone(&mcp),
             )));
-            tool_registry.register(Box::new(crate::mcp_agent_tools::McpAddTool::new(
-                Arc::clone(&mcp),
-            )));
+            tool_registry.register(Box::new(
+                crate::mcp_agent_tools::McpAddTool::new(Arc::clone(&mcp))
+                    .with_approval(Arc::clone(&approval_manager), Arc::clone(&broadcaster)),
+            ));
             tool_registry.register(Box::new(crate::mcp_agent_tools::McpRemoveTool::new(
                 Arc::clone(&mcp),
             )));
             tool_registry.register(Box::new(crate::mcp_agent_tools::McpStatusTool::new(
                 Arc::clone(&mcp),
             )));
-            tool_registry.register(Box::new(crate::mcp_agent_tools::McpRestartTool::new(
-                Arc::clone(&mcp),
-            )));
+            tool_registry.register(Box::new(
+                crate::mcp_agent_tools::McpRestartTool::new(Arc::clone(&mcp))
+                    .with_approval(Arc::clone(&approval_manager), Arc::clone(&broadcaster)),
+            ));
         }
         #[cfg(feature = "msteams")]
         {
@@ -1302,6 +1310,7 @@ pub(super) async fn complete_startup(
             )
             .with_on_event(on_spawn_event)
             .with_agents_config(agents_config)
+            .with_failover(config.failover.clone())
             .with_task_store(Arc::clone(&spawn_task_store));
             tool_registry.register(Box::new(spawn_tool));
         }

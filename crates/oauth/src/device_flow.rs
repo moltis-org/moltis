@@ -5,6 +5,7 @@ use {
 
 use crate::{
     Error, Result,
+    flow::validate_oauth_endpoint_url,
     types::{OAuthConfig, OAuthTokens},
 };
 
@@ -44,8 +45,9 @@ pub async fn request_device_code_with_headers(
         form.push(("client_secret", client_secret.expose_secret().as_str()));
     }
 
+    let auth_url = validate_oauth_endpoint_url(&config.auth_url, "device authorization")?;
     let mut req = client
-        .post(&config.auth_url)
+        .post(auth_url)
         .header("Accept", "application/json")
         .form(&form);
 
@@ -103,8 +105,9 @@ pub async fn poll_for_token_with_headers(
             form.push(("client_secret", client_secret.expose_secret().as_str()));
         }
 
+        let token_url = validate_oauth_endpoint_url(&config.token_url, "device token")?;
         let mut req = client
-            .post(&config.token_url)
+            .post(token_url)
             .header("Accept", "application/json")
             .form(&form);
 
