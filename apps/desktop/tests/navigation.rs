@@ -334,5 +334,41 @@ fn management_pages_share_a_window_while_chat_stays_mounted()
             .iter()
             .any(|(_, _, msg)| msg.get("rpc").and_then(Data::as_str) == Some("agents.files.list"))
     );
+    workspace.send(
+        "settings",
+        "settings",
+        Data::map([("section", "config".into())]),
+    );
+    let config_reply = Data::map([
+        ("reply", "st-cfg".into()),
+        ("ok", true.into()),
+        ("data", Data::map([("toml", "saved".into())])),
+    ]);
+    workspace.send("settings", "settings", config_reply.clone());
+    workspace.send(
+        "settings",
+        "settings",
+        Data::map([("msg", "cfg-toml".into()), ("value", "unsaved".into())]),
+    );
+    workspace.take_outbox();
+    workspace.set_host(
+        "moltis",
+        Data::map([("generation", Data::Integer(7)), ("connected", true.into())]),
+    );
+    assert!(
+        !workspace
+            .take_outbox()
+            .iter()
+            .any(|(_, _, req)| req.get("id").and_then(Data::as_str) == Some("st-cfg"))
+    );
+    workspace.send("settings", "settings", config_reply);
+    let settings = workspace
+        .slot("settings")
+        .and_then(|slot| slot.state())
+        .ok_or("missing settings state")??;
+    assert_eq!(
+        settings.get("config_toml").and_then(Data::as_str),
+        Some("unsaved")
+    );
     Ok(())
 }

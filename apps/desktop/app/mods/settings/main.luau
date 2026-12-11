@@ -8,7 +8,8 @@ local secret_field = use "secret-field"
 type State = {
 	generation: number?,
 	section: string,
-	loading: boolean,
+	connected: boolean,
+	requested_section: string?,
 	-- Profile
 	agent_name: string,
 	agent_emoji: string,
@@ -40,6 +41,8 @@ type State = {
 	-- Raw moltis.toml config
 	config_toml: string,
 	config_ready: boolean,
+	config_dirty: boolean,
+	submitted_config: string?,
 	config_path: string,
 	saving: boolean,
 	notice: string?,
@@ -65,7 +68,10 @@ local function http_req(method: string, path: string, body: any, id: string, gen
 	return { to = "provider:moltis", msg = { expected_generation = generation, http = { method = method, path = path, body = body }, id = id } }
 end
 
-local function load_section(section: string): { any }
+local function load_section(state: State): { any }
+	if not state.connected then return {} end
+	local section = state.section
+	state.requested_section = section
 	if section == "profile" then
 		return { rpc("agent.identity.get", {}, "st-identity") }
 	elseif section == "env" then
@@ -103,7 +109,7 @@ end
 local function initial_state(): State
 	return {
 		section = "profile",
-		loading = false,
+		connected = false,
 		agent_name = "",
 		agent_emoji = "",
 		owner_name = "",
@@ -128,6 +134,7 @@ local function initial_state(): State
 		import_report = nil,
 		config_toml = "",
 		config_ready = false,
+		config_dirty = false,
 		config_path = "",
 		saving = false,
 		notice = nil,
@@ -143,28 +150,26 @@ return mod {
 
 	update = function(state: State, msg: any)
 		if msg == "load" then
-			state.loading = true
 			state.error = nil
-			return state, load_section(state.section)
+			return state, load_section(state)
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
 			if msg.value and state.generation ~= msg.value.generation then
 				local section = state.section
 				state = initial_state()
 				state.section = section
 				state.generation = msg.value.generation
-				if not msg.value.connected then return state end
 			end
-			if msg.value and msg.value.connected and state.agent_name == "" and not state.loading then
-				state.loading = true
-				return state, load_section(state.section)
+			state.connected = msg.value ~= nil and msg.value.connected == true
+			if state.connected and state.requested_section ~= state.section then
+				return state, load_section(state)
 			end
+			return state
 		elseif type(msg) == "table" and msg.section then
 			state.config_ready = false
 			state.section = msg.section
 			state.notice = nil
 			state.error = nil
-			state.loading = true
-			return state, load_section(msg.section)
+			return state, load_section(state)
 		-- Profile
 		elseif type(msg) == "table" and msg.msg == "agent-name" then
 			state.agent_name = msg.value or ""
@@ -221,23 +226,23 @@ return mod {
 		-- Raw config
 		elseif type(msg) == "table" and msg.msg == "cfg-toml" then
 			state.config_toml = msg.value or ""
+			state.config_dirty = true
 		elseif msg == "validate-cfg" then
 			return state, { http_req("POST", "/api/config/validate", { toml = state.config_toml }, "st-cfg-valid", state.generation) }
 		elseif msg == "save-cfg" and state.config_ready and not state.saving then
 			state.saving = true
+			state.submitted_config = state.config_toml
 			return state, { http_req("POST", "/api/config", { toml = state.config_toml }, "st-cfg-saved", state.generation) }
 		elseif msg == "restart-daemon" then
 			return state, { http_req("POST", "/api/restart", nil, "st-saved") }
 		-- Replies
 		elseif type(msg) == "table" and msg.reply == "st-identity" then
-			state.loading = false
 			if msg.ok and type(msg.data) == "table" then
 				state.agent_name = msg.data.name or ""
 				state.agent_emoji = msg.data.emoji or ""
 				state.owner_name = msg.data.user_name or ""
 			end
 		elseif type(msg) == "table" and msg.reply == "st-env" then
-			state.loading = false
 			if msg.ok and type(msg.data) == "table" then
 				state.env_vars = msg.data.env_vars or {}
 			end
@@ -251,7 +256,6 @@ return mod {
 				state.error = msg.error or "Failed to update environment variable"
 			end
 		elseif type(msg) == "table" and msg.reply == "st-mem" then
-			state.loading = false
 			if msg.ok then
 				state.memory_status = msg.data
 			end
@@ -262,7 +266,6 @@ return mod {
 				state.error = msg.error or "Memory search failed"
 			end
 		elseif type(msg) == "table" and msg.reply == "st-auth" then
-			state.loading = false
 			if msg.ok then
 				state.auth_status = msg.data
 			end
@@ -285,7 +288,6 @@ return mod {
 				return state, { http_req("GET", "/api/auth/api-keys", nil, "st-keys") }
 			end
 		elseif type(msg) == "table" and msg.reply == "st-ts" then
-			state.loading = false
 			if msg.ok then state.tailscale = msg.data end
 		elseif type(msg) == "table" and msg.reply == "st-nb" then
 			if msg.ok then state.netbird = msg.data end
@@ -294,7 +296,6 @@ return mod {
 		elseif type(msg) == "table" and msg.reply == "st-cf" then
 			if msg.ok then state.cloudflare = msg.data end
 		elseif type(msg) == "table" and msg.reply == "st-tts" then
-			state.loading = false
 			if msg.ok then state.tts_status = msg.data end
 		elseif type(msg) == "table" and msg.reply == "st-stt" then
 			if msg.ok then state.stt_status = msg.data end
@@ -305,7 +306,6 @@ return mod {
 				state.import_report = msg.error or "Not detected on daemon host."
 			end
 		elseif type(msg) == "table" and msg.reply == "st-gql" then
-			state.loading = false
 			if msg.ok and type(msg.data) == "table" then
 				state.graphql_enabled = msg.data.enabled == true
 			end
@@ -317,10 +317,9 @@ return mod {
 		elseif type(msg) == "table" and msg.reply == "st-inst" then
 			if msg.ok then state.instrumentation = msg.data end
 		elseif type(msg) == "table" and msg.reply == "st-cfg" then
-			state.loading = false
 			if msg.ok and type(msg.data) == "table" then
 				state.config_ready = type(msg.data.toml) == "string"
-				state.config_toml = msg.data.toml or ""
+				if not state.config_dirty then state.config_toml = msg.data.toml or "" end
 				state.config_path = msg.data.path or ""
 			elseif not msg.ok then
 				state.error = msg.error or "Failed to load moltis.toml"
@@ -335,6 +334,7 @@ return mod {
 		elseif type(msg) == "table" and msg.reply == "st-cfg-saved" then
 			state.saving = false
 			if msg.ok then
+				state.config_dirty = state.config_toml ~= state.submitted_config
 				state.notice = "Saved moltis.toml. Restart daemon for changes to take effect."
 			else
 				state.error = msg.error or "Failed to save moltis.toml"

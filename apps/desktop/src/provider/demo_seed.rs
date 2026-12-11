@@ -19,11 +19,6 @@ use {
 
 use crate::{provider::state::ProviderState, sessions::MAIN_SESSION};
 
-fn now_ms() -> u64 {
-    let ts = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
-    u64::try_from(ts).unwrap_or(0)
-}
-
 pub(super) fn demo_event(
     session_key: &str,
     run_id: Option<&str>,
@@ -40,9 +35,11 @@ pub(super) fn demo_event(
 /// Populate `ProviderState` with rich Demo Mode sessions, transcripts,
 /// models, token context, identity, and one pending command approval.
 pub fn seed_provider_state(state: &mut ProviderState) {
-    let now = now_ms();
-    let hour = 3_600_000_u64;
-    let day = 86_400_000_u64;
+    let now = time::OffsetDateTime::now_utc();
+    let updated_at = |age: time::Duration| {
+        let timestamp = now.saturating_sub(age) - time::OffsetDateTime::UNIX_EPOCH;
+        u64::try_from(timestamp.whole_milliseconds()).unwrap_or_default()
+    };
 
     state.reset_for_server_switch();
     state.demo = true;
@@ -98,7 +95,7 @@ pub fn seed_provider_state(state: &mut ProviderState) {
             key: MAIN_SESSION.into(),
             label: Some("Moonframe Desktop Walkthrough".into()),
             preview: Some("Here's the architecture summary and a pending sandbox command…".into()),
-            updated_at: now.saturating_sub(60_000),
+            updated_at: updated_at(time::Duration::minutes(1)),
             message_count: 4,
             last_seen_message_count: 4,
             model: Some("claude-sonnet-4-5".into()),
@@ -109,7 +106,7 @@ pub fn seed_provider_state(state: &mut ProviderState) {
             key: "demo:rust-review".into(),
             label: Some("Audit TLS Pinning & Keychain".into()),
             preview: Some("All 56 unit tests pass with zero unwrap() calls.".into()),
-            updated_at: now.saturating_sub(2 * hour),
+            updated_at: updated_at(time::Duration::hours(2)),
             message_count: 2,
             last_seen_message_count: 2,
             model: Some("claude-opus-4-5".into()),
@@ -120,7 +117,7 @@ pub fn seed_provider_state(state: &mut ProviderState) {
             key: "demo:morning-brief".into(),
             label: Some("Morning Engineering Digest".into()),
             preview: Some("4 PRs ready for review, 0 failed cron jobs overnight.".into()),
-            updated_at: now.saturating_sub(5 * hour),
+            updated_at: updated_at(time::Duration::hours(5)),
             message_count: 2,
             last_seen_message_count: 2,
             model: Some("claude-sonnet-4-5".into()),
@@ -131,7 +128,7 @@ pub fn seed_provider_state(state: &mut ProviderState) {
             key: "demo:homelab".into(),
             label: Some("Homelab Tailscale Migration".into()),
             preview: Some("pi-gateway.lan reachable on Tailscale MagicDNS.".into()),
-            updated_at: now.saturating_sub(2 * day),
+            updated_at: updated_at(time::Duration::days(2)),
             message_count: 2,
             last_seen_message_count: 2,
             model: Some("gpt-5.2".into()),
