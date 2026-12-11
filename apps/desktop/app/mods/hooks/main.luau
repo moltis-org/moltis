@@ -16,6 +16,10 @@ local function rpc(method: string, params: any, id: string): any
 	return { to = "provider:moltis", msg = { rpc = method, params = params, id = id } }
 end
 
+local function has_hook_file(hook: any): boolean
+	return hook.source == "project" or hook.source == "user" or hook.source == "bundled"
+end
+
 return mod {
 	title = "Hooks",
 	subscribe = { "provider/moltis" },
@@ -45,7 +49,7 @@ return mod {
 			end
 		elseif msg == "reload" then
 			return state, { rpc("hooks.reload", {}, "hk-mutated") }
-		elseif type(msg) == "table" and msg.edit_hook then
+		elseif type(msg) == "table" and msg.edit_hook and has_hook_file(msg.edit_hook) then
 			state.form_name = msg.edit_hook.name
 			state.content = msg.edit_hook.body or ""
 			state.show_form = true
@@ -124,7 +128,7 @@ return mod {
 					hk.description and ui.text { hk.description, size = "small", tone = "muted", wrap = true },
 					hk.command and ui.text { hk.command, size = "small", tone = "muted", truncate = true },
 				},
-				hk.source ~= "builtin" and ui.button { "Edit", small = true, variant = "outline", msg = { edit_hook = hk } },
+				has_hook_file(hk) and ui.button { "Edit", small = true, variant = "outline", msg = { edit_hook = hk } },
 				ui.button {
 					if enabled then "Disable" else "Enable",
 					small = true,

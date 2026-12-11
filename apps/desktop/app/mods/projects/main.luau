@@ -154,7 +154,7 @@ return mod {
 					id = id,
 					created_at = original.created_at,
 					detected = original.detected == true,
-					code_index_enabled = original.code_index_enabled == true,
+					code_index_enabled = original.code_index_enabled ~= false,
 					label = label,
 					directory = dir,
 					branch_prefix = if state.form_branch_prefix ~= "" then state.form_branch_prefix else nil,

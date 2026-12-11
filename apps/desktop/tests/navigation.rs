@@ -112,7 +112,11 @@ fn management_pages_share_a_window_while_chat_stays_mounted()
         "hooks",
         Data::map([(
             "edit_hook",
-            Data::map([("name", "on-save".into()), ("body", "original".into())]),
+            Data::map([
+                ("source", "user".into()),
+                ("name", "on-save".into()),
+                ("body", "original".into()),
+            ]),
         )]),
     );
     workspace.send(
@@ -132,6 +136,28 @@ fn management_pages_share_a_window_while_chat_stays_mounted()
             ("name", "on-save".into()),
             ("content", "updated".into())
         ]))
+    );
+    workspace.send("projects", "projects", "new-project".into());
+    workspace.send(
+        "projects",
+        "projects",
+        Data::map([
+            ("msg", "form-dir".into()),
+            ("value", "/tmp/new-project".into()),
+        ]),
+    );
+    workspace.send("projects", "projects", "save-project".into());
+    let outbox = workspace.take_outbox();
+    let (_, _, request) = outbox
+        .iter()
+        .find(|(_, _, msg)| msg.get("rpc").and_then(Data::as_str) == Some("projects.upsert"))
+        .ok_or("project did not send RPC")?;
+    assert_eq!(
+        request
+            .get("params")
+            .and_then(|params| params.get("code_index_enabled"))
+            .and_then(Data::as_bool),
+        Some(true)
     );
     Ok(())
 }

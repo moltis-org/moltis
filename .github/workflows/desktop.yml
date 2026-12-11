@@ -78,6 +78,18 @@ jobs:
         working-directory: apps/desktop
         run: cargo +${{ env.NIGHTLY_TOOLCHAIN }} fmt -- --check
 
+      # The GPUI asset loader uses a fork of reqwest only on WebAssembly.
+      # Its cross-target lockfile entries must stay out of native TLS builds.
+      - name: Check native TLS dependencies
+        working-directory: apps/desktop
+        shell: bash
+        run: |
+          cargo tree --locked --all-features --edges normal,build --prefix none --format '{p}' > "$RUNNER_TEMP/desktop-dependencies"
+          if grep -E '^rustls-pemfile v' "$RUNNER_TEMP/desktop-dependencies"; then
+            echo "::error::The native desktop now links the unmaintained PEM parser (RUSTSEC-2025-0134)"
+            exit 1
+          fi
+
       - name: Clippy
         working-directory: apps/desktop
         run: |

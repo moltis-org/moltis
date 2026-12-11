@@ -215,9 +215,9 @@ impl DemoBackend {
             ],
             webhook_deliveries,
             hooks: vec![
-                json!({ "name": "secret-guard", "event": "before_tool_call", "enabled": true, "description": "Blocks shell commands or writes containing unredacted API keys." }),
-                json!({ "name": "memory-sync", "event": "after_chat_final", "enabled": true, "description": "Extracts durable user preferences into MEMORY.md." }),
-                json!({ "name": "pr-notify", "event": "after_cron_run", "enabled": false, "description": "Cross-posts cron summaries to Slack #releases." }),
+                json!({ "name": "secret-guard", "source": "user", "body": "# secret-guard", "event": "before_tool_call", "enabled": true, "description": "Blocks shell commands or writes containing unredacted API keys." }),
+                json!({ "name": "memory-sync", "source": "user", "body": "# memory-sync", "event": "after_chat_final", "enabled": true, "description": "Extracts durable user preferences into MEMORY.md." }),
+                json!({ "name": "pr-notify", "source": "user", "body": "# pr-notify", "event": "after_cron_run", "enabled": false, "description": "Cross-posts cron summaries to Slack #releases." }),
             ],
             logs: vec![
                 json!({ "ts": "16:38:42", "level": "INFO", "target": "moltis_gateway::ws", "message": "Demo client connected (protocol v4, scopes: read/write/approvals/admin)" }),
