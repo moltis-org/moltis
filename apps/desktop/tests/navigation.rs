@@ -193,5 +193,64 @@ fn management_pages_share_a_window_while_chat_stays_mounted()
             .and_then(Data::as_str)
             == Some("/api/sandbox/containers/clean")
     }));
+    let job = Data::map([
+        ("id", "job".into()),
+        ("name", "Check".into()),
+        ("sessionTarget", "isolated".into()),
+        (
+            "schedule",
+            Data::map([
+                ("kind", "every".into()),
+                ("every_ms", Data::Integer(3000)),
+                ("anchor_ms", Data::Integer(1000)),
+            ]),
+        ),
+        (
+            "payload",
+            Data::map([
+                ("kind", "agentTurn".into()),
+                ("message", "Check status".into()),
+                ("agent_id", "ops".into()),
+            ]),
+        ),
+    ]);
+    workspace.send("crons", "crons", Data::map([("edit_job", job)]));
+    for system in [false, true] {
+        if system {
+            workspace.send(
+                "crons",
+                "crons",
+                Data::map([("payload_kind", "systemEvent".into())]),
+            );
+        }
+        workspace.send("crons", "crons", "save-job".into());
+        let outbox = workspace.take_outbox();
+        let patch = outbox
+            .iter()
+            .find(|(_, _, msg)| msg.get("rpc").and_then(Data::as_str) == Some("cron.update"))
+            .and_then(|(_, _, msg)| msg.get("params"))
+            .and_then(|params| params.get("patch"))
+            .ok_or("missing cron patch")?;
+        let schedule = patch.get("schedule").ok_or("missing schedule")?;
+        assert_eq!(schedule.get("every_ms").and_then(Data::as_i64), Some(3000));
+        assert_eq!(schedule.get("anchor_ms").and_then(Data::as_i64), Some(1000));
+        let payload = patch.get("payload").ok_or("missing payload")?;
+        assert_eq!(
+            payload.get("agent_id").and_then(Data::as_str),
+            if system {
+                None
+            } else {
+                Some("ops")
+            }
+        );
+        assert_eq!(
+            patch.get("sessionTarget").and_then(Data::as_str),
+            Some(if system {
+                "main"
+            } else {
+                "isolated"
+            })
+        );
+    }
     Ok(())
 }

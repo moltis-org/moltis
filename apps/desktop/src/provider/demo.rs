@@ -187,9 +187,9 @@ impl DemoBackend {
                 json!({ "id": "llama-3.3-70b-q4", "name": "Llama 3.3 70B Instruct Q4", "size_gb": 42.1, "downloaded": false }),
             ],
             cron_jobs: vec![
-                json!({ "id": "cron-morning", "name": "Morning Engineering Digest", "schedule": "0 8 * * 1-5", "enabled": true, "lastRun": "Today 08:00", "lastStatus": "ok", "prompt": "Summarize open PRs, overnight CI failures, and today's calendar." }),
-                json!({ "id": "cron-audit", "name": "Weekly Cargo Dependency Audit", "schedule": "0 9 * * 1", "enabled": true, "lastRun": "Mon 09:00", "lastStatus": "ok", "prompt": "Run cargo audit and report any security advisories." }),
-                json!({ "id": "cron-backup", "name": "Nightly Memory Snapshot", "schedule": "30 2 * * *", "enabled": false, "lastRun": "3d ago", "lastStatus": "ok", "prompt": "Verify ~/.moltis/moltis.db backup integrity." }),
+                json!({ "id": "cron-morning", "name": "Morning Engineering Digest", "schedule": {"kind":"cron", "expr":"0 8 * * 1-5"}, "enabled": true, "lastRun": "Today 08:00", "lastStatus": "ok", "payload": {"kind":"agentTurn", "message":"Summarize open PRs, overnight CI failures, and today's calendar."}, "sessionTarget":"isolated" }),
+                json!({ "id": "cron-audit", "name": "Weekly Cargo Dependency Audit", "schedule": {"kind":"cron", "expr":"0 9 * * 1"}, "enabled": true, "lastRun": "Mon 09:00", "lastStatus": "ok", "payload": {"kind":"agentTurn", "message":"Run cargo audit and report any security advisories."}, "sessionTarget":"isolated" }),
+                json!({ "id": "cron-backup", "name": "Nightly Memory Snapshot", "schedule": {"kind":"cron", "expr":"30 2 * * *"}, "enabled": false, "lastRun": "3d ago", "lastStatus": "ok", "payload": {"kind":"agentTurn", "message":"Verify ~/.moltis/moltis.db backup integrity."}, "sessionTarget":"isolated" }),
             ],
             cron_runs,
             heartbeat: json!({ "enabled": true, "interval_mins": 30, "active_hours": "08:00-22:00", "last_tick": "14m ago", "deliver_to": "telegram:main-bot" }),
@@ -856,28 +856,21 @@ impl DemoBackend {
             "cron.list" => Ok(json!({ "jobs": self.cron_jobs })),
             "cron.add" => {
                 let id = self.alloc_id("cron");
-                let entry = json!({
-                    "id": id,
-                    "name": params.get("name").and_then(Value::as_str).unwrap_or("New Job"),
-                    "schedule": params.get("schedule").and_then(Value::as_str).unwrap_or("0 * * * *"),
-                    "prompt": params.get("prompt").and_then(Value::as_str).unwrap_or("Check status"),
-                    "enabled": true,
-                    "lastRun": "Never",
-                    "lastStatus": "pending",
-                });
+                let mut entry = params.clone();
+                entry["id"] = json!(id);
                 self.cron_jobs.push(entry.clone());
                 Ok(entry)
             },
             "cron.update" => {
                 let id = params.get("id").and_then(Value::as_str).unwrap_or_default();
-                let enabled = params.pointer("/patch/enabled").and_then(Value::as_bool);
-                for j in &mut self.cron_jobs {
-                    if j.get("id").and_then(Value::as_str) == Some(id)
-                        && let (Some(obj), Some(en)) = (j.as_object_mut(), enabled)
-                    {
-                        obj.insert("enabled".into(), Value::Bool(en));
-                    }
-                }
+                let patch = params["patch"].as_object().ok_or("Missing job patch")?;
+                let job = self
+                    .cron_jobs
+                    .iter_mut()
+                    .find(|job| job["id"] == id)
+                    .and_then(Value::as_object_mut)
+                    .ok_or("Unknown job")?;
+                job.extend(patch.clone());
                 Ok(json!({ "ok": true }))
             },
             "cron.run" => {

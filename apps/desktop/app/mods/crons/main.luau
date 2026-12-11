@@ -15,6 +15,8 @@ type State = {
 	-- Create / Edit Cron Job form
 	show_form: boolean,
 	editing_id: string?,
+	original: any,
+	form_at_ms: string,
 	form_name: string,
 	form_sched_kind: string,
 	form_cron_expr: string,
@@ -78,6 +80,7 @@ return mod {
 			job_runs = {},
 			show_form = false,
 			editing_id = nil,
+			form_at_ms = "",
 			form_name = "",
 			form_sched_kind = "cron",
 			form_cron_expr = "0 9 * * *",
@@ -115,6 +118,8 @@ return mod {
 			state.tab = "crons"
 			state.show_form = true
 			state.editing_id = nil
+			state.original = nil
+			state.form_at_ms = ""
 			state.form_name = ""
 			state.form_sched_kind = "cron"
 			state.form_cron_expr = "0 9 * * *"
@@ -129,6 +134,7 @@ return mod {
 			local j = msg.edit_job
 			state.show_form = true
 			state.editing_id = j.id
+			state.original = j
 			state.form_name = j.name or ""
 			state.form_enabled = j.enabled ~= false
 			state.form_sandbox = type(j.sandbox) == "table" and j.sandbox.enabled == true
@@ -136,9 +142,10 @@ return mod {
 				state.form_sched_kind = j.schedule.kind or "cron"
 				state.form_cron_expr = j.schedule.expr or ""
 				state.form_tz = j.schedule.tz or ""
-				local ms = j.schedule.everyMs or j.schedule.every_ms
+				state.form_at_ms = tostring(j.schedule.at_ms or "")
+				local ms = j.schedule.every_ms or j.schedule.everyMs
 				if ms then
-					state.form_every_secs = tostring(math.floor(ms / 1000))
+					state.form_every_secs = tostring(ms / 1000)
 				end
 			end
 			if type(j.payload) == "table" then
@@ -159,6 +166,8 @@ return mod {
 			state.form_cron_expr = msg.value or ""
 		elseif type(msg) == "table" and msg.msg == "form-tz" then
 			state.form_tz = msg.value or ""
+		elseif type(msg) == "table" and msg.msg == "form-at" then
+			state.form_at_ms = msg.value or ""
 		elseif type(msg) == "table" and msg.msg == "form-every" then
 			state.form_every_secs = msg.value or ""
 		elseif type(msg) == "table" and msg.msg == "form-message" then
@@ -174,31 +183,45 @@ return mod {
 				state.error = "Job name and prompt/message are required"
 				return state
 			end
-			local schedule: any
-			if state.form_sched_kind == "every" then
-				local secs = tonumber(state.form_every_secs) or 3600
-				schedule = { kind = "every", everyMs = math.max(10, math.floor(secs)) * 1000 }
+			local original = state.original or {}
+			local schedule = if original.schedule and original.schedule.kind == state.form_sched_kind then table.clone(original.schedule) else {}
+			schedule.kind = state.form_sched_kind
+			if schedule.kind == "every" then
+				local secs = tonumber(state.form_every_secs)
+				if not secs or secs <= 0 then
+					state.error = "Interval must be a positive number of seconds"
+					return state
+				end
+				schedule.every_ms = math.max(1, math.round(secs * 1000))
+			elseif schedule.kind == "at" then
+				local at_ms = tonumber(state.form_at_ms)
+				if not at_ms or at_ms < 1 or at_ms % 1 ~= 0 then
+					state.error = "Enter a positive Unix timestamp in milliseconds"
+					return state
+				end
+				schedule.at_ms = at_ms
 			else
-				schedule = {
-					kind = "cron",
-					expr = state.form_cron_expr,
-					tz = if state.form_tz ~= "" then state.form_tz else nil,
-				}
+				schedule.expr = state.form_cron_expr
+				schedule.tz = if state.form_tz ~= "" then state.form_tz else nil
 			end
-			local payload: any = if state.form_payload_kind == "systemEvent"
-				then { kind = "systemEvent", text = state.form_message }
-				else {
-					kind = "agentTurn",
-					message = state.form_message,
-					model = if state.form_model ~= "" then state.form_model else nil,
-				}
+			local same_kind = original.payload and original.payload.kind == state.form_payload_kind
+			local payload = if same_kind then table.clone(original.payload) else {}
+			payload.kind = state.form_payload_kind
+			if payload.kind == "systemEvent" then
+				payload.text = state.form_message
+			else
+				payload.message = state.form_message
+				payload.model = if state.form_model ~= "" then state.form_model else nil
+			end
+			local sandbox = table.clone(original.sandbox or {})
+			sandbox.enabled = state.form_sandbox
 			local fields = {
 				name = state.form_name,
 				schedule = schedule,
 				payload = payload,
-				sessionTarget = "isolated",
+				sessionTarget = if payload.kind == "systemEvent" then "main" elseif same_kind then original.sessionTarget or "isolated" else "isolated",
 				enabled = state.form_enabled,
-				sandbox = { enabled = state.form_sandbox },
+				sandbox = sandbox,
 			}
 			state.saving = true
 			state.error = nil
@@ -416,6 +439,7 @@ return mod {
 					ui.row {
 						gap = "small",
 						ui.button { "Cron Expression", small = true, variant = if state.form_sched_kind == "cron" then "primary" else "outline", msg = { sched_kind = "cron" } },
+						ui.button { "One-shot", small = true, variant = if state.form_sched_kind == "at" then "primary" else "outline", msg = { sched_kind = "at" } },
 						ui.button { "Interval (seconds)", small = true, variant = if state.form_sched_kind == "every" then "primary" else "outline", msg = { sched_kind = "every" } },
 						ui.button { "Agent Turn", small = true, variant = if state.form_payload_kind == "agentTurn" then "primary" else "outline", msg = { payload_kind = "agentTurn" } },
 						ui.button { "System Event", small = true, variant = if state.form_payload_kind == "systemEvent" then "primary" else "outline", msg = { payload_kind = "systemEvent" } },
@@ -424,7 +448,7 @@ return mod {
 						gap = "small",
 						ui.input { id = "cr-expr", value = state.form_cron_expr, placeholder = "0 9 * * *", change = "form-expr", grow = true },
 						ui.input { id = "cr-tz", value = state.form_tz, placeholder = "Timezone (optional, e.g. America/Los_Angeles)", change = "form-tz", width = 260 },
-					} or ui.input { id = "cr-every", value = state.form_every_secs, placeholder = "Every N seconds (e.g. 3600)", change = "form-every" },
+					} or (state.form_sched_kind == "at" and ui.input { id = "cr-at", value = state.form_at_ms, placeholder = "Unix timestamp (milliseconds)", change = "form-at" }) or ui.input { id = "cr-every", value = state.form_every_secs, placeholder = "Every N seconds (e.g. 3600)", change = "form-every" },
 					ui.input {
 						id = "cr-msg",
 						value = state.form_message,
