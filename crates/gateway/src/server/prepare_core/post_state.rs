@@ -783,6 +783,9 @@ pub(super) async fn complete_startup(
                 .search
                 .api_key
                 .as_ref()
+                .filter(|_| {
+                    config.tools.web.search.provider == moltis_config::schema::SearchProvider::Brave
+                })
                 .map(|s| s.expose_secret().clone())
                 .or_else(|| env_value_with_overrides(&runtime_env_overrides, "BRAVE_API_KEY"))
                 .filter(|k| !k.trim().is_empty());
