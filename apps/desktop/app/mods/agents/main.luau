@@ -58,13 +58,17 @@ local function open_file(state: State, path: string, creating: boolean)
 	return state, { rpc("agents.files.get", { agent_id = state.files_agent, path = path }, file_request_id(state, "get")) }
 end
 
-local function load_all(): { any }
-	return {
+local function load_all(state: State): { any }
+	local requests = {
 		rpc("agents.list", {}, "ag-list"),
 		rpc("agents.presets_list", {}, "ag-presets"),
 		rpc("modes.list", {}, "ag-modes"),
 		rpc("external_agents.list", {}, "ag-external"),
 	}
+	if state.tab == "files" then
+		table.insert(requests, rpc("agents.files.list", { agent_id = state.files_agent }, `ag-files-list:{state.files_agent}`))
+	end
+	return requests
 end
 
 local function agents_tab(state: State): any
@@ -464,7 +468,7 @@ return mod {
 		if msg == "load" then
 			state.loading = true
 			state.error = nil
-			return state, load_all()
+			return state, load_all(state)
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
 			if msg.value and state.generation ~= msg.value.generation then
 				local tab = state.tab
@@ -475,7 +479,7 @@ return mod {
 			end
 			if msg.value and msg.value.connected and #state.agents == 0 and not state.loading then
 				state.loading = true
-				return state, load_all()
+				return state, load_all(state)
 			end
 		elseif type(msg) == "table" and msg.tab then
 			state.tab = msg.tab
@@ -608,7 +612,7 @@ return mod {
 				state.show_form = false
 				state.editing_id = nil
 				state.notice = "Agent saved"
-				local sends = load_all()
+				local sends = load_all(state)
 				if soul ~= "" and saved_id ~= "" then
 					table.insert(sends, rpc("agents.identity.update_soul", { agent_id = saved_id, soul = soul }, "ag-soul"))
 				end
@@ -621,7 +625,7 @@ return mod {
 		elseif type(msg) == "table" and msg.reply == "ag-mutated" then
 			if msg.ok then
 				state.notice = "Updated agents"
-				return state, load_all()
+				return state, load_all(state)
 			else
 				state.error = msg.error or "Action failed"
 			end

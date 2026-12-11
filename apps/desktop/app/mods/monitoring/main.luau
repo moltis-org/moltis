@@ -6,6 +6,7 @@ local stat_tile = use "stat-tile"
 local sparkline = use "sparkline"
 
 type State = {
+	generation: number?,
 	loading: boolean,
 	metrics: any,
 	history: { any },
@@ -60,20 +61,22 @@ local function normalize_series(points: { any }, key: string, second: string?): 
 	return norm
 end
 
+local function initial_state(): State
+	return {
+		loading = false,
+		metrics = nil,
+		history = {},
+		usage = nil,
+		cost = nil,
+		error = nil,
+	}
+end
+
 return mod {
 	title = "Monitoring",
 	subscribe = { "provider/moltis" },
 
-	init = function(): State
-		return {
-			loading = false,
-			metrics = nil,
-			history = {},
-			usage = nil,
-			cost = nil,
-			error = nil,
-		}
-	end,
+	init = initial_state,
 
 	update = function(state: State, msg: any)
 		if msg == "load" then
@@ -81,6 +84,11 @@ return mod {
 			state.error = nil
 			return state, load_all()
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
+			if msg.value and state.generation ~= msg.value.generation then
+				state = initial_state()
+				state.generation = msg.value.generation
+				if not msg.value.connected then return state end
+			end
 			if msg.value and msg.value.connected and state.metrics == nil and not state.loading and not state.error then
 				state.loading = true
 				return state, load_all()

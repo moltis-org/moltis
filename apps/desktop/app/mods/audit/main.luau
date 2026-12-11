@@ -2,6 +2,7 @@
 -- allowed/denied decisions, and filter by domain or decision.
 
 type State = {
+	generation: number?,
 	loading: boolean,
 	filter_decision: string,
 	search: string,
@@ -28,20 +29,22 @@ local function load_all(state: State): { any }
 	}
 end
 
+local function initial_state(): State
+	return {
+		loading = false,
+		filter_decision = "all",
+		search = "",
+		entries = {},
+		stats = nil,
+		error = nil,
+	}
+end
+
 return mod {
 	title = "Network Audit",
 	subscribe = { "provider/moltis" },
 
-	init = function(): State
-		return {
-			loading = false,
-			filter_decision = "all",
-			search = "",
-			entries = {},
-			stats = nil,
-			error = nil,
-		}
-	end,
+	init = initial_state,
 
 	update = function(state: State, msg: any)
 		if msg == "load" then
@@ -49,6 +52,11 @@ return mod {
 			state.error = nil
 			return state, load_all(state)
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
+			if msg.value and state.generation ~= msg.value.generation then
+				state = initial_state()
+				state.generation = msg.value.generation
+				if not msg.value.connected then return state end
+			end
 			if msg.value and msg.value.connected and state.stats == nil and not state.loading then
 				state.loading = true
 				return state, load_all(state)

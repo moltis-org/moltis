@@ -307,5 +307,32 @@ fn management_pages_share_a_window_while_chat_stays_mounted()
             })
         );
     }
+    workspace.send("agents", "agents", Data::map([("tab", "files".into())]));
+    workspace.send(
+        "mcp",
+        "mcp",
+        Data::map([("msg", "form-name".into()), ("value", "first-host".into())]),
+    );
+    workspace.send("mcp", "mcp", "add-server".into());
+    workspace.take_outbox();
+    for connected in [false, true] {
+        let snapshot = Data::map([
+            ("generation", Data::Integer(7)),
+            ("connected", connected.into()),
+        ]);
+        workspace.set_host("moltis", snapshot);
+    }
+    let mcp = workspace
+        .slot("mcp")
+        .and_then(|slot| slot.state())
+        .ok_or("missing MCP state")??;
+    assert_eq!(mcp.get("saving").and_then(Data::as_bool), Some(false));
+    assert_eq!(mcp.get("form_name").and_then(Data::as_str), Some(""));
+    let requests = workspace.take_outbox();
+    assert!(
+        requests
+            .iter()
+            .any(|(_, _, msg)| msg.get("rpc").and_then(Data::as_str) == Some("agents.files.list"))
+    );
     Ok(())
 }

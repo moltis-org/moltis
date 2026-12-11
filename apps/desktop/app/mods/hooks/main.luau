@@ -2,6 +2,7 @@
 -- lifecycle hooks (shell commands triggered on gateway/agent events).
 
 type State = {
+	generation: number?,
 	loading: boolean,
 	hooks: { any },
 	show_form: boolean,
@@ -20,22 +21,24 @@ local function has_hook_file(hook: any): boolean
 	return hook.source == "project" or hook.source == "user" or hook.source == "bundled"
 end
 
+local function initial_state(): State
+	return {
+		loading = false,
+		hooks = {},
+		show_form = false,
+		form_name = "",
+		content = "",
+		saving = false,
+		notice = nil,
+		error = nil,
+	}
+end
+
 return mod {
 	title = "Hooks",
 	subscribe = { "provider/moltis" },
 
-	init = function(): State
-		return {
-			loading = false,
-			hooks = {},
-			show_form = false,
-			form_name = "",
-			content = "",
-			saving = false,
-			notice = nil,
-			error = nil,
-		}
-	end,
+	init = initial_state,
 
 	update = function(state: State, msg: any)
 		if msg == "load" then
@@ -43,6 +46,11 @@ return mod {
 			state.error = nil
 			return state, { rpc("hooks.list", {}, "hk-list") }
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
+			if msg.value and state.generation ~= msg.value.generation then
+				state = initial_state()
+				state.generation = msg.value.generation
+				if not msg.value.connected then return state end
+			end
 			if msg.value and msg.value.connected and #state.hooks == 0 and not state.loading then
 				state.loading = true
 				return state, { rpc("hooks.list", {}, "hk-list") }

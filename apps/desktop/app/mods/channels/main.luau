@@ -108,6 +108,7 @@ local function def_for(kind: string): ChannelDef
 end
 
 type State = {
+	generation: number?,
 	loading: boolean,
 	channels: { any },
 	-- Add / Edit form
@@ -130,28 +131,30 @@ local function rpc(method: string, params: any, id: string): any
 	return { to = "provider:moltis", msg = { rpc = method, params = params, id = id } }
 end
 
+local function initial_state(): State
+	return {
+		loading = false,
+		channels = {},
+		show_form = false,
+		editing = false,
+		form_type = "telegram",
+		form_account_id = "default",
+		form_fields = {},
+		advanced_json = "",
+		saving = false,
+		senders_channel = nil,
+		senders = {},
+		senders_loading = false,
+		notice = nil,
+		error = nil,
+	}
+end
+
 return mod {
 	title = "Channels",
 	subscribe = { "provider/moltis" },
 
-	init = function(): State
-		return {
-			loading = false,
-			channels = {},
-			show_form = false,
-			editing = false,
-			form_type = "telegram",
-			form_account_id = "default",
-			form_fields = {},
-			advanced_json = "",
-			saving = false,
-			senders_channel = nil,
-			senders = {},
-			senders_loading = false,
-			notice = nil,
-			error = nil,
-		}
-	end,
+	init = initial_state,
 
 	update = function(state: State, msg: any)
 		if msg == "load" then
@@ -159,6 +162,11 @@ return mod {
 			state.error = nil
 			return state, { rpc("channels.status", {}, "ch-status") }
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
+			if msg.value and state.generation ~= msg.value.generation then
+				state = initial_state()
+				state.generation = msg.value.generation
+				if not msg.value.connected then return state end
+			end
 			if msg.value and msg.value.connected and #state.channels == 0 and not state.loading then
 				state.loading = true
 				return state, { rpc("channels.status", {}, "ch-status") }

@@ -5,6 +5,7 @@
 local secret_field = use "secret-field"
 
 type State = {
+	generation: number?,
 	tab: string,
 	loading: boolean,
 	providers: { any },
@@ -46,37 +47,39 @@ local function load_all(): { any }
 	}
 end
 
+local function initial_state(): State
+	return {
+		tab = "providers",
+		loading = false,
+		providers = {},
+		models = {},
+		local_status = nil,
+		local_models = {},
+		model_filter = "",
+		config_provider = nil,
+		form_api_key = "",
+		form_base_url = "",
+		form_model = "",
+		show_custom = false,
+		custom_name = "",
+		custom_url = "",
+		custom_key = "",
+		custom_model = "",
+		hf_query = "",
+		hf_results = {},
+		hf_searching = false,
+		detecting = false,
+		saving = false,
+		notice = nil,
+		error = nil,
+	}
+end
+
 return mod {
 	title = "LLMs & Models",
 	subscribe = { "provider/moltis" },
 
-	init = function(): State
-		return {
-			tab = "providers",
-			loading = false,
-			providers = {},
-			models = {},
-			local_status = nil,
-			local_models = {},
-			model_filter = "",
-			config_provider = nil,
-			form_api_key = "",
-			form_base_url = "",
-			form_model = "",
-			show_custom = false,
-			custom_name = "",
-			custom_url = "",
-			custom_key = "",
-			custom_model = "",
-			hf_query = "",
-			hf_results = {},
-			hf_searching = false,
-			detecting = false,
-			saving = false,
-			notice = nil,
-			error = nil,
-		}
-	end,
+	init = initial_state,
 
 	update = function(state: State, msg: any)
 		if msg == "load" then
@@ -84,6 +87,11 @@ return mod {
 			state.error = nil
 			return state, load_all()
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
+			if msg.value and state.generation ~= msg.value.generation then
+				state = initial_state()
+				state.generation = msg.value.generation
+				if not msg.value.connected then return state end
+			end
 			if msg.value and msg.value.connected and #state.providers == 0 and not state.loading then
 				state.loading = true
 				return state, load_all()

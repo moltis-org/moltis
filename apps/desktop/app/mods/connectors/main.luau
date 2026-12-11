@@ -2,6 +2,7 @@
 -- connectors, their accounts, synced datasets, and recent sync runs.
 
 type State = {
+	generation: number?,
 	tab: string,
 	loading: boolean,
 	available: { any },
@@ -30,27 +31,29 @@ local function load_all(): { any }
 	}
 end
 
+local function initial_state(): State
+	return {
+		tab = "accounts",
+		loading = false,
+		available = {},
+		accounts = {},
+		datasets = {},
+		runs = {},
+		show_form = false,
+		form_kind = "caldav",
+		form_label = "",
+		form_json = "{}",
+		saving = false,
+		notice = nil,
+		error = nil,
+	}
+end
+
 return mod {
 	title = "Connectors",
 	subscribe = { "provider/moltis" },
 
-	init = function(): State
-		return {
-			tab = "accounts",
-			loading = false,
-			available = {},
-			accounts = {},
-			datasets = {},
-			runs = {},
-			show_form = false,
-			form_kind = "caldav",
-			form_label = "",
-			form_json = "{}",
-			saving = false,
-			notice = nil,
-			error = nil,
-		}
-	end,
+	init = initial_state,
 
 	update = function(state: State, msg: any)
 		if msg == "load" then
@@ -58,6 +61,11 @@ return mod {
 			state.error = nil
 			return state, load_all()
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
+			if msg.value and state.generation ~= msg.value.generation then
+				state = initial_state()
+				state.generation = msg.value.generation
+				if not msg.value.connected then return state end
+			end
 			if msg.value and msg.value.connected and #state.available == 0 and not state.loading then
 				state.loading = true
 				return state, load_all()

@@ -2,6 +2,7 @@
 -- manual refresh, and direct download link.
 
 type State = {
+	generation: number?,
 	loading: boolean,
 	level: string,
 	search: string,
@@ -42,20 +43,22 @@ local function level_tone(level: string): string?
 	return nil
 end
 
+local function initial_state(): State
+	return {
+		loading = false,
+		level = "ALL",
+		search = "",
+		entries = {},
+		status = nil,
+		error = nil,
+	}
+end
+
 return mod {
 	title = "Logs",
 	subscribe = { "provider/moltis" },
 
-	init = function(): State
-		return {
-			loading = false,
-			level = "ALL",
-			search = "",
-			entries = {},
-			status = nil,
-			error = nil,
-		}
-	end,
+	init = initial_state,
 
 	update = function(state: State, msg: any)
 		if msg == "load" then
@@ -63,6 +66,11 @@ return mod {
 			state.error = nil
 			return state, fetch_logs(state)
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
+			if msg.value and state.generation ~= msg.value.generation then
+				state = initial_state()
+				state.generation = msg.value.generation
+				if not msg.value.connected then return state end
+			end
 			if msg.value and msg.value.connected and #state.entries == 0 and not state.loading then
 				state.loading = true
 				return state, fetch_logs(state)

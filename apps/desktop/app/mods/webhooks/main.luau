@@ -5,6 +5,7 @@
 local secret_field = use "secret-field"
 
 type State = {
+	generation: number?,
 	loading: boolean,
 	webhooks: { any },
 	profiles: { any },
@@ -39,32 +40,34 @@ local function load_all(): { any }
 	}
 end
 
+local function initial_state(): State
+	return {
+		loading = false,
+		webhooks = {},
+		profiles = {},
+		show_form = false,
+		editing_id = nil,
+		form_name = "",
+		form_desc = "",
+		form_profile = "generic",
+		form_auth_mode = "bearer",
+		form_secret = "",
+		form_session_mode = "per_delivery",
+		form_prompt_suffix = "",
+		saving = false,
+		deliveries_id = nil,
+		deliveries = {},
+		deliveries_loading = false,
+		notice = nil,
+		error = nil,
+	}
+end
+
 return mod {
 	title = "Webhooks",
 	subscribe = { "provider/moltis" },
 
-	init = function(): State
-		return {
-			loading = false,
-			webhooks = {},
-			profiles = {},
-			show_form = false,
-			editing_id = nil,
-			form_name = "",
-			form_desc = "",
-			form_profile = "generic",
-			form_auth_mode = "bearer",
-			form_secret = "",
-			form_session_mode = "per_delivery",
-			form_prompt_suffix = "",
-			saving = false,
-			deliveries_id = nil,
-			deliveries = {},
-			deliveries_loading = false,
-			notice = nil,
-			error = nil,
-		}
-	end,
+	init = initial_state,
 
 	update = function(state: State, msg: any)
 		if msg == "load" then
@@ -72,6 +75,11 @@ return mod {
 			state.error = nil
 			return state, load_all()
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
+			if msg.value and state.generation ~= msg.value.generation then
+				state = initial_state()
+				state.generation = msg.value.generation
+				if not msg.value.connected then return state end
+			end
 			if msg.value and msg.value.connected and #state.webhooks == 0 and not state.loading then
 				state.loading = true
 				return state, load_all()

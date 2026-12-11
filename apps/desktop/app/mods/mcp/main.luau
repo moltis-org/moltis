@@ -3,6 +3,7 @@
 -- stdio/SSE/HTTP servers, and configure global MCP timeout.
 
 type State = {
+	generation: number?,
 	loading: boolean,
 	servers: { any },
 	expanded_server: string?,
@@ -53,30 +54,32 @@ local function parse_env(text: string): { [string]: string }
 	return env
 end
 
+local function initial_state(): State
+	return {
+		loading = false,
+		servers = {},
+		expanded_server = nil,
+		expanded_tools = {},
+		tools_loading = false,
+		show_form = false,
+		form_transport = "stdio",
+		form_name = "",
+		form_command = "",
+		form_args = "",
+		form_url = "",
+		form_env = "",
+		saving = false,
+		timeout_secs = "30",
+		notice = nil,
+		error = nil,
+	}
+end
+
 return mod {
 	title = "MCP Servers",
 	subscribe = { "provider/moltis" },
 
-	init = function(): State
-		return {
-			loading = false,
-			servers = {},
-			expanded_server = nil,
-			expanded_tools = {},
-			tools_loading = false,
-			show_form = false,
-			form_transport = "stdio",
-			form_name = "",
-			form_command = "",
-			form_args = "",
-			form_url = "",
-			form_env = "",
-			saving = false,
-			timeout_secs = "30",
-			notice = nil,
-			error = nil,
-		}
-	end,
+	init = initial_state,
 
 	update = function(state: State, msg: any)
 		if msg == "load" then
@@ -84,6 +87,11 @@ return mod {
 			state.error = nil
 			return state, load_all()
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
+			if msg.value and state.generation ~= msg.value.generation then
+				state = initial_state()
+				state.generation = msg.value.generation
+				if not msg.value.connected then return state end
+			end
 			if msg.value and msg.value.connected and #state.servers == 0 and not state.loading then
 				state.loading = true
 				return state, load_all()

@@ -10,6 +10,7 @@ local secret_field = use "secret-field"
 local dropdown = use "dropdown"
 
 type State = {
+	generation: number?,
 	password: string,
 	api_key: string,
 	auth_tab: string,
@@ -599,6 +600,28 @@ local function inspector_drawer(state: State, session_key: string): any
 	}
 end
 
+local function initial_state(): State
+	return {
+		password = "",
+		api_key = "",
+		auth_tab = "password",
+		renaming = false,
+		rename_draft = "",
+		confirm_delete = false,
+		agent_menu_open = false,
+		agents = {},
+		agents_loaded = false,
+		inspector_open = false,
+		inspector_tab = "prompt",
+		inspector_loading = false,
+		raw_prompt = nil,
+		full_context = nil,
+		share_url = nil,
+		notice = nil,
+		error = nil,
+	}
+end
+
 return mod {
 	title = "Chat",
 	subscribe = { "provider/moltis" },
@@ -618,30 +641,15 @@ return mod {
 		},
 	},
 
-	init = function(): State
-		return {
-			password = "",
-			api_key = "",
-			auth_tab = "password",
-			renaming = false,
-			rename_draft = "",
-			confirm_delete = false,
-			agent_menu_open = false,
-			agents = {},
-			agents_loaded = false,
-			inspector_open = false,
-			inspector_tab = "prompt",
-			inspector_loading = false,
-			raw_prompt = nil,
-			full_context = nil,
-			share_url = nil,
-			notice = nil,
-			error = nil,
-		}
-	end,
+	init = initial_state,
 
 	update = function(state: State, msg: any)
 		if type(msg) == "table" and msg.topic == "provider/moltis" then
+			if msg.value and state.generation ~= msg.value.generation then
+				state = initial_state()
+				state.generation = msg.value.generation
+				if not msg.value.connected then return state end
+			end
 			local m = msg.value
 			if state.web_url ~= (m and m.web_url) or state.session_key ~= (m and m.selected_session) then
 				state.share_url = nil

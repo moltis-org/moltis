@@ -1,6 +1,7 @@
 -- Session navigation for the main chat window.
 
 type State = {
+	generation: number?,
 	query: string,
 	focus_search: boolean,
 	searching: boolean,
@@ -51,7 +52,18 @@ local function session_row(session: any, selected: boolean): any
 	}
 end
 
+local function initial_state(): State
+	return {
+		query = "",
+		focus_search = false,
+		searching = false,
+		search_results = nil,
+		search_error = nil,
+	}
+end
+
 return mod {
+	subscribe = { "provider/moltis" },
 	title = "Sidebar",
 
 	styles = {
@@ -80,18 +92,16 @@ return mod {
 		},
 	},
 
-	init = function(): State
-		return {
-			query = "",
-			focus_search = false,
-			searching = false,
-			search_results = nil,
-			search_error = nil,
-		}
-	end,
+	init = initial_state,
 
 	update = function(state: State, msg: any)
-		if msg == "focus-search" then
+		if type(msg) == "table" and msg.topic == "provider/moltis" then
+			if msg.value and state.generation ~= msg.value.generation then
+				state = initial_state()
+				state.generation = msg.value.generation
+				return state
+			end
+		elseif msg == "focus-search" then
 			state.focus_search = true
 		elseif type(msg) == "table" and msg.msg == "search" then
 			state.query = msg.value or ""

@@ -3,6 +3,7 @@
 -- history, manual Run Now) and the proactive Heartbeat loop.
 
 type State = {
+	generation: number?,
 	tab: string,
 	loading: boolean,
 	jobs: { any },
@@ -64,41 +65,43 @@ local function format_schedule(sched: any): string
 	return sched.kind or ""
 end
 
+local function initial_state(): State
+	return {
+		tab = "crons",
+		loading = false,
+		jobs = {},
+		cron_status = nil,
+		heartbeat = nil,
+		heartbeat_runs = {},
+		runs_job_id = nil,
+		job_runs = {},
+		show_form = false,
+		editing_id = nil,
+		form_at_ms = "",
+		form_name = "",
+		form_sched_kind = "cron",
+		form_cron_expr = "0 9 * * *",
+		form_tz = "",
+		form_every_secs = "3600",
+		form_payload_kind = "agentTurn",
+		form_message = "",
+		form_model = "",
+		form_enabled = true,
+		form_sandbox = false,
+		hb_every = "30m",
+		hb_prompt = "",
+		hb_enabled = false,
+		saving = false,
+		notice = nil,
+		error = nil,
+	}
+end
+
 return mod {
 	title = "Crons & Heartbeat",
 	subscribe = { "provider/moltis" },
 
-	init = function(): State
-		return {
-			tab = "crons",
-			loading = false,
-			jobs = {},
-			cron_status = nil,
-			heartbeat = nil,
-			heartbeat_runs = {},
-			runs_job_id = nil,
-			job_runs = {},
-			show_form = false,
-			editing_id = nil,
-			form_at_ms = "",
-			form_name = "",
-			form_sched_kind = "cron",
-			form_cron_expr = "0 9 * * *",
-			form_tz = "",
-			form_every_secs = "3600",
-			form_payload_kind = "agentTurn",
-			form_message = "",
-			form_model = "",
-			form_enabled = true,
-			form_sandbox = false,
-			hb_every = "30m",
-			hb_prompt = "",
-			hb_enabled = false,
-			saving = false,
-			notice = nil,
-			error = nil,
-		}
-	end,
+	init = initial_state,
 
 	update = function(state: State, msg: any)
 		if msg == "load" then
@@ -106,6 +109,11 @@ return mod {
 			state.error = nil
 			return state, load_all()
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
+			if msg.value and state.generation ~= msg.value.generation then
+				state = initial_state()
+				state.generation = msg.value.generation
+				if not msg.value.connected then return state end
+			end
 			if msg.value and msg.value.connected and state.cron_status == nil and not state.loading then
 				state.loading = true
 				return state, load_all()
