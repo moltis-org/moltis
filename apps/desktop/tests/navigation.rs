@@ -1,0 +1,374 @@
+use {
+    moonframe::moonframe_core::{
+        AppLayer, Command, Data, Request, Roots, WindowRequest, Workspace,
+    },
+    std::{path::Path, process::Command as Process},
+};
+
+#[test]
+fn management_pages_share_a_window_while_chat_stays_mounted()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Use the same toolbox the executable resolved for this checkout.
+    let check = Process::new(env!("CARGO_BIN_EXE_moltis-desktop"))
+        .args(["--no-user", "--check"])
+        .output()?;
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let output = String::from_utf8(check.stdout)?;
+    let toolbox = output
+        .lines()
+        .find_map(|line| line.strip_prefix("ok: "))
+        .and_then(|roots| roots.split_once(" + "))
+        .ok_or("desktop check did not report its toolbox path")?
+        .0;
+    let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("app");
+    let roots = Roots::bundled(toolbox.into(), vec![], AppLayer {
+        path: app,
+        keep: vec![],
+    });
+    let mut workspace = Workspace::open(roots, false);
+    workspace.take_requests();
+
+    let main_view = |workspace: &Workspace| workspace.view_tree("shell", &|_| true, &|_, _| None);
+    let initial = main_view(&workspace)?;
+    assert!(initial.owners.contains("chat") && initial.owners.contains("sidebar"));
+    assert!(initial.nodes.iter().any(|node| node.name == "Settings"));
+
+    for page in [
+        "settings",
+        "servers",
+        "agents",
+        "projects",
+        "skills",
+        "mcp",
+        "channels",
+        "providers",
+        "crons",
+        "connectors",
+        "webhooks",
+        "hooks",
+        "monitoring",
+        "logs",
+        "audit",
+        "nodes",
+    ] {
+        let message = Data::map([("page", page.into())]);
+        workspace.send("sidebar", "shell", message.clone());
+        assert!(
+            workspace
+                .take_requests()
+                .iter()
+                .any(|(_, request)| matches!(
+                    request, Request::Window(WindowRequest::Open { name, send: Some(sent), .. })
+                        if name == "settings-window" && *sent == message
+                ))
+        );
+        let settings = workspace.view_tree("settings-window", &|_| true, &|_, _| None)?;
+        assert!(
+            settings.owners.contains(page),
+            "{page} missing from Settings"
+        );
+        assert_eq!(main_view(&workspace)?, initial);
+    }
+    workspace.send("servers", "shell", Data::map([("page", "chat".into())]));
+    assert!(
+        workspace
+            .take_requests()
+            .contains(&("shell".into(), Request::Command(Command::Activate)))
+    );
+    // Exercise the real Luau updates and inspect the resulting provider messages.
+    workspace.set_host(
+        "moltis",
+        Data::map([
+            ("connected", Data::Bool(true)),
+            ("selected_session", "agent:work".into()),
+            ("chat_instance_id", "session-123".into()),
+            ("web_url", "https://example.test".into()),
+        ]),
+    );
+    workspace.take_outbox();
+    workspace.send(
+        "chat",
+        "chat",
+        Data::map([("set_session_agent", "writer".into())]),
+    );
+    let outbox = workspace.take_outbox();
+    let (_, _, request) = outbox
+        .iter()
+        .find(|(_, _, msg)| msg.get("rpc").and_then(Data::as_str) == Some("agents.set_session"))
+        .ok_or("agent switch did not send RPC")?;
+    assert_eq!(
+        request
+            .get("params")
+            .and_then(|params| params.get("session_key"))
+            .and_then(Data::as_str),
+        Some("agent:work")
+    );
+    workspace.send(
+        "hooks",
+        "hooks",
+        Data::map([(
+            "edit_hook",
+            Data::map([
+                ("source", "user".into()),
+                ("name", "on-save".into()),
+                ("body", "original".into()),
+            ]),
+        )]),
+    );
+    workspace.send(
+        "hooks",
+        "hooks",
+        Data::map([("msg", "edit-content".into()), ("value", "updated".into())]),
+    );
+    workspace.send("hooks", "hooks", "save-hook".into());
+    let outbox = workspace.take_outbox();
+    let (_, _, request) = outbox
+        .iter()
+        .find(|(_, _, msg)| msg.get("rpc").and_then(Data::as_str) == Some("hooks.save"))
+        .ok_or("hook editor did not send RPC")?;
+    assert_eq!(
+        request.get("params"),
+        Some(&Data::map([
+            ("name", "on-save".into()),
+            ("content", "updated".into())
+        ]))
+    );
+    workspace.send("projects", "projects", "new-project".into());
+    workspace.send(
+        "projects",
+        "projects",
+        Data::map([
+            ("msg", "form-dir".into()),
+            ("value", "/tmp/new-project".into()),
+        ]),
+    );
+    workspace.send("projects", "projects", "save-project".into());
+    let outbox = workspace.take_outbox();
+    let (_, _, request) = outbox
+        .iter()
+        .find(|(_, _, msg)| msg.get("rpc").and_then(Data::as_str) == Some("projects.upsert"))
+        .ok_or("project did not send RPC")?;
+    assert_eq!(
+        request
+            .get("params")
+            .and_then(|params| params.get("code_index_enabled"))
+            .and_then(Data::as_bool),
+        Some(true)
+    );
+    workspace.take_requests();
+    for (url, opens) in [
+        ("https://example.test/docs", true),
+        ("file:///example", false),
+        ("custom:example", false),
+    ] {
+        workspace.send(
+            "chat",
+            "chat",
+            Data::map([("msg", "open-link".into()), ("url", url.into())]),
+        );
+        assert_eq!(
+            workspace
+                .take_requests()
+                .iter()
+                .any(|(_, request)| matches!(request, Request::Open(address) if address == url)),
+            opens
+        );
+    }
+    workspace.take_outbox();
+    workspace.send("nodes", "nodes", "ask-clean".into());
+    assert!(workspace.take_outbox().is_empty());
+    workspace.send("nodes", "nodes", "cancel-clean".into());
+    workspace.send("nodes", "nodes", "clean-containers".into());
+    assert!(workspace.take_outbox().is_empty());
+    workspace.send("nodes", "nodes", "ask-clean".into());
+    workspace.send("nodes", "nodes", "clean-containers".into());
+    let cleanup = workspace.take_outbox();
+    assert!(cleanup.iter().any(|(_, _, msg)| {
+        msg.get("http")
+            .and_then(|http| http.get("path"))
+            .and_then(Data::as_str)
+            == Some("/api/sandbox/containers/clean")
+    }));
+    let mut reads = Vec::new();
+    for path in ["FIRST.md", "SECOND.md"] {
+        workspace.send("agents", "agents", Data::map([("open_file", path.into())]));
+        let outbox = workspace.take_outbox();
+        reads.push(
+            outbox
+                .iter()
+                .find_map(|(_, _, msg)| msg.get("id").cloned())
+                .ok_or("missing read id")?,
+        );
+    }
+    workspace.send("agents", "agents", "save-file".into());
+    assert!(workspace.take_outbox().is_empty());
+    for (index, content) in [(1, "second"), (0, "first")] {
+        workspace.send(
+            "agents",
+            "agents",
+            Data::map([
+                ("reply", reads[index].clone()),
+                ("ok", true.into()),
+                ("data", Data::map([("content", content.into())])),
+            ]),
+        );
+    }
+    workspace.send("agents", "agents", "save-file".into());
+    let outbox = workspace.take_outbox();
+    let saved = outbox
+        .iter()
+        .find_map(|(_, _, msg)| msg.get("params"))
+        .ok_or("missing file save")?;
+    assert_eq!(saved.get("path").and_then(Data::as_str), Some("SECOND.md"));
+    assert_eq!(saved.get("content").and_then(Data::as_str), Some("second"));
+    workspace.send(
+        "skills",
+        "skills",
+        Data::map([
+            ("reply", "sk-scan".into()),
+            ("ok", true.into()),
+            (
+                "data",
+                Data::map([(
+                    "results",
+                    Data::map([("finding", "manual review required".into())]),
+                )]),
+            ),
+        ]),
+    );
+    let skills = workspace
+        .slot("skills")
+        .and_then(|slot| slot.state())
+        .ok_or("missing skills state")??;
+    assert_eq!(
+        skills.get("scan_summary").and_then(Data::as_str),
+        Some("finding: manual review required")
+    );
+    let job = Data::map([
+        ("id", "job".into()),
+        ("name", "Check".into()),
+        ("sessionTarget", "isolated".into()),
+        (
+            "schedule",
+            Data::map([
+                ("kind", "every".into()),
+                ("every_ms", Data::Integer(3000)),
+                ("anchor_ms", Data::Integer(1000)),
+            ]),
+        ),
+        (
+            "payload",
+            Data::map([
+                ("kind", "agentTurn".into()),
+                ("message", "Check status".into()),
+                ("agent_id", "ops".into()),
+            ]),
+        ),
+    ]);
+    workspace.send("crons", "crons", Data::map([("edit_job", job)]));
+    for system in [false, true] {
+        if system {
+            workspace.send(
+                "crons",
+                "crons",
+                Data::map([("payload_kind", "systemEvent".into())]),
+            );
+        }
+        workspace.send("crons", "crons", "save-job".into());
+        let outbox = workspace.take_outbox();
+        let patch = outbox
+            .iter()
+            .find(|(_, _, msg)| msg.get("rpc").and_then(Data::as_str) == Some("cron.update"))
+            .and_then(|(_, _, msg)| msg.get("params"))
+            .and_then(|params| params.get("patch"))
+            .ok_or("missing cron patch")?;
+        let schedule = patch.get("schedule").ok_or("missing schedule")?;
+        assert_eq!(schedule.get("every_ms").and_then(Data::as_i64), Some(3000));
+        assert_eq!(schedule.get("anchor_ms").and_then(Data::as_i64), Some(1000));
+        let payload = patch.get("payload").ok_or("missing payload")?;
+        assert_eq!(
+            payload.get("agent_id").and_then(Data::as_str),
+            if system {
+                None
+            } else {
+                Some("ops")
+            }
+        );
+        assert_eq!(
+            patch.get("sessionTarget").and_then(Data::as_str),
+            Some(if system {
+                "main"
+            } else {
+                "isolated"
+            })
+        );
+    }
+    workspace.send("agents", "agents", Data::map([("tab", "files".into())]));
+    workspace.send(
+        "mcp",
+        "mcp",
+        Data::map([("msg", "form-name".into()), ("value", "first-host".into())]),
+    );
+    workspace.send("mcp", "mcp", "add-server".into());
+    workspace.take_outbox();
+    for connected in [false, true] {
+        let snapshot = Data::map([
+            ("generation", Data::Integer(7)),
+            ("connected", connected.into()),
+        ]);
+        workspace.set_host("moltis", snapshot);
+    }
+    let mcp = workspace
+        .slot("mcp")
+        .and_then(|slot| slot.state())
+        .ok_or("missing MCP state")??;
+    assert_eq!(mcp.get("saving").and_then(Data::as_bool), Some(false));
+    assert_eq!(mcp.get("form_name").and_then(Data::as_str), Some(""));
+    let requests = workspace.take_outbox();
+    assert!(
+        requests
+            .iter()
+            .any(|(_, _, msg)| msg.get("rpc").and_then(Data::as_str) == Some("agents.files.list"))
+    );
+    workspace.send(
+        "settings",
+        "settings",
+        Data::map([("section", "config".into())]),
+    );
+    let config_reply = Data::map([
+        ("reply", "st-cfg".into()),
+        ("ok", true.into()),
+        ("data", Data::map([("toml", "saved".into())])),
+    ]);
+    workspace.send("settings", "settings", config_reply.clone());
+    workspace.send(
+        "settings",
+        "settings",
+        Data::map([("msg", "cfg-toml".into()), ("value", "unsaved".into())]),
+    );
+    workspace.take_outbox();
+    workspace.set_host(
+        "moltis",
+        Data::map([("generation", Data::Integer(7)), ("connected", true.into())]),
+    );
+    assert!(
+        !workspace
+            .take_outbox()
+            .iter()
+            .any(|(_, _, req)| req.get("id").and_then(Data::as_str) == Some("st-cfg"))
+    );
+    workspace.send("settings", "settings", config_reply);
+    let settings = workspace
+        .slot("settings")
+        .and_then(|slot| slot.state())
+        .ok_or("missing settings state")??;
+    assert_eq!(
+        settings.get("config_toml").and_then(Data::as_str),
+        Some("unsaved")
+    );
+    Ok(())
+}

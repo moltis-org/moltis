@@ -1,8 +1,14 @@
-# Moltis Desktop: a native gpui client for a running moltis daemon.
+# Moltis Desktop: native desktop app built on Moonframe + Luau.
 #
-# Its own workspace (and lockfile) so gpui's dependency tree stays out of the
-# main workspace's builds and CI. It shares the wire protocol with the daemon
-# through path dependencies on `moltis-protocol` and `moltis-client`.
+# Supports two modes from the same codebase:
+#   - All-in-One (default, `local-daemon` feature): bundles/manages a local
+#     moltis daemon and local agents alongside remote server support.
+#   - Remote Assistant (`--no-default-features --features remote` or
+#     `MOLTIS_DESKTOP_MODE=remote`): lightweight native remote control
+#     connecting to a remote moltis server over HTTPS, LAN mDNS, or SSH.
+#
+# Its own Cargo workspace (and lockfile) so Moonframe/GPUI's dependency tree
+# (including rusqlite's libsqlite3-sys) stays isolated from the main workspace.
 [workspace]
 members  = ["."]
 resolver = "2"
@@ -16,12 +22,13 @@ expect_used = "deny"
 unwrap_used = "deny"
 
 [package]
-description = "Native desktop client for the Moltis daemon"
-edition     = "2024"
-license     = "MIT"
-name        = "moltis-desktop"
-publish     = false
-version     = "0.1.0"
+description  = "Native Moonframe desktop app for Moltis (All-in-One & Remote Assistant)"
+edition      = "2024"
+license      = "MIT"
+name         = "moltis-desktop"
+publish      = false
+rust-version = "1.99"
+version      = "0.1.0"
 
 [[bin]]
 name = "moltis-desktop"
@@ -31,89 +38,101 @@ path = "src/main.rs"
 name = "ca_distrust"
 path = "../../crates/client/tests/ca_distrust.rs"
 
-# Versions live in this workspace's own table (it is separate from the main
-# workspace); the package inherits them.
 [workspace.dependencies]
 anyhow      = "1"
 futures     = "0.3"
 gethostname = "1"
-gpui        = { package = "gpui-pre", version = "=0.3.6" }
-# The platform crate enables nothing by default: without font-kit (macOS) or a
-# Linux backend, text silently goes to a no-op text system.
-gpui_platform = { features = ["font-kit", "runtime_shaders", "wayland", "x11"], package = "gpui-pre-platform", version = "=0.3.6" }
-# PNG encoding for `capture` screenshots; the version gpui already links.
-image           = { default-features = false, features = ["png"], version = "0.25" }
-moltis-client   = { default-features = false, features = ["local"], path = "../../crates/client" }
-moltis-config   = { path = "../../crates/config" }
-moltis-protocol = { path = "../../crates/protocol" }
-pulldown-cmark  = { default-features = false, version = "0.13" }
-rcgen           = "0.13"
-rustls          = { features = ["ring"], version = "0.23" }
-secrecy         = { features = ["serde"], version = "0.8" }
-serde           = { features = ["derive"], version = "1" }
-serde_json      = "1"
-sha2            = "0.10"
-# Code block colouring: bundled grammars, pure-Rust regex engine, no themes
-# (colours come from the app theme).
-syntect              = { default-features = false, features = ["default-syntaxes", "parsing", "regex-fancy"], version = "5.3" }
-tempfile             = "3"
-thiserror            = "2"
-time                 = { features = ["formatting", "local-offset", "macros"], version = "0.3" }
-tokio                = { features = ["rt-multi-thread", "sync", "time"], version = "1" }
-tracing              = "0.1"
-tracing-subscriber   = { features = ["env-filter", "fmt"], version = "0.3" }
-unicode-segmentation = "1"
-uuid                 = { features = ["v4"], version = "1" }
+keyring     = "3"
+# Moonframe: the native GPUI + Luau desktop framework. Pinned to a commit of
+# https://github.com/moonframehq/moonframe; to hack on both locally, add:
+#   [patch."https://github.com/moonframehq/moonframe"]
+#   moonframe = { path = "/path/to/moonframe/crates/moonframe" }
+moltis-client      = { default-features = false, path = "../../crates/client" }
+moltis-config      = { path = "../../crates/config" }
+moltis-protocol    = { path = "../../crates/protocol" }
+moonframe          = { default-features = false, features = ["diagram", "dock", "markdown", "prose", "status-item", "tokio", "updates"], git = "https://github.com/moonframehq/moonframe", rev = "97be218773cb35e0d574e526e3bb65a67ccb2b41" }
+rcgen              = "0.13"
+reqwest            = { default-features = false, features = ["json", "rustls"], version = "0.13" }
+rustls             = { features = ["ring"], version = "0.23" }
+secrecy            = { features = ["serde"], version = "0.8" }
+serde              = { features = ["derive"], version = "1" }
+serde_json         = "1"
+sha2               = "0.10"
+tempfile           = "3"
+thiserror          = "2"
+time               = { features = ["formatting", "local-offset", "macros"], version = "0.3" }
+tokio              = { features = ["macros", "rt-multi-thread", "sync", "time"], version = "1" }
+tracing            = "0.1"
+tracing-subscriber = { features = ["env-filter", "fmt"], version = "0.3" }
+uuid               = { features = ["v4"], version = "1" }
 
 [dependencies]
-anyhow               = { workspace = true }
-futures              = { workspace = true }
-gethostname          = { workspace = true }
-gpui                 = { workspace = true }
-gpui_platform        = { workspace = true }
-image                = { optional = true, workspace = true }
-moltis-client        = { workspace = true }
-moltis-config        = { workspace = true }
-moltis-protocol      = { workspace = true }
-pulldown-cmark       = { workspace = true }
-secrecy              = { workspace = true }
-serde                = { workspace = true }
-serde_json           = { workspace = true }
-syntect              = { workspace = true }
-thiserror            = { workspace = true }
-time                 = { workspace = true }
-tokio                = { workspace = true }
-tracing              = { optional = true, workspace = true }
-tracing-subscriber   = { optional = true, workspace = true }
-unicode-segmentation = { workspace = true }
-uuid                 = { workspace = true }
+anyhow          = { workspace = true }
+futures         = { workspace = true }
+gethostname     = { workspace = true }
+moltis-client   = { workspace = true }
+moltis-config   = { workspace = true }
+moltis-protocol = { workspace = true }
+moonframe       = { workspace = true }
+reqwest         = { workspace = true }
+secrecy         = { workspace = true }
+serde           = { workspace = true }
+serde_json      = { workspace = true }
+sha2            = { workspace = true }
+thiserror       = { workspace = true }
+time            = { workspace = true }
+tokio           = { workspace = true }
+tracing         = { optional = true, workspace = true }
+uuid            = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { features = ["apple-native"], workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { features = ["sync-secret-service"], workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { features = ["windows-native"], workspace = true }
 
 [dev-dependencies]
-gpui     = { features = ["test-support"], workspace = true }
 rcgen    = { features = ["x509-parser"], workspace = true }
 rustls   = { workspace = true }
-sha2     = { workspace = true }
 tempfile = { workspace = true }
 
 [features]
-# Save a PNG of the window when MOLTIS_DESKTOP_CAPTURE is set (visual QA and
-# E2E screenshots; needs no screen-recording permission).
-capture = ["dep:image", "gpui_platform/test-support"]
-default = ["mdns", "metrics", "ssh", "tracing"]
-# Discover daemons on the local network.
+# Offscreen window screenshot capture for visual QA & E2E verification.
+capture = ["moonframe/capture"]
+# Default: All-in-One desktop app (local daemon + remote servers + dev tools).
+default = ["local-daemon", "mdns", "metrics", "ssh", "studio", "tracing"]
+# All-in-One mode: manage/bundle a local moltis daemon + local terminal & ACP agents.
+local-daemon = [
+  "moltis-client/local",
+  "moonframe/acp",
+  "moonframe/alacritty",
+  "moonframe/chat",
+  "moonframe/docs",
+  "moonframe/shell",
+  "moonframe/speech",
+]
+# Discover Moltis daemons on the local network via mDNS/Bonjour.
 mdns    = ["moltis-client/mdns"]
 metrics = ["moltis-client/metrics"]
-# Development only: `--mockup` shows UI variants from MOLTIS_MOCKUP_FILE side by
-# side for the gpui-mockup agent skill (`just desktop-mockup FILE`).
-mockup = ["capture"]
+# Remote Assistant mode: lightweight remote-control client (no local daemon).
+remote = ["mdns", "ssh", "tracing"]
 # Reach remote daemons through SSH port forwarding.
 ssh = ["moltis-client/ssh"]
-# Log to stderr (filtered by MOLTIS_DESKTOP_LOG).
-tracing = ["dep:tracing", "dep:tracing-subscriber", "moltis-client/tracing"]
+# Moonframe Developer Mode (Inspect Element, Developer Tools, Component Gallery).
+studio = ["moonframe/studio"]
+# Log diagnostics through tracing.
+tracing = ["dep:tracing", "moltis-client/tracing"]
 
 [lints]
 workspace = true
 
+[profile.dev.package."*"]
+# GPUI and Luau are unusably slow unoptimised; keep our own crates debuggable.
+opt-level = 2
+
 [profile.release]
-codegen-units = 1
+codegen-units = 16
 lto           = "thin"

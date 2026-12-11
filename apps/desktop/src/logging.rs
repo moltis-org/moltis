@@ -4,6 +4,7 @@
 //! supported.
 
 #[cfg(feature = "tracing")]
+#[allow(unused_imports)]
 pub(crate) use tracing::{debug, error, info, warn};
 
 #[cfg(not(feature = "tracing"))]
