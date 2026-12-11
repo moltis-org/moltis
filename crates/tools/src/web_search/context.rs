@@ -8,6 +8,7 @@ use {
 };
 
 const ENDPOINT: &str = "https://api.context.dev/v1/web/search";
+const MAX_RESPONSE_BYTES: usize = 2_000_000;
 static CLIENT: OnceLock<Result<reqwest::Client, ()>> = OnceLock::new();
 
 #[derive(Deserialize)]
@@ -73,7 +74,7 @@ pub(super) async fn search(
         .context_endpoint_override
         .as_deref()
         .unwrap_or(endpoint);
-    let response = client()?
+    let mut response = client()?
         .post(endpoint)
         .timeout(tool.timeout)
         .bearer_auth(api_key)
@@ -91,9 +92,24 @@ pub(super) async fn search(
             "Context search returned HTTP {status}"
         )));
     }
-    let response: Response = response
-        .json()
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+    {
+        return Err(Error::message("Context search response exceeds size limit"));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
+        .map_err(|_| Error::message("Context search returned an invalid response"))?
+    {
+        if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
+            return Err(Error::message("Context search response exceeds size limit"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let response: Response = serde_json::from_slice(&body)
         .map_err(|_| Error::message("Context search returned an invalid response"))?;
     let results: Vec<_> = response
         .results
@@ -138,3 +154,8 @@ pub(super) async fn search(
 #[cfg(test)]
 #[path = "context_tests.rs"]
 mod tests;
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[cfg(test)]
+#[path = "context_body_tests.rs"]
+mod body_tests;

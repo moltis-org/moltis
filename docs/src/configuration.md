@@ -213,7 +213,7 @@ duckduckgo_fallback = false      # Default: do not use DuckDuckGo fallback
 To use Context.dev, set `provider = "context"` and supply `CONTEXT_DEV_API_KEY`
 or `tools.web.search.api_key`. Results use query-relevant Highlights when available
 and retain the original snippet when Highlights are unavailable. Searches use
-your Context account credits.
+your Context account credits. Responses larger than 2,000,000 bytes are rejected.
 
 If no search API key is configured:
 
