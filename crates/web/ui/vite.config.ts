@@ -23,7 +23,9 @@ export default defineConfig({
       },
       output: {
         entryFileNames: "[name].js",
-        chunkFileNames: "chunks/[name].js",
+        // Use content hashes instead of source module names so chunk URLs
+        // cannot trip ad-blocker filter lists (e.g. EasyList/EasyPrivacy).
+        chunkFileNames: "chunks/chunk-[hash].js",
         assetFileNames: "[name][extname]",
       },
     },

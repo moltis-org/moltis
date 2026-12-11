@@ -18,9 +18,13 @@
 <div id="vaultBanner" class="info-banner" style="display:none">
   <span>Your encryption vault is locked. Sign in to unlock it.</span>
 </div>
+<div id="appLoadErrorBanner" class="auth-disabled-banner" style="display:none">
+  <span>Failed to load application scripts. Check your browser extensions or ad blocker and reload.</span>
+</div>
 <div id="loginRoot" class="auth-page"></div>
 <!-- E2E compat: tests locate the app via this script tag -->
 <script nonce="{{ nonce }}" type="module" src="{{ asset_prefix }}js/login-app.js"></script>
-<script nonce="{{ nonce }}" type="module" src="{{ asset_prefix }}dist/login.js"></script>
+<script id="loginEntryScript" nonce="{{ nonce }}" type="module" src="{{ asset_prefix }}dist/login.js"></script>
+<script nonce="{{ nonce }}">!function(){function f(){if(window.__moltis_state)return;var b=document.getElementById("appLoadErrorBanner");if(!b)return;b.setAttribute("role","alert");b.style.display=""}var e=document.getElementById("loginEntryScript");if(e)e.addEventListener("error",f);document.addEventListener("DOMContentLoaded",function(){if(!window.__moltis_state)f()})}()</script>
 </body>
 </html>

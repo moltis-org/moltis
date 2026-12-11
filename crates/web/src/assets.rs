@@ -429,13 +429,49 @@ fn serve_asset(path: &str, cache_control: &'static str) -> axum::response::Respo
 #[cfg(test)]
 mod tests {
     use std::{
+        ffi::OsStr,
         fs,
         path::{Path, PathBuf},
     };
 
     use tempfile::TempDir;
 
-    use crate::assets::{hash_embedded_assets, resolve_asset_state_with_paths};
+    use crate::assets::{ASSETS, hash_embedded_assets, resolve_asset_state_with_paths};
+
+    const ADBLOCK_SENSITIVE_SCRIPT_STEMS: &[&str] = &[
+        "ad",
+        "ads",
+        "adserver",
+        "advert",
+        "analytics",
+        "beacon",
+        "branding",
+        "doubleclick",
+        "metrics",
+        "pixel",
+        "popunder",
+        "popup",
+        "promo",
+        "sponsor",
+        "telemetry",
+        "tracker",
+        "tracking",
+    ];
+
+    fn is_adblock_sensitive_script_name(path: &Path) -> bool {
+        let Some(ext) = path.extension().and_then(OsStr::to_str) else {
+            return false;
+        };
+        if !(ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs")) {
+            return false;
+        }
+        let Some(stem) = path.file_stem().and_then(OsStr::to_str) else {
+            return false;
+        };
+        let normalized = stem.to_ascii_lowercase();
+        let trimmed = normalized.trim_end_matches(|ch: char| ch.is_ascii_digit());
+        ADBLOCK_SENSITIVE_SCRIPT_STEMS.contains(&trimmed)
+    }
 
     fn copy_dir_recursive(src: &Path, dst: &Path) {
         let entries = fs::read_dir(src).unwrap_or_else(|e| panic!("read_dir failed: {e}"));
@@ -511,5 +547,59 @@ mod tests {
         assert_eq!(version_json["fallbackReason"], "external-assets-mismatch");
         assert_eq!(version_json["assetHash"], hash_embedded_assets());
         assert_eq!(version_json["moltisVersion"], moltis_config::VERSION);
+    }
+
+    #[test]
+    fn adblock_sensitive_script_name_matcher_flags_known_patterns() {
+        let is_flagged = |p: &str| is_adblock_sensitive_script_name(Path::new(p));
+        assert!(is_flagged("dist/chunks/branding.js"));
+        assert!(is_flagged("dist/chunks/metrics.js"));
+        assert!(is_flagged("dist/chunks/metrics2.js"));
+        assert!(!is_flagged("dist/chunks/app-identity.js"));
+        assert!(!is_flagged("dist/chunks/chunk-a1b2c3d4.js"));
+        assert!(!is_flagged("dist/main.js"));
+        assert!(!is_flagged("dist/login.js"));
+        assert!(!is_flagged("dist/onboarding.js"));
+    }
+
+    #[test]
+    fn embedded_dist_scripts_avoid_adblock_filter_names() {
+        let dist_dir = ASSETS
+            .get_dir("dist")
+            .unwrap_or_else(|| panic!("embedded assets must include dist/"));
+
+        let mut stack: Vec<&include_dir::Dir<'_>> = vec![dist_dir];
+        let mut script_paths = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for file in dir.files() {
+                script_paths.push(file.path());
+            }
+            for sub in dir.dirs() {
+                stack.push(sub);
+            }
+        }
+
+        assert!(
+            ASSETS.get_file("dist/main.js").is_some(),
+            "dist/main.js should be embedded"
+        );
+        assert!(
+            ASSETS.get_file("dist/login.js").is_some(),
+            "dist/login.js should be embedded"
+        );
+        assert!(
+            ASSETS.get_file("dist/onboarding.js").is_some(),
+            "dist/onboarding.js should be embedded"
+        );
+
+        let flagged: Vec<String> = script_paths
+            .into_iter()
+            .filter(|path| is_adblock_sensitive_script_name(path))
+            .map(|path| path.display().to_string())
+            .collect();
+        assert!(
+            flagged.is_empty(),
+            "embedded dist scripts should not use ad-blocker-sensitive filenames: {flagged:?}"
+        );
     }
 }

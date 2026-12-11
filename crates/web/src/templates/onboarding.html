@@ -15,9 +15,13 @@
 <link rel="stylesheet" href="{{ asset_prefix }}style.css">
 </head>
 <body>
+<div id="appLoadErrorBanner" class="auth-disabled-banner" style="display:none">
+  <span>Failed to load application scripts. Check your browser extensions or ad blocker and reload.</span>
+</div>
 <div id="onboardingRoot"></div>
 <!-- E2E compat: tests locate the app via this script tag -->
 <script nonce="{{ nonce }}" type="module" src="{{ asset_prefix }}js/onboarding-app.js"></script>
-<script nonce="{{ nonce }}" type="module" src="{{ asset_prefix }}dist/onboarding.js"></script>
+<script id="onboardingEntryScript" nonce="{{ nonce }}" type="module" src="{{ asset_prefix }}dist/onboarding.js"></script>
+<script nonce="{{ nonce }}">!function(){function f(){if(window.__moltis_state)return;var b=document.getElementById("appLoadErrorBanner");if(!b)return;b.setAttribute("role","alert");b.style.display=""}var e=document.getElementById("onboardingEntryScript");if(e)e.addEventListener("error",f);document.addEventListener("DOMContentLoaded",function(){if(!window.__moltis_state)f()})}()</script>
 </body>
 </html>
