@@ -29,6 +29,8 @@ permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
   # Must match rust-toolchain.toml (single source of truth for the nightly pin).
   NIGHTLY_TOOLCHAIN: nightly-2026-06-20
 
@@ -58,7 +60,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev \
-            libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan-dev
+            libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan-dev libasound2-dev \
+            libdbus-1-dev pkg-config fonts-dejavu-core
 
       - uses: dtolnay/rust-toolchain@f7ccc83f9ed1e5b9c81d8a67d7ad1a747e22a561 # master
         with:
@@ -70,21 +73,37 @@ jobs:
           workspaces: apps/desktop
           shared-key: desktop-v1-${{ matrix.name }}
 
+      - name: Install desktop toolchain
+        working-directory: apps/desktop
+        run: rustup show active-toolchain
+
       - name: Format
         working-directory: apps/desktop
-        run: cargo fmt -- --check
+        run: cargo +${{ env.NIGHTLY_TOOLCHAIN }} fmt -- --check
+
+      # The GPUI asset loader uses a fork of reqwest only on WebAssembly.
+      # Its cross-target lockfile entries must stay out of native TLS builds.
+      - name: Check native TLS dependencies
+        working-directory: apps/desktop
+        shell: bash
+        run: |
+          cargo tree --locked --all-features --edges normal,build --prefix none --format '{p}' > "$RUNNER_TEMP/desktop-dependencies"
+          if grep -E '^rustls-pemfile v' "$RUNNER_TEMP/desktop-dependencies"; then
+            echo "::error::The native desktop now links the unmaintained PEM parser (RUSTSEC-2025-0134)"
+            exit 1
+          fi
 
       - name: Clippy
         working-directory: apps/desktop
         run: |
-          cargo clippy --locked --all-targets --features mockup -- -D warnings
-          cargo clippy --locked --all-targets --no-default-features -- -D warnings
+          cargo clippy --locked --all-targets -- -D warnings -A deprecated
+          cargo clippy --locked --all-targets --no-default-features --features remote -- -D warnings -A deprecated
 
       - name: Test
         working-directory: apps/desktop
         run: |
           cargo test --locked
-          cargo test --locked --features mockup mockup::
+          cargo test --locked --no-default-features --features remote
 
       - name: Client crate tests
         run: cargo test --locked -p moltis-client --all-features

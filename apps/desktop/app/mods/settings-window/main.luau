@@ -1,0 +1,88 @@
+-- Management pages share a native window and the running chat's provider.
+local settings_nav = use "settings-nav"
+local approval_banner = use "approval-banner"
+
+local NAV_ITEMS: { { id: string, label: string, icon: string } } = {
+	{ id = "agents", label = "Agents", icon = "bot" },
+	{ id = "projects", label = "Projects", icon = "folder-git-2" },
+	{ id = "skills", label = "Skills", icon = "sparkles" },
+	{ id = "mcp", label = "MCP Servers", icon = "plug" },
+}
+
+local INTEGRATIONS_NAV: { { id: string, label: string, icon: string } } = {
+	{ id = "channels", label = "Channels", icon = "radio" },
+	{ id = "providers", label = "LLMs & Models", icon = "layers" },
+	{ id = "crons", label = "Crons & Heartbeat", icon = "clock" },
+	{ id = "connectors", label = "Connectors", icon = "cable" },
+	{ id = "webhooks", label = "Webhooks", icon = "webhook" },
+	{ id = "hooks", label = "Hooks", icon = "wrench" },
+}
+
+local SYSTEM_NAV: { { id: string, label: string, icon: string } } = {
+	{ id = "monitoring", label = "Monitoring", icon = "activity" },
+	{ id = "logs", label = "Logs", icon = "scroll-text" },
+	{ id = "audit", label = "Network Audit", icon = "shield-check" },
+	{ id = "nodes", label = "Nodes & Sandboxes", icon = "box" },
+	{ id = "servers", label = "Servers & Connection", icon = "server" },
+}
+
+local groups = {
+	{ title = "Preferences", items = { { id = "settings", label = "General", icon = "settings" } } },
+	{ title = "Workspace", items = NAV_ITEMS },
+	{ title = "Automation & Integrations", items = INTEGRATIONS_NAV },
+	{ title = "System", items = SYSTEM_NAV },
+}
+
+return mod {
+	title = "Settings",
+	window = { size = { width = 1100, height = 760 }, min_size = { width = 780, height = 460 } },
+
+	init = function()
+		return { page = "settings" }
+	end,
+
+	update = function(state, msg)
+		if type(msg) ~= "table" then return end
+		if msg.review_session then
+			return state, {
+				{ to = "provider:moltis", msg = { select_session = msg.review_session, expected_generation = msg.generation } },
+				{ to = "shell", msg = { page = "chat" } },
+			}
+		end
+		local page = msg.page
+		for _, group in groups do
+			for _, item in group.items do
+				if item.id == page then
+					state.page = page
+					if page ~= "servers" then
+						return state, { { to = page, msg = "load" } }
+					end
+					return state
+				end
+			end
+		end
+	end,
+
+	view = function(state, app)
+		local approvals = (app.moltis and app.moltis.approvals) or {}
+		local first_approval = approvals[1]
+		return ui.column {
+			grow = true,
+			first_approval and approval_banner {
+				count = #approvals,
+				command = first_approval.command,
+				deny = { answer = first_approval.sessionKey or "main", permission = first_approval.requestId, option = "denied", expected_generation = app.moltis.generation },
+				to = "provider:moltis",
+				open = { review_session = first_approval.sessionKey or app.moltis.selected_session or "main", generation = app.moltis.generation },
+				open_to = "settings-window",
+			},
+			ui.row {
+				grow = true,
+				gap = "none",
+				settings_nav { groups = groups, selected = state.page, event = "page", scroll = true },
+				ui.column { grow = true, class = "moltis-main-pane", ui.mount(state.page) },
+			},
+			ui.row { height = 26, shrink = false, ui.mount "status" },
+		}
+	end,
+}

@@ -30,8 +30,7 @@ while IFS=$'\t' read -r lines file; do
   echo "FAIL: $rel ($lines lines > $MAX_LINES)"
   violations=$((violations + 1))
 done < <(
-  find . \( -name '*.rs' -o -name '*.ts' -o -name '*.tsx' \) \
-    -not -path './target/*' \
+  find . -type d -name target -prune -o \( -name '*.rs' -o -name '*.ts' -o -name '*.tsx' \) \
     -not -path './.claude/*' \
     -not -path './.moltis/*' \
     -not -path '*/node_modules/*' \

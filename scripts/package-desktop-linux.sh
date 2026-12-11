@@ -1,17 +1,23 @@
 #!/usr/bin/env bash
-# Build the Moltis Desktop AppImage (the gpui client in apps/desktop) with the
-# moltis daemon inside, so it needs nothing else installed: when no daemon is
-# running, the app copies the bundled one to ~/.moltis/bin and installs it as
-# a user service (systemd, or the portable supervisor without it).
+# Build the Moltis Desktop AppImage (All-in-One, with the moltis daemon inside)
+# or the Moltis Remote AppImage (lightweight Remote Assistant, no daemon) from
+# the Moonframe client in apps/desktop.
+#
+# In All-in-One mode, the app needs nothing else installed: when no daemon is
+# running, it copies the bundled binary to ~/.moltis/bin and installs it as a
+# user service (systemd, or the portable supervisor without it) so quitting the
+# app never stops moltis.
 #
 # Usage: scripts/package-desktop-linux.sh [OUTPUT_DIR]
 #
 # Environment:
+#   DESKTOP_MODE            "local" (default, All-in-One) or "remote"
+#                           (lightweight Remote Assistant, no daemon)
 #   MOLTIS_VERSION          version of the AppImage and both binaries
 #                           (default 0.1.0)
 #   DESKTOP_TARGET          cargo target triple (default: host)
-#   DESKTOP_DAEMON=0        leave the daemon out (the app then needs `moltis`
-#                           on PATH)
+#   DESKTOP_DAEMON=0        leave the daemon out (local mode only; the app then
+#                           needs `moltis` on PATH)
 #   DESKTOP_DAEMON_BIN      ship this moltis binary instead of building one
 #   DESKTOP_DAEMON_FEATURES daemon cargo features (default "portable"; release
 #                           CI adds "embedded-assets,embedded-wasm", since the
@@ -19,14 +25,35 @@
 #   APPIMAGETOOL            appimagetool to use (default: download the pinned
 #                           release and check its digest)
 #
-# Output: OUTPUT_DIR/moltis-desktop-<version>-<arch>.AppImage
+# Output:
+#   local:  OUTPUT_DIR/moltis-desktop-<version>-<arch>.AppImage
+#   remote: OUTPUT_DIR/moltis-remote-<version>-<arch>.AppImage
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${1:-$ROOT/apps/desktop/target/bundle}"
 VERSION="${MOLTIS_VERSION:-0.1.0}"
-APP_ID="org.moltis.desktop"
+MODE="${DESKTOP_MODE:-local}"
 ICONS="$ROOT/apps/macos/Assets.xcassets/AppIcon.appiconset"
+
+case "$MODE" in
+  local)
+    APP_ID="org.moltis.desktop"
+    APP_DISPLAY_NAME="Moltis"
+    IMAGE_PREFIX="moltis-desktop"
+    DESKTOP_CARGO_ARGS=()
+    ;;
+  remote)
+    APP_ID="org.moltis.remote"
+    APP_DISPLAY_NAME="Moltis Remote"
+    IMAGE_PREFIX="moltis-remote"
+    DESKTOP_CARGO_ARGS=(--no-default-features --features remote)
+    ;;
+  *)
+    echo "error: DESKTOP_MODE must be 'local' or 'remote' (got '$MODE')" >&2
+    exit 1
+    ;;
+esac
 
 if [[ "$(uname -s)" != "Linux" ]]; then
   echo "error: AppImages can only be built on Linux" >&2
@@ -56,12 +83,14 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 export MOLTIS_VERSION="$VERSION"
-echo "==> Building moltis-desktop (release${target:+, $target})"
-(cd "$ROOT/apps/desktop" && cargo build --release --locked "${target_args[@]}")
+echo "==> Building moltis-desktop ($MODE, release${target:+, $target})"
+(cd "$ROOT/apps/desktop" && cargo build --release --locked "${DESKTOP_CARGO_ARGS[@]}" "${target_args[@]}")
 desktop_bin="$(release_path "$ROOT/apps/desktop/target" moltis-desktop)"
 
 daemon=""
-if [[ -n "${DESKTOP_DAEMON_BIN:-}" ]]; then
+if [[ "$MODE" == "remote" ]]; then
+  daemon=""
+elif [[ -n "${DESKTOP_DAEMON_BIN:-}" ]]; then
   daemon="$DESKTOP_DAEMON_BIN"
 elif [[ "${DESKTOP_DAEMON:-1}" != "0" ]]; then
   export MOLTIS_BUILD_FEATURES="${DESKTOP_DAEMON_FEATURES:-portable}"
@@ -78,6 +107,8 @@ install -m 755 "$desktop_bin" "$app_dir/usr/bin/moltis-desktop"
 if [[ -n "$daemon" ]]; then
   echo "==> Bundling daemon"
   install -m 755 "$daemon" "$app_dir/usr/bin/moltis"
+elif [[ "$MODE" == "remote" ]]; then
+  echo "==> Remote Assistant build: no local daemon bundled"
 else
   echo "==> No daemon bundled: the app will need moltis on PATH"
 fi
@@ -85,7 +116,7 @@ fi
 cat > "$app_dir/usr/share/applications/$APP_ID.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
-Name=Moltis
+Name=$APP_DISPLAY_NAME
 Comment=Chat with your Moltis agents
 Exec=moltis-desktop
 Icon=$APP_ID
@@ -154,7 +185,7 @@ fetch_verified \
   "$runtime" "$runtime_sha256"
 
 mkdir -p "$OUT"
-image="$OUT/moltis-desktop-${VERSION}-${arch}.AppImage"
+image="$OUT/${IMAGE_PREFIX}-${VERSION}-${arch}.AppImage"
 # --appimage-extract-and-run: no FUSE needed to run appimagetool itself.
 ARCH="$arch" "$appimagetool" --appimage-extract-and-run --runtime-file "$runtime" \
   "$app_dir" "$image"

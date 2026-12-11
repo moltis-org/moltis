@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
-# Build "Moltis Desktop.app" (the gpui client in apps/desktop) with the moltis
-# daemon inside, so the app needs nothing else installed: when no daemon is
-# running, it installs the bundled one as a user service.
+# Build "Moltis Desktop.app" (All-in-One, with the moltis daemon inside) or
+# "Moltis Remote.app" (lightweight Remote Assistant client, no daemon) from the
+# Moonframe client in apps/desktop.
+#
+# In All-in-One mode, the app needs nothing else installed: when no local daemon
+# is running, it installs the bundled binary as a background launchd service so
+# quitting the app never stops moltis.
 #
 # Usage: scripts/package-desktop-macos.sh [OUTPUT_DIR]
 #
 # Environment:
+#   DESKTOP_MODE            "local" (default, All-in-One) or "remote"
+#                           (lightweight Remote Assistant, no daemon)
 #   MOLTIS_VERSION          version for Info.plist and both binaries
 #                           (default 0.1.0)
 #   DESKTOP_SIGN_IDENTITY   codesign identity, e.g. "Developer ID Application".
@@ -14,8 +20,8 @@
 #   DESKTOP_UNIVERSAL=1     build arm64 + x86_64 and merge them with lipo
 #   DESKTOP_TARGET          one cargo target triple (default: host); ignored
 #                           with DESKTOP_UNIVERSAL
-#   DESKTOP_DAEMON=0        leave the daemon out (the app then needs `moltis`
-#                           on PATH)
+#   DESKTOP_DAEMON=0        leave the daemon out (local mode only; the app then
+#                           needs `moltis` on PATH)
 #   DESKTOP_DAEMON_BIN      ship this moltis binary instead of building one
 #   DESKTOP_DAEMON_FEATURES daemon cargo features (default "portable"; release
 #                           CI adds "embedded-wasm" after building the WASM
@@ -27,10 +33,28 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${1:-$ROOT/apps/desktop/target/bundle}"
 VERSION="${MOLTIS_VERSION:-0.1.0}"
-BUNDLE_ID="org.moltis.desktop"
-APP="$OUT/Moltis Desktop.app"
+MODE="${DESKTOP_MODE:-local}"
 ICONS="$ROOT/apps/macos/Assets.xcassets/AppIcon.appiconset"
 DAEMON_ENTITLEMENTS="$ROOT/apps/desktop/daemon.entitlements"
+
+case "$MODE" in
+  local)
+    BUNDLE_ID="org.moltis.desktop"
+    APP_DISPLAY_NAME="Moltis"
+    APP="$OUT/Moltis Desktop.app"
+    DESKTOP_CARGO_ARGS=()
+    ;;
+  remote)
+    BUNDLE_ID="org.moltis.remote"
+    APP_DISPLAY_NAME="Moltis Remote"
+    APP="$OUT/Moltis Remote.app"
+    DESKTOP_CARGO_ARGS=(--no-default-features --features remote)
+    ;;
+  *)
+    echo "error: DESKTOP_MODE must be 'local' or 'remote' (got '$MODE')" >&2
+    exit 1
+    ;;
+esac
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "error: macOS bundles can only be built on macOS" >&2
@@ -82,11 +106,13 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 export MOLTIS_VERSION="$VERSION"
-build_binary moltis-desktop "$ROOT/apps/desktop" "$ROOT/apps/desktop/target" \
-  "$work/moltis-desktop" moltis-desktop cargo build
+build_binary "moltis-desktop ($MODE)" "$ROOT/apps/desktop" "$ROOT/apps/desktop/target" \
+  "$work/moltis-desktop" moltis-desktop cargo build "${DESKTOP_CARGO_ARGS[@]}"
 
 daemon=""
-if [[ -n "${DESKTOP_DAEMON_BIN:-}" ]]; then
+if [[ "$MODE" == "remote" ]]; then
+  daemon=""
+elif [[ -n "${DESKTOP_DAEMON_BIN:-}" ]]; then
   daemon="$DESKTOP_DAEMON_BIN"
 elif [[ "${DESKTOP_DAEMON:-1}" != "0" ]]; then
   export MOLTIS_BUILD_FEATURES="${DESKTOP_DAEMON_FEATURES:-portable}"
@@ -102,6 +128,8 @@ cp "$work/moltis-desktop" "$APP/Contents/MacOS/moltis-desktop"
 if [[ -n "$daemon" ]]; then
   echo "==> Bundling daemon"
   cp "$daemon" "$APP/Contents/MacOS/moltis"
+elif [[ "$MODE" == "remote" ]]; then
+  echo "==> Remote Assistant build: no local daemon bundled"
 else
   echo "==> No daemon bundled: the app will need moltis on PATH"
 fi
@@ -123,8 +151,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>Moltis</string>
-  <key>CFBundleDisplayName</key><string>Moltis</string>
+  <key>CFBundleName</key><string>${APP_DISPLAY_NAME}</string>
+  <key>CFBundleDisplayName</key><string>${APP_DISPLAY_NAME}</string>
   <key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
   <key>CFBundleExecutable</key><string>moltis-desktop</string>
   <key>CFBundleIconFile</key><string>Moltis</string>

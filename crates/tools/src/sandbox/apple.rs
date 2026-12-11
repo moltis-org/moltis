@@ -492,7 +492,7 @@ impl AppleContainerSandbox {
         tz: Option<&str>,
         volumes: &[String],
         resource_limits: &ResourceLimits,
-        network: NetworkPolicy,
+        network: &NetworkPolicy,
     ) -> std::result::Result<(), CreateError> {
         // In Blocked mode, inject no network env or DNS.
         // In Trusted mode, traffic routes through Moltis's host filtering proxy
@@ -925,7 +925,7 @@ impl Sandbox for AppleContainerSandbox {
                 tz,
                 &volumes,
                 &self.config.resource_limits,
-                self.config.network,
+                &self.config.network,
             )
             .await
             {
