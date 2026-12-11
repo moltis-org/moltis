@@ -973,6 +973,16 @@ loopback_http = true                # Plain HTTP on loopback binds: http://local
 # otp_self_approval = true
 # otp_cooldown_secs = 300
 
+# Example Discord account.
+# [channels.discord.my-bot]
+# token = "MTIzNDU2Nzg5..."
+# dm_policy = "allowlist"
+# allowlist = []
+# operators = []             # Exact sender IDs; privileged only in DMs with the bot.
+# stream_mode = "edit_in_place" # "off" sends only the final reply once the turn completes
+# otp_self_approval = true
+# otp_cooldown_secs = 300
+
 # Example Nostr account. Handles NIP-04/NIP-59 encrypted DMs and, when `groups`
 # is set, NIP-29 group chat on Buzz-style relays (https://github.com/block/buzz).
 # [channels.nostr.my-bot]

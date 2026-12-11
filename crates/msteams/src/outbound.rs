@@ -733,7 +733,7 @@ impl ChannelStreamOutbound for MsTeamsOutbound {
             let accounts = self.accounts.read().unwrap_or_else(|e| e.into_inner());
             match accounts.get(account_id) {
                 Some(state) => (
-                    state.config.stream_mode.clone(),
+                    state.config.stream_mode,
                     std::time::Duration::from_millis(state.config.edit_throttle_ms),
                     state.config.text_chunk_limit,
                 ),

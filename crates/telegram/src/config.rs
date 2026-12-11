@@ -10,6 +10,8 @@ use {
     serde::{Deserialize, Serialize, ser::SerializeStruct},
 };
 
+pub use moltis_channels::config_view::StreamMode;
+
 pub(crate) const DEFAULT_STREAM_PROGRESS_MAX_CHARS: usize = 3500;
 
 /// Per-channel model/provider override.
@@ -32,17 +34,6 @@ pub struct UserOverride {
     pub model_provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
-}
-
-/// How streaming responses are delivered.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum StreamMode {
-    /// Edit a placeholder message in place as tokens arrive.
-    #[default]
-    EditInPlace,
-    /// No streaming — send the final response as a single message.
-    Off,
 }
 
 /// Configuration for a single Telegram bot account.
@@ -493,7 +484,7 @@ mod tests {
         assert_eq!(redacted["agent_id"], "research");
         assert_eq!(
             redacted["stream_mode"],
-            serde_json::to_value(&cfg.stream_mode).unwrap()
+            serde_json::to_value(cfg.stream_mode).unwrap()
         );
         assert_eq!(redacted["stream_progress_max_chars"], 3500);
 

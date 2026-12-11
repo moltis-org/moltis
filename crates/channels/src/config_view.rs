@@ -29,6 +29,18 @@ pub enum UntrustedTools {
     Policy,
 }
 
+/// How a channel delivers streaming replies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamMode {
+    /// Edit a placeholder message in place as tokens arrive.
+    #[default]
+    EditInPlace,
+    /// Disable streaming and send only the final response once the turn
+    /// completes, so text written alongside tool calls never reaches the chat.
+    Off,
+}
+
 /// Typed read-only view of common channel account config fields.
 ///
 /// Each plugin's concrete config type (e.g. `TelegramAccountConfig`) implements
@@ -154,5 +166,30 @@ pub trait ChannelConfigView: Send + Sync + std::fmt::Debug {
         self.user_agent_id(user_id)
             .or_else(|| self.channel_agent_id(channel_id))
             .or_else(|| self.agent_id())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_mode_serde_round_trip() {
+        for (s, expected) in [
+            ("\"edit_in_place\"", StreamMode::EditInPlace),
+            ("\"off\"", StreamMode::Off),
+        ] {
+            let parsed: StreamMode =
+                serde_json::from_str(s).unwrap_or_else(|e| panic!("parse {s}: {e}"));
+            assert_eq!(parsed, expected);
+            let serialized = serde_json::to_string(&parsed)
+                .unwrap_or_else(|e| panic!("serialize {expected:?}: {e}"));
+            assert_eq!(serialized, s);
+        }
+    }
+
+    #[test]
+    fn stream_mode_defaults_to_edit_in_place() {
+        assert_eq!(StreamMode::default(), StreamMode::EditInPlace);
     }
 }
