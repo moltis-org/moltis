@@ -3,6 +3,8 @@
 
 mod connection;
 pub mod demo;
+mod demo_fixtures;
+mod demo_records;
 mod demo_seed;
 mod desktop;
 mod http;

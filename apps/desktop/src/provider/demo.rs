@@ -12,13 +12,14 @@ use {
         chat_event::ChatEventKind,
         client_api::{SessionEvent, SessionEventKind},
     },
+    serde::Deserialize,
     serde_json::{Value, json},
 };
 
 pub use crate::provider::demo_seed::{seed_provider_state, spawn_demo_chat_turn};
 
 use crate::{
-    provider::{demo_seed::demo_event, state::ProviderState},
+    provider::{demo_fixtures, demo_records::*, demo_seed::demo_event, state::ProviderState},
     sessions::MAIN_SESSION,
 };
 
@@ -36,37 +37,37 @@ pub fn demo_env_enabled() -> bool {
 /// Stateful in-memory store backing every RPC and REST endpoint in Demo Mode.
 pub struct DemoBackend {
     next_id: u64,
-    agents: Vec<Value>,
+    agents: Vec<Agent>,
     agent_files: HashMap<String, HashMap<String, String>>,
-    projects: Vec<Value>,
-    skills: Vec<Value>,
-    skill_repos: Vec<Value>,
-    skill_categories: Vec<Value>,
-    mcp_servers: Vec<Value>,
+    projects: Vec<Project>,
+    skills: Vec<Skill>,
+    skill_repos: Vec<SkillRepo>,
+    skill_categories: Vec<SkillCategory>,
+    mcp_servers: Vec<McpServer>,
     mcp_timeout_secs: u64,
-    channels: Vec<Value>,
-    channel_senders: Vec<Value>,
-    providers: Vec<Value>,
-    models: Vec<Value>,
-    local_models: Vec<Value>,
-    cron_jobs: Vec<Value>,
-    cron_runs: HashMap<String, Vec<Value>>,
-    heartbeat: Value,
-    heartbeat_runs: Vec<Value>,
-    connectors_accounts: Vec<Value>,
-    connectors_datasets: Vec<Value>,
-    connectors_runs: Vec<Value>,
-    webhooks: Vec<Value>,
-    webhook_deliveries: HashMap<String, Vec<Value>>,
-    hooks: Vec<Value>,
-    logs: Vec<Value>,
-    audit_entries: Vec<Value>,
-    nodes: Vec<Value>,
-    pair_requests: Vec<Value>,
-    containers: Vec<Value>,
-    cached_images: Vec<Value>,
-    env_vars: Vec<Value>,
-    api_keys: Vec<Value>,
+    channels: Vec<Channel>,
+    channel_senders: Vec<ChannelSender>,
+    providers: Vec<Provider>,
+    models: Vec<Model>,
+    local_models: Vec<LocalModel>,
+    cron_jobs: Vec<Job>,
+    cron_runs: HashMap<String, Vec<JobRun>>,
+    heartbeat: Heartbeat,
+    heartbeat_runs: Vec<HeartbeatRun>,
+    connectors_accounts: Vec<Account>,
+    connectors_datasets: Vec<Dataset>,
+    connectors_runs: Vec<SyncRun>,
+    webhooks: Vec<Webhook>,
+    webhook_deliveries: HashMap<String, Vec<Delivery>>,
+    hooks: Vec<Hook>,
+    logs: Vec<Log>,
+    audit_entries: Vec<AuditEntry>,
+    nodes: Vec<Node>,
+    pair_requests: Vec<PairRequest>,
+    containers: Vec<Container>,
+    cached_images: Vec<CachedImage>,
+    env_vars: Vec<EnvVar>,
+    api_keys: Vec<ApiKey>,
     config_toml: String,
     graphql_enabled: bool,
 }
@@ -108,153 +109,44 @@ impl DemoBackend {
         agent_files.insert("reviewer".into(), rev_files);
 
         let mut cron_runs = HashMap::new();
-        cron_runs.insert(
-            "cron-morning".into(),
-            vec![
-                json!({ "id": "run-102", "status": "ok", "startedAt": "Today 08:00", "durationMs": 4210, "summary": "Delivered 4 PR updates and 2 calendar reminders to Telegram." }),
-                json!({ "id": "run-101", "status": "ok", "startedAt": "Yesterday 08:00", "durationMs": 3890, "summary": "All systems nominal; 1 dependency alert flagged." }),
-            ],
-        );
+        cron_runs.insert("cron-morning".into(), demo_fixtures::cron_runs());
 
         let mut webhook_deliveries = HashMap::new();
-        webhook_deliveries.insert(
-            "wh-github".into(),
-            vec![
-                json!({ "id": "del-1", "status": "processed", "statusCode": 200, "receivedAt": "12m ago", "event": "pull_request.opened", "summary": "Triaged PR #418 (desktop moonframe) and posted review checklist." }),
-                json!({ "id": "del-2", "status": "processed", "statusCode": 200, "receivedAt": "2h ago", "event": "workflow_run.completed", "summary": "CI green on main (6/6 jobs)." }),
-            ],
-        );
+        webhook_deliveries.insert("wh-github".into(), demo_fixtures::webhook_deliveries());
 
         Self {
             next_id: 200,
-            agents: vec![
-                json!({ "id": "main", "name": "Moltis", "emoji": "🐙", "theme": "ocean", "is_default": true, "model": "claude-sonnet-4-5", "description": "General personal assistant & daily driver" }),
-                json!({ "id": "reviewer", "name": "Code Reviewer", "emoji": "🔍", "theme": "amber", "is_default": false, "model": "claude-opus-4-5", "description": "Deep Rust, security, and architecture reviews" }),
-                json!({ "id": "ops", "name": "Homelab Ops", "emoji": "🛡️", "theme": "emerald", "is_default": false, "model": "gpt-5.2", "description": "Infrastructure monitoring, Docker sandboxes, and backups" }),
-            ],
+            agents: demo_fixtures::agents(),
             agent_files,
-            projects: vec![
-                json!({ "id": "proj-moltis", "label": "moltis", "directory": "~/code/moltis", "system_prompt": "Rust workspace for the Moltis personal AI gateway and native Moonframe desktop client.", "auto_worktree": true, "teardown_command": "cargo check" }),
-                json!({ "id": "proj-moonframe", "label": "moonframe", "directory": "~/code/moonframe", "system_prompt": "Declarative GPUI + Luau desktop application framework.", "auto_worktree": false }),
-                json!({ "id": "proj-homelab", "label": "homelab-infra", "directory": "~/code/homelab-infra", "system_prompt": "Docker Compose, Tailscale ACLs, and WireGuard configs.", "auto_worktree": false }),
-            ],
-            skills: vec![
-                json!({ "name": "rust-review", "description": "Audit Rust crates for unwrap(), lock safety, and idiomatic patterns.", "source": "bundled", "category": "engineering", "enabled": true, "content": "# Rust Review Skill\n\nChecks for panics, `Mutex<()>` misuse, blocking calls in async code, and missing tests." }),
-                json!({ "name": "github-triage", "description": "Summarize open issues, label PRs, and draft release notes.", "source": "bundled", "category": "productivity", "enabled": true, "content": "# GitHub Triage\n\nUses the GitHub MCP server to inspect PR diffs, CI status, and review comments." }),
-                json!({ "name": "docker-sandbox", "description": "Build and troubleshoot isolated sandbox container images.", "source": "bundled", "category": "devops", "enabled": true, "content": "# Docker Sandbox\n\nHelpers for inspecting running sandbox containers and pruning stale image caches." }),
-                json!({ "name": "sql-optimizer", "description": "Analyze SQLite/Postgres EXPLAIN plans and suggest indexes.", "source": "personal", "category": "engineering", "enabled": true, "content": "# SQL Optimizer\n\nRuns `EXPLAIN QUERY PLAN` and flags full table scans." }),
-            ],
-            skill_repos: vec![
-                json!({ "source": "https://github.com/moltis-org/official-skills", "skills_count": 14, "quarantined": false, "updated_at": "2h ago" }),
-            ],
-            skill_categories: vec![
-                json!({ "category": "engineering", "enabled": true, "count": 6 }),
-                json!({ "category": "productivity", "enabled": true, "count": 5 }),
-                json!({ "category": "devops", "enabled": true, "count": 4 }),
-            ],
-            mcp_servers: vec![
-                json!({ "name": "filesystem", "transport": "stdio", "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "~/code"], "enabled": true, "state": "running", "tool_count": 5 }),
-                json!({ "name": "github", "transport": "stdio", "command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"], "enabled": true, "state": "running", "tool_count": 8 }),
-                json!({ "name": "postgres-ro", "transport": "sse", "url": "https://db-mcp.internal/sse", "enabled": false, "state": "stopped", "tool_count": 3 }),
-            ],
+            projects: demo_fixtures::projects(),
+            skills: demo_fixtures::skills(),
+            skill_repos: demo_fixtures::skill_repos(),
+            skill_categories: demo_fixtures::skill_categories(),
+            mcp_servers: demo_fixtures::mcp_servers(),
             mcp_timeout_secs: 30,
-            channels: vec![
-                json!({ "type": "telegram", "account_id": "main-bot", "status": "connected", "connected": true, "summary": "@moltis_demo_bot · DM policy: allowlist" }),
-                json!({ "type": "discord", "account_id": "eng-guild", "status": "connected", "connected": true, "summary": "Moltis Bot · 3 channels active" }),
-                json!({ "type": "slack", "account_id": "workspace", "status": "paused", "connected": false, "summary": "Socket Mode paused" }),
-            ],
-            channel_senders: vec![
-                json!({ "type": "telegram", "account_id": "main-bot", "peer_id": "tg:8841209", "sender_name": "Alex (Owner)", "allowed": true, "last_seen": "2m ago" }),
-                json!({ "type": "telegram", "account_id": "main-bot", "peer_id": "tg:4410293", "username": "demo-sender", "sender_name": "@sarah_dev", "allowed": false, "otp_pending": { "code": "482-915" }, "last_seen": "4m ago" }),
-                json!({ "type": "discord", "account_id": "eng-guild", "peer_id": "dc:9912041", "sender_name": "ops-bot", "allowed": false, "otp_pending": { "code": "731-044" }, "last_seen": "19m ago" }),
-            ],
-            providers: vec![
-                json!({ "name": "anthropic", "displayName": "Anthropic", "configured": true, "authType": "api-key", "defaultBaseUrl": "https://api.anthropic.com" }),
-                json!({ "name": "openai", "displayName": "OpenAI", "configured": true, "authType": "api-key", "defaultBaseUrl": "https://api.openai.com/v1" }),
-                json!({ "name": "github-copilot", "displayName": "GitHub Copilot", "configured": false, "authType": "oauth", "defaultBaseUrl": "https://api.githubcopilot.com" }),
-                json!({ "name": "ollama", "displayName": "Ollama (Local)", "configured": true, "authType": "api-key", "defaultBaseUrl": "http://localhost:11434" }),
-                json!({ "name": "openrouter", "displayName": "OpenRouter", "configured": false, "authType": "api-key", "defaultBaseUrl": "https://openrouter.ai/api/v1" }),
-            ],
-            models: vec![
-                json!({ "id": "claude-sonnet-4-5", "displayName": "Claude Sonnet 4.5", "provider": "anthropic", "disabled": false, "supportsTools": true, "supportsReasoning": true, "supportsVision": true }),
-                json!({ "id": "claude-opus-4-5", "displayName": "Claude Opus 4.5", "provider": "anthropic", "disabled": false, "supportsTools": true, "supportsReasoning": true, "supportsVision": true }),
-                json!({ "id": "gpt-5.2", "displayName": "GPT-5.2", "provider": "openai", "disabled": false, "supportsTools": true, "supportsReasoning": true, "supportsVision": true }),
-                json!({ "id": "o4-mini", "displayName": "o4-mini", "provider": "openai", "disabled": false, "supportsTools": true, "supportsReasoning": true, "supportsVision": false }),
-                json!({ "id": "llama-3.3-70b-local", "displayName": "Llama 3.3 70B (Local)", "provider": "ollama", "disabled": false, "supportsTools": true, "supportsReasoning": false, "supportsVision": false }),
-            ],
-            local_models: vec![
-                json!({ "id": "qwen2.5-coder-14b-q4", "name": "Qwen 2.5 Coder 14B Q4_K_M", "size_gb": 8.9, "downloaded": true }),
-                json!({ "id": "llama-3.3-70b-q4", "name": "Llama 3.3 70B Instruct Q4", "size_gb": 42.1, "downloaded": false }),
-            ],
-            cron_jobs: vec![
-                json!({ "id": "cron-morning", "name": "Morning Engineering Digest", "schedule": {"kind":"cron", "expr":"0 8 * * 1-5"}, "enabled": true, "lastRun": "Today 08:00", "lastStatus": "ok", "payload": {"kind":"agentTurn", "message":"Summarize open PRs, overnight CI failures, and today's calendar."}, "sessionTarget":"isolated" }),
-                json!({ "id": "cron-audit", "name": "Weekly Cargo Dependency Audit", "schedule": {"kind":"cron", "expr":"0 9 * * 1"}, "enabled": true, "lastRun": "Mon 09:00", "lastStatus": "ok", "payload": {"kind":"agentTurn", "message":"Run cargo audit and report any security advisories."}, "sessionTarget":"isolated" }),
-                json!({ "id": "cron-backup", "name": "Nightly Memory Snapshot", "schedule": {"kind":"cron", "expr":"30 2 * * *"}, "enabled": false, "lastRun": "3d ago", "lastStatus": "ok", "payload": {"kind":"agentTurn", "message":"Verify ~/.moltis/moltis.db backup integrity."}, "sessionTarget":"isolated" }),
-            ],
+            channels: demo_fixtures::channels(),
+            channel_senders: demo_fixtures::channel_senders(),
+            providers: demo_fixtures::providers(),
+            models: demo_fixtures::models(),
+            local_models: demo_fixtures::local_models(),
+            cron_jobs: demo_fixtures::cron_jobs(),
             cron_runs,
-            heartbeat: json!({ "enabled": true, "interval_mins": 30, "active_hours": "08:00-22:00", "last_tick": "14m ago", "deliver_to": "telegram:main-bot" }),
-            heartbeat_runs: vec![
-                json!({ "id": "hb-3", "at": "14m ago", "status": "ok", "note": "No urgent alerts; 0 failed jobs." }),
-                json!({ "id": "hb-2", "at": "44m ago", "status": "ok", "note": "Notified user of completed release build." }),
-            ],
-            connectors_accounts: vec![
-                json!({ "id": "acc-gh", "provider": "github", "label": "github.com/moltis-org", "status": "connected", "last_sync": "8m ago" }),
-                json!({ "id": "acc-lin", "provider": "linear", "label": "Moltis Engineering", "status": "connected", "last_sync": "22m ago" }),
-            ],
-            connectors_datasets: vec![
-                json!({ "id": "ds-prs", "account_id": "acc-gh", "name": "Pull Requests & Issues", "records": 412, "status": "synced", "last_sync": "8m ago" }),
-                json!({ "id": "ds-cyc", "account_id": "acc-lin", "name": "Active Cycle Tasks", "records": 38, "status": "synced", "last_sync": "22m ago" }),
-            ],
-            connectors_runs: vec![
-                json!({ "id": "crun-1", "datasetId": "ds-prs", "dataset": "Pull Requests & Issues", "status": "ok", "items": 14, "started_at": "8m ago", "duration_ms": 1420 }),
-                json!({ "id": "crun-2", "datasetId": "ds-cyc", "dataset": "Active Cycle Tasks", "status": "ok", "items": 5, "started_at": "22m ago", "duration_ms": 830 }),
-            ],
-            webhooks: vec![
-                json!({ "id": "wh-github", "name": "GitHub PR Events", "description": "Auto-triage new PRs and failed workflows", "auth_mode": "hmac-sha256", "enabled": true, "endpoint": "/api/webhooks/wh-github", "deliveries_count": 48 }),
-                json!({ "id": "wh-alerts", "name": "Grafana Homelab Alerts", "description": "Forward critical host alerts to Ops agent", "auth_mode": "bearer", "enabled": true, "endpoint": "/api/webhooks/wh-alerts", "deliveries_count": 12 }),
-            ],
+            heartbeat: demo_fixtures::heartbeat(),
+            heartbeat_runs: demo_fixtures::heartbeat_runs(),
+            connectors_accounts: demo_fixtures::connectors_accounts(),
+            connectors_datasets: demo_fixtures::connectors_datasets(),
+            connectors_runs: demo_fixtures::connectors_runs(),
+            webhooks: demo_fixtures::webhooks(),
             webhook_deliveries,
-            hooks: vec![
-                json!({ "name": "secret-guard", "source": "user", "body": "# secret-guard", "event": "before_tool_call", "enabled": true, "description": "Blocks shell commands or writes containing unredacted API keys." }),
-                json!({ "name": "memory-sync", "source": "user", "body": "# memory-sync", "event": "after_chat_final", "enabled": true, "description": "Extracts durable user preferences into MEMORY.md." }),
-                json!({ "name": "pr-notify", "source": "user", "body": "# pr-notify", "event": "after_cron_run", "enabled": false, "description": "Cross-posts cron summaries to Slack #releases." }),
-            ],
-            logs: vec![
-                json!({ "ts": "16:38:42", "level": "INFO", "target": "moltis_gateway::ws", "message": "Demo client connected (protocol v4, scopes: read/write/approvals/admin)" }),
-                json!({ "ts": "16:37:19", "level": "INFO", "target": "moltis_channels::telegram", "message": "Bot @moltis_demo_bot polling healthy (latency 42ms)" }),
-                json!({ "ts": "16:35:04", "level": "WARN", "target": "moltis_tools::exec", "message": "Command requires approval: `docker system prune --volumes -f`" }),
-                json!({ "ts": "16:31:50", "level": "DEBUG", "target": "moltis_mcp::stdio", "message": "Server `github` responded to tools/list with 8 tools in 18ms" }),
-                json!({ "ts": "16:28:11", "level": "INFO", "target": "moltis_cron::runner", "message": "Heartbeat check completed: all subsystems healthy" }),
-            ],
-            audit_entries: vec![
-                json!({ "ts": "16:38:10", "domain": "api.anthropic.com", "method": "POST", "decision": "allowed", "reason": "configured LLM provider", "agent": "Moltis" }),
-                json!({ "ts": "16:36:44", "domain": "api.github.com", "method": "GET", "decision": "allowed", "reason": "MCP github server", "agent": "Code Reviewer" }),
-                json!({ "ts": "16:34:02", "domain": "169.254.169.254", "method": "GET", "decision": "blocked", "reason": "SSRF link-local protection", "agent": "Moltis" }),
-                json!({ "ts": "16:30:18", "domain": "docs.rs", "method": "GET", "decision": "allowed", "reason": "web_fetch public HTTPS", "agent": "Moltis" }),
-            ],
-            nodes: vec![
-                json!({ "id": "node-mac", "name": "Mac Studio (Local)", "platform": "macos-arm64", "status": "online", "version": "20261206.01", "last_seen": "now" }),
-                json!({ "id": "node-pi", "name": "pi-gateway.lan", "platform": "linux-aarch64", "status": "online", "version": "20261206.01", "last_seen": "12s ago" }),
-            ],
-            pair_requests: vec![
-                json!({ "id": "pair-ipad", "device_name": "Alex's iPad Pro", "platform": "iOS", "fingerprint": "SHA256:9f2c:4e1a:88b0:c3d1", "requested_at": "3m ago" }),
-            ],
-            containers: vec![
-                json!({ "id": "ctr-rust-01", "name": "moltis-sandbox-rust", "image": "moltis/sandbox:rust-1.99", "status": "running", "memory_mb": 412, "cpu_pct": 1.8 }),
-                json!({ "id": "ctr-py-02", "name": "moltis-sandbox-py", "image": "moltis/sandbox:py313", "status": "exited", "memory_mb": 0, "cpu_pct": 0.0 }),
-            ],
-            cached_images: vec![
-                json!({ "tag": "moltis/sandbox:rust-1.99", "size_mb": 684, "created": "2d ago" }),
-                json!({ "tag": "moltis/sandbox:py313", "size_mb": 340, "created": "5d ago" }),
-            ],
-            env_vars: vec![
-                json!({ "id": "env-1", "key": "GITHUB_ORG", "masked_value": "molt****", "updated_at": "2d ago" }),
-                json!({ "id": "env-2", "key": "LINEAR_TEAM_ID", "masked_value": "ENG-****", "updated_at": "5d ago" }),
-            ],
-            api_keys: vec![
-                json!({ "id": "key-desktop", "label": "Moltis Desktop (Mac Studio)", "prefix": "mk_demo_9a2f", "scopes": ["operator.read", "operator.write", "operator.approvals", "operator.admin"], "created_at": "Today" }),
-                json!({ "id": "key-cli", "label": "moltis-ctl (Laptop)", "prefix": "mk_demo_4c10", "scopes": ["operator.read", "operator.write"], "created_at": "4d ago" }),
-            ],
+            hooks: demo_fixtures::hooks(),
+            logs: demo_fixtures::logs(),
+            audit_entries: demo_fixtures::audit_entries(),
+            nodes: demo_fixtures::nodes(),
+            pair_requests: demo_fixtures::pair_requests(),
+            containers: demo_fixtures::containers(),
+            cached_images: demo_fixtures::cached_images(),
+            env_vars: demo_fixtures::env_vars(),
+            api_keys: demo_fixtures::api_keys(),
             config_toml: "# Moltis Demo Configuration (changes stay in memory)\n\n[server]\nbind = \"127.0.0.1\"\nport = 58446\ntls = true\n\n[llm]\ndefault_model = \"claude-sonnet-4-5\"\n\n[sandbox]\nbackend = \"docker\"\nnetwork = \"restricted\"\n\n[metrics]\nenabled = true\n".into(),
             graphql_enabled: true,
         }
@@ -397,39 +289,35 @@ impl DemoBackend {
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .map_or_else(|| self.alloc_id("agent"), ToString::to_string);
-                let entry = json!({
-                    "id": id,
-                    "name": params.get("name").and_then(Value::as_str).unwrap_or("New Agent"),
-                    "emoji": params.get("emoji").and_then(Value::as_str).unwrap_or("🤖"),
-                    "theme": params.get("theme").and_then(Value::as_str).unwrap_or("slate"),
-                    "description": params.get("description").and_then(Value::as_str).unwrap_or("Custom demo persona"),
-                    "is_default": false,
-                });
-                self.agents.push(entry.clone());
-                self.agent_files.entry(id.clone()).or_default().insert(
+                let agent = Agent {
+                    id: id.clone(),
+                    name: params["name"].as_str().unwrap_or("New Agent").into(),
+                    emoji: params["emoji"].as_str().unwrap_or("🤖").into(),
+                    theme: params["theme"].as_str().unwrap_or("slate").into(),
+                    description: params["description"]
+                        .as_str()
+                        .unwrap_or("Custom demo persona")
+                        .into(),
+                    is_default: false,
+                    model: None,
+                };
+                self.agent_files.entry(id).or_default().insert(
                     "SOUL.md".into(),
-                    format!(
-                        "# {}\n\nCustom demo persona.\n",
-                        entry["name"].as_str().unwrap_or("Agent")
-                    ),
+                    format!("# {}\n\nCustom demo persona.\n", agent.name),
                 );
-                Ok(entry)
+                let response = json!(agent);
+                self.agents.push(agent);
+                Ok(response)
             },
             "agents.delete" => {
                 let id = params.get("id").and_then(Value::as_str).unwrap_or_default();
-                self.agents
-                    .retain(|a| a.get("id").and_then(Value::as_str) != Some(id));
+                self.agents.retain(|a| a.id != id);
                 Ok(json!({ "deleted": true }))
             },
             "agents.set_default" => {
                 let id = params.get("id").and_then(Value::as_str).unwrap_or_default();
                 for a in &mut self.agents {
-                    if let Some(obj) = a.as_object_mut() {
-                        obj.insert(
-                            "is_default".into(),
-                            Value::Bool(obj.get("id").and_then(Value::as_str) == Some(id)),
-                        );
-                    }
+                    a.is_default = a.id == id;
                 }
                 Ok(json!({ "ok": true }))
             },
@@ -524,19 +412,16 @@ impl DemoBackend {
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .map_or_else(|| self.alloc_id("proj"), ToString::to_string);
-                let mut entry = params.clone();
-                if let Some(obj) = entry.as_object_mut() {
-                    obj.insert("id".into(), Value::String(id.clone()));
-                }
-                self.projects
-                    .retain(|p| p.get("id").and_then(Value::as_str) != Some(id.as_str()));
-                self.projects.push(entry.clone());
-                Ok(entry)
+                let mut entry = Project::deserialize(params).map_err(|e| e.to_string())?;
+                entry.id.clone_from(&id);
+                self.projects.retain(|p| p.id != id);
+                let response = json!(entry);
+                self.projects.push(entry);
+                Ok(response)
             },
             "projects.delete" => {
                 let id = params.get("id").and_then(Value::as_str).unwrap_or_default();
-                self.projects
-                    .retain(|p| p.get("id").and_then(Value::as_str) != Some(id));
+                self.projects.retain(|p| p.id != id);
                 Ok(json!({ "deleted": true }))
             },
             "projects.context" => {
@@ -562,10 +447,8 @@ impl DemoBackend {
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
                 for c in &mut self.skill_categories {
-                    if c.get("category").and_then(Value::as_str) == Some(cat)
-                        && let Some(obj) = c.as_object_mut()
-                    {
-                        obj.insert("enabled".into(), Value::Bool(enabled));
+                    if c.category == cat {
+                        c.enabled = enabled;
                     }
                 }
                 Ok(json!({ "ok": true }))
@@ -578,8 +461,8 @@ impl DemoBackend {
                 let found = self
                     .skills
                     .iter()
-                    .find(|s| s.get("name").and_then(Value::as_str) == Some(name))
-                    .cloned()
+                    .find(|s| s.name == name)
+                    .map(|skill| json!(skill))
                     .unwrap_or_else(
                         || json!({ "name": name, "content": "# Skill\n\nNo details available." }),
                     );
@@ -596,14 +479,14 @@ impl DemoBackend {
                     .and_then(Value::as_str)
                     .unwrap_or("custom-skill");
                 let name = src.rsplit('/').next().unwrap_or(src);
-                self.skills.push(json!({
-                    "name": name,
-                    "description": format!("Installed from {src} (demo)"),
-                    "source": "clawhub",
-                    "category": "community",
-                    "enabled": true,
-                    "content": format!("# {name}\n\nInstalled in Demo Mode from `{src}`."),
-                }));
+                self.skills.push(Skill {
+                    name: name.into(),
+                    description: format!("Installed from {src} (demo)"),
+                    source: "clawhub".into(),
+                    category: "community".into(),
+                    enabled: true,
+                    content: format!("# {name}\n\nInstalled in Demo Mode from `{src}`."),
+                });
                 Ok(json!({ "installed": name }))
             },
             "skills.clawhub.search" => {
@@ -623,8 +506,7 @@ impl DemoBackend {
                     .get("source")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                self.skill_repos
-                    .retain(|r| r.get("source").and_then(Value::as_str) != Some(src));
+                self.skill_repos.retain(|r| r.source != src);
                 Ok(json!({ "ok": true }))
             },
             "skills.repos.unquarantine" | "skills.emergency_disable" => Ok(json!({ "ok": true })),
@@ -646,8 +528,10 @@ impl DemoBackend {
                         .or_insert(Value::String("running".into()));
                     obj.entry("tool_count").or_insert(json!(3));
                 }
-                self.mcp_servers.push(entry.clone());
-                Ok(entry)
+                let server = McpServer::deserialize(entry).map_err(|e| e.to_string())?;
+                let response = json!(server);
+                self.mcp_servers.push(server);
+                Ok(response)
             },
             "mcp.enable" | "mcp.disable" => {
                 let name = params
@@ -656,21 +540,14 @@ impl DemoBackend {
                     .unwrap_or_default();
                 let enable = method == "mcp.enable";
                 for s in &mut self.mcp_servers {
-                    if s.get("name").and_then(Value::as_str) == Some(name)
-                        && let Some(obj) = s.as_object_mut()
-                    {
-                        obj.insert("enabled".into(), Value::Bool(enable));
-                        obj.insert(
-                            "state".into(),
-                            Value::String(
-                                if enable {
-                                    "running"
-                                } else {
-                                    "stopped"
-                                }
-                                .into(),
-                            ),
-                        );
+                    if s.name == name {
+                        s.enabled = enable;
+                        s.state = if enable {
+                            "running"
+                        } else {
+                            "stopped"
+                        }
+                        .into();
                     }
                 }
                 Ok(json!({ "ok": true }))
@@ -681,8 +558,7 @@ impl DemoBackend {
                     .get("name")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                self.mcp_servers
-                    .retain(|s| s.get("name").and_then(Value::as_str) != Some(name));
+                self.mcp_servers.retain(|s| s.name != name);
                 Ok(json!({ "removed": true }))
             },
             "mcp.tools" => {
@@ -707,17 +583,15 @@ impl DemoBackend {
                     .get("account_id")
                     .and_then(Value::as_str)
                     .unwrap_or("new-account");
-                self.channels.retain(|c| {
-                    !(c.get("type").and_then(Value::as_str) == Some(ch_type)
-                        && c.get("account_id").and_then(Value::as_str) == Some(acct))
+                self.channels
+                    .retain(|c| !(c.channel_type == ch_type && c.account_id == acct));
+                self.channels.push(Channel {
+                    channel_type: ch_type.into(),
+                    account_id: acct.into(),
+                    status: "connected".into(),
+                    connected: true,
+                    summary: format!("{ch_type} ({acct}) configured in demo mode"),
                 });
-                self.channels.push(json!({
-                    "type": ch_type,
-                    "account_id": acct,
-                    "status": "connected",
-                    "connected": true,
-                    "summary": format!("{ch_type} ({acct}) configured in demo mode")
-                }));
                 Ok(json!({ "ok": true }))
             },
             "channels.remove" => {
@@ -729,10 +603,8 @@ impl DemoBackend {
                     .get("account_id")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                self.channels.retain(|c| {
-                    !(c.get("type").and_then(Value::as_str) == Some(ch_type)
-                        && c.get("account_id").and_then(Value::as_str) == Some(acct))
-                });
+                self.channels
+                    .retain(|c| !(c.channel_type == ch_type && c.account_id == acct));
                 Ok(json!({ "ok": true }))
             },
             "channels.retry_ownership" => Ok(json!({ "ok": true })),
@@ -741,8 +613,8 @@ impl DemoBackend {
                     .channel_senders
                     .iter()
                     .filter(|sender| {
-                        sender["type"] == params["type"]
-                            && sender["account_id"] == params["account_id"]
+                        Some(sender.channel_type.as_str()) == params["type"].as_str()
+                            && Some(sender.account_id.as_str()) == params["account_id"].as_str()
                     })
                     .collect();
                 Ok(json!({ "senders": senders }))
@@ -755,16 +627,15 @@ impl DemoBackend {
                     .unwrap_or_default();
                 let allowed = method == "channels.senders.approve";
                 for s in &mut self.channel_senders {
-                    if (s["peer_id"] == sid
-                        || s["username"]
-                            .as_str()
+                    if (s.peer_id == sid
+                        || s.username
+                            .as_deref()
                             .is_some_and(|username| username.eq_ignore_ascii_case(sid)))
-                        && s["type"] == params["type"]
-                        && s["account_id"] == params["account_id"]
-                        && let Some(obj) = s.as_object_mut()
+                        && Some(s.channel_type.as_str()) == params["type"].as_str()
+                        && Some(s.account_id.as_str()) == params["account_id"].as_str()
                     {
-                        obj.insert("allowed".into(), Value::Bool(allowed));
-                        obj.remove("otp_pending");
+                        s.allowed = allowed;
+                        s.otp_pending = None;
                     }
                 }
                 Ok(json!({ "ok": true }))
@@ -783,10 +654,8 @@ impl DemoBackend {
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 for p in &mut self.providers {
-                    if p.get("name").and_then(Value::as_str) == Some(prov)
-                        && let Some(obj) = p.as_object_mut()
-                    {
-                        obj.insert("configured".into(), Value::Bool(true));
+                    if p.name == prov {
+                        p.configured = true;
                     }
                 }
                 Ok(json!({ "saved": true }))
@@ -797,10 +666,8 @@ impl DemoBackend {
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 for p in &mut self.providers {
-                    if p.get("name").and_then(Value::as_str) == Some(prov)
-                        && let Some(obj) = p.as_object_mut()
-                    {
-                        obj.insert("configured".into(), Value::Bool(false));
+                    if p.name == prov {
+                        p.configured = false;
                     }
                 }
                 Ok(json!({ "removed": true }))
@@ -810,13 +677,16 @@ impl DemoBackend {
                     .get("name")
                     .and_then(Value::as_str)
                     .unwrap_or("custom-llm");
-                self.providers.push(json!({
-                    "name": name,
-                    "displayName": name,
-                    "configured": true,
-                    "authType": "api-key",
-                    "defaultBaseUrl": params.get("baseUrl").and_then(Value::as_str).unwrap_or("https://api.example.com/v1"),
-                }));
+                self.providers.push(Provider {
+                    name: name.into(),
+                    display_name: name.into(),
+                    configured: true,
+                    auth_type: "api-key".into(),
+                    default_base_url: params["baseUrl"]
+                        .as_str()
+                        .unwrap_or("https://api.example.com/v1")
+                        .into(),
+                });
                 Ok(json!({ "added": true }))
             },
             "providers.oauth.start" => Ok(json!({ "alreadyAuthenticated": true })),
@@ -827,10 +697,8 @@ impl DemoBackend {
                     .unwrap_or_default();
                 let disable = method == "models.disable";
                 for m in &mut self.models {
-                    if m.get("id").and_then(Value::as_str) == Some(id)
-                        && let Some(obj) = m.as_object_mut()
-                    {
-                        obj.insert("disabled".into(), Value::Bool(disable));
+                    if m.id == id {
+                        m.disabled = disable;
                     }
                 }
                 Ok(json!({ "ok": true }))
@@ -855,10 +723,15 @@ impl DemoBackend {
             "cron.list" => Ok(json!({ "jobs": self.cron_jobs })),
             "cron.add" => {
                 let id = self.alloc_id("cron");
-                let mut entry = params.clone();
-                entry["id"] = json!(id);
-                self.cron_jobs.push(entry.clone());
-                Ok(entry)
+                let mut entry = params
+                    .as_object()
+                    .ok_or("Expected cron job fields")?
+                    .clone();
+                entry.insert("id".into(), json!(id));
+                let job = Job::deserialize(Value::Object(entry)).map_err(|e| e.to_string())?;
+                let response = json!(job);
+                self.cron_jobs.push(job);
+                Ok(response)
             },
             "cron.update" => {
                 let id = params.get("id").and_then(Value::as_str).unwrap_or_default();
@@ -866,19 +739,24 @@ impl DemoBackend {
                 let job = self
                     .cron_jobs
                     .iter_mut()
-                    .find(|job| job["id"] == id)
-                    .and_then(Value::as_object_mut)
+                    .find(|job| job.id == id)
                     .ok_or("Unknown job")?;
-                job.extend(patch.clone());
+                apply_patch(job, patch)?;
                 Ok(json!({ "ok": true }))
             },
             "cron.run" => {
                 let id = params.get("id").and_then(Value::as_str).unwrap_or_default();
                 let run_id = self.alloc_id("run");
-                self.cron_runs.entry(id.into()).or_default().insert(
-                    0,
-                    json!({ "id": run_id, "status": "ok", "startedAt": "Just now", "durationMs": 1480, "summary": "Manual demo run succeeded." }),
-                );
+                self.cron_runs
+                    .entry(id.into())
+                    .or_default()
+                    .insert(0, JobRun {
+                        id: run_id.clone(),
+                        status: "ok".into(),
+                        started_at: "Just now".into(),
+                        duration_ms: 1480,
+                        summary: "Manual demo run succeeded.".into(),
+                    });
                 Ok(json!({ "ok": true, "runId": run_id }))
             },
             "cron.runs" => {
@@ -887,27 +765,24 @@ impl DemoBackend {
             },
             "cron.remove" => {
                 let id = params.get("id").and_then(Value::as_str).unwrap_or_default();
-                self.cron_jobs
-                    .retain(|j| j.get("id").and_then(Value::as_str) != Some(id));
+                self.cron_jobs.retain(|j| j.id != id);
                 Ok(json!({ "ok": true }))
             },
-            "heartbeat.status" => Ok(self.heartbeat.clone()),
+            "heartbeat.status" => Ok(json!(self.heartbeat)),
             "heartbeat.runs" => Ok(json!({ "runs": self.heartbeat_runs })),
             "heartbeat.update" => {
-                if let (Some(dst), Some(src)) = (self.heartbeat.as_object_mut(), params.as_object())
-                {
-                    for (k, v) in src {
-                        dst.insert(k.clone(), v.clone());
-                    }
-                }
-                Ok(self.heartbeat.clone())
+                let patch = params.as_object().ok_or("Missing heartbeat settings")?;
+                apply_patch(&mut self.heartbeat, patch)?;
+                Ok(json!(self.heartbeat))
             },
             "heartbeat.run" => {
                 let id = self.alloc_id("hb");
-                self.heartbeat_runs.insert(
-                    0,
-                    json!({ "id": id, "at": "Just now", "status": "ok", "note": "Manual heartbeat tick healthy." }),
-                );
+                self.heartbeat_runs.insert(0, HeartbeatRun {
+                    id,
+                    at: "Just now".into(),
+                    status: "ok".into(),
+                    note: "Manual heartbeat tick healthy.".into(),
+                });
                 Ok(json!({ "ok": true }))
             },
 
@@ -925,16 +800,22 @@ impl DemoBackend {
                 let name = params["name"].as_str().ok_or("Missing account name")?;
                 let kind = params["kind"].as_str().ok_or("Missing connector kind")?;
                 let id = self.alloc_id("account");
-                let account = json!({ "id": id, "name": name, "kind": kind });
-                self.connectors_accounts.push(account.clone());
-                Ok(account)
+                let account = Account {
+                    id,
+                    name: Some(name.into()),
+                    kind: Some(kind.into()),
+                    ..Default::default()
+                };
+                let response = json!(account);
+                self.connectors_accounts.push(account);
+                Ok(response)
             },
             "connectors.runs.list" => {
                 let dataset = params["datasetId"].as_str().ok_or("Missing datasetId")?;
                 let runs: Vec<_> = self
                     .connectors_runs
                     .iter()
-                    .filter(|run| run["datasetId"] == dataset)
+                    .filter(|run| run.dataset_id == dataset)
                     .collect();
                 Ok(json!({ "runs": runs }))
             },
@@ -943,22 +824,25 @@ impl DemoBackend {
             },
             "connectors.accounts.remove" => {
                 let id = params.get("id").and_then(Value::as_str).unwrap_or_default();
-                self.connectors_accounts
-                    .retain(|a| a.get("id").and_then(Value::as_str) != Some(id));
+                self.connectors_accounts.retain(|a| a.id != id);
                 Ok(json!({ "ok": true }))
             },
             "connectors.datasets.sync" => {
                 let id = self.alloc_id("crun");
-                self.connectors_runs.insert(
-                    0,
-                    json!({ "id": id, "datasetId": params["id"], "dataset": "Manual Sync", "status": "ok", "items": 9, "started_at": "Just now", "duration_ms": 620 }),
-                );
+                self.connectors_runs.insert(0, SyncRun {
+                    id,
+                    dataset_id: params["id"].as_str().ok_or("Missing dataset id")?.into(),
+                    dataset: "Manual Sync".into(),
+                    status: "ok".into(),
+                    items: 9,
+                    started_at: "Just now".into(),
+                    duration_ms: 620,
+                });
                 Ok(json!({ "ok": true }))
             },
             "connectors.datasets.remove" => {
                 let id = params.get("id").and_then(Value::as_str).unwrap_or_default();
-                self.connectors_datasets
-                    .retain(|d| d.get("id").and_then(Value::as_str) != Some(id));
+                self.connectors_datasets.retain(|d| d.id != id);
                 Ok(json!({ "ok": true }))
             },
 
@@ -969,34 +853,39 @@ impl DemoBackend {
             },
             "webhooks.create" => {
                 let id = self.alloc_id("wh");
-                let entry = json!({
-                    "id": id,
-                    "name": params.get("name").and_then(Value::as_str).unwrap_or("New Webhook"),
-                    "description": params.get("description").and_then(Value::as_str).unwrap_or(""),
-                    "auth_mode": params.get("authMode").or_else(|| params.get("auth_mode")).and_then(Value::as_str).unwrap_or("bearer"),
-                    "enabled": true,
-                    "endpoint": format!("/api/webhooks/{id}"),
-                    "deliveries_count": 0,
-                });
-                self.webhooks.push(entry.clone());
-                Ok(entry)
+                let entry = Webhook {
+                    endpoint: format!("/api/webhooks/{id}"),
+                    id,
+                    name: params["name"].as_str().unwrap_or("New Webhook").into(),
+                    description: params["description"].as_str().unwrap_or_default().into(),
+                    auth_mode: params
+                        .get("authMode")
+                        .or_else(|| params.get("auth_mode"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("bearer")
+                        .into(),
+                    enabled: true,
+                    deliveries_count: 0,
+                };
+                let response = json!(entry);
+                self.webhooks.push(entry);
+                Ok(response)
             },
             "webhooks.update" => {
                 let id = params.get("id").and_then(Value::as_str).unwrap_or_default();
                 let enabled = params.pointer("/patch/enabled").and_then(Value::as_bool);
                 for w in &mut self.webhooks {
-                    if w.get("id").and_then(Value::as_str) == Some(id)
-                        && let (Some(obj), Some(en)) = (w.as_object_mut(), enabled)
+                    if w.id == id
+                        && let Some(en) = enabled
                     {
-                        obj.insert("enabled".into(), Value::Bool(en));
+                        w.enabled = en;
                     }
                 }
                 Ok(json!({ "ok": true }))
             },
             "webhooks.delete" => {
                 let id = params.get("id").and_then(Value::as_str).unwrap_or_default();
-                self.webhooks
-                    .retain(|w| w.get("id").and_then(Value::as_str) != Some(id));
+                self.webhooks.retain(|w| w.id != id);
                 Ok(json!({ "ok": true }))
             },
             "webhooks.deliveries" => {
@@ -1019,10 +908,8 @@ impl DemoBackend {
                     .unwrap_or_default();
                 let enable = method == "hooks.enable";
                 for h in &mut self.hooks {
-                    if h.get("name").and_then(Value::as_str) == Some(name)
-                        && let Some(obj) = h.as_object_mut()
-                    {
-                        obj.insert("enabled".into(), Value::Bool(enable));
+                    if h.name == name {
+                        h.enabled = enable;
                     }
                 }
                 Ok(json!({ "ok": true }))
@@ -1033,9 +920,9 @@ impl DemoBackend {
                 let hook = self
                     .hooks
                     .iter_mut()
-                    .find(|hook| hook["name"] == name)
+                    .find(|hook| hook.name == name)
                     .ok_or("Unknown hook")?;
-                hook["body"] = Value::from(content);
+                hook.body = content.into();
                 Ok(json!({ "saved": true }))
             },
 
@@ -1061,22 +948,18 @@ impl DemoBackend {
             "node.pair.approve" | "node.pair.reject" => {
                 let id = params.get("id").and_then(Value::as_str).unwrap_or_default();
                 if method.ends_with("approve")
-                    && let Some(req) = self
-                        .pair_requests
-                        .iter()
-                        .find(|r| r.get("id").and_then(Value::as_str) == Some(id))
+                    && let Some(req) = self.pair_requests.iter().find(|r| r.id == id)
                 {
-                    self.nodes.push(json!({
-                        "id": id,
-                        "name": req.get("device_name").and_then(Value::as_str).unwrap_or("Paired Device"),
-                        "platform": req.get("platform").and_then(Value::as_str).unwrap_or("unknown"),
-                        "status": "online",
-                        "version": "20261206.01",
-                        "last_seen": "just paired",
-                    }));
+                    self.nodes.push(Node {
+                        id: id.into(),
+                        name: req.device_name.clone(),
+                        platform: req.platform.clone(),
+                        status: "online".into(),
+                        version: "20261206.01".into(),
+                        last_seen: "just paired".into(),
+                    });
                 }
-                self.pair_requests
-                    .retain(|r| r.get("id").and_then(Value::as_str) != Some(id));
+                self.pair_requests.retain(|r| r.id != id);
                 Ok(json!({ "ok": true }))
             },
             "device.token.revoke" => {
@@ -1084,8 +967,7 @@ impl DemoBackend {
                     .get("deviceId")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                self.nodes
-                    .retain(|n| n.get("id").and_then(Value::as_str) != Some(id));
+                self.nodes.retain(|n| n.id != id);
                 Ok(json!({ "ok": true }))
             },
             "memory.status" => Ok(
@@ -1195,12 +1077,12 @@ impl DemoBackend {
                     .and_then(Value::as_str)
                     .unwrap_or("NEW_VAR");
                 let id = self.alloc_id("env");
-                self.env_vars.push(json!({
-                    "id": id,
-                    "key": key,
-                    "masked_value": "••••••••",
-                    "updated_at": "Just now",
-                }));
+                self.env_vars.push(EnvVar {
+                    id,
+                    key: key.into(),
+                    masked_value: "••••••••".into(),
+                    updated_at: "Just now".into(),
+                });
                 (200, json!({ "saved": true }))
             },
             ("GET", "/api/auth/status") => (
@@ -1215,13 +1097,15 @@ impl DemoBackend {
                     .and_then(Value::as_str)
                     .unwrap_or("Demo Key");
                 let raw = format!("mk_demo_{id}_secret_preview");
-                self.api_keys.push(json!({
-                    "id": id,
-                    "label": label,
-                    "prefix": "mk_demo_new",
-                    "scopes": ["operator.read", "operator.write", "operator.approvals"],
-                    "created_at": "Just now",
-                }));
+                self.api_keys.push(ApiKey {
+                    id: id.clone(),
+                    label: label.into(),
+                    prefix: "mk_demo_new".into(),
+                    scopes: ["operator.read", "operator.write", "operator.approvals"]
+                        .map(String::from)
+                        .into(),
+                    created_at: "Just now".into(),
+                });
                 (200, json!({ "key": raw, "id": id }))
             },
             ("GET", "/api/tailscale/status") => (
@@ -1242,14 +1126,12 @@ impl DemoBackend {
             ("POST", "/api/restart") => (200, json!({ "restarted": true })),
             _ if method == "DELETE" && path.starts_with("/api/env/") => {
                 let id = path.trim_start_matches("/api/env/");
-                self.env_vars
-                    .retain(|e| e.get("id").and_then(Value::as_str) != Some(id));
+                self.env_vars.retain(|e| e.id != id);
                 (200, json!({ "deleted": true }))
             },
             _ if method == "DELETE" && path.starts_with("/api/auth/api-keys/") => {
                 let id = path.trim_start_matches("/api/auth/api-keys/");
-                self.api_keys
-                    .retain(|k| k.get("id").and_then(Value::as_str) != Some(id));
+                self.api_keys.retain(|k| k.id != id);
                 (200, json!({ "revoked": true }))
             },
             _ if method == "POST" && path.starts_with("/api/sandbox/containers/") => {
@@ -1257,8 +1139,7 @@ impl DemoBackend {
             },
             _ if method == "DELETE" && path.starts_with("/api/sandbox/containers/") => {
                 let id = path.trim_start_matches("/api/sandbox/containers/");
-                self.containers
-                    .retain(|c| c.get("id").and_then(Value::as_str) != Some(id));
+                self.containers.retain(|c| c.id != id);
                 (200, json!({ "deleted": true }))
             },
             _ => (200, json!({ "ok": true, "demo": true, "path": path })),
@@ -1270,6 +1151,43 @@ impl DemoBackend {
 #[cfg(test)]
 mod tests {
     use {super::*, crate::mode::AppMode};
+
+    #[test]
+    fn typed_demo_records_preserve_rpc_fields_and_reject_invalid_updates() {
+        let mut backend = DemoBackend::new();
+        let state = Arc::new(Mutex::new(ProviderState::new(AppMode::RemoteAssistant)));
+        let project = json!({"id":"demo","directory":"~/src","label":"Example","auto_worktree":true,"code_index_enabled":false,"created_at":1,"updated_at":2});
+        assert_eq!(
+            backend
+                .handle_rpc(&state, "projects.upsert", &project)
+                .unwrap(),
+            project
+        );
+        let installed = backend
+            .handle_rpc(
+                &state,
+                "mcp.add",
+                &json!({"name":"local", "transport":"stdio", "command":"example"}),
+            )
+            .unwrap();
+        assert_eq!(installed["enabled"], true);
+        assert_eq!(installed["state"], "running");
+        let before = backend.handle_rpc(&state, "cron.list", &json!({})).unwrap();
+        assert!(
+            backend
+                .handle_rpc(
+                    &state,
+                    "cron.update",
+                    &json!({"id":"cron-morning", "patch":{"name":"Changed","enabled":"invalid"}})
+                )
+                .is_err()
+        );
+        assert_eq!(
+            backend.handle_rpc(&state, "cron.list", &json!({})).unwrap(),
+            before
+        );
+        assert!(backend.handle_rpc(&state, "cron.add", &json!([])).is_err());
+    }
 
     #[test]
     fn demo_backend_handles_core_rpcs_and_http() {

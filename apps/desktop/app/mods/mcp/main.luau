@@ -127,7 +127,8 @@ return mod {
 			local req: any = { name = name, transport = state.form_transport }
 			if state.form_transport == "stdio" then
 				req.command = string.gsub(state.form_command, "^%s*(.-)%s*$", "%1")
-				req.args = parse_args(state.form_args)
+				local args = parse_args(state.form_args)
+				req.args = if #args > 0 then args else nil
 				req.env = parse_env(state.form_env)
 			else
 				req.url = string.gsub(state.form_url, "^%s*(.-)%s*$", "%1")
