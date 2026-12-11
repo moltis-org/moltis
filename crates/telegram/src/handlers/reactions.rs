@@ -86,15 +86,16 @@ pub async fn handle_message_reaction(
         },
     };
     let peer_id = user.id.0.to_string();
-    let access_granted = access::check_access(
+    let access_granted = access::check_access_with_text(
         &config,
         &chat_type,
         &peer_id,
         user.username.as_deref(),
         group_id.as_deref(),
-        // Reactions do not need a fresh mention, but all other DM/group policy
-        // and allowlist checks still apply.
+        // Reactions do not need a fresh mention or trigger word, but all other
+        // DM/group policy and allowlist checks still apply.
         true,
+        config.mention_word.as_deref(),
     )
     .is_ok();
 

@@ -13,9 +13,24 @@ pub fn check_access(
     room_id: &str,
     bot_mentioned: bool,
 ) -> Result<(), AccessDenied> {
+    check_access_with_text(config, chat_type, sender_id, room_id, bot_mentioned, None)
+}
+
+/// Determine if an inbound Matrix message should be processed, including
+/// trigger-word matching for [`MentionMode::Word`].
+pub fn check_access_with_text(
+    config: &MatrixAccountConfig,
+    chat_type: &ChatType,
+    sender_id: &str,
+    room_id: &str,
+    bot_mentioned: bool,
+    message_text: Option<&str>,
+) -> Result<(), AccessDenied> {
     match chat_type {
         ChatType::Dm => check_dm_access(config, sender_id),
-        ChatType::Group | ChatType::Channel => check_room_access(config, room_id, bot_mentioned),
+        ChatType::Group | ChatType::Channel => {
+            check_room_access(config, room_id, bot_mentioned, message_text)
+        },
     }
 }
 
@@ -40,6 +55,7 @@ fn check_room_access(
     config: &MatrixAccountConfig,
     room_id: &str,
     bot_mentioned: bool,
+    message_text: Option<&str>,
 ) -> Result<(), AccessDenied> {
     match config.room_policy {
         GroupPolicy::Disabled => Err(AccessDenied::RoomsDisabled),
@@ -60,6 +76,19 @@ fn check_room_access(
         MentionMode::None => Err(AccessDenied::MentionModeNone),
         MentionMode::Mention => {
             if bot_mentioned {
+                Ok(())
+            } else {
+                Err(AccessDenied::NotMentioned)
+            }
+        },
+        MentionMode::Word => {
+            if message_text.is_some_and(|text| {
+                gating::matches_mention_word(
+                    text,
+                    config.mention_word.as_deref(),
+                    config.mention_match,
+                )
+            }) {
                 Ok(())
             } else {
                 Err(AccessDenied::NotMentioned)
@@ -215,6 +244,37 @@ mod tests {
                 false
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn room_word_mode() {
+        let mut c = cfg();
+        c.room_policy = GroupPolicy::Open;
+        c.mention_mode = MentionMode::Word;
+        c.mention_word = Some("@Rio".into());
+
+        assert!(
+            check_access_with_text(
+                &c,
+                &ChatType::Group,
+                "@user:example.com",
+                "!room:example.com",
+                false,
+                Some("@Rio hello"),
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            check_access_with_text(
+                &c,
+                &ChatType::Group,
+                "@user:example.com",
+                "!room:example.com",
+                true,
+                Some("hello"),
+            ),
+            Err(AccessDenied::NotMentioned)
         );
     }
 }

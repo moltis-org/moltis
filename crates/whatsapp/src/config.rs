@@ -1,7 +1,7 @@
 use {
     moltis_channels::{
         config_view::{ChannelConfigView, UntrustedAudience, UntrustedTools},
-        gating::{DmPolicy, GroupPolicy, MentionMode},
+        gating::{DmPolicy, GroupPolicy, MentionMatch, MentionMode},
     },
     serde::{Deserialize, Serialize},
     std::{collections::HashMap, path::PathBuf},
@@ -63,6 +63,14 @@ pub struct WhatsAppAccountConfig {
     /// Mention activation mode for groups.
     pub mention_mode: MentionMode,
 
+    /// Trigger word matched when `mention_mode = "word"` (case-insensitive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention_word: Option<String>,
+
+    /// How `mention_word` is matched (`"start"` or `"contains"`).
+    #[serde(default)]
+    pub mention_match: MentionMatch,
+
     /// User/peer allowlist for DMs (JID user parts or phone numbers).
     pub allowlist: Vec<String>,
 
@@ -113,6 +121,8 @@ impl std::fmt::Debug for WhatsAppAccountConfig {
             .field("dm_policy", &self.dm_policy)
             .field("group_policy", &self.group_policy)
             .field("mention_mode", &self.mention_mode)
+            .field("mention_word", &self.mention_word)
+            .field("mention_match", &self.mention_match)
             .field("channel_overrides", &self.channel_overrides)
             .field("user_overrides", &self.user_overrides)
             .finish_non_exhaustive()
@@ -210,6 +220,8 @@ impl Default for WhatsAppAccountConfig {
             dm_policy: DmPolicy::default(),
             group_policy: GroupPolicy::default(),
             mention_mode: MentionMode::Always,
+            mention_word: None,
+            mention_match: MentionMatch::default(),
             allowlist: Vec::new(),
             operators: Vec::new(),
             group_allowlist: Vec::new(),
@@ -240,6 +252,8 @@ mod tests {
         assert_eq!(cfg.dm_policy, DmPolicy::Allowlist);
         assert_eq!(cfg.group_policy, GroupPolicy::Open);
         assert_eq!(cfg.mention_mode, MentionMode::Always);
+        assert!(cfg.mention_word.is_none());
+        assert_eq!(cfg.mention_match, MentionMatch::Start);
         assert!(cfg.allowlist.is_empty());
         assert!(cfg.group_allowlist.is_empty());
         assert!(cfg.otp_self_approval);
@@ -342,5 +356,20 @@ mod tests {
             cfg.resolve_agent_id("other@g.us", "missing@s.whatsapp.net"),
             Some("default-agent")
         );
+    }
+
+    #[test]
+    fn deserialize_word_mention_mode() {
+        let json = r#"{
+            "group_policy": "allowlist",
+            "group_allowlist": ["1200000000-1376649617@g.us"],
+            "mention_mode": "word",
+            "mention_word": "@Rio",
+            "mention_match": "contains"
+        }"#;
+        let cfg: WhatsAppAccountConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.mention_mode, MentionMode::Word);
+        assert_eq!(cfg.mention_word.as_deref(), Some("@Rio"));
+        assert_eq!(cfg.mention_match, MentionMatch::Contains);
     }
 }

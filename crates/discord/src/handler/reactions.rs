@@ -53,15 +53,16 @@ impl Handler {
             None
         };
         let basic_access = !added
-            || access::check_access(
+            || access::check_access_with_text(
                 &config,
                 &chat_type,
                 &user_id.to_string(),
                 username.as_deref(),
                 guild_id.as_deref(),
                 // A reaction is intentional interaction and does not need a fresh
-                // mention, while the account and guild allowlists still apply.
+                // mention or trigger word, while allowlists still apply.
                 true,
+                config.mention_word.as_deref(),
             )
             .is_ok();
         let filter_active =
