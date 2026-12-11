@@ -409,6 +409,7 @@ return mod {
 		local sender_rows: { any } = {}
 		for _, s in state.senders do
 			local ident = s.identifier or s.peer_id or s.id or ""
+			local allowlist_id = s.username or ident
 			local allowed = s.allowed == true or s.status == "approved"
 			table.insert(
 				sender_rows,
@@ -433,8 +434,8 @@ return mod {
 						},
 						s.otp_pending and s.otp_pending.code and ui.text { `Pending OTP: {s.otp_pending.code}`, size = "small", tone = "muted" },
 					},
-					not allowed and ui.button { "Approve", icon = "check", small = true, variant = "primary", msg = { approve_sender = s.username or ident, peer_id = s.peer_id } },
-					ui.button { "Deny / Revoke", icon = "x", small = true, variant = "outline", msg = { deny_sender = ident } },
+					not allowed and ui.button { "Approve", icon = "check", small = true, variant = "primary", msg = { approve_sender = allowlist_id, peer_id = s.peer_id } },
+					ui.button { "Deny / Revoke", icon = "x", small = true, variant = "outline", msg = { deny_sender = allowlist_id } },
 				}
 			)
 		end

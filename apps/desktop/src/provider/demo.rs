@@ -165,7 +165,7 @@ impl DemoBackend {
             ],
             channel_senders: vec![
                 json!({ "type": "telegram", "account_id": "main-bot", "peer_id": "tg:8841209", "sender_name": "Alex (Owner)", "allowed": true, "last_seen": "2m ago" }),
-                json!({ "type": "telegram", "account_id": "main-bot", "peer_id": "tg:4410293", "sender_name": "@sarah_dev", "allowed": false, "otp_pending": { "code": "482-915" }, "last_seen": "4m ago" }),
+                json!({ "type": "telegram", "account_id": "main-bot", "peer_id": "tg:4410293", "username": "demo-sender", "sender_name": "@sarah_dev", "allowed": false, "otp_pending": { "code": "482-915" }, "last_seen": "4m ago" }),
                 json!({ "type": "discord", "account_id": "eng-guild", "peer_id": "dc:9912041", "sender_name": "ops-bot", "allowed": false, "otp_pending": { "code": "731-044" }, "last_seen": "19m ago" }),
             ],
             providers: vec![
@@ -757,7 +757,10 @@ impl DemoBackend {
                     .unwrap_or_default();
                 let allowed = method == "channels.senders.approve";
                 for s in &mut self.channel_senders {
-                    if s.get("peer_id").and_then(Value::as_str) == Some(sid)
+                    if (s["peer_id"] == sid
+                        || s["username"]
+                            .as_str()
+                            .is_some_and(|username| username.eq_ignore_ascii_case(sid)))
                         && s["type"] == params["type"]
                         && s["account_id"] == params["account_id"]
                         && let Some(obj) = s.as_object_mut()
@@ -1302,22 +1305,29 @@ mod tests {
             .iter()
             .find(|sender| sender["otp_pending"]["code"].is_string())
             .unwrap();
-        selector["identifier"] = pending["peer_id"].clone();
-        backend
-            .handle_rpc(&state, "channels.senders.approve", &selector)
-            .unwrap();
-        let senders = backend
-            .handle_rpc(&state, "channels.senders.list", &selector)
-            .unwrap();
-        assert!(
-            senders["senders"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|sender| sender["peer_id"] == selector["identifier"]
-                    && sender["allowed"] == true
-                    && sender["otp_pending"].is_null())
-        );
+        let username = pending["username"].as_str().unwrap();
+        let peer = pending["peer_id"].as_str().unwrap();
+        selector["identifier"] = json!(username);
+        let mut approval = selector.clone();
+        approval["peer_id"] = json!(peer);
+        for (method, params, allowed) in [
+            ("channels.senders.approve", &approval, true),
+            ("channels.senders.deny", &selector, false),
+        ] {
+            backend.handle_rpc(&state, method, params).unwrap();
+            let senders = backend
+                .handle_rpc(&state, "channels.senders.list", &selector)
+                .unwrap();
+            assert!(
+                senders["senders"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|sender| sender["peer_id"] == peer
+                        && sender["allowed"] == allowed
+                        && sender["otp_pending"].is_null())
+            );
+        }
 
         let account = backend
             .handle_rpc(
