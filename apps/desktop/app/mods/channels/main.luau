@@ -242,6 +242,7 @@ return mod {
 					type = state.senders_channel.type,
 					account_id = state.senders_channel.account_id,
 					identifier = msg.approve_sender,
+					peer_id = msg.peer_id,
 				}, "ch-sender-mutated"),
 			}
 		elseif type(msg) == "table" and msg.deny_sender and state.senders_channel then
@@ -422,7 +423,7 @@ return mod {
 						ui.row {
 							align = "center",
 							gap = "small",
-							ui.text { s.display_name or s.username or ident, weight = "medium" },
+							ui.text { s.sender_name or s.username or ident, weight = "medium" },
 							ui.text { ident, size = "small", tone = "muted" },
 							ui.row {
 								class = "tag-pill",
@@ -432,7 +433,7 @@ return mod {
 						},
 						s.otp_pending and s.otp_pending.code and ui.text { `Pending OTP: {s.otp_pending.code}`, size = "small", tone = "muted" },
 					},
-					not allowed and ui.button { "Approve", icon = "check", small = true, variant = "primary", msg = { approve_sender = ident } },
+					not allowed and ui.button { "Approve", icon = "check", small = true, variant = "primary", msg = { approve_sender = s.username or ident, peer_id = s.peer_id } },
 					ui.button { "Deny / Revoke", icon = "x", small = true, variant = "outline", msg = { deny_sender = ident } },
 				}
 			)

@@ -159,14 +159,14 @@ impl DemoBackend {
             ],
             mcp_timeout_secs: 30,
             channels: vec![
-                json!({ "channel_type": "telegram", "account_id": "main-bot", "status": "connected", "connected": true, "summary": "@moltis_demo_bot · DM policy: allowlist" }),
-                json!({ "channel_type": "discord", "account_id": "eng-guild", "status": "connected", "connected": true, "summary": "Moltis Bot · 3 channels active" }),
-                json!({ "channel_type": "slack", "account_id": "workspace", "status": "paused", "connected": false, "summary": "Socket Mode paused" }),
+                json!({ "type": "telegram", "account_id": "main-bot", "status": "connected", "connected": true, "summary": "@moltis_demo_bot · DM policy: allowlist" }),
+                json!({ "type": "discord", "account_id": "eng-guild", "status": "connected", "connected": true, "summary": "Moltis Bot · 3 channels active" }),
+                json!({ "type": "slack", "account_id": "workspace", "status": "paused", "connected": false, "summary": "Socket Mode paused" }),
             ],
             channel_senders: vec![
-                json!({ "channel_type": "telegram", "account_id": "main-bot", "sender_id": "tg:8841209", "display_name": "Alex (Owner)", "status": "approved", "last_seen": "2m ago" }),
-                json!({ "channel_type": "telegram", "account_id": "main-bot", "sender_id": "tg:4410293", "display_name": "@sarah_dev", "status": "pending", "otp_pending": { "code": "482-915" }, "last_seen": "4m ago" }),
-                json!({ "channel_type": "discord", "account_id": "eng-guild", "sender_id": "dc:9912041", "display_name": "ops-bot", "status": "pending", "otp_pending": { "code": "731-044" }, "last_seen": "19m ago" }),
+                json!({ "type": "telegram", "account_id": "main-bot", "peer_id": "tg:8841209", "sender_name": "Alex (Owner)", "allowed": true, "last_seen": "2m ago" }),
+                json!({ "type": "telegram", "account_id": "main-bot", "peer_id": "tg:4410293", "sender_name": "@sarah_dev", "allowed": false, "otp_pending": { "code": "482-915" }, "last_seen": "4m ago" }),
+                json!({ "type": "discord", "account_id": "eng-guild", "peer_id": "dc:9912041", "sender_name": "ops-bot", "allowed": false, "otp_pending": { "code": "731-044" }, "last_seen": "19m ago" }),
             ],
             providers: vec![
                 json!({ "name": "anthropic", "displayName": "Anthropic", "configured": true, "authType": "api-key", "defaultBaseUrl": "https://api.anthropic.com" }),
@@ -702,7 +702,7 @@ impl DemoBackend {
             "channels.status" => Ok(json!({ "channels": self.channels })),
             "channels.add" | "channels.update" => {
                 let ch_type = params
-                    .get("channel_type")
+                    .get("type")
                     .and_then(Value::as_str)
                     .unwrap_or("telegram");
                 let acct = params
@@ -710,11 +710,11 @@ impl DemoBackend {
                     .and_then(Value::as_str)
                     .unwrap_or("new-account");
                 self.channels.retain(|c| {
-                    !(c.get("channel_type").and_then(Value::as_str) == Some(ch_type)
+                    !(c.get("type").and_then(Value::as_str) == Some(ch_type)
                         && c.get("account_id").and_then(Value::as_str) == Some(acct))
                 });
                 self.channels.push(json!({
-                    "channel_type": ch_type,
+                    "type": ch_type,
                     "account_id": acct,
                     "status": "connected",
                     "connected": true,
@@ -724,7 +724,7 @@ impl DemoBackend {
             },
             "channels.remove" => {
                 let ch_type = params
-                    .get("channel_type")
+                    .get("type")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 let acct = params
@@ -732,7 +732,7 @@ impl DemoBackend {
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 self.channels.retain(|c| {
-                    !(c.get("channel_type").and_then(Value::as_str) == Some(ch_type)
+                    !(c.get("type").and_then(Value::as_str) == Some(ch_type)
                         && c.get("account_id").and_then(Value::as_str) == Some(acct))
                 });
                 Ok(json!({ "ok": true }))
@@ -743,7 +743,7 @@ impl DemoBackend {
                     .channel_senders
                     .iter()
                     .filter(|sender| {
-                        sender["channel_type"] == params["type"]
+                        sender["type"] == params["type"]
                             && sender["account_id"] == params["account_id"]
                     })
                     .collect();
@@ -751,21 +751,19 @@ impl DemoBackend {
             },
             "channels.senders.approve" | "channels.senders.deny" => {
                 let sid = params
-                    .get("sender_id")
+                    .get("peer_id")
+                    .or_else(|| params.get("identifier"))
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let new_status = if method.ends_with("approve") {
-                    "approved"
-                } else {
-                    "denied"
-                };
+                let allowed = method == "channels.senders.approve";
                 for s in &mut self.channel_senders {
-                    if s.get("sender_id").and_then(Value::as_str) == Some(sid)
-                        && s["channel_type"] == params["type"]
+                    if s.get("peer_id").and_then(Value::as_str) == Some(sid)
+                        && s["type"] == params["type"]
                         && s["account_id"] == params["account_id"]
                         && let Some(obj) = s.as_object_mut()
                     {
-                        obj.insert("status".into(), Value::String(new_status.into()));
+                        obj.insert("allowed".into(), Value::Bool(allowed));
+                        obj.remove("otp_pending");
                     }
                 }
                 Ok(json!({ "ok": true }))
@@ -1289,6 +1287,37 @@ mod tests {
             .handle_rpc(&state, "agents.list", &json!({}))
             .unwrap();
         assert_eq!(agents["agents"].as_array().unwrap().len(), 3);
+
+        let channels = backend
+            .handle_rpc(&state, "channels.status", &json!({}))
+            .unwrap();
+        let channel = &channels["channels"][0];
+        let mut selector = json!({ "type": channel["type"], "account_id": channel["account_id"] });
+        let senders = backend
+            .handle_rpc(&state, "channels.senders.list", &selector)
+            .unwrap();
+        let pending = senders["senders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|sender| sender["otp_pending"]["code"].is_string())
+            .unwrap();
+        selector["identifier"] = pending["peer_id"].clone();
+        backend
+            .handle_rpc(&state, "channels.senders.approve", &selector)
+            .unwrap();
+        let senders = backend
+            .handle_rpc(&state, "channels.senders.list", &selector)
+            .unwrap();
+        assert!(
+            senders["senders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|sender| sender["peer_id"] == selector["identifier"]
+                    && sender["allowed"] == true
+                    && sender["otp_pending"].is_null())
+        );
 
         let account = backend
             .handle_rpc(
