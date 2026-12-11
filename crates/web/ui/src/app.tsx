@@ -2,7 +2,7 @@
 
 import { render } from "preact";
 import prettyBytes from "pretty-bytes";
-import { applyIdentityFavicon, formatPageTitle } from "./branding";
+import { applyIdentityFavicon, formatPageTitle } from "./app-identity";
 import * as _chatUi from "./chat-ui";
 import * as _codeHighlight from "./code-highlight";
 import { initHighlighter } from "./code-highlight";

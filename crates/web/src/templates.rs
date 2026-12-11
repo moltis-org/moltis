@@ -1162,4 +1162,53 @@ mod tests {
             "whatsapp".to_owned(),
         ]);
     }
+
+    #[test]
+    fn spa_templates_include_script_boot_failure_fallback() {
+        let index = IndexHtmlTemplate {
+            build_ts: "test",
+            asset_prefix: "/assets/v/test123/",
+            nonce: "test-nonce",
+            gon_json: "{}",
+            share_title: "moltis",
+            share_description: "desc",
+            share_site_name: "moltis",
+            share_image_url: SHARE_IMAGE_URL,
+            share_image_alt: "moltis",
+            routes: &SPA_ROUTES,
+        }
+        .render()
+        .unwrap();
+        assert!(index.contains("id=\"appLoadErrorBanner\""));
+        assert!(index.contains("id=\"appEntryScript\""));
+        assert!(index.contains("Failed to load application scripts."));
+        assert!(index.contains("script load failed"));
+        assert!(index.contains("nonce=\"test-nonce\""));
+
+        let login = LoginHtmlTemplate {
+            build_ts: "test",
+            asset_prefix: "/assets/v/test123/",
+            nonce: "test-nonce",
+            page_title: "moltis",
+            gon_json: "{}",
+        }
+        .render()
+        .unwrap();
+        assert!(login.contains("id=\"appLoadErrorBanner\""));
+        assert!(login.contains("id=\"loginEntryScript\""));
+        assert!(login.contains("Failed to load application scripts."));
+
+        let onboarding = OnboardingHtmlTemplate {
+            build_ts: "test",
+            asset_prefix: "/assets/v/test123/",
+            nonce: "test-nonce",
+            page_title: "moltis onboarding",
+            gon_json: "{}",
+        }
+        .render()
+        .unwrap();
+        assert!(onboarding.contains("id=\"appLoadErrorBanner\""));
+        assert!(onboarding.contains("id=\"onboardingEntryScript\""));
+        assert!(onboarding.contains("Failed to load application scripts."));
+    }
 }
