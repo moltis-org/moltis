@@ -1,6 +1,6 @@
 use super::{super::*, *};
 
-fn tool(endpoint: String) -> WebSearchTool {
+pub(super) fn tool(endpoint: String) -> WebSearchTool {
     WebSearchTool::from_config(&WebSearchConfig {
         provider: ConfigSearchProvider::Context,
         api_key: Some(Secret::new("context-test-key".into())),
