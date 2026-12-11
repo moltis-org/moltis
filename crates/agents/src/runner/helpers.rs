@@ -676,6 +676,12 @@ pub(crate) fn enforce_tool_result_context_budget(
     Ok(())
 }
 
+/// Convert a [`ToolCall::id`] into the additive `tool_call_id` hook payload
+/// field, omitting empty IDs so hook consumers never collide on an empty key.
+pub(crate) fn hook_tool_call_id(id: &str) -> Option<String> {
+    (!id.is_empty()).then(|| id.to_string())
+}
+
 pub(crate) fn channel_binding_from_tool_context(
     session_key: &str,
     tool_context: Option<&serde_json::Value>,

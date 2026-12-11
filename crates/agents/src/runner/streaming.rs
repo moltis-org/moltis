@@ -36,8 +36,8 @@ use super::{
     channel_binding_from_tool_context, dispatch_after_llm_call_hook,
     dispatch_before_agent_start_hook, empty_tool_name_retry_prompt,
     explicit_shell_command_from_user_content, find_empty_tool_name_call, finish_agent_run,
-    has_named_tool_call, instrumentation, is_substantive_answer_text, log_tool_argument_diagnostic,
-    resolve_tool_lookup,
+    has_named_tool_call, hook_tool_call_id, instrumentation, is_substantive_answer_text,
+    log_tool_argument_diagnostic, resolve_tool_lookup,
     retry::{
         RATE_LIMIT_MAX_RETRIES, is_context_window_error, next_retry_delay_ms,
         resolve_agent_max_iterations,
@@ -830,6 +830,7 @@ pub async fn run_agent_loop_streaming_with_limits(
                 let session_key = session_key_for_hooks.clone();
                 let channel_for_hooks = channel_for_hooks.clone();
                 let tc_name = resolved_name.to_string();
+                let tool_call_id = hook_tool_call_id(&tc.id);
 
                 if let Some(ref ctx) = tool_context
                     && let (Some(args_obj), Some(ctx_obj)) = (args.as_object_mut(), ctx.as_object())
@@ -915,6 +916,7 @@ pub async fn run_agent_loop_streaming_with_limits(
                             session_key: session_key.clone(),
                             tool_name: tc_name.clone(),
                             arguments: args.clone(),
+                            tool_call_id: tool_call_id.clone(),
                             channel: channel_for_hooks.clone(),
                         };
                         match hooks.dispatch(&payload).await {
@@ -973,6 +975,7 @@ pub async fn run_agent_loop_streaming_with_limits(
                                         tool_name: tc_name.clone(),
                                         success,
                                         result: Some(val.clone()),
+                                        tool_call_id,
                                         channel: channel_for_hooks.clone(),
                                     };
                                     if let Err(e) = hooks.dispatch(&payload).await {
@@ -996,6 +999,7 @@ pub async fn run_agent_loop_streaming_with_limits(
                                         tool_name: tc_name.clone(),
                                         success: false,
                                         result: None,
+                                        tool_call_id,
                                         channel: channel_for_hooks.clone(),
                                     };
                                     if let Err(e) = hooks.dispatch(&payload).await {
@@ -1092,6 +1096,7 @@ pub async fn run_agent_loop_streaming_with_limits(
                     session_key: session_key_for_hooks.clone(),
                     tool_name: sanitize_tool_name(&tc.name).into_owned(),
                     result: result.clone(),
+                    tool_call_id: hook_tool_call_id(&tc.id),
                     channel: channel_for_hooks.clone(),
                 };
                 match hooks.dispatch(&payload).await {

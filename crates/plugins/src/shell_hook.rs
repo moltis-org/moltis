@@ -478,6 +478,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shell_hook_receives_tool_call_id_on_stdin() {
+        let handler = ShellHookHandler::new(
+            "test-tool-call-id",
+            r#"INPUT=$(cat); ID=$(echo "$INPUT" | grep -o '"tool_call_id":"[^"]*"' | head -1 | cut -d'"' -f4); echo "{\"action\":\"modify\",\"data\":{\"tool_call_id\":\"$ID\"}}"  "#,
+            vec![
+                HookEvent::BeforeToolCall,
+                HookEvent::AfterToolCall,
+                HookEvent::ToolResultPersist,
+            ],
+            Duration::from_secs(5),
+            HashMap::new(),
+            None,
+        );
+        let payloads = [
+            (
+                HookEvent::BeforeToolCall,
+                HookPayload::BeforeToolCall {
+                    session_key: "test-123".into(),
+                    tool_name: "exec".into(),
+                    arguments: serde_json::json!({ "command": "pwd" }),
+                    tool_call_id: Some("call_42".into()),
+                    channel: None,
+                },
+            ),
+            (
+                HookEvent::AfterToolCall,
+                HookPayload::AfterToolCall {
+                    session_key: "test-123".into(),
+                    tool_name: "exec".into(),
+                    success: true,
+                    result: Some(serde_json::json!({ "stdout": "/tmp" })),
+                    tool_call_id: Some("call_42".into()),
+                    channel: None,
+                },
+            ),
+            (
+                HookEvent::ToolResultPersist,
+                HookPayload::ToolResultPersist {
+                    session_key: "test-123".into(),
+                    tool_name: "exec".into(),
+                    result: serde_json::json!({ "result": { "stdout": "/tmp" } }),
+                    tool_call_id: Some("call_42".into()),
+                    channel: None,
+                },
+            ),
+        ];
+        for (event, payload) in payloads {
+            let result = handler.handle(event, &payload).await.unwrap();
+            match result {
+                HookAction::ModifyPayload(v) => assert_eq!(v["tool_call_id"], "call_42"),
+                other => panic!("expected ModifyPayload for {event:?}, got: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn shell_hook_timeout() {
         let handler = ShellHookHandler::new(
             "test-timeout",
@@ -661,6 +717,7 @@ mod tests {
             session_key: "test-123".into(),
             tool_name: "exec".into(),
             arguments: serde_json::json!({ "command": "rm -rf /" }),
+            tool_call_id: None,
             channel: None,
         };
         let action = registry.dispatch(&tool_payload).await.unwrap();
@@ -702,6 +759,7 @@ mod tests {
             session_key: "test-123".into(),
             tool_name: "exec".into(),
             arguments: serde_json::json!({ "command": "id" }),
+            tool_call_id: None,
             channel: None,
         };
 
