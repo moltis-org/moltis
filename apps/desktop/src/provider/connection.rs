@@ -126,6 +126,8 @@ enum LoopAction {
     /// `moltis.toml` or `certs/ca.pem` changed on first local daemon boot).
     #[cfg(feature = "local-daemon")]
     Reconnect,
+    /// Keep the transport available for the login request until the profile changes.
+    AwaitLogin,
     /// Stop the connection supervisor (e.g. waiting on user action).
     Stop,
 }
@@ -184,28 +186,20 @@ async fn run(
                 .await
                 {
                     LoopAction::Reconnect => continue 'connect,
-                    LoopAction::Stop => return Ok(()),
+                    LoopAction::Stop | LoopAction::AwaitLogin => return Ok(()),
                     LoopAction::Continue => {},
                 }
             }
         }
 
         let mut backoff = Backoff::default();
-        #[cfg(feature = "ssh")]
-        let mut _tunnel_guard: Option<SshTunnel> = None;
 
-        let endpoint = loop {
+        let (endpoint, mut _tunnel) = loop {
             if *shutdown.borrow() || !is_current(&ctx, generation) {
                 return Ok(());
             }
             match open_transport(&profile).await {
-                Ok((endpoint, _tunnel)) => {
-                    #[cfg(feature = "ssh")]
-                    {
-                        _tunnel_guard = _tunnel;
-                    }
-                    break endpoint;
-                },
+                Ok(transport) => break transport,
                 Err(error) => {
                     let retry_in = backoff.next_delay();
                     {
@@ -263,6 +257,16 @@ async fn run(
                 client.shutdown();
                 break false;
             }
+            #[cfg(feature = "ssh")]
+            if let ClientUpdate::Disconnected { retry_in, .. } = &update
+                && _tunnel.as_mut().is_some_and(|tunnel| !tunnel.is_alive())
+            {
+                client.shutdown();
+                tokio::select! {
+                    () = tokio::time::sleep(*retry_in) => break true,
+                    _ = shutdown.changed() => break false,
+                }
+            }
             match handle_update(
                 &ctx,
                 &client,
@@ -279,6 +283,11 @@ async fn run(
                 LoopAction::Reconnect => {
                     client.shutdown();
                     break true;
+                },
+                LoopAction::AwaitLogin => {
+                    client.shutdown();
+                    let _ = shutdown.changed().await;
+                    break false;
                 },
                 LoopAction::Stop => {
                     client.shutdown();
@@ -538,6 +547,9 @@ async fn handle_update(
                 Err(_) => None,
             };
             let mut guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.generation != generation {
+                return LoopAction::Stop;
+            }
             #[cfg(feature = "local-daemon")]
             {
                 guard.local_starting_until = None;
@@ -550,7 +562,7 @@ async fn handle_update(
             };
             drop(guard);
             ctx.publish();
-            LoopAction::Stop
+            LoopAction::AwaitLogin
         },
         ClientUpdate::Event(frame) => {
             handle_event(ctx, client, generation, &frame);
@@ -723,15 +735,12 @@ async fn fetch_initial_state(
                 local_daemon::installed_service_binary(&home, &moltis_config::data_dir());
             let bundled = local_daemon::bundled_daemon().map(|m| local_daemon::service_path(&m));
             let bundled_ver = local_daemon::bundled_version();
-            match local_daemon::check_service(
+            Some(local_daemon::check_service(
                 installed.as_deref(),
                 bundled.as_deref(),
                 Some(running.as_str()),
                 bundled_ver,
-            ) {
-                ServiceCheck::Restart { running, bundled } => Some((running, bundled)),
-                ServiceCheck::Fine | ServiceCheck::Reinstall => None,
-            }
+            ))
         })
         .await
         .ok()
@@ -739,7 +748,13 @@ async fn fetch_initial_state(
         if let Some(outdated) = bundled_check {
             let mut guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.generation == generation {
-                guard.outdated = Some(outdated);
+                match outdated {
+                    ServiceCheck::Fine => {},
+                    ServiceCheck::Reinstall => guard.reinstall = true,
+                    ServiceCheck::Restart { running, bundled } => {
+                        guard.outdated = Some((running, bundled))
+                    },
+                }
             }
             drop(guard);
             ctx.publish();

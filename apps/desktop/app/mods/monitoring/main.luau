@@ -43,11 +43,11 @@ local function fmt_num(n: any): string
 	return tostring(math.floor(n))
 end
 
-local function normalize_series(points: { any }, key: string): { number }
+local function normalize_series(points: { any }, key: string, second: string?): { number }
 	local raw: { number } = {}
 	local max_v = 1
 	for _, pt in points do
-		local v = tonumber(pt[key]) or 0
+		local v = (tonumber(pt[key]) or 0) + (if second then tonumber(pt[second]) or 0 else 0)
 		table.insert(raw, v)
 		if v > max_v then
 			max_v = v
@@ -81,7 +81,7 @@ return mod {
 			state.error = nil
 			return state, load_all()
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
-			if msg.value and msg.value.connected and state.metrics == nil and not state.loading then
+			if msg.value and msg.value.connected and state.metrics == nil and not state.loading and not state.error then
 				state.loading = true
 				return state, load_all()
 			end
@@ -121,17 +121,17 @@ return mod {
 			}
 		end
 
-		local snap = (type(state.metrics) == "table" and (state.metrics.snapshot or state.metrics)) or {}
+		local snap = (state.metrics and state.metrics.categories) or {}
 		local llm = snap.llm or {}
 		local tools = snap.tools or {}
-		local sessions_stat = snap.sessions or {}
+		local sessions_stat = snap.session or {}
 
 		local total_tokens = (tonumber(llm.input_tokens) or 0) + (tonumber(llm.output_tokens) or 0)
 		local req_series = normalize_series(state.history, "llm_completions")
-		local tok_series = normalize_series(state.history, "tokens_total")
+		local tok_series = normalize_series(state.history, "llm_input_tokens", "llm_output_tokens")
 
 		local provider_rows: { any } = {}
-		local by_provider = snap.by_provider or (type(state.cost) == "table" and state.cost.by_provider) or {}
+		local by_provider = llm.by_provider or (type(state.cost) == "table" and state.cost.by_provider) or {}
 		if type(by_provider) == "table" then
 			for prov, entry in by_provider do
 				if type(entry) == "table" then
@@ -173,12 +173,12 @@ return mod {
 				},
 			},
 			state.error and ui.row { class = "error-box", ui.text { state.error, size = "small", wrap = true } },
-			ui.row {
+			state.metrics and not state.error and ui.row {
 				gap = "normal",
 				wrap = true,
 				stat_tile {
 					label = "LLM Completions",
-					value = fmt_num(llm.completions or llm.total_requests or 0),
+					value = fmt_num(llm.completions_total),
 					icon = "sparkles",
 					detail = if llm.errors and llm.errors > 0 then `{llm.errors} errors` else "Healthy",
 					width = 210,
@@ -194,7 +194,7 @@ return mod {
 				},
 				stat_tile {
 					label = "Tool Executions",
-					value = fmt_num(tools.executions or tools.total or 0),
+					value = fmt_num(tools.total),
 					icon = "wrench",
 					detail = if tools.errors and tools.errors > 0 then `{tools.errors} failed` else "No failures",
 					width = 210,

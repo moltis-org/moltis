@@ -125,6 +125,7 @@ pub struct ProviderState {
     pub endpoint: Option<Endpoint>,
     pub api_key: Option<SecretString>,
     pub daemon_version: Option<String>,
+    pub reinstall: bool,
     pub outdated: Option<(String, String)>,
     pub sessions: Sessions,
     pub transcripts: TranscriptCache,
@@ -165,6 +166,7 @@ impl ProviderState {
             endpoint: None,
             api_key: None,
             daemon_version: None,
+            reinstall: false,
             outdated: None,
             sessions: Sessions::default(),
             transcripts: TranscriptCache::default(),
@@ -199,6 +201,7 @@ impl ProviderState {
         self.endpoint = None;
         self.api_key = None;
         self.daemon_version = None;
+        self.reinstall = false;
         self.outdated = None;
         self.sessions = Sessions::default();
         self.transcripts = TranscriptCache::default();
@@ -342,6 +345,9 @@ impl ProviderState {
             .as_ref()
             .map(|ep| ep.base_url().as_str().trim_end_matches('/').to_string());
 
+        use sha2::{Digest, Sha256};
+        let mut chat_instance_id = format!("{:x}", Sha256::digest(selected_key.as_bytes()));
+        chat_instance_id.truncate(32);
         let selected_session_info = sessions.iter().find(|s| s.key == selected_key).cloned();
 
         let active_server = if self.demo {
@@ -370,12 +376,14 @@ impl ProviderState {
             "scanning_nearby": self.scanning_nearby,
             "daemon_version": self.daemon_version,
             "outdated": outdated_json,
+            "reinstall": self.reinstall,
             "web_url": web_url,
             "identity": identity_json,
             "sessions": sessions,
             "selected_session": selected_key,
             "selected_session_info": selected_session_info,
             "active_chat": active_chat,
+            "chat_instance_id": chat_instance_id,
             "models": self.models,
             "active_model": self.active_model,
             "approvals_count": self.approvals.len(),

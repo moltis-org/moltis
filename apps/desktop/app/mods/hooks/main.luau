@@ -1,4 +1,4 @@
--- Hooks workspace: inspect, enable/disable, reload, and create Moltis
+-- Hooks workspace: inspect, enable/disable, reload, and edit Moltis
 -- lifecycle hooks (shell commands triggered on gateway/agent events).
 
 type State = {
@@ -6,10 +6,7 @@ type State = {
 	hooks: { any },
 	show_form: boolean,
 	form_name: string,
-	form_desc: string,
-	form_events: string,
-	form_command: string,
-	form_priority: string,
+	content: string,
 	saving: boolean,
 	notice: string?,
 	error: string?,
@@ -17,17 +14,6 @@ type State = {
 
 local function rpc(method: string, params: any, id: string): any
 	return { to = "provider:moltis", msg = { rpc = method, params = params, id = id } }
-end
-
-local function split_csv(text: string): { string }
-	local out: { string } = {}
-	for part in string.gmatch(text, "[^,]+") do
-		local trimmed = string.gsub(part, "^%s*(.-)%s*$", "%1")
-		if trimmed ~= "" then
-			table.insert(out, trimmed)
-		end
-	end
-	return out
 end
 
 return mod {
@@ -40,10 +26,7 @@ return mod {
 			hooks = {},
 			show_form = false,
 			form_name = "",
-			form_desc = "",
-			form_events = "BeforeToolCall",
-			form_command = "",
-			form_priority = "100",
+			content = "",
 			saving = false,
 			notice = nil,
 			error = nil,
@@ -62,35 +45,18 @@ return mod {
 			end
 		elseif msg == "reload" then
 			return state, { rpc("hooks.reload", {}, "hk-mutated") }
-		elseif msg == "toggle-form" then
-			state.show_form = not state.show_form
+		elseif type(msg) == "table" and msg.edit_hook then
+			state.form_name = msg.edit_hook.name
+			state.content = msg.edit_hook.body or ""
+			state.show_form = true
 			state.error = nil
-		elseif type(msg) == "table" and msg.msg == "form-name" then
-			state.form_name = msg.value or ""
-		elseif type(msg) == "table" and msg.msg == "form-desc" then
-			state.form_desc = msg.value or ""
-		elseif type(msg) == "table" and msg.msg == "form-events" then
-			state.form_events = msg.value or ""
-		elseif type(msg) == "table" and msg.msg == "form-cmd" then
-			state.form_command = msg.value or ""
-		elseif type(msg) == "table" and msg.msg == "form-priority" then
-			state.form_priority = msg.value or ""
+		elseif msg == "cancel" then
+			state.show_form = false
+		elseif type(msg) == "table" and msg.msg == "edit-content" then
+			state.content = msg.value or ""
 		elseif msg == "save-hook" then
-			if state.form_name == "" or state.form_command == "" then
-				state.error = "Hook name and command are required"
-				return state
-			end
 			state.saving = true
-			state.error = nil
-			return state, {
-				rpc("hooks.save", {
-					name = state.form_name,
-					description = if state.form_desc ~= "" then state.form_desc else nil,
-					events = split_csv(state.form_events),
-					command = state.form_command,
-					priority = tonumber(state.form_priority) or 100,
-				}, "hk-saved"),
-			}
+			return state, { rpc("hooks.save", { name = state.form_name, content = state.content }, "hk-saved") }
 		elseif type(msg) == "table" and msg.toggle_hook then
 			local method = if msg.enabled then "hooks.enable" else "hooks.disable"
 			return state, { rpc(method, { name = msg.toggle_hook }, "hk-mutated") }
@@ -106,8 +72,7 @@ return mod {
 			if msg.ok then
 				state.show_form = false
 				state.form_name = ""
-				state.form_desc = ""
-				state.form_command = ""
+				state.content = ""
 				state.notice = "Hook saved"
 				return state, { rpc("hooks.list", {}, "hk-list") }
 			else
@@ -159,6 +124,7 @@ return mod {
 					hk.description and ui.text { hk.description, size = "small", tone = "muted", wrap = true },
 					hk.command and ui.text { hk.command, size = "small", tone = "muted", truncate = true },
 				},
+				hk.source ~= "builtin" and ui.button { "Edit", small = true, variant = "outline", msg = { edit_hook = hk } },
 				ui.button {
 					if enabled then "Disable" else "Enable",
 					small = true,
@@ -182,25 +148,17 @@ return mod {
 					ui.text { "Lifecycle event hooks that inspect, modify, or react to tool calls and messages.", size = "small", tone = "muted" },
 				},
 				ui.button { "Reload", icon = "refresh-cw", variant = "outline", msg = "reload" },
-				ui.button { if state.show_form then "Close Form" else "New Hook", icon = "plus", variant = "primary", msg = "toggle-form" },
 			},
 			state.notice and ui.row { class = "notice-ok", ui.text { state.notice, size = "small" } },
 			state.error and ui.row { class = "error-box", ui.text { state.error, size = "small", wrap = true } },
 			state.show_form and ui.column {
 				class = "page-form",
-				ui.text { "Create Lifecycle Hook", weight = "semibold" },
-				ui.row {
-					gap = "small",
-					ui.input { id = "hk-name", value = state.form_name, placeholder = "Hook slug (e.g. audit-exec)", change = "form-name", grow = true },
-					ui.input { id = "hk-prio", value = state.form_priority, placeholder = "Priority (100)", change = "form-priority", width = 120 },
-				},
-				ui.input { id = "hk-desc", value = state.form_desc, placeholder = "Description (optional)", change = "form-desc" },
-				ui.input { id = "hk-events", value = state.form_events, placeholder = "Comma-separated events (e.g. BeforeToolCall, AfterToolCall)", change = "form-events" },
-				ui.input { id = "hk-cmd", value = state.form_command, placeholder = "Shell command to run", change = "form-cmd" },
+				ui.text { state.form_name .. " / HOOK.md", weight = "semibold" },
+				ui.input { id = "hk-content", value = state.content, multiline = true, rows = 8, change = "edit-content" },
 				ui.row {
 					gap = "small",
 					ui.button { if state.saving then "Saving…" else "Save Hook", icon = "check", variant = "primary", disabled = state.saving, msg = "save-hook" },
-					ui.button { "Cancel", variant = "outline", msg = "toggle-form" },
+					ui.button { "Cancel", variant = "outline", msg = "cancel" },
 				},
 			},
 			#cards > 0 and ui.column { gap = "small", table.unpack(cards) }

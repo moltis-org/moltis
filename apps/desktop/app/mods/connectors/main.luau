@@ -8,6 +8,7 @@ type State = {
 	accounts: { any },
 	datasets: { any },
 	runs: { any },
+	run_dataset: string?,
 	show_form: boolean,
 	form_kind: string,
 	form_label: string,
@@ -26,7 +27,6 @@ local function load_all(): { any }
 		rpc("connectors.available", {}, "conn-avail"),
 		rpc("connectors.accounts.list", {}, "conn-accts"),
 		rpc("connectors.datasets.list", {}, "conn-ds"),
-		rpc("connectors.runs.list", { limit = 25 }, "conn-runs"),
 	}
 end
 
@@ -83,10 +83,10 @@ return mod {
 						rpc = "connectors.accounts.add",
 						params = {
 							kind = state.form_kind,
-							label = if state.form_label ~= "" then state.form_label else state.form_kind,
-							config = {},
+							name = if state.form_label ~= "" then state.form_label else state.form_kind,
+							enabled = true,
 						},
-						json_field = { key = "config", text = state.form_json },
+						json_params = state.form_json,
 						id = "conn-added",
 					},
 				},
@@ -95,6 +95,10 @@ return mod {
 			return state, { rpc("connectors.accounts.test", { id = msg.test_account }, "conn-tested") }
 		elseif type(msg) == "table" and msg.remove_account then
 			return state, { rpc("connectors.accounts.remove", { id = msg.remove_account }, "conn-mutated") }
+		elseif type(msg) == "table" and msg.view_runs then
+			state.run_dataset = msg.view_runs
+			state.runs = {}
+			return state, { rpc("connectors.runs.list", { datasetId = msg.view_runs, limit = 25 }, "conn-runs:" .. msg.view_runs) }
 		elseif type(msg) == "table" and msg.sync_dataset then
 			return state, { rpc("connectors.datasets.sync", { id = msg.sync_dataset }, "conn-mutated") }
 		elseif type(msg) == "table" and msg.remove_dataset then
@@ -110,11 +114,24 @@ return mod {
 			end
 		elseif type(msg) == "table" and msg.reply == "conn-ds" then
 			if msg.ok and type(msg.data) == "table" then
-				state.datasets = msg.data.datasets or msg.data
+				state.datasets = msg.data.datasets or {}
+				local selected = state.datasets[1]
+				for _, dataset in state.datasets do
+					if dataset.id == state.run_dataset then selected = dataset end
+				end
+				state.run_dataset = selected and selected.id
+				state.runs = {}
+				if selected then
+					return state, { rpc("connectors.runs.list", { datasetId = selected.id, limit = 25 }, "conn-runs:" .. selected.id) }
+				end
+			else
+				state.error = msg.error or "Failed to load datasets"
 			end
-		elseif type(msg) == "table" and msg.reply == "conn-runs" then
+		elseif type(msg) == "table" and state.run_dataset and msg.reply == "conn-runs:" .. state.run_dataset then
 			if msg.ok and type(msg.data) == "table" then
-				state.runs = msg.data.runs or msg.data
+				state.runs = msg.data.runs or {}
+			else
+				state.error = msg.error or "Failed to load sync runs"
 			end
 		elseif type(msg) == "table" and msg.reply == "conn-added" then
 			state.saving = false
@@ -159,7 +176,7 @@ return mod {
 		local kinds = if #state.available > 0 then state.available else { { id = "caldav", name = "CalDAV" }, { id = "gmail", name = "Gmail" }, { id = "himalaya", name = "Himalaya" } }
 		for _, k in kinds do
 			local id = k.id or k.kind or k.name or ""
-			table.insert(kind_chips, ui.button { k.name or id, small = true, variant = if state.form_kind == id then "primary" else "outline", msg = { pick_kind = id } })
+			table.insert(kind_chips, ui.button { k.displayName or k.name or id, small = true, variant = if state.form_kind == id then "primary" else "outline", msg = { pick_kind = id } })
 		end
 
 		local body: { any } = {}
@@ -181,6 +198,9 @@ return mod {
 				})
 			end
 		elseif state.tab == "runs" then
+			for _, dataset in state.datasets do
+				table.insert(body, ui.button { dataset.name or dataset.id, small = true, variant = if dataset.id == state.run_dataset then "primary" else "outline", msg = { view_runs = dataset.id } })
+			end
 			for _, r in state.runs do
 				table.insert(body, ui.row {
 					key = r.id or tostring(r.started_at or ""),
@@ -257,7 +277,7 @@ return mod {
 				ui.input {
 					id = "conn-json",
 					value = state.form_json,
-					placeholder = '{"url": "...", "username": "...", "password": "..."}',
+					placeholder = '{"serverUrl": "...", "username": "...", "password": "..."}',
 					multiline = true,
 					rows = 4,
 					change = "form-json",

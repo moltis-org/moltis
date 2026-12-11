@@ -28,6 +28,8 @@ type State = {
 	full_context: string?,
 	-- Share link / transient feedback
 	share_url: string?,
+	web_url: string?,
+	session_key: string?,
 	notice: string?,
 	error: string?,
 }
@@ -641,6 +643,11 @@ return mod {
 	update = function(state: State, msg: any)
 		if type(msg) == "table" and msg.topic == "provider/moltis" then
 			local m = msg.value
+			if state.web_url ~= (m and m.web_url) or state.session_key ~= (m and m.selected_session) then
+				state.share_url = nil
+			end
+			state.web_url = m and m.web_url
+			state.session_key = m and m.selected_session
 			if m and m.connected and not state.agents_loaded then
 				state.agents_loaded = true
 				return state, { { to = "provider:moltis", msg = { rpc = "agents.list", params = {}, id = "chat-agents" } } }
@@ -706,7 +713,7 @@ return mod {
 					to = "provider:moltis",
 					msg = {
 						rpc = "agents.set_session",
-						params = { agent_id = msg.set_session_agent },
+						params = { agent_id = msg.set_session_agent, session_key = state.session_key or "main" },
 						id = "chat-set-agent",
 					},
 				},
@@ -763,14 +770,21 @@ return mod {
 					msg = {
 						rpc = "sessions.share.create",
 						params = { key = msg.share_session, visibility = "public" },
-						id = "chat-share",
+						id = { share_session = msg.share_session, web_url = state.web_url },
 					},
 				},
 			}
-		elseif type(msg) == "table" and msg.reply == "chat-share" then
+		elseif type(msg) == "table" and type(msg.reply) == "table" and msg.reply.share_session then
+			if msg.reply.share_session ~= state.session_key or msg.reply.web_url ~= state.web_url then
+				return state
+			end
 			if msg.ok and type(msg.data) == "table" then
-				local path = msg.data.path or msg.data.url
-				state.share_url = if type(path) == "string" then path else "Share link created"
+				local path = msg.data.path
+				if state.web_url and type(path) == "string" and string.match(path, "^/share/[%w_-]+$") then
+					state.share_url = state.web_url .. path
+				else
+					state.error = "No share URL is available for this session"
+				end
 			else
 				state.error = msg.error or "Failed to share session"
 			end
@@ -862,22 +876,22 @@ return mod {
 		return ui.column {
 			grow = true,
 			gap = "none",
-			outdated and ui.row {
+			(outdated or m.reinstall) and ui.row {
 				class = "outdated-banner",
 				align = "center",
 				gap = "small",
 				ui.icon { name = "arrow-up-circle", size = "small" },
 				ui.text {
-					`Local daemon ({outdated.running}) is older than this app's bundled Moltis ({outdated.bundled}).`,
+					if m.reinstall then "Reinstall the local service to use this app’s bundled daemon." else `Local daemon ({outdated.running}) is older than this app's bundled Moltis ({outdated.bundled}).`,
 					size = "small",
 				},
 				ui.spacer(),
 				ui.button {
-					"Restart Daemon",
+					if m.reinstall then "Reinstall Service" else "Restart Daemon",
 					small = true,
 					variant = "outline",
 					to = "provider:moltis",
-					msg = { restart_local_daemon = true },
+					msg = if m.reinstall then { install_local_daemon = true } else { restart_local_daemon = true },
 				},
 			},
 			session_header(state, m),
@@ -885,7 +899,8 @@ return mod {
 				grow = true,
 				gap = "none",
 				agent_chat {
-					id = "moltis-" .. session_key,
+					id = m.chat_instance_id,
+					chat = session_key,
 					title = "Ask " .. agent_name,
 					placeholder = "Message " .. agent_name .. " — / for commands",
 					suggestions = {

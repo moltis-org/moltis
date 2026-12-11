@@ -148,7 +148,7 @@ return mod {
 				gap = "small",
 				align = "center",
 				wrap = true,
-				table.unpack(level_chips),
+				ui.row { gap = "small", table.unpack(level_chips) },
 				ui.input {
 					id = "lg-search",
 					value = state.search,
@@ -163,7 +163,7 @@ return mod {
 				grow = true,
 				scroll = true,
 				gap = "small",
-				#rows > 0 and table.unpack(rows) or ui.text { if state.loading then "Loading logs…" else "No log entries match.", size = "small", tone = "muted" },
+				#rows > 0 and ui.column { gap = "none", table.unpack(rows) } or ui.text { if state.loading then "Loading logs…" else "No log entries match.", size = "small", tone = "muted" },
 			},
 		}
 	end,

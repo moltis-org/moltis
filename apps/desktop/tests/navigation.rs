@@ -79,5 +79,59 @@ fn management_pages_share_a_window_while_chat_stays_mounted()
             .take_requests()
             .contains(&("shell".into(), Request::Command(Command::Activate)))
     );
+    // Exercise the real Luau updates and inspect the resulting provider messages.
+    workspace.set_host(
+        "moltis",
+        Data::map([
+            ("connected", Data::Bool(true)),
+            ("selected_session", "agent:work".into()),
+            ("chat_instance_id", "session-123".into()),
+            ("web_url", "https://example.test".into()),
+        ]),
+    );
+    workspace.take_outbox();
+    workspace.send(
+        "chat",
+        "chat",
+        Data::map([("set_session_agent", "writer".into())]),
+    );
+    let outbox = workspace.take_outbox();
+    let (_, _, request) = outbox
+        .iter()
+        .find(|(_, _, msg)| msg.get("rpc").and_then(Data::as_str) == Some("agents.set_session"))
+        .ok_or("agent switch did not send RPC")?;
+    assert_eq!(
+        request
+            .get("params")
+            .and_then(|params| params.get("session_key"))
+            .and_then(Data::as_str),
+        Some("agent:work")
+    );
+    workspace.send(
+        "hooks",
+        "hooks",
+        Data::map([(
+            "edit_hook",
+            Data::map([("name", "on-save".into()), ("body", "original".into())]),
+        )]),
+    );
+    workspace.send(
+        "hooks",
+        "hooks",
+        Data::map([("msg", "edit-content".into()), ("value", "updated".into())]),
+    );
+    workspace.send("hooks", "hooks", "save-hook".into());
+    let outbox = workspace.take_outbox();
+    let (_, _, request) = outbox
+        .iter()
+        .find(|(_, _, msg)| msg.get("rpc").and_then(Data::as_str) == Some("hooks.save"))
+        .ok_or("hook editor did not send RPC")?;
+    assert_eq!(
+        request.get("params"),
+        Some(&Data::map([
+            ("name", "on-save".into()),
+            ("content", "updated".into())
+        ]))
+    );
     Ok(())
 }

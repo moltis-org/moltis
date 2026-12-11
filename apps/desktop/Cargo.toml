@@ -78,6 +78,7 @@ reqwest         = { workspace = true }
 secrecy         = { workspace = true }
 serde           = { workspace = true }
 serde_json      = { workspace = true }
+sha2            = { workspace = true }
 thiserror       = { workspace = true }
 time            = { workspace = true }
 tokio           = { workspace = true }
@@ -96,7 +97,6 @@ keyring = { features = ["windows-native"], workspace = true }
 [dev-dependencies]
 rcgen    = { features = ["x509-parser"], workspace = true }
 rustls   = { workspace = true }
-sha2     = { workspace = true }
 tempfile = { workspace = true }
 
 [features]

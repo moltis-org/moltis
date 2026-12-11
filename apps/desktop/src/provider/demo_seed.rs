@@ -181,12 +181,16 @@ pub fn seed_provider_state(state: &mut ProviderState) {
 pub fn spawn_demo_chat_turn(
     state: Arc<Mutex<ProviderState>>,
     host: Handle,
+    generation: u64,
     chat_key: String,
     prompt: String,
 ) {
     tokio::spawn(async move {
         let (model, run_id) = {
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.demo || guard.generation != generation {
+                return;
+            }
             guard.seq += 1;
             let run_id = format!("demo-run-{}", guard.seq);
             let model = guard
@@ -201,14 +205,15 @@ pub fn spawn_demo_chat_turn(
             let think_ev = demo_event(&chat_key, Some(&run_id), ChatEventKind::Thinking);
             guard.transcripts.apply(&think_ev);
             guard.sessions.apply_chat_event(&think_ev);
+            host.publish_json(&guard.snapshot());
             (model, run_id)
         };
-        publish_snapshot(&state, &host);
 
         tokio::time::sleep(Duration::from_millis(260)).await;
         apply_live_and_publish(
             &state,
             &host,
+            generation,
             demo_event(&chat_key, Some(&run_id), ChatEventKind::ThinkingText {
                 text: format!(
                     "Analyzing request in Demo Mode: \"{prompt}\". Checking workspace tools and formulating response."
@@ -221,6 +226,7 @@ pub fn spawn_demo_chat_turn(
         apply_live_and_publish(
             &state,
             &host,
+            generation,
             demo_event(&chat_key, Some(&run_id), ChatEventKind::ToolCallStart {
                 tool_call_id: tool_id.clone(),
                 tool_name: "exec".into(),
@@ -233,6 +239,7 @@ pub fn spawn_demo_chat_turn(
         apply_live_and_publish(
             &state,
             &host,
+            generation,
             demo_event(&chat_key, Some(&run_id), ChatEventKind::ToolCallEnd {
                 tool_call_id: tool_id,
                 tool_name: "exec".into(),
@@ -248,14 +255,16 @@ pub fn spawn_demo_chat_turn(
         let lower = prompt.to_ascii_lowercase();
         if lower.contains("approv") || lower.contains("deploy") || lower.contains("delete") {
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.demo || guard.generation != generation {
+                return;
+            }
             let req_id = format!("demo-appr-{}", guard.seq);
             guard.approvals.push(ExecApprovalRequest {
                 request_id: req_id,
                 command: format!("moltis deploy --confirm \"{prompt}\""),
                 session_key: Some(chat_key.clone()),
             });
-            drop(guard);
-            publish_snapshot(&state, &host);
+            host.publish_json(&guard.snapshot());
         }
 
         let reply = format!(
@@ -266,6 +275,7 @@ pub fn spawn_demo_chat_turn(
             apply_live_and_publish(
                 &state,
                 &host,
+                generation,
                 demo_event(&chat_key, Some(&run_id), ChatEventKind::Delta { text }),
             );
             tokio::time::sleep(Duration::from_millis(28)).await;
@@ -274,6 +284,7 @@ pub fn spawn_demo_chat_turn(
         apply_live_and_publish(
             &state,
             &host,
+            generation,
             demo_event(
                 &chat_key,
                 Some(&run_id),
@@ -291,20 +302,19 @@ pub fn spawn_demo_chat_turn(
     });
 }
 
-fn publish_snapshot(state: &Arc<Mutex<ProviderState>>, host: &Handle) {
-    let snapshot = {
-        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.snapshot()
-    };
-    host.publish_json(&snapshot);
-}
-
-fn apply_live_and_publish(state: &Arc<Mutex<ProviderState>>, host: &Handle, event: ChatEvent) {
+fn apply_live_and_publish(
+    state: &Arc<Mutex<ProviderState>>,
+    host: &Handle,
+    generation: u64,
+    event: ChatEvent,
+) {
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.demo || guard.generation != generation {
+        return;
+    }
     guard.transcripts.apply(&event);
     guard.sessions.apply_chat_event(&event);
-    drop(guard);
-    publish_snapshot(state, host);
+    host.publish_json(&guard.snapshot());
 }
 
 fn seed_main_transcript(state: &mut ProviderState) {

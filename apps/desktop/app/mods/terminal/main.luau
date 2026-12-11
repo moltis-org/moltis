@@ -151,7 +151,7 @@ return mod {
 				class = "term-bar",
 				shrink = false,
 				align = "center",
-				table.unpack(tab_items),
+				ui.row { gap = "small", table.unpack(tab_items) },
 				ui.button {
 					icon = "plus",
 					small = true,

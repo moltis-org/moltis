@@ -255,7 +255,7 @@ return mod {
 			end
 		elseif type(msg) == "table" and msg.reply == "st-keys" then
 			if msg.ok and type(msg.data) == "table" then
-				state.api_keys = msg.data.keys or msg.data
+				state.api_keys = msg.data.api_keys or {}
 			end
 		elseif type(msg) == "table" and msg.reply == "st-key-created" then
 			if msg.ok and type(msg.data) == "table" then

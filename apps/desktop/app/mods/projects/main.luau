@@ -7,6 +7,7 @@ type State = {
 	projects: { any },
 	show_form: boolean,
 	editing_id: string?,
+	original: any,
 	form_id: string,
 	form_label: string,
 	form_directory: string,
@@ -106,6 +107,7 @@ return mod {
 		elseif type(msg) == "table" and msg.edit_project then
 			local p = msg.edit_project
 			state.show_form = true
+			state.original = p
 			state.editing_id = p.id
 			state.form_id = p.id or ""
 			state.form_label = p.label or p.id or ""
@@ -141,6 +143,7 @@ return mod {
 				state.error = "Directory is required"
 				return state
 			end
+			local original = if state.editing_id then state.original else {}
 			local base = string.match(dir, "([^/\\]+)/*$") or "project"
 			local id = if state.editing_id then state.editing_id else string.gsub(string.lower(base), "[^a-z0-9_-]", "-")
 			local label = if state.form_label ~= "" then state.form_label else base
@@ -149,6 +152,9 @@ return mod {
 			return state, {
 				rpc("projects.upsert", {
 					id = id,
+					created_at = original.created_at,
+					detected = original.detected == true,
+					code_index_enabled = original.code_index_enabled == true,
 					label = label,
 					directory = dir,
 					branch_prefix = if state.form_branch_prefix ~= "" then state.form_branch_prefix else nil,

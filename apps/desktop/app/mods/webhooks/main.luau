@@ -26,7 +26,7 @@ type State = {
 	error: string?,
 }
 
-local AUTH_MODES: { string } = { "none", "bearer", "github", "stripe", "linear", "gitlab_token", "static_header" }
+local AUTH_MODES: { string } = { "none", "bearer", "github_hmac_sha256", "stripe_webhook_signature", "linear_webhook_signature", "gitlab_token", "static_header" }
 
 local function rpc(method: string, params: any, id: string): any
 	return { to = "provider:moltis", msg = { rpc = method, params = params, id = id } }
@@ -194,7 +194,8 @@ return mod {
 
 		local auth_chips: { any } = {}
 		for _, mode in AUTH_MODES do
-			table.insert(auth_chips, ui.button { mode, small = true, variant = if state.form_auth_mode == mode then "primary" else "outline", msg = { pick_auth = mode } })
+			local label = if mode == "github_hmac_sha256" then "GitHub" elseif mode == "stripe_webhook_signature" then "Stripe" elseif mode == "linear_webhook_signature" then "Linear" else mode
+			table.insert(auth_chips, ui.button { label, small = true, variant = if state.form_auth_mode == mode then "primary" else "outline", msg = { pick_auth = mode } })
 		end
 
 		local cards: { any } = {}

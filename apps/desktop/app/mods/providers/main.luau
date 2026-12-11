@@ -200,11 +200,16 @@ return mod {
 			end
 		elseif type(msg) == "table" and msg.reply == "pr-oauth" then
 			if msg.ok and type(msg.data) == "table" then
-				local url = msg.data.authUrl or msg.data.url
-				state.notice = "OAuth started — complete sign-in in your browser."
-				if type(url) == "string" and url ~= "" then
+				if msg.data.alreadyAuthenticated then
+					state.notice = "Already signed in"
+					return state, load_all()
+				end
+				local url = msg.data.authUrl or msg.data.verificationUriComplete or msg.data.verificationUri
+				if type(url) == "string" and string.match(url, "^https?://") then
+					state.notice = if msg.data.userCode then "Enter code " .. msg.data.userCode .. " in your browser." else "Complete sign-in in your browser."
 					return state, { { to = "app:open", msg = url } }
 				end
+				state.error = "Provider returned no verification URL"
 			else
 				state.error = msg.error or "Could not start OAuth"
 			end

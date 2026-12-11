@@ -148,7 +148,7 @@ return mod {
 				grow = true,
 				scroll = true,
 				gap = "small",
-				#rows > 0 and table.unpack(rows) or ui.text { if state.loading then "Loading audit entries…" else "No network audit entries recorded.", size = "small", tone = "muted" },
+				#rows > 0 and ui.column { gap = "none", table.unpack(rows) } or ui.text { if state.loading then "Loading audit entries…" else "No network audit entries recorded.", size = "small", tone = "muted" },
 			},
 		}
 	end,

@@ -15,7 +15,7 @@ use {
     serde_json::{Value, json},
 };
 
-pub use super::demo_seed::{seed_provider_state, spawn_demo_chat_turn};
+pub use crate::provider::demo_seed::{seed_provider_state, spawn_demo_chat_turn};
 
 use crate::{
     provider::{demo_seed::demo_event, state::ProviderState},
@@ -206,8 +206,8 @@ impl DemoBackend {
                 json!({ "id": "ds-cyc", "account_id": "acc-lin", "name": "Active Cycle Tasks", "records": 38, "status": "synced", "last_sync": "22m ago" }),
             ],
             connectors_runs: vec![
-                json!({ "id": "crun-1", "dataset": "Pull Requests & Issues", "status": "ok", "items": 14, "started_at": "8m ago", "duration_ms": 1420 }),
-                json!({ "id": "crun-2", "dataset": "Active Cycle Tasks", "status": "ok", "items": 5, "started_at": "22m ago", "duration_ms": 830 }),
+                json!({ "id": "crun-1", "datasetId": "ds-prs", "dataset": "Pull Requests & Issues", "status": "ok", "items": 14, "started_at": "8m ago", "duration_ms": 1420 }),
+                json!({ "id": "crun-2", "datasetId": "ds-cyc", "dataset": "Active Cycle Tasks", "status": "ok", "items": 5, "started_at": "22m ago", "duration_ms": 830 }),
             ],
             webhooks: vec![
                 json!({ "id": "wh-github", "name": "GitHub PR Events", "description": "Auto-triage new PRs and failed workflows", "auth_mode": "hmac-sha256", "enabled": true, "endpoint": "/api/webhooks/wh-github", "deliveries_count": 48 }),
@@ -335,7 +335,7 @@ impl DemoBackend {
                 Ok(json!({ "key": new_key, "sessionKey": new_key }))
             },
             "sessions.share.create" => Ok(json!({
-                "url": "https://demo.moltis.local/share/demo-snapshot-8f3c",
+                "path": "/share/demo-snapshot-8f3c",
                 "token": "demo-snapshot-8f3c"
             })),
             "sessions.search" => {
@@ -808,9 +808,7 @@ impl DemoBackend {
                 }));
                 Ok(json!({ "added": true }))
             },
-            "providers.oauth.start" => {
-                Ok(json!({ "url": "https://demo.moltis.local/oauth/callback?demo=1" }))
-            },
+            "providers.oauth.start" => Ok(json!({ "alreadyAuthenticated": true })),
             "models.enable" | "models.disable" => {
                 let id = params
                     .get("modelId")
@@ -911,15 +909,31 @@ impl DemoBackend {
 
             // --- Connectors ---
             "connectors.available" => Ok(json!({
-                "providers": [
-                    { "id": "github", "name": "GitHub", "description": "Sync repositories, PRs, and issues" },
-                    { "id": "linear", "name": "Linear", "description": "Sync cycles, issues, and roadmaps" },
-                    { "id": "google-calendar", "name": "Google Calendar", "description": "Sync meetings and reminders" }
+                "connectors": [
+                    { "kind": "caldav", "name": "CalDAV" },
+                    { "kind": "gmail", "name": "Gmail" },
+                    { "kind": "himalaya", "name": "Himalaya" }
                 ]
             })),
             "connectors.accounts.list" => Ok(json!({ "accounts": self.connectors_accounts })),
             "connectors.datasets.list" => Ok(json!({ "datasets": self.connectors_datasets })),
-            "connectors.runs.list" => Ok(json!({ "runs": self.connectors_runs })),
+            "connectors.accounts.add" => {
+                let name = params["name"].as_str().ok_or("Missing account name")?;
+                let kind = params["kind"].as_str().ok_or("Missing connector kind")?;
+                let id = self.alloc_id("account");
+                let account = json!({ "id": id, "name": name, "kind": kind });
+                self.connectors_accounts.push(account.clone());
+                Ok(account)
+            },
+            "connectors.runs.list" => {
+                let dataset = params["datasetId"].as_str().ok_or("Missing datasetId")?;
+                let runs: Vec<_> = self
+                    .connectors_runs
+                    .iter()
+                    .filter(|run| run["datasetId"] == dataset)
+                    .collect();
+                Ok(json!({ "runs": runs }))
+            },
             "connectors.accounts.test" => {
                 Ok(json!({ "ok": true, "message": "Connection healthy (demo)" }))
             },
@@ -933,7 +947,7 @@ impl DemoBackend {
                 let id = self.alloc_id("crun");
                 self.connectors_runs.insert(
                     0,
-                    json!({ "id": id, "dataset": "Manual Sync", "status": "ok", "items": 9, "started_at": "Just now", "duration_ms": 620 }),
+                    json!({ "id": id, "datasetId": params["id"], "dataset": "Manual Sync", "status": "ok", "items": 9, "started_at": "Just now", "duration_ms": 620 }),
                 );
                 Ok(json!({ "ok": true }))
             },
@@ -1010,16 +1024,14 @@ impl DemoBackend {
                 Ok(json!({ "ok": true }))
             },
             "hooks.save" => {
-                let name = params
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("custom-hook");
-                self.hooks.push(json!({
-                    "name": name,
-                    "event": params.get("event").and_then(Value::as_str).unwrap_or("after_chat_final"),
-                    "enabled": true,
-                    "description": params.get("description").and_then(Value::as_str).unwrap_or("Custom lifecycle hook"),
-                }));
+                let name = params["name"].as_str().ok_or("Missing hook name")?;
+                let content = params["content"].as_str().ok_or("Missing hook content")?;
+                let hook = self
+                    .hooks
+                    .iter_mut()
+                    .find(|hook| hook["name"] == name)
+                    .ok_or("Unknown hook")?;
+                hook["body"] = Value::from(content);
                 Ok(json!({ "saved": true }))
             },
 
@@ -1113,15 +1125,16 @@ impl DemoBackend {
             ("GET", "/api/metrics") => (
                 200,
                 json!({
-                    "snapshot": {
-                        "llm": { "completions": 1428, "input_tokens": 3_830_000, "output_tokens": 990_400, "errors": 2 },
-                        "tools": { "executions": 618, "errors": 1 },
-                        "sessions": { "active": 4 },
-                        "by_provider": {
-                            "anthropic": { "input_tokens": 2_410_000, "output_tokens": 620_000, "completions": 912 },
-                            "openai": { "input_tokens": 1_180_000, "output_tokens": 310_400, "completions": 384 },
-                            "ollama": { "input_tokens": 240_000, "output_tokens": 60_000, "completions": 132 }
-                        }
+                    "categories": {
+                        "llm": { "completions_total": 1428, "input_tokens": 3_830_000, "output_tokens": 990_400, "errors": 2,
+                            "by_provider": {
+                                "anthropic": { "input_tokens": 2_410_000, "output_tokens": 620_000, "completions": 912 },
+                                "openai": { "input_tokens": 1_180_000, "output_tokens": 310_400, "completions": 384 },
+                                "ollama": { "input_tokens": 240_000, "output_tokens": 60_000, "completions": 132 }
+                            }
+                        },
+                        "tools": { "total": 618, "errors": 1 },
+                        "session": { "active": 4 }
                     }
                 }),
             ),
@@ -1150,7 +1163,7 @@ impl DemoBackend {
                     .iter()
                     .enumerate()
                     .map(|(i, (reqs, toks))| {
-                        json!({ "ts": i, "llm_completions": reqs, "tokens_total": toks })
+                        json!({ "ts": i, "llm_completions": reqs, "llm_input_tokens": toks * 3 / 4, "llm_output_tokens": toks / 4 })
                     })
                     .collect();
                 (200, json!({ "points": points }))
@@ -1190,7 +1203,7 @@ impl DemoBackend {
                 200,
                 json!({ "has_password": true, "passkeys_count": 1, "api_keys_count": self.api_keys.len() }),
             ),
-            ("GET", "/api/auth/api-keys") => (200, json!({ "keys": self.api_keys })),
+            ("GET", "/api/auth/api-keys") => (200, json!({ "api_keys": self.api_keys })),
             ("POST", "/api/auth/api-keys") => {
                 let id = self.alloc_id("key");
                 let label = body
@@ -1272,9 +1285,60 @@ mod tests {
             .unwrap();
         assert_eq!(agents["agents"].as_array().unwrap().len(), 3);
 
+        let account = backend
+            .handle_rpc(
+                &state,
+                "connectors.accounts.add",
+                &json!({"kind":"caldav","name":"Work","password":"demo-only"}),
+            )
+            .unwrap();
+        assert_eq!(account["name"], "Work");
+        assert!(account.get("password").is_none());
+        let runs = backend
+            .handle_rpc(
+                &state,
+                "connectors.runs.list",
+                &json!({"datasetId":"ds-prs"}),
+            )
+            .unwrap();
+        assert_eq!(runs["runs"].as_array().unwrap().len(), 1);
+        assert!(
+            backend
+                .handle_rpc(&state, "connectors.runs.list", &json!({}))
+                .is_err()
+        );
+        backend
+            .handle_rpc(
+                &state,
+                "hooks.save",
+                &json!({"name":"memory-sync","content":"Edited instructions"}),
+            )
+            .unwrap();
+        assert!(
+            backend
+                .handle_rpc(
+                    &state,
+                    "hooks.save",
+                    &json!({"name":"unknown","content":"test"})
+                )
+                .is_err()
+        );
+        let hooks = backend
+            .handle_rpc(&state, "hooks.list", &json!({}))
+            .unwrap();
+        assert!(
+            hooks["hooks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hook| hook["body"] == "Edited instructions")
+        );
+        let (_, keys) = backend.handle_http("GET", "/api/auth/api-keys", None);
+        assert!(keys["api_keys"].is_array());
+
         let (status, metrics) = backend.handle_http("GET", "/api/metrics", None);
         assert_eq!(status, 200);
-        assert_eq!(metrics["snapshot"]["llm"]["completions"], 1428);
+        assert_eq!(metrics["categories"]["llm"]["completions_total"], 1428);
 
         let (status, history) = backend.handle_http("GET", "/api/metrics/history", None);
         assert_eq!(status, 200);

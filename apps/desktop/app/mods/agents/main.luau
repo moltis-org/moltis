@@ -486,6 +486,7 @@ return mod {
 			state.saving = true
 			state.error = nil
 			local id = if state.editing_id then state.editing_id else string.gsub(string.lower(state.form_id ~= "" and state.form_id or state.form_name), "[^a-z0-9_-]", "-")
+			state.form_id = id
 			local method = if state.editing_id then "agents.update" else "agents.create"
 			return state, {
 				rpc(method, {
@@ -583,6 +584,8 @@ return mod {
 			else
 				state.error = msg.error or "Failed to save agent"
 			end
+		elseif type(msg) == "table" and msg.reply == "ag-soul" and not msg.ok then
+			state.error = msg.error or "Agent saved, but SOUL.md could not be saved"
 		elseif type(msg) == "table" and msg.reply == "ag-mutated" then
 			if msg.ok then
 				state.notice = "Updated agents"
