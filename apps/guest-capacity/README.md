@@ -1,0 +1,13 @@
+# Host guest admission
+
+This Swift package provides guest admission for a macOS 13 or newer virtual computer supervisor. For ordinary chat, skip guest admission. For a computer request, pass the session ID, whether it needs macOS, the capabilities it requires, and a preference-ordered list of installed guests. Verify capabilities against the image and its guest agent before offering it. A Linux image with a browser can serve a browser-only task while both Mac slots are occupied.
+
+All participating helpers for the same user open `<moltis data_dir>/guest-capacity` with the same positive headroom setting. Each guest has a stable host-wide ID. For Linux, use the candidate provided by `LinuxGuest`. Configure CPU count, memory and host headroom explicitly while hardware measurements are pending.
+
+Call `GuestLeaseStore.reserve(_:candidates:sample:)` before installation or boot. Inside the sample closure, obtain the count of **external** running or starting Mac guests, including guests from other apps and users, and call `HostCapacity.read(externalMacGuests:)`. Pass nil if that count is unavailable. Apple Virtualization enforces its own final Mac limit if another app starts concurrently. The shared ledger serializes participating helpers under the same data root.
+
+The memory probe counts free and inactive pages. Admission subtracts host headroom and the full configured allocation of every live lease, including pending boots. This conservative estimate can count resident guest pages twice. When a request must wait, surface the typed `GuestWaitReason` and retry on capacity changes. The caller owns the waiting request and cancellation.
+
+For an admitted Linux guest, pass the returned lease to `LinuxGuest.machine(for:)`. For a single named Linux guest, `prepare(_:using:)` combines reservation and preparation. Supply a separate writable EFI bundle for each guest containing `Disk.img`, `NVRAM` and `MachineIdentifier` from the installation. The supervisor owns the returned VZ machine, attaches its delegate, starts the VM and retains the lease until installation or execution actually stops. The kernel releases the lease on helper exit. A desktop client disconnect leaves the helper's lease intact.
+
+Run the integration tests on macOS with `swift test --package-path apps/guest-capacity --jobs 2`. These exercise the filesystem lock, process exit, host memory probe and EFI bundle failure path without allocating a guest. A boot smoke test requires a supervisor signed with the Apple virtualization entitlement and a disposable installed EFI image matching the host architecture. [Apple's Linux guest sample](https://developer.apple.com/documentation/virtualization/running-gui-linux-in-a-virtual-machine-on-a-mac)

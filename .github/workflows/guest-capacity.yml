@@ -1,0 +1,23 @@
+name: Guest capacity
+on:
+  pull_request:
+    paths:
+      - apps/guest-capacity/**
+      - .github/workflows/guest-capacity.yml
+  push:
+    branches: [main]
+    paths:
+      - apps/guest-capacity/**
+      - .github/workflows/guest-capacity.yml
+
+permissions:
+  contents: read
+
+jobs:
+  admission:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - run: swift test --package-path apps/guest-capacity --jobs 2
