@@ -92,6 +92,9 @@ public struct GuestLeaseStore {
                 where url.pathExtension == "lease" {
                 let file = try LockedFile(url, create: false)
                 if try file.lock(wait: false) {
+                    // A Mac helper killed before teardown can leave its running marker behind.
+                    let marker = url.deletingPathExtension().appendingPathExtension("running")
+                    _ = unlink(marker.path)
                     try FileManager.default.removeItem(at: url)
                 } else {
                     active.append(try JSONDecoder().decode(GuestReservation.self, from: Data(contentsOf: url)))
