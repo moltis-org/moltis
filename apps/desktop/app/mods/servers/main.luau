@@ -2,6 +2,8 @@
 -- Remote Moltis servers (Direct HTTPS, SSH Tunnel, or Nearby LAN mDNS).
 
 type Review = {
+	submitted: boolean,
+	droplet_id: string?,
 	deployment_id: string,
 	quote: { region: string, size: string, hourly_usd: number, monthly_usd: number },
 }
@@ -66,11 +68,13 @@ return mod {
 	end,
 
 	update = function(state: State, msg: any)
-		if msg == "cloud-open" or msg == "cloud-quote" or msg == "cloud-discard" then
+		if msg == "cloud-open" or msg == "cloud-quote" or msg == "cloud-discard" or msg == "cloud-recover" then
 			if state.cloud_busy then return state end
 			local request: any = { action = "open" }
 			if msg == "cloud-quote" then
 				request = { action = "quote", token = state.cloud_token, size = state.cloud_size, region = state.cloud_region }
+			elseif msg == "cloud-recover" and state.cloud_review then
+				request = { action = "recover", deployment_id = state.cloud_review.deployment_id, token = state.cloud_token }
 			elseif msg == "cloud-discard" and state.cloud_review then
 				request = { action = "discard", deployment_id = state.cloud_review.deployment_id }
 			end
@@ -346,9 +350,17 @@ return mod {
 					gap = "small",
 					ui.text { state.cloud_review.quote.size .. " in " .. state.cloud_review.quote.region },
 					ui.text { string.format("Base compute estimate: $%g/hour, $%g/month (USD)", state.cloud_review.quote.hourly_usd, state.cloud_review.quote.monthly_usd), wrap = true },
-					ui.text { "Saved estimate. Additional usage and taxes may apply. No Droplet has been ordered.", wrap = true },
+					not state.cloud_review.submitted and ui.text { "Saved estimate. Additional usage and taxes may apply. No Droplet has been ordered.", wrap = true },
 					ui.text { "Deployment ID: " .. state.cloud_review.deployment_id, size = "small" },
-					ui.button { "Discard estimate", msg = "cloud-discard", disabled = state.cloud_busy },
+					not state.cloud_review.submitted and ui.button { "Discard estimate", msg = "cloud-discard", disabled = state.cloud_busy },
+					state.cloud_review.droplet_id and ui.text { "Droplet ID: " .. state.cloud_review.droplet_id },
+					state.cloud_review.submitted and not state.cloud_review.droplet_id and ui.column {
+						gap = "small",
+						ui.text { "The creation request may have reached DigitalOcean. Check the original account for this deployment before ordering another server.", wrap = true },
+						ui.text { "Use a token with account:read, droplet:read and tag:read.", wrap = true },
+						ui.input { id = "cloud-recovery-token", secret = true, value = state.cloud_token, placeholder = "DigitalOcean read token", change = "cloud-token" },
+						ui.button { "Check for existing Droplet", msg = "cloud-recover", disabled = state.cloud_busy or state.cloud_token == "" },
+					},
 				},
 				state.cloud_error and ui.text { state.cloud_error, wrap = true },
 			},

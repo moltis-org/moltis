@@ -50,6 +50,7 @@ keyring     = "3"
 moltis-client        = { default-features = false, path = "../../crates/client" }
 moltis-config        = { path = "../../crates/config" }
 moltis-desktop-cloud = { path = "cloud" }
+moltis-metrics       = { path = "../../crates/metrics" }
 moltis-protocol      = { path = "../../crates/protocol" }
 moonframe            = { default-features = false, features = ["diagram", "dock", "markdown", "prose", "status-item", "tokio", "updates"], git = "https://github.com/moonframehq/moonframe", rev = "97be218773cb35e0d574e526e3bb65a67ccb2b41" }
 rcgen                = "0.13"
@@ -118,7 +119,7 @@ local-daemon = [
 ]
 # Discover Moltis daemons on the local network via mDNS/Bonjour.
 mdns    = ["moltis-client/mdns"]
-metrics = ["moltis-client/metrics"]
+metrics = ["moltis-client/metrics", "moltis-desktop-cloud/metrics"]
 # Remote Assistant mode: lightweight remote-control client (no local daemon).
 remote = ["mdns", "ssh", "tracing"]
 # Reach remote daemons through SSH port forwarding.
@@ -126,7 +127,7 @@ ssh = ["moltis-client/ssh"]
 # Moonframe Developer Mode (Inspect Element, Developer Tools, Component Gallery).
 studio = ["moonframe/studio"]
 # Log diagnostics through tracing.
-tracing = ["dep:tracing", "moltis-client/tracing"]
+tracing = ["dep:tracing", "moltis-client/tracing", "moltis-desktop-cloud/tracing"]
 
 [lints]
 workspace = true

@@ -164,10 +164,21 @@ region and size slug. Desktop checks the current regional availability and
 shows the provider's hourly and monthly USD base rates. The estimate excludes
 additional usage and taxes. Desktop saves the estimate and deployment ID on
 this computer. Reopen the cost review to recover it after restart, or discard
-it to fetch a fresh quote. Desktop stores the review UUID as `deployment_id`
-in `<config_dir>/desktop/digitalocean/review.json`. It identifies the saved
-estimate. The existing-host connection uses its own server profile ID. This
-step does not order a Droplet.
+the estimate to fetch a fresh quote. Desktop stores the review UUID as
+`deployment_id` in `<config_dir>/desktop/digitalocean/review.json`. The
+existing-host connection uses its own server profile ID. The review screen
+cannot order a Droplet. The read token is used for the lookup and is never
+saved in the review or sent to a Moltis server.
+
+If the saved record indicates a creation request may already have been sent,
+Desktop keeps its original ID and disables discard. Choose **Check for existing
+Droplet** with a token for the original DigitalOcean team or account with
+`account:read`, `droplet:read` and `tag:read`. Desktop saves the Droplet ID
+only when exactly one Droplet has the tag `moltis-<deployment_id>` and matches
+the reviewed size and region. If nothing is visible yet, check again later.
+If the results conflict, inspect that tag in DigitalOcean before proceeding.
+Recovery never retries creation. Keep the saved record until the outcome is
+known.
 
 ## Signing In
 

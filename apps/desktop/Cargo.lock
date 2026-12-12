@@ -4995,12 +4995,14 @@ dependencies = [
 name = "moltis-desktop-cloud"
 version = "0.1.0"
 dependencies = [
- "anyhow",
+ "moltis-metrics",
  "reqwest",
  "secrecy",
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
  "uuid",
 ]
 
