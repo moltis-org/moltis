@@ -188,6 +188,7 @@ pub async fn run_agent_loop_with_context_and_limits(
     )
     .await?;
 
+    let mut batch = ToolMessages::new(provider.supports_vision(), max_tool_result_bytes);
     let mut iterations = 0;
     let mut total_tool_calls = 0;
     let mut usage_accumulator = UsageAccumulator::default();
@@ -871,7 +872,6 @@ pub async fn run_agent_loop_with_context_and_limits(
         //      stale intervention — the reset() abandons it cleanly.
         //   2. A batch that races through both escalation stages must still
         //      deliver the stage-1 nudge first, not skip straight to strip.
-        let mut batch = ToolMessages::new(provider.supports_vision(), max_tool_result_bytes);
         for (tc, (success, mut result, error, rejected, mut tool_step)) in
             response.tool_calls.iter().zip(results)
         {

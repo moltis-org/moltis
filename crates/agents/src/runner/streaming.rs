@@ -175,6 +175,7 @@ pub async fn run_agent_loop_streaming_with_limits(
     )
     .await?;
 
+    let mut batch = ToolMessages::new(provider.supports_vision(), max_tool_result_bytes);
     let mut iterations = 0;
     let mut total_tool_calls = 0;
     let mut usage_accumulator = UsageAccumulator::default();
@@ -1033,7 +1034,6 @@ pub async fn run_agent_loop_streaming_with_limits(
         // Intervention is derived from the detector's post-batch state
         // via `consume_pending_action()` below — see the non-streaming
         // path for the rationale (issue #658).
-        let mut batch = ToolMessages::new(provider.supports_vision(), max_tool_result_bytes);
         for (tc, (success, mut result, error, rejected, mut tool_step)) in
             tool_calls.iter().zip(results)
         {
