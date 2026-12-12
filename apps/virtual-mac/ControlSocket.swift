@@ -30,7 +30,9 @@ private func stream() throws -> Int32 {
     return fd
 }
 
-private func sendBytes(_ fd: Int32, _ data: Data) throws {
+let maxGuestReply = 12 * 1024 * 1024
+
+func sendBytes(_ fd: Int32, _ data: Data) throws {
     try data.withUnsafeBytes { bytes in
         guard let base = bytes.baseAddress else { return }
         var offset = 0
@@ -57,7 +59,7 @@ private func readBytes(_ fd: Int32, limit: Int) throws -> Data {
 }
 
 private func setTimeouts(_ fd: Int32) throws {
-    var timeout = timeval(tv_sec: 2, tv_usec: 0)
+    var timeout = timeval(tv_sec: 15, tv_usec: 0)
     for option in [SO_RCVTIMEO, SO_SNDTIMEO] {
         guard setsockopt(fd, SOL_SOCKET, option, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout))) == 0 else {
             throw systemError("setsockopt")
@@ -72,7 +74,7 @@ func callSupervisor(_ command: String) throws -> Data {
     guard withAddress({ connect(fd, $0, $1) }) == 0 else { throw systemError("connect") }
     try sendBytes(fd, Data(command.utf8))
     shutdown(fd, SHUT_WR)
-    let data = try readBytes(fd, limit: 65536)
+    let data = try readBytes(fd, limit: maxGuestReply)
     guard !data.isEmpty else { throw HelperError("Supervisor disconnected") }
     return data
 }
@@ -112,7 +114,7 @@ final class ControlSocket {
         close(lock)
     }
 
-    func listenForCommands(_ handle: @escaping (String) -> Data) {
+    func listenForCommands(_ handle: @escaping (String, @escaping (Data) -> Void) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
             while true {
                 let peer = accept(self.fd, nil, nil)
@@ -121,10 +123,20 @@ final class ControlSocket {
                 defer { close(peer) }
                 do {
                     try setTimeouts(peer)
-                    let bytes = try readBytes(peer, limit: 64)
+                    let bytes = try readBytes(peer, limit: 65536)
                     let command = String(decoding: bytes, as: UTF8.self)
-                    let response = DispatchQueue.main.sync { handle(command) }
-                    try sendBytes(peer, response)
+                    // Admit the next command only after the previous guest action
+                    // completes. The main VZ queue remains free to service callbacks.
+                    let done = DispatchSemaphore(value: 0)
+                    DispatchQueue.main.async {
+                        handle(command) { response in
+                            DispatchQueue.global().async {
+                                try? sendBytes(peer, response)
+                                done.signal()
+                            }
+                        }
+                    }
+                    done.wait()
                 } catch {
                     // A disconnected client has no effect on the VM lifecycle.
                     continue

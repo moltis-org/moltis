@@ -33,11 +33,18 @@ private final class LockedFile {
 public final class GuestLease {
     public let reservation: GuestReservation
     private let lock: LockedFile
+    private let runningMarker: URL
 
-    fileprivate init(_ reservation: GuestReservation, lock: LockedFile) {
+    fileprivate init(_ reservation: GuestReservation, lock: LockedFile, runningMarker: URL) {
         self.reservation = reservation
         self.lock = lock
+        self.runningMarker = runningMarker
     }
+
+    /// Only subtract guests confirmed running from the host-wide process sample.
+    public func markRunning() throws { try Data().write(to: runningMarker, options: .atomic) }
+
+    deinit { try? FileManager.default.removeItem(at: runningMarker) }
 }
 
 public struct GuestLeaseStore {
@@ -62,6 +69,11 @@ public struct GuestLeaseStore {
     /// live lease aborts admission. Busy lease files become reclaimable on helper exit.
     public func reserve(_ request: GuestRequest, candidates: [GuestCandidate],
                         sample: () throws -> HostCapacity) throws -> GuestLease {
+        try reserve(request, candidates: candidates) { _ in try sample() }
+    }
+
+    public func reserve(_ request: GuestRequest, candidates: [GuestCandidate],
+                        samplingHost: (_ runningMacGuests: Int) throws -> HostCapacity) throws -> GuestLease {
         guard !request.sessionID.isEmpty,
               candidates.allSatisfy({ !$0.guestID.isEmpty && $0.memoryBytes > 0 }) else {
             throw CocoaError(.validationMissingMandatoryProperty)
@@ -70,24 +82,31 @@ public struct GuestLeaseStore {
         _ = try gate.lock(wait: true)
         return try withExtendedLifetime(gate) {
             var active: [GuestReservation] = []
+            var runningMacGuests = 0
             for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
                 where url.pathExtension == "lease" {
                 let file = try LockedFile(url, create: false)
+                let marker = url.deletingPathExtension().appendingPathExtension("running")
                 if try file.lock(wait: false) {
+                    try? FileManager.default.removeItem(at: marker)
                     try FileManager.default.removeItem(at: url)
                 } else {
-                    active.append(try JSONDecoder().decode(GuestReservation.self, from: Data(contentsOf: url)))
+                    let reservation = try JSONDecoder().decode(GuestReservation.self, from: Data(contentsOf: url))
+                    active.append(reservation)
+                    if reservation.guest.os == .macOS && FileManager.default.fileExists(atPath: marker.path) {
+                        runningMacGuests += 1
+                    }
                 }
             }
             let guest = try Admission.select(request, candidates: candidates, active: active,
-                                             host: sample(), headroom: headroom)
+                                             host: samplingHost(runningMacGuests), headroom: headroom)
             let reservation = GuestReservation(leaseID: UUID(), request: request, guest: guest)
             let url = directory.appendingPathComponent(reservation.leaseID.uuidString + ".lease")
             let file = try LockedFile(url, create: true, exclusive: true)
             _ = try file.lock(wait: true)
             let handle = FileHandle(fileDescriptor: file.fd, closeOnDealloc: false)
             try handle.write(contentsOf: JSONEncoder().encode(reservation))
-            return GuestLease(reservation, lock: file)
+            return GuestLease(reservation, lock: file, runningMarker: url.deletingPathExtension().appendingPathExtension("running"))
         }
     }
 }

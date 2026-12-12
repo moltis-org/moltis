@@ -4,7 +4,7 @@ import Virtualization
 
 let usage = """
 Usage: moltis-virtual-mac serve ABSOLUTE_PRIVATE_DIR CPUS RAM_MIB DISK_GIB [ABSOLUTE_IPSW]
-       moltis-virtual-mac status|boot|install|shutdown|poweroff ABSOLUTE_PRIVATE_DIR
+       moltis-virtual-mac status|boot|install|cancelInstall|shutdown|poweroff|rpc ABSOLUTE_PRIVATE_DIR
 """
 
 func enterPrivateDirectory(_ path: String) throws {
@@ -27,7 +27,15 @@ func run() throws {
     try enterPrivateDirectory(args[2])
     if args[1] != "serve" {
         guard args.count == 3 else { throw HelperError(usage) }
-        let data = try callSupervisor(args[1])
+        let command: String
+        if args[1] == "rpc" {
+            let input = FileHandle.standardInput.readDataToEndOfFile()
+            guard input.count <= 65536 else { throw HelperError("Request too large") }
+            command = String(decoding: input, as: UTF8.self)
+        } else {
+            command = args[1]
+        }
+        let data = try callSupervisor(command)
         FileHandle.standardOutput.write(data + Data([10]))
         struct Response: Decodable { let requestError: String? }
         if try JSONDecoder().decode(Response.self, from: data).requestError != nil { exit(EXIT_FAILURE) }
@@ -40,10 +48,10 @@ func run() throws {
     let imagePath = args.count == 7 ? args[6] : nil
     guard imagePath?.hasPrefix("/") != false else { throw HelperError(usage) }
     let server = try ControlSocket()
-    let supervisor = Supervisor(root: URL(fileURLWithPath: FileManager.default.currentDirectoryPath),
+    let supervisor = try Supervisor(root: URL(fileURLWithPath: FileManager.default.currentDirectoryPath),
                                 resources: Resources(cpus: cpus, memory: ramMiB << 20, disk: diskGiB << 30),
                                 restoreImage: imagePath.map { URL(fileURLWithPath: $0) })
-    server.listenForCommands(supervisor.handle)
+    server.listenForCommands(supervisor.dispatch)
     RunLoop.main.run()
 }
 
