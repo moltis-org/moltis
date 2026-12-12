@@ -46,11 +46,14 @@ with tempfile.TemporaryDirectory(prefix="moltis-android-test-") as temp, ExitSta
     root = Path(temp)
     sources = tests.parent / "src/main/java/org/moltis/android"
     jars = [str(args.android_runtime)]
-    files = [sources / "Gateway.java", sources / "AlertRoute.java", tests / "GatewayContract.java"]
+    files = [sources / "Gateway.java", sources / "AlertRoute.java", sources / "PairingInvitation.java",
+             tests / "GatewayContract.java", tests / "InvitationContract.java"]
     if args.socket_classpath:
         jars.append(args.socket_classpath)
         files.extend([sources / "SessionSocket.java", tests / "SocketContract.java"])
     subprocess.run([jdk / "javac", "-cp", os.pathsep.join(jars), "-d", root, *files], check=True)
+    subprocess.run([jdk / "java", "-cp", os.pathsep.join([str(root), *jars]),
+                    "org.moltis.android.InvitationContract"], check=True, timeout=10)
     if args.relay:
         subprocess.run([jdk / "java", "-cp", os.pathsep.join([str(root), *jars]),
                         "org.moltis.android.SocketContract", "--relay"], check=True, timeout=110)

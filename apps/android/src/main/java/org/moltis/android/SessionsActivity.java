@@ -31,6 +31,7 @@ public final class SessionsActivity extends Activity {
     private SharedPreferences servers, navigation;
     private ServerStore secrets;
     private SessionAlerts alerts;
+    private InvitationPreview invitation;
     private CheckBox notifications;
     private String serverId, session;
     private int generation;
@@ -96,6 +97,7 @@ public final class SessionsActivity extends Activity {
     }
 
     private void screen(String title) {
+        closeInvitation();
         disconnect();
         generation++;
         main.removeCallbacksAndMessages(null);
@@ -153,6 +155,7 @@ public final class SessionsActivity extends Activity {
         navigation.edit().remove("server").apply();
         screen("Servers");
         status.setText(message);
+        button(page, "Preview pairing invitation", () -> invitation = new InvitationPreview(this));
         LinearLayout saved = scrolling();
         TreeMap<String, String> byAddress = new TreeMap<>();
         servers.getAll().forEach((id, address) -> byAddress.put((String) address, id));
@@ -420,7 +423,13 @@ public final class SessionsActivity extends Activity {
         visible = true;
         if (session != null) connect();
     }
+    private void closeInvitation() {
+        if (invitation != null) invitation.dismiss();
+        invitation = null;
+    }
+
     @Override protected void onStop() {
+        closeInvitation();
         visible = false;
         if (session != null) {
             generation++;

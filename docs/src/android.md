@@ -9,6 +9,8 @@ adb install -r apps/android/build/outputs/apk/debug/MoltisAndroid-debug.apk
 
 On the Moltis host, create an API key for this device with the scopes `operator.read` and `operator.write`. Include `operator.approvals` if this device should decide execution requests. In the app, enter the gateway's HTTPS origin and the key, then tap **Save and connect**. Android must trust the server certificate. Keys are encrypted with Android Keystore and excluded from backups.
 
+To inspect a `moltis-pair:` invitation, choose **Preview pairing invitation** on **Servers** and paste the invitation into the masked field. The app displays the advertised host fingerprint, relay origins and UTC expiry locally. It clears the input after inspection and closes the preview when the app stops. Treat the invitation as a secret. The advertised fingerprint still needs verification through a live handshake. This build cannot enroll a device from an invitation. Use the HTTPS flow above to connect.
+
 Select a session or tap **New conversation**. The conversation shows the owning server and restores the last open server and session when the app restarts. **Attach file** opens the system document picker. PNG, JPEG, GIF and WebP images up to 1 MiB are sent as image content. Other files use the gateway's session upload endpoint with a 25 MiB limit.
 
 The open conversation receives token deltas over the authenticated `/ws/chat` socket. **Stop** targets that session. When a command requires a decision, the app shows its command text with **Allow once** and **Deny**. Only pending requests for the open session appear.
@@ -25,7 +27,7 @@ Use a local Moltis executable on PATH and set `JAVA_HOME` to the JDK. Pass an An
 gradle -p apps/android gatewayContract -PandroidRuntimeJar=/path/to/android-all.jar
 ```
 
-The test starts a disposable loopback gateway with ephemeral credentials. It exercises file upload, session isolation, notification routing, reconnect after a daemon restart, recovery and resolution of pending approvals, and key revocation on an active socket. Add `-PlocalModel=/path/to/chat.gguf` with `llama-server` on PATH to verify a nonempty delta and final event for the accepted run, reopen the saved answer, and stop a second live run.
+The JVM tests cover the v1 invitation format, expiry, binding a six-digit comparison to a single invitation, and checking both public identity pins. The test starts a disposable loopback gateway with ephemeral credentials. It exercises file upload, session isolation, notification routing, reconnect after a daemon restart, recovery and resolution of pending approvals, and key revocation on an active socket. Add `-PlocalModel=/path/to/chat.gguf` with `llama-server` on PATH to verify a nonempty delta and final event for the accepted run, reopen the saved answer, and stop a second live run.
 
 ## Paired transport test
 

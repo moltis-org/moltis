@@ -81,9 +81,17 @@ final class SessionSocket {
                 });
             }
             @Override public void onClosing(WebSocket socket, int code, String reason) {
-                loop.execute(() -> { if (ws == socket) end("Gateway closed the connection", false, true); });
+                loop.execute(() -> {
+                    if (ws != socket) return;
+                    boolean revoked = isRevocation(authenticated, code);
+                    end(revoked ? "Device access revoked" : "Gateway closed the connection", revoked, !revoked);
+                });
             }
         });
+    }
+
+    static boolean isRevocation(boolean authenticated, int closeCode) {
+        return authenticated && closeCode == 4003;
     }
 
     // An older gateway can leave an upgraded socket open after revoking its bearer.

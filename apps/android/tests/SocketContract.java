@@ -212,6 +212,9 @@ public final class SocketContract {
     }
 
     public static void main(String[] args) throws Exception {
+        if (!SessionSocket.isRevocation(true, 4003) || SessionSocket.isRevocation(false, 4003)
+                || SessionSocket.isRevocation(true, 1001) || SessionSocket.isRevocation(true, 1006))
+            throw new AssertionError("Revocation must require an authenticated device removal");
         OkHttpClient http = new OkHttpClient.Builder().followRedirects(false).build();
         try {
             if (args[0].equals("--relay")) relay(http);
