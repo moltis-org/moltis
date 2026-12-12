@@ -386,8 +386,8 @@ impl MoltisProvider {
         }
     }
 
-    fn select_server(&mut self, host: &Handle, id: &str) {
-        let chosen = {
+    fn select_server(&mut self, host: &Handle, id: &str) -> anyhow::Result<()> {
+        {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let found = if id == LOCAL_ID {
                 #[cfg(feature = "local-daemon")]
@@ -405,19 +405,14 @@ impl MoltisProvider {
             } else {
                 guard.store.get(id).cloned()
             };
-            if let Some(profile) = found {
-                guard.store.set_last_used(&profile.id);
-                let _ = guard.store.save();
-                guard.reset_for_server_switch();
-                guard.active = Some(profile.clone());
-                Some(profile)
-            } else {
-                None
-            }
-        };
-        if chosen.is_some() {
-            self.start_connection(host);
+            let profile = found.ok_or_else(|| anyhow::anyhow!("Server is no longer available."))?;
+            guard.store.select(&profile.id)?;
+            guard.demo = false;
+            guard.reset_for_server_switch();
+            guard.active = Some(profile);
         }
+        self.start_connection(host);
+        Ok(())
     }
 
     #[cfg(feature = "ssh")]
@@ -448,7 +443,10 @@ impl MoltisProvider {
                 self.start_connection(host);
                 self.send_ok_reply(host, from, reply_id);
             },
-            Err(error) => self.send_err_reply(host, from, reply_id, &error.to_string()),
+            Err(error) => {
+                self.publish(host);
+                self.send_err_reply(host, from, reply_id, &error.to_string());
+            },
         }
     }
 
@@ -468,35 +466,35 @@ impl MoltisProvider {
             .to_owned();
         let profile = ServerProfile::direct(name, endpoint);
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.store.upsert(profile.clone());
-        guard.store.set_last_used(&profile.id);
-        let _ = guard.store.save();
+        guard.store.add_and_select(&profile)?;
         guard.reset_for_server_switch();
         guard.active = Some(profile);
         Ok(())
     }
 
-    fn remove_server(&mut self, host: &Handle, id: &str) {
-        let was_active = {
+    fn remove_server(&mut self, host: &Handle, id: &str) -> anyhow::Result<()> {
+        let (was_active, profile) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(profile) = guard.store.get(id).cloned() {
-                let _ = keychain::delete_api_key(&profile);
-            }
-            guard.store.remove(id);
-            let _ = guard.store.save();
+            let profile = guard
+                .store
+                .get(id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("Server is no longer available."))?;
+            guard.store.remove(&profile)?;
             let was_active = guard.active.as_ref().is_some_and(|p| p.id == id);
             if was_active {
                 guard.reset_for_server_switch();
                 guard.active = None;
                 guard.phase = ConnectionPhase::Onboarding;
             }
-            was_active
+            (was_active, profile)
         };
+        let deletion = keychain::delete_api_key(&profile);
         if was_active {
             self.start_connection(host);
-        } else {
-            self.publish(host);
         }
+        deletion
+            .map_err(|_| anyhow::anyhow!("Server removed, but its saved key could not be deleted."))
     }
 
     fn trust_certificate(
@@ -511,20 +509,28 @@ impl MoltisProvider {
             if !guard.certificate_prompt_matches(server_id, generation, fingerprint) {
                 return;
             }
-            if let Some(profile) = guard.active.as_mut().filter(|p| p.id == server_id) {
-                profile.set_tls(TlsTrust::Fingerprint {
-                    sha256: moltis_client::tls::normalize_fingerprint(fingerprint),
-                });
-                let cloned = profile.clone();
-                guard.store.upsert(cloned);
-                let _ = guard.store.save();
-                true
-            } else {
-                false
+            let Some(profile) = guard.active.clone().filter(|p| p.id == server_id) else {
+                return;
+            };
+            match guard.store.trust(&profile, TlsTrust::Fingerprint {
+                sha256: moltis_client::tls::normalize_fingerprint(fingerprint),
+            }) {
+                Ok(updated) => {
+                    guard.active = Some(updated);
+                    true
+                },
+                Err(error) => {
+                    guard.phase = ConnectionPhase::Failed {
+                        reason: error.to_string(),
+                    };
+                    false
+                },
             }
         };
         if updated {
             self.start_connection(host);
+        } else {
+            self.publish(host);
         }
     }
 
@@ -684,8 +690,14 @@ impl MoltisProvider {
                     guard.local_starting_until =
                         Some(std::time::Instant::now() + connection::LOCAL_START_TIMEOUT);
                     if let Some(local) = ServerProfile::local() {
-                        guard.store.set_last_used(LOCAL_ID);
-                        let _ = guard.store.save();
+                        if let Err(error) = guard.store.select(LOCAL_ID) {
+                            guard.phase = ConnectionPhase::Failed {
+                                reason: error.to_string(),
+                            };
+                            drop(guard);
+                            self.publish(host);
+                            return;
+                        }
                         guard.active = Some(local);
                     }
                     guard.reinstall = false;
@@ -1124,12 +1136,24 @@ impl AsyncNative for MoltisProvider {
             self.exit_demo(host);
             return;
         }
-        if let Some(id) = obj.get("select_server").and_then(Value::as_str) {
+        let mutation = if let Some(id) = obj.get("select_server").and_then(Value::as_str) {
             if id == demo::DEMO_SERVER_ID {
                 self.enter_demo(host);
+                Some(Ok(()))
             } else {
-                self.state.lock().unwrap_or_else(|e| e.into_inner()).demo = false;
-                self.select_server(host, id);
+                Some(self.select_server(host, id))
+            }
+        } else {
+            obj.get("remove_server")
+                .and_then(Value::as_str)
+                .map(|id| self.remove_server(host, id))
+        };
+        if let Some(result) = mutation {
+            self.publish(host);
+            let reply_id = obj.get("id").cloned();
+            match result {
+                Ok(()) => self.send_ok_reply(host, from, reply_id),
+                Err(error) => self.send_err_reply(host, from, reply_id, &error.to_string()),
             }
             return;
         }
@@ -1139,10 +1163,6 @@ impl AsyncNative for MoltisProvider {
         }
         if obj.contains_key("add_server") {
             self.add_server(host, from, &msg).await;
-            return;
-        }
-        if let Some(id) = obj.get("remove_server").and_then(Value::as_str) {
-            self.remove_server(host, id);
             return;
         }
         if let Some(fp) = obj.get("trust_certificate").and_then(Value::as_str) {

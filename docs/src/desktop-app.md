@@ -207,6 +207,11 @@ port and key. Desktop reuses the saved profile ID and display name. Different
 SSH aliases are separate destinations. If several old profiles already match,
 select the intended one in Servers instead.
 
+If another window is saving a server, wait for it to finish and try again.
+If the selection changed in another window, review the refreshed list before
+retrying. An interrupted key save keeps the reserved profile and leaves the
+previous selection in place.
+
 After an upgrade, reconnect with the existing saved profile. Its ID identifies the local keychain
 entry (`moltis-desktop://<profile-id>`). The remote gateway keeps its credential
 records, sessions and channel configuration in the `moltis-remote_state`

@@ -8,6 +8,7 @@ use std::{
 };
 
 use {
+    anyhow::Context,
     moltis_client::{Endpoint, TlsTrust},
     serde::{Deserialize, Serialize},
 };
@@ -225,12 +226,76 @@ impl ServerProfile {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct StoreFile {
     #[serde(default)]
     servers: Vec<ServerProfile>,
     #[serde(default)]
     last_used: Option<String>,
+}
+
+const BUSY: &str = "Another window is saving a server. Try again.";
+const CHANGED: &str = "Saved servers changed in another window. Check the list and try again.";
+const UNREADABLE: &str = "Could not read saved servers. Check servers.json and try again.";
+const UNSAVED: &str = "Could not save servers. Check disk space and permissions, then try again.";
+
+/// Lock the stable sidecar, never the JSON inode that atomic rename replaces.
+/// Keep the original name so existing SSH handoffs also participate.
+struct RegistryLock<'a> {
+    path: &'a Path,
+    _lock: std::fs::File,
+}
+
+impl<'a> RegistryLock<'a> {
+    fn open(path: &'a Path) -> io::Result<std::fs::File> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("ssh.lock"))
+    }
+
+    // Ordinary actions hold provider state. Never wait there for a credential prompt.
+    fn try_acquire(path: &'a Path) -> anyhow::Result<Self> {
+        let lock = Self::open(path).context(UNSAVED)?;
+        match lock.try_lock() {
+            Ok(()) => Ok(Self { path, _lock: lock }),
+            Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(BUSY),
+            Err(std::fs::TryLockError::Error(error)) => Err(error).context(UNSAVED),
+        }
+    }
+
+    #[cfg(feature = "ssh")]
+    fn acquire(path: &'a Path) -> anyhow::Result<Self> {
+        let lock = Self::open(path).context(UNSAVED)?;
+        lock.lock().context(UNSAVED)?;
+        Ok(Self { path, _lock: lock })
+    }
+
+    fn read(&self) -> anyhow::Result<StoreFile> {
+        let file: StoreFile = match std::fs::read(self.path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).context(UNREADABLE)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => StoreFile::default(),
+            Err(error) => return Err(error).context(UNREADABLE),
+        };
+        let mut ids = std::collections::HashSet::new();
+        anyhow::ensure!(
+            file.servers
+                .iter()
+                .all(|p| p.id != LOCAL_ID && !p.id.is_empty() && ids.insert(&p.id)),
+            UNREADABLE
+        );
+        Ok(file)
+    }
+
+    fn write(&self, file: &StoreFile) -> anyhow::Result<()> {
+        let bytes = serde_json::to_vec_pretty(file).context(UNSAVED)?;
+        write_private(self.path, &bytes).context(UNSAVED)
+    }
 }
 
 /// The saved servers and which one was used last.
@@ -295,33 +360,11 @@ impl ServerStore {
         name: Option<String>,
         save_credential: impl FnOnce(&ServerProfile) -> anyhow::Result<()>,
     ) -> anyhow::Result<SshHandoff> {
-        use std::fs;
-
         target.validate()?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let lock = fs::File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path.with_extension("ssh.lock"))?;
-        lock.lock()?;
-        // Reload after taking the lock. A second process may already have
-        // published this target. Never overwrite an unreadable registry.
-        let file: StoreFile = match fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => StoreFile::default(),
-            Err(error) => return Err(error.into()),
-        };
-        anyhow::ensure!(
-            file.servers.iter().all(|profile| profile.id != LOCAL_ID),
-            "A saved server uses the reserved local daemon ID. Repair servers.json before adding a gateway."
-        );
+        let lock = RegistryLock::acquire(path)?;
         let mut store = Self {
             path: Some(path.to_owned()),
-            file,
+            file: lock.read()?,
         };
         let mut matches = store.servers().iter().filter(|profile| {
             matches!(&profile.kind, ServerKind::Ssh { target: saved, .. }
@@ -338,16 +381,6 @@ impl ServerStore {
                     matches!(&existing.kind, ServerKind::Ssh { target: saved, .. } if saved == &target),
                     "A saved SSH profile uses different TLS or identity settings. Select that profile instead."
                 );
-                anyhow::ensure!(
-                    !existing.id.is_empty()
-                        && store
-                            .servers()
-                            .iter()
-                            .filter(|other| other.id == existing.id)
-                            .count()
-                            == 1,
-                    "Invalid saved SSH profile identity."
-                );
                 existing.clone()
             },
             None => {
@@ -359,50 +392,118 @@ impl ServerStore {
                         tls: TlsTrust::System,
                     },
                 };
-                store.upsert(profile.clone());
-                store.save()?;
+                store.file.servers.push(profile.clone());
+                lock.write(&store.file)?;
                 profile
             },
         };
-        let selection = save_credential(&profile).and_then(|()| {
-            let previous = store.file.last_used.replace(profile.id.clone());
-            if let Err(error) = store.save() {
-                store.file.last_used = previous;
-                return Err(error.into());
-            }
-            Ok(profile)
-        });
+        let selection = save_credential(&profile)
+            .context("Could not save the SSH gateway key. Check credential storage and retry.")
+            .and_then(|()| {
+                let previous = store.file.last_used.replace(profile.id.clone());
+                if let Err(error) = lock.write(&store.file) {
+                    store.file.last_used = previous;
+                    return Err(error);
+                }
+                Ok(profile)
+            });
         Ok(SshHandoff { store, selection })
     }
 
-    /// Insert or replace by id. The local daemon is never stored.
-    pub fn upsert(&mut self, profile: ServerProfile) {
-        if profile.id == LOCAL_ID {
-            return;
+    /// Refresh even on conflict, so a retry acts on the current list. Never
+    /// publish an attempted change in memory before its write succeeds.
+    fn mutate(
+        &mut self,
+        change: impl FnOnce(&mut StoreFile) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let lock = self
+            .path
+            .as_deref()
+            .map(RegistryLock::try_acquire)
+            .transpose()?;
+        if let Some(lock) = &lock {
+            self.file = lock.read()?;
         }
-        match self.file.servers.iter_mut().find(|s| s.id == profile.id) {
-            Some(existing) => *existing = profile,
-            None => self.file.servers.push(profile),
+        let mut next = self.file.clone();
+        change(&mut next)?;
+        if let Some(lock) = lock {
+            lock.write(&next)?;
         }
+        self.file = next;
+        Ok(())
     }
 
-    pub fn remove(&mut self, id: &str) {
-        self.file.servers.retain(|server| server.id != id);
-        if self.file.last_used.as_deref() == Some(id) {
-            self.file.last_used = None;
+    pub fn add_and_select(&mut self, profile: &ServerProfile) -> anyhow::Result<()> {
+        let previous = self.file.last_used.clone();
+        self.mutate(|file| {
+            anyhow::ensure!(
+                profile.id != LOCAL_ID
+                    && !profile.id.is_empty()
+                    && file.last_used == previous
+                    && !file.servers.iter().any(|p| p.id == profile.id),
+                CHANGED
+            );
+            file.servers.push(profile.clone());
+            file.last_used = Some(profile.id.clone());
+            Ok(())
+        })
+    }
+
+    pub fn select(&mut self, id: &str) -> anyhow::Result<()> {
+        let previous = self.file.last_used.clone();
+        let expected = self.get(id).cloned();
+        self.mutate(|file| {
+            anyhow::ensure!(
+                file.last_used == previous || file.last_used.as_deref() == Some(id),
+                CHANGED
+            );
+            if id != LOCAL_ID {
+                anyhow::ensure!(expected.is_some_and(|p| file.servers.contains(&p)), CHANGED);
+            }
+            file.last_used = Some(id.to_owned());
+            Ok(())
+        })
+    }
+
+    pub fn remove(&mut self, profile: &ServerProfile) -> anyhow::Result<()> {
+        let was_selected = self.last_used() == Some(&profile.id);
+        self.mutate(|file| {
+            anyhow::ensure!(
+                was_selected || file.last_used.as_deref() != Some(&profile.id),
+                CHANGED
+            );
+            let index = file
+                .servers
+                .iter()
+                .position(|p| p == profile)
+                .context(CHANGED)?;
+            file.servers.remove(index);
+            if file.last_used.as_deref() == Some(&profile.id) {
+                file.last_used = None;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn trust(
+        &mut self,
+        profile: &ServerProfile,
+        trust: TlsTrust,
+    ) -> anyhow::Result<ServerProfile> {
+        let mut updated = profile.clone();
+        updated.set_tls(trust);
+        if !profile.is_local() {
+            self.mutate(|file| {
+                let saved = file
+                    .servers
+                    .iter_mut()
+                    .find(|p| *p == profile)
+                    .context(CHANGED)?;
+                *saved = updated.clone();
+                Ok(())
+            })?;
         }
-    }
-
-    pub fn set_last_used(&mut self, id: &str) {
-        self.file.last_used = Some(id.to_string());
-    }
-
-    /// Write atomically (temp file + rename), owner-only on Unix.
-    pub fn save(&self) -> io::Result<()> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        write_private(path, serde_json::to_string_pretty(&self.file)?.as_bytes())
+        Ok(updated)
     }
 }
 
@@ -515,9 +616,7 @@ mod tests {
         assert!(store.servers().is_empty());
 
         let mut profile = ServerProfile::direct("Studio", endpoint("https://studio:1"));
-        store.upsert(profile.clone());
-        store.set_last_used(&profile.id);
-        store.save().unwrap();
+        store.add_and_select(&profile).unwrap();
 
         let loaded = ServerStore::load(Some(path.clone()));
         assert_eq!(loaded.servers(), std::slice::from_ref(&profile));
@@ -530,14 +629,15 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
 
-        profile.set_tls(TlsTrust::Fingerprint {
-            sha256: "ab".into(),
-        });
-        store.upsert(profile.clone());
+        profile = store
+            .trust(&profile, TlsTrust::Fingerprint {
+                sha256: "ab".into(),
+            })
+            .unwrap();
         assert_eq!(store.servers().len(), 1);
         assert_eq!(store.get(&profile.id).unwrap().tls(), profile.tls());
 
-        store.remove(&profile.id);
+        store.remove(&profile).unwrap();
         assert!(store.servers().is_empty());
         assert_eq!(store.last_used(), None);
     }
@@ -549,7 +649,7 @@ mod tests {
         std::fs::write(&path, "{not json").unwrap();
         assert!(ServerStore::load(Some(path)).servers().is_empty());
         assert!(ServerStore::load(None).servers().is_empty());
-        ServerStore::load(None).save().unwrap();
+        ServerStore::load(None).select(LOCAL_ID).unwrap();
     }
 
     #[test]
@@ -557,7 +657,7 @@ mod tests {
         let mut store = ServerStore::load(None);
         let mut local = ServerProfile::direct("This Mac", endpoint("http://localhost:1"));
         local.id = LOCAL_ID.into();
-        store.upsert(local);
+        assert!(store.add_and_select(&local).is_err());
         assert!(store.servers().is_empty());
     }
 
@@ -594,10 +694,9 @@ mod tests {
         )?
         .apply(&mut store)?;
         let forwarded = ServerProfile::direct("This computer", endpoint("http://127.0.0.1:13131"));
-        store.upsert(forwarded.clone());
+        store.add_and_select(&forwarded)?;
         for profile in [&ssh, &forwarded, &ssh] {
-            store.set_last_used(&profile.id);
-            store.save()?;
+            store.select(&profile.id)?;
             store = ServerStore::load(Some(path.clone()));
             let selected = store.get(store.last_used().unwrap()).unwrap();
             assert_eq!(selected, profile);
@@ -623,7 +722,7 @@ mod tests {
         let mut reserved = ssh.clone();
         reserved.id = LOCAL_ID.into();
         assert!(!reserved.is_local());
-        store.upsert(reserved.clone());
+        assert!(store.add_and_select(&reserved).is_err());
         assert!(store.get(LOCAL_ID).is_none());
 
         let mut direct = ServerProfile::direct("Forward", endpoint("https://localhost:1234"));
@@ -657,9 +756,8 @@ mod tests {
         let path = dir.path().join("servers.json");
         let mut store = ServerStore::load(Some(path.clone()));
         let other = ServerProfile::direct("Existing", endpoint("https://example.com"));
-        store.upsert(other.clone());
-        store.set_last_used(LOCAL_ID);
-        store.save()?;
+        store.add_and_select(&other)?;
+        store.select(LOCAL_ID)?;
 
         // A directory cannot accept a credential file. Fail after reservation
         // without accessing the OS credential store.
@@ -671,8 +769,7 @@ mod tests {
         assert_eq!(store.last_used(), Some(LOCAL_ID));
         let reserved = ServerStore::load(Some(path.clone())).servers()[1].clone();
         assert_eq!(store.get(&reserved.id), Some(&reserved));
-        store.set_last_used(&other.id);
-        store.save()?;
+        store.select(&other.id)?;
         assert_eq!(
             ServerStore::load(Some(path.clone())).get(&reserved.id),
             Some(&reserved)
@@ -689,6 +786,236 @@ mod tests {
         let saved = ServerStore::load(Some(path));
         assert_eq!(saved.last_used(), Some(reserved.id.as_str()));
         assert_eq!(saved.servers(), &[other, reserved]);
+        Ok(())
+    }
+
+    #[cfg(feature = "ssh")]
+    #[test]
+    fn failed_selection_rename_retains_the_credential_address() -> anyhow::Result<()> {
+        use std::fs;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("servers.json");
+        let reservation = dir.path().join("reserved");
+        let address = dir.path().join("address");
+        let mut store = ServerStore::load(Some(path.clone()));
+        store.select(LOCAL_ID)?;
+        let handoff = ServerStore::handoff_ssh(&path, ssh_target(), None, |profile| {
+            fs::write(&address, profile.keychain_url())?;
+            // Force the final atomic rename to fail even when running as root.
+            fs::rename(&path, &reservation)?;
+            fs::create_dir(&path)?;
+            Ok(())
+        })?;
+        let error = handoff.apply(&mut store).unwrap_err();
+        assert!(error.is::<io::Error>());
+        assert_eq!(error.to_string(), UNSAVED);
+        assert_eq!(store.last_used(), Some(LOCAL_ID));
+        fs::remove_dir(&path)?;
+        fs::rename(reservation, &path)?;
+        let restarted = ServerStore::load(Some(path.clone()));
+        assert_eq!(restarted.last_used(), Some(LOCAL_ID));
+        assert_eq!(restarted.servers(), store.servers());
+        let retry = ServerStore::handoff_ssh(&path, ssh_target(), None, |_| Ok(()))?.selection?;
+        assert_eq!(fs::read_to_string(address)?, retry.keychain_url());
+        assert_eq!(restarted.servers(), &[retry]);
+        Ok(())
+    }
+
+    #[cfg(feature = "ssh")]
+    #[test]
+    fn independent_writer_preserves_ssh_reservation() -> anyhow::Result<()> {
+        use std::{
+            env, fs,
+            io::{BufRead, BufReader, Write},
+            process::{Command, Stdio},
+        };
+
+        // Run the real handoff in a second process. Stop at the credential
+        // boundary while the reservation is on disk and the lock is held.
+        const CHILD: &str = "MOLTIS_TEST_HANDOFF_DIR";
+        if let Some(dir) = env::var_os(CHILD) {
+            let dir = PathBuf::from(dir);
+            let path = dir.join("servers.json");
+            let fail = dir.join("fail").exists();
+            let handoff = ServerStore::handoff_ssh(&path, ssh_target(), None, |profile| {
+                println!("reserved");
+                io::stdout().flush()?;
+                let (send, receive) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let mut signal = String::new();
+                    io::stdin().read_line(&mut signal).unwrap();
+                    let _ = send.send(signal);
+                });
+                assert_eq!(
+                    receive
+                        .recv_timeout(std::time::Duration::from_secs(15))
+                        .unwrap(),
+                    "continue\n"
+                );
+                let destination = if fail {
+                    dir.clone()
+                } else {
+                    dir.join("address")
+                };
+                fs::write(destination, profile.keychain_url())?;
+                Ok(())
+            })?;
+            if fail {
+                let error = handoff.selection.unwrap_err();
+                assert!(error.is::<io::Error>());
+                assert_eq!(
+                    error.to_string(),
+                    "Could not save the SSH gateway key. Check credential storage and retry."
+                );
+            } else {
+                assert_eq!(
+                    fs::read_to_string(dir.join("address"))?,
+                    handoff.selection?.keychain_url()
+                );
+            }
+            return Ok(());
+        }
+
+        for fail in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("servers.json");
+            if fail {
+                fs::create_dir(dir.path().join("fail"))?;
+            }
+            let mut stale = ServerStore::load(Some(path.clone()));
+            let other = ServerProfile::direct("Existing", endpoint("https://example.com"));
+            stale.add_and_select(&other)?;
+            stale.select(LOCAL_ID)?;
+            let mut child = Command::new(env::current_exe()?)
+                .args([
+                    "independent_writer_preserves_ssh_reservation",
+                    "--nocapture",
+                ])
+                .env(CHILD, dir.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let mut output = BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            while !line.ends_with("reserved\n") {
+                assert_ne!(
+                    output.read_line(&mut line)?,
+                    0,
+                    "missing reservation: {line}"
+                );
+            }
+            let reserved = ServerStore::load(Some(path.clone())).servers()[1].clone();
+            let before = fs::read(&path)?;
+            assert_eq!(stale.select(&other.id).unwrap_err().to_string(), BUSY);
+            assert_eq!(stale.remove(&other).unwrap_err().to_string(), BUSY);
+            assert_eq!(
+                stale
+                    .trust(&other, TlsTrust::System)
+                    .unwrap_err()
+                    .to_string(),
+                BUSY
+            );
+            assert_eq!(stale.add_and_select(&other).unwrap_err().to_string(), BUSY);
+            assert_eq!(stale.last_used(), Some(LOCAL_ID));
+            assert_eq!(fs::read(&path)?, before);
+            child.stdin.take().unwrap().write_all(b"continue\n")?;
+            assert!(child.wait()?.success());
+
+            // A successful handoff selected SSH. Reject the stale selection
+            // once and refresh before accepting an explicit retry.
+            if !fail {
+                assert_eq!(stale.select(&other.id).unwrap_err().to_string(), CHANGED);
+                assert_eq!(
+                    ServerStore::load(Some(path.clone())).last_used(),
+                    Some(reserved.id.as_str())
+                );
+            }
+            stale.select(&other.id)?;
+            let mut restarted = ServerStore::load(Some(path.clone()));
+            assert_eq!(restarted.last_used(), Some(other.id.as_str()));
+            assert_eq!(restarted.servers(), &[other, reserved.clone()]);
+            let retry = ServerStore::handoff_ssh(&path, ssh_target(), None, |profile| {
+                fs::write(dir.path().join("address"), profile.keychain_url())?;
+                Ok(())
+            })?
+            .apply(&mut restarted)?;
+            assert_eq!(retry, reserved);
+            assert_eq!(
+                fs::read_to_string(dir.path().join("address"))?,
+                reserved.keychain_url()
+            );
+            assert_eq!(ServerStore::load(Some(path)).servers().len(), 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_profile_edits_preserve_selection_and_never_revive_a_deleted_target()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("servers.json");
+        let mut first = ServerStore::load(Some(path.clone()));
+        let one = ServerProfile::direct("One", endpoint("https://one.test"));
+        let two = ServerProfile::direct("Two", endpoint("https://two.test"));
+        first.add_and_select(&one)?;
+        first.add_and_select(&two)?;
+        let mut stale = ServerStore::load(Some(path.clone()));
+        let mut older = ServerStore::load(Some(path.clone()));
+        first.select(&one.id)?;
+        let mut adding = ServerStore::load(Some(path.clone()));
+        let mut removing = ServerStore::load(Some(path.clone()));
+        first.select(&two.id)?;
+        let three = ServerProfile::direct("Three", endpoint("https://three.test"));
+        assert_eq!(
+            adding.add_and_select(&three).unwrap_err().to_string(),
+            CHANGED
+        );
+        assert_eq!(removing.remove(&two).unwrap_err().to_string(), CHANGED);
+        assert_eq!(removing.last_used(), Some(two.id.as_str()));
+        first.select(&one.id)?;
+        let updated = stale.trust(&two, TlsTrust::Fingerprint {
+            sha256: "ab".into(),
+        })?;
+        assert_eq!(stale.last_used(), Some(one.id.as_str()));
+        assert!(first.remove(&two).is_err());
+        assert!(first.trust(&two, TlsTrust::System).is_err());
+        assert!(older.select(&two.id).is_err());
+        assert_eq!(
+            ServerStore::load(Some(path.clone())).get(&two.id),
+            Some(&updated)
+        );
+        first.select(LOCAL_ID)?;
+        stale.remove(&updated)?;
+        assert!(first.trust(&updated, TlsTrust::System).is_err());
+        assert!(first.select(&two.id).is_err());
+        let saved = ServerStore::load(Some(path));
+        assert_eq!(saved.last_used(), Some(LOCAL_ID));
+        assert_eq!(saved.servers(), &[one]);
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_writes_fail_closed_on_unreadable_or_ambiguous_stores() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("servers.json");
+        let mut store = ServerStore::load(Some(path.clone()));
+        let profile = ServerProfile::direct("Existing", endpoint("https://example.com"));
+        store.add_and_select(&profile)?;
+        let duplicate = serde_json::to_vec(&StoreFile {
+            servers: vec![profile.clone(), profile.clone()],
+            last_used: None,
+        })?;
+        for invalid in [duplicate, b"{".to_vec()] {
+            std::fs::write(&path, &invalid)?;
+            assert_eq!(store.select(LOCAL_ID).unwrap_err().to_string(), UNREADABLE);
+            assert_eq!(store.last_used(), Some(profile.id.as_str()));
+            assert_eq!(std::fs::read(&path)?, invalid);
+        }
+        let lock = path.with_extension("ssh.lock");
+        std::fs::remove_file(&lock)?;
+        std::fs::create_dir(lock)?;
+        assert_eq!(store.remove(&profile).unwrap_err().to_string(), UNSAVED);
+        assert_eq!(store.servers(), &[profile]);
         Ok(())
     }
 
@@ -747,8 +1074,7 @@ mod tests {
         );
         assert_eq!(std::fs::read(&path)?, before);
         profile.id = uuid::Uuid::new_v4().to_string();
-        store.upsert(profile);
-        store.save()?;
+        store.add_and_select(&profile)?;
         let duplicate = std::fs::read(&path)?;
         for invalid in [duplicate, b"{".to_vec()] {
             std::fs::write(&path, &invalid)?;

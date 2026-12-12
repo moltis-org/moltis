@@ -1,7 +1,9 @@
 #![cfg(feature = "ssh")]
 
 use {
-    moonframe::moonframe_core::{Acting, Action, Data, Roots, ViewAct, Workspace},
+    moonframe::moonframe_core::{
+        Acting, Action, Command, Data, Request, Roots, ViewAct, Workspace,
+    },
     std::path::Path,
 };
 
@@ -220,5 +222,63 @@ fn private_gateway_sends_one_explicit_request_and_clears_the_key() -> Result<(),
             .any(|n| n.name == "Verify & Connect" && n.disabled)
     );
     assert!(!retry.lines().contains(&token));
+    Ok(())
+}
+
+#[test]
+fn saved_server_actions_show_failures_and_wait_for_selection() -> Result<(), String> {
+    let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("app");
+    let mut workspace = Workspace::open(Roots::new([app]), false);
+    workspace.set_host("moltis", Data::map([("supports_ssh", true.into())]));
+    workspace.take_outbox();
+    workspace.take_requests();
+    workspace.send(
+        "servers",
+        "servers",
+        Data::map([("connect_server", "other".into())]),
+    );
+    let activated = |w: &mut Workspace| {
+        w.take_requests()
+            .contains(&("shell".into(), Request::Command(Command::Activate)))
+    };
+    assert!(!activated(&mut workspace));
+    let outbox = workspace.take_outbox();
+    let [(to, _, request)] = outbox.as_slice() else {
+        return Err("expected selection before navigation".into());
+    };
+    assert_eq!(to, "moltis");
+    assert_eq!(
+        request.get("select_server").and_then(Data::as_str),
+        Some("other")
+    );
+    assert_eq!(
+        request.get("id").and_then(Data::as_str),
+        Some("select-server")
+    );
+
+    for action in ["select-server", "remove-server"] {
+        let error = format!("Failed {action}");
+        workspace.send(
+            "provider:moltis",
+            "servers",
+            Data::map([
+                ("reply", action.into()),
+                ("ok", false.into()),
+                ("error", error.as_str().into()),
+            ]),
+        );
+        assert!(workspace.take_outbox().is_empty());
+        assert!(!activated(&mut workspace));
+        let view = workspace.view_tree("servers", &|_| true, &|_, _| None)?;
+        assert!(view.lines().contains(&error));
+    }
+    workspace.send(
+        "provider:moltis",
+        "servers",
+        Data::map([("reply", "select-server".into()), ("ok", true.into())]),
+    );
+    let view = workspace.view_tree("servers", &|_| true, &|_, _| None)?;
+    assert!(!view.lines().contains("Failed remove-server"));
+    assert!(activated(&mut workspace));
     Ok(())
 }

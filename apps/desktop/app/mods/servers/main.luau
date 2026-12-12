@@ -27,6 +27,7 @@ type State = {
 	remote_port: string,
 	tls: boolean,
 	error: string?,
+	server_error: string?,
 }
 
 return mod {
@@ -163,10 +164,19 @@ return mod {
 		elseif type(msg) == "table" and msg.connect_server then
 			state.gateway_key = ""
 			state.cloud_token = ""
+			state.server_error = nil
 			return state, {
-				{ to = "provider:moltis", msg = { select_server = msg.connect_server } },
-				{ to = "shell", msg = { page = "chat" } },
+				{ to = "provider:moltis", msg = { select_server = msg.connect_server, id = "select-server" } },
 			}
+		elseif type(msg) == "table" and (msg.reply == "select-server" or msg.reply == "remove-server") then
+			if not msg.ok then
+				state.server_error = msg.error or "Could not update saved servers."
+				return state
+			end
+			state.server_error = nil
+			if msg.reply == "select-server" then
+				return state, { { to = "shell", msg = { page = "chat" } } }
+			end
 		elseif type(msg) == "table" and msg.connect_nearby then
 			if state.adding then return state end
 			state.gateway_key = ""
@@ -273,7 +283,7 @@ return mod {
 						variant = "ghost",
 						tooltip = "Remove server",
 						to = "provider:moltis",
-						msg = { remove_server = srv.id },
+						msg = { remove_server = srv.id, id = "remove-server" },
 					},
 				}
 			)
@@ -337,6 +347,7 @@ return mod {
 			ui.column {
 				class = "srv-section",
 				ui.text { "Available Servers", weight = "semibold" },
+				state.server_error and ui.text { state.server_error, wrap = true },
 				#server_cards > 0 and ui.column { gap = "small", table.unpack(server_cards) }
 					or ui.text { "No servers saved yet. Add one below to connect.", size = "small", tone = "muted" },
 				ui.row {
