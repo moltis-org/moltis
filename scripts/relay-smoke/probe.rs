@@ -6,9 +6,9 @@ use {
     p256::ecdsa::SigningKey,
     serde_json::{Value, json},
     sheprd_relay::{
-        Endpoint,
+        Endpoint, Limits,
         client_ws::{self, Applied, Listener, ListenerConfig, ListenerStatus},
-        testing::TestRelay,
+        testing::{Config, TestRelay},
         wire::Status,
     },
     sheprd_tunnel::{Initiator, Keys, Responder, stream},
@@ -106,10 +106,17 @@ async fn open_chat<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     Ok(ws)
 }
 
+fn relay_config() -> Config {
+    // The test server normally grants four times as many sessions per key.
+    let mut config = Config::default();
+    config.limits.max_sessions_per_key = Limits::default().max_sessions_per_key;
+    config
+}
+
 async fn run() -> Result<()> {
     let port: u16 = env::var("PROOF_GATEWAY_PORT")?.parse()?;
     let relay = if env::var_os("PROOF_HOSTED").is_none() {
-        Some(TestRelay::start()?)
+        Some(TestRelay::start_with(relay_config())?)
     } else {
         None
     };

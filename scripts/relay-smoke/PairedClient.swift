@@ -109,6 +109,58 @@ struct Connection {
     }
 }
 
+// On loopback, open independent HTTP connections while node and chat occupy
+// two of the four relay slots. Check both responses and the original socket.
+func concurrentRequests(_ grant: Grant, connection: Connection) async throws {
+    guard let base = URL(string: "http://127.0.0.1:\(grant.port)") else {
+        throw Failure("Invalid proxy URL")
+    }
+    try await withThrowingTaskGroup(of: Void.self) { group in
+        for index in 0..<4 {
+            group.addTask {
+                let upload = index == 0
+                let path = upload ? "api/sessions/\(grant.session)/upload" : "graphql"
+                var request = URLRequest(url: base.appending(path: path), timeoutInterval: 15)
+                request.httpMethod = "POST"
+                request.setValue("Bearer " + grant.token, forHTTPHeaderField: "Authorization")
+                request.setValue("close", forHTTPHeaderField: "Connection")
+                if upload {
+                    request.setValue("proof.txt", forHTTPHeaderField: "X-Filename")
+                    request.setValue("text/plain", forHTTPHeaderField: "Content-Type")
+                    request.httpBody = Data("Native relay upload".utf8)
+                } else {
+                    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    request.httpBody = try JSONSerialization.data(withJSONObject: [
+                        "query": "{ sessions { list { key } } }"
+                    ])
+                }
+                let session = URLSession(configuration: .ephemeral)
+                defer { session.finishTasksAndInvalidate() }
+                let (data, response) = try await session.data(for: request)
+                guard (response as? HTTPURLResponse)?.statusCode == 200,
+                      let result = try JSONSerialization.jsonObject(with: data) as? Object else {
+                    throw Failure("Concurrent HTTP request failed")
+                }
+                if upload {
+                    guard result["ok"] as? Bool == true, result["size"] as? Int == request.httpBody?.count
+                    else { throw Failure("Wrong uploaded file size") }
+                } else {
+                    guard let payload = result["data"] as? Object, let sessions = payload["sessions"] as? Object,
+                          let list = sessions["list"] as? [Object],
+                          list.contains(where: { $0["key"] as? String == grant.session })
+                    else { throw Failure("Session missing from concurrent query") }
+                }
+            }
+        }
+        try await group.waitForAll()
+    }
+    let selection = try await rpc(connection.socket, "sessions.switch", ["key": grant.session])
+    guard let rows = selection["history"] as? [Object],
+          try JSONSerialization.data(withJSONObject: rows, options: .sortedKeys) == connection.history
+    else { throw Failure("Chat history changed during upload") }
+    print("Concurrent upload and three GraphQL queries passed while the original chat stayed connected")
+}
+
 func exercise() async throws {
     let code = try setting("PAIRING_CODE")
     guard code.utf8.count == 6, code.allSatisfy(\.isNumber),
@@ -125,6 +177,9 @@ func exercise() async throws {
     }
     _ = try await control("confirm", code: code, status: 409)
     let first = try await Connection(grant)
+    if try setting("RELAY") == "local" {
+        try await concurrentRequests(grant, connection: first)
+    }
     _ = try await control("restart")
     try await first.requireLoss()
     let second = try await Connection(grant)
@@ -134,10 +189,15 @@ func exercise() async throws {
     print("Swift confirmed the grant and recovered the same transcript on a new connection")
     _ = try await control("revoke")
     try await second.requireLoss()
+    print("Swift observed live revocation")
     do {
         _ = try await Connection(grant)
-    } catch let error as URLError where error.code != .timedOut && error.code != .cancelled {
-        print("Swift observed live revocation and refused reconnect")
+    } catch {
+        let failure = error as NSError
+        guard failure.domain == NSURLErrorDomain,
+              [NSURLErrorNetworkConnectionLost, NSURLErrorCannotConnectToHost].contains(failure.code)
+        else { throw error }
+        print("Swift observed refused reconnect")
         return
     }
     throw Failure("Revoked grant still connected")

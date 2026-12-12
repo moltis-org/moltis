@@ -40,6 +40,8 @@ python3 -B scripts/relay-smoke/run.py --sheprd /path/to/sheprd \
 
 The fixture submits and denies a disposable `printf` request through Moltis to persist a real turn without executing it. The client starts with no gateway credential. It confirms the pairing code, compares the returned host fingerprint with the invitation, and selects the session over an authenticated WebSocket. It checks that a gateway restart closes the socket and produces a new connection ID with identical history, including the original run ID. It then asks the host to revoke the device while the new socket is open and verifies closure and refusal of another connection.
 
+The local relay uses the upstream default of four sessions per dial key. One carries the node connection. The proxy queues excess requests while the native client uses the other three. On loopback the Swift client runs an upload and three GraphQL queries concurrently, then verifies the same chat socket still returns the original transcript. Hosted runs omit this concurrency test.
+
 For other clients, replace the command after `--client`. The launcher sets environment variables with prefix `TEST_RUNNER_MOLTIS_TEST_`. XCTest removes `TEST_RUNNER_`. Keep these values out of logs. The test-only control server listens on `127.0.0.1` at `CONTROL_PORT`. Send `Authorization: Bearer <CONTROL_TOKEN>` only to this server.
 
 | Step | Caller contract |

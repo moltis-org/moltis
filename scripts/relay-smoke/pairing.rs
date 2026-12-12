@@ -1,12 +1,12 @@
 //! Local end-to-end pairing proof. The launcher owns the gateway's admin credential.
 use {
-    crate::{key, open_chat, sessions},
+    crate::{key, open_chat, relay_config, sessions},
     anyhow::{Context, Result, ensure},
     futures_util::{SinkExt, StreamExt},
     p256::ecdsa::SigningKey,
     serde_json::{Value, json},
     sheprd_relay::{
-        Endpoint, RouteId,
+        Endpoint, Limits, RouteId,
         client_ws::{self, Applied, Listener, ListenerConfig, ListenerStatus},
         route::pairing_dial_key,
         testing::{Config, TestRelay},
@@ -306,6 +306,7 @@ async fn disconnected(mut socket: WebSocketStream<DuplexStream>) -> Result<()> {
 // gateway restart or relay key removal should terminate a connected client.
 struct NativeClient {
     proxy: TcpListener,
+    waiting: JoinSet<std::io::Result<Option<TcpStream>>>,
     bridges: JoinSet<std::io::Result<(u64, u64)>>,
 }
 
@@ -313,6 +314,7 @@ impl NativeClient {
     async fn bind() -> Result<Self> {
         Ok(Self {
             proxy: TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?,
+            waiting: JoinSet::new(),
             bridges: JoinSet::new(),
         })
     }
@@ -330,6 +332,10 @@ impl NativeClient {
         }
         let signal = control(request);
         tokio::pin!(signal);
+        // One slot belongs to the live node. Queue HTTP traffic locally while
+        // the remaining slots carry the native WebSocket and other requests.
+        let capacity = Limits::default().max_sessions_per_key.saturating_sub(1);
+        ensure!(capacity > 0, "no native relay capacity");
         loop {
             tokio::select! {
                 result = &mut signal => {
@@ -340,14 +346,32 @@ impl NativeClient {
                     // A peer may close its TCP stream without a graceful shutdown.
                     let _ = done?;
                 }
-                accepted = self.proxy.accept(), if self.bridges.len() < 16 => {
-                    let (mut local, _) = accepted?;
+                accepted = self.proxy.accept(), if self.waiting.len() < 16 => {
+                    let (local, _) = accepted?;
                     if host.approved.is_none() {
                         // Revocation already required an explicit Offline response.
                         // Keep client retries local until the test exits.
                         continue;
                     }
-                    let mut tunnel = host.open(device).await?;
+                    // Speculative TCP connections must not reserve a relay slot.
+                    self.waiting.spawn(async move {
+                        let n = local.peek(&mut [0; 1]).await?;
+                        Ok((n > 0).then_some(local))
+                    });
+                }
+                Some(ready) = self.waiting.join_next(), if self.bridges.len() < capacity => {
+                    let Ok(Some(mut local)) = ready? else { continue };
+                    if host.approved.is_none() {
+                        continue;
+                    }
+                    let mut tunnel = match host.open(device).await {
+                        Ok(tunnel) => tunnel,
+                        Err(error) => {
+                            // A single refused dial cannot invalidate other authenticated streams.
+                            eprintln!("Native relay connection failed ({}/{} active): {error}", self.bridges.len(), capacity);
+                            continue;
+                        },
+                    };
                     self.bridges.spawn(async move {
                         tokio::io::copy_bidirectional(&mut local, &mut tunnel).await
                     });
@@ -385,7 +409,7 @@ pub(crate) async fn run(port: u16, endpoint: Endpoint, relay: Option<TestRelay>)
         disconnected(socket).await?;
         let restarted = TestRelay::start_with(Config {
             address,
-            ..Config::default()
+            ..relay_config()
         })?;
         status.wait_for(|s| *s == ListenerStatus::Listening).await?;
         let previous = connection_id;
@@ -419,18 +443,24 @@ pub(crate) async fn run(port: u16, endpoint: Endpoint, relay: Option<TestRelay>)
         last_id != connection_id,
         "connection id reused after gateway restart"
     );
-    let mut chat = open_chat(host.open(&device).await?, &device.bearer).await?;
-    let connected = response(&mut chat, "connect").await?;
-    ensure!(connected["ok"] == true && connected["payload"]["auth"]["role"] == "operator");
-    eprintln!("Gateway restarted, node and chat connected and seeded session recovered");
-    if let Some(client) = &mut client {
+    eprintln!("Gateway restarted, node reconnected and seeded session recovered");
+    let chat = if let Some(client) = &mut client {
+        // The native client owns the live operator socket in this mode.
         client.wait(&mut host, &device, "revoke").await?;
+        None
     } else {
+        let mut chat = open_chat(host.open(&device).await?, &device.bearer).await?;
+        let connected = response(&mut chat, "connect").await?;
+        ensure!(connected["ok"] == true && connected["payload"]["auth"]["role"] == "operator");
         control(json!({"op": "revoke"})).await?;
-    }
+        Some(chat)
+    };
     host.approved = None;
     ensure!(host.listener.set_dial_keys(vec![]).await? == Applied::Answered(Status::Ok));
-    tokio::try_join!(disconnected(node_socket), disconnected(chat))?;
+    disconnected(node_socket).await?;
+    if let Some(chat) = chat {
+        disconnected(chat).await?;
+    }
     host.offline(&device.dial).await.context("revoked dial")?;
 
     // Verify both credentials independently of the relay's refusal.
@@ -444,8 +474,6 @@ pub(crate) async fn run(port: u16, endpoint: Endpoint, relay: Option<TestRelay>)
     if let Some(client) = &mut client {
         client.wait(&mut host, &device, "revoked").await?;
     }
-    eprintln!(
-        "Live node and chat sockets closed, relay redial refused, node token and operator key rejected"
-    );
+    eprintln!("Live node closed, relay redial refused, node token and operator key rejected");
     Ok(())
 }

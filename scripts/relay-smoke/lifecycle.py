@@ -198,13 +198,14 @@ class Controls(http.server.HTTPServer):
             self.handle_request()
 
 
-def native_client(command, code, fingerprint, confirm, restart, revoke):
+def native_client(command, code, fingerprint, confirm, restart, revoke, *, hosted):
     with Controls() as controls:
         env = dict(
             os.environ,
             TEST_RUNNER_MOLTIS_TEST_CONTROL_PORT=str(controls.server_port),
             TEST_RUNNER_MOLTIS_TEST_CONTROL_TOKEN=controls.token,
             TEST_RUNNER_MOLTIS_TEST_HOST_FINGERPRINT=fingerprint,
+            TEST_RUNNER_MOLTIS_TEST_RELAY="hosted" if hosted else "local",
         )
         for field in ("PORT", "TOKEN", "SESSION", "PAIRING_CODE"):
             env.pop("TEST_RUNNER_MOLTIS_TEST_" + field, None)
@@ -345,7 +346,13 @@ def exercise(probe, host, restart, client, confirm_on_client, hosted):
     if client:
         code = request["clientCode"] if confirm_on_client else None
         native_client(
-            client, code, encode(fresh["fingerprint"]), confirm, restart_gateway, revoke
+            client,
+            code,
+            encode(fresh["fingerprint"]),
+            confirm,
+            restart_gateway,
+            revoke,
+            hosted=hosted,
         )
         reply({})
     else:
@@ -383,4 +390,11 @@ def run(binary, gateway, port, env, root, moltis, client, confirm_on_client, hos
                     raise RuntimeError("Pairing lifecycle failed")
             finally:
                 if probe.poll() is None:
-                    probe.kill()
+                    # Release the Rust runtime's blocking stdin read so a failed
+                    # dial can report its error before the launcher shuts down.
+                    with contextlib.suppress(BrokenPipeError):
+                        probe.stdin.close()
+                    try:
+                        probe.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        probe.kill()
