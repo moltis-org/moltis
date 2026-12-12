@@ -13,7 +13,7 @@ use crate::provider::{
     connection::RuntimeCtx,
     guest_media::{self, Frame},
     guest_policy::{Action, Binding, Capabilities, Command, Phase, Status, admin_connection},
-    guest_turn::{self, Target},
+    guest_turn::{self, Delivery, Target},
     state::ProviderState,
 };
 
@@ -22,7 +22,7 @@ struct Panel {
     pending: bool,
     cancelling: bool,
     target: Option<Target>,
-    turn_sent: bool,
+    delivery: Delivery,
     status: Option<Status>,
     frame: Option<Frame>,
     error: Option<String>,
@@ -90,7 +90,7 @@ pub fn snapshot(state: &mut ProviderState) -> Option<Value> {
         "cancelling": panel.is_some_and(|p|p.cancelling),
         "control": status.is_some_and(Status::running),
         "turn_token": panel.and_then(|p|p.target.as_ref()).map(|target| &target.token),
-        "turn_sent": panel.is_some_and(|p|p.turn_sent),
+        "turn_sent": panel.is_some_and(|p|p.delivery == Delivery::Accepted),
         "error": panel.and_then(|p|p.error.as_ref()),
         "frame": panel.and_then(|p|p.frame.as_ref()).map(Frame::path),
     }))
@@ -139,7 +139,7 @@ pub fn receive(ctx: RuntimeCtx, value: Value, serial: Arc<Semaphore>) {
                     pending: true,
                     cancelling: false,
                     target: None,
-                    turn_sent: false,
+                    delivery: Delivery::WatchOnly,
                     status: None,
                     frame: None,
                     error: None,
@@ -152,6 +152,11 @@ pub fn receive(ctx: RuntimeCtx, value: Value, serial: Arc<Semaphore>) {
             {
                 if let Some(p) = &mut guest.panel {
                     p.pending = true;
+                    p.delivery = if cmd.action == Action::Send {
+                        Delivery::AwaitingAck
+                    } else {
+                        Delivery::WatchOnly
+                    };
                     p.frame = None;
                     p.error = None;
                 }
@@ -247,8 +252,17 @@ impl Operation {
         let params = turn.params(&live, &self.cmd.binding)?;
         self.check(ctx)?;
         let result = self.socket.call("guest.send", params).await?;
-        self.check(ctx)?;
-        ensure!(guest_turn::accepted(&result), "Guest turn was not accepted");
+        {
+            let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            ensure!(self.current(&state), "Guest selection changed");
+            let panel = state
+                .guest
+                .panel
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("Watch closed"))?;
+            panel.delivery.acknowledge(&result)?;
+        }
+        ctx.publish();
         Ok(())
     }
 
@@ -416,7 +430,6 @@ impl Operation {
                                 == Some(Action::CancelInstall);
                         if first || offer {
                             panel.target = target;
-                            panel.turn_sent = self.cmd.action == Action::Send;
                         } else if frame.is_none()
                             || !status.agent_turn()
                             || !panel
@@ -425,7 +438,6 @@ impl Operation {
                                 .is_some_and(|old| old.same_control(&status))
                         {
                             panel.target = None;
-                            panel.turn_sent = false;
                         }
                         panel.status = Some(status);
                         panel.frame = frame;
@@ -435,15 +447,9 @@ impl Operation {
                     Err(_) => {
                         panel.cancelling = false;
                         panel.target = None;
-                        panel.turn_sent = false;
                         panel.frame = None;
                         panel.status = None;
-                        let error = if self.cmd.action == Action::Send && first {
-                            "Guest turn unconfirmed. Check this chat before sending again. Nothing was retried."
-                        } else {
-                            "Guest request failed. Check the connection and refresh Watch."
-                        };
-                        panel.error = Some(error.to_owned());
+                        panel.error = Some(panel.delivery.failure().to_owned());
                         false
                     },
                 }

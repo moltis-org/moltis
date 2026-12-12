@@ -1118,3 +1118,44 @@ fn guest_turn_drops_delayed_edit_and_submit_on_each_target_change()
     }
     Ok(())
 }
+
+#[test]
+fn guest_turn_ack_is_visible_during_and_after_failed_watch_refresh()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut ws = desktop()?;
+    for pending in [true, false] {
+        let error = if pending {
+            Data::Nil
+        } else {
+            "Watch refresh failed.".into()
+        };
+        ws.set_host(
+            "moltis",
+            Data::map([
+                ("connected", true.into()),
+                ("generation", Data::Integer(2)),
+                ("active_server", Data::map([("id", "first".into())])),
+                ("selected_session", "alpha".into()),
+                ("chat_instance_id", "qa".into()),
+                (
+                    "guest",
+                    Data::map([
+                        ("binding", guest_binding()),
+                        ("revision", Data::Integer(10)),
+                        ("open", true.into()),
+                        ("pending", pending.into()),
+                        ("turn_sent", true.into()),
+                        ("error", error),
+                    ]),
+                ),
+            ]),
+        );
+        let lines = ws.view_tree("chat", &|_| true, &|_, _| None)?.lines();
+        assert!(lines.contains("Guest turn sent."));
+        assert!(!lines.contains("unconfirmed"));
+        assert_eq!(lines.contains("Watch refresh failed."), !pending);
+        assert!(click(&ws, "Send guest turn").is_err());
+        assert!(click(&ws, "Use guest for this turn").is_err());
+    }
+    Ok(())
+}

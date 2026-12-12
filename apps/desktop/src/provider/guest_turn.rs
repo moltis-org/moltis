@@ -97,12 +97,41 @@ pub(super) fn ready(reply: &Value) -> bool {
         && reply["accessibility"] == true
 }
 
-pub(super) fn accepted(reply: &Value) -> bool {
-    reply["ok"] == true
-        && reply["runId"].as_str().is_some_and(|id| !id.is_empty())
-        && ["queued", "rejected"]
-            .iter()
-            .all(|key| reply.get(*key).is_none_or(|flag| flag == false))
+/// Delivery and screen refresh are independent. A failed status poll cannot
+/// revoke a run ID already acknowledged by the gateway.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Delivery {
+    WatchOnly,
+    AwaitingAck,
+    Accepted,
+}
+
+impl Delivery {
+    pub(super) fn acknowledge(&mut self, reply: &Value) -> Result<()> {
+        ensure!(
+            *self == Self::AwaitingAck
+                && reply["ok"] == true
+                && reply["runId"]
+                    .as_str()
+                    .is_some_and(|id| !id.trim().is_empty())
+                && ["queued", "rejected"]
+                    .iter()
+                    .all(|key| reply.get(*key).is_none_or(|flag| flag == false)),
+            "Guest turn was not accepted"
+        );
+        *self = Self::Accepted;
+        Ok(())
+    }
+
+    pub(super) fn failure(self) -> &'static str {
+        match self {
+            Self::AwaitingAck => {
+                "Guest turn unconfirmed. Check this chat before sending again. Nothing was retried."
+            },
+            Self::Accepted => "Watch refresh failed. Check the connection and refresh Watch.",
+            Self::WatchOnly => "Guest request failed. Check the connection and refresh Watch.",
+        }
+    }
 }
 
 #[cfg(test)]
@@ -110,8 +139,9 @@ mod tests {
     use {
         crate::provider::{
             guest_policy::{Action, Binding, Status},
-            guest_turn::{Target, Turn, accepted, ready, supported},
+            guest_turn::{Delivery, Target, Turn, ready, supported},
         },
+        anyhow::Context,
         moltis_client::protocol::{HelloOk, Policy},
         serde_json::{Value, json},
     };
@@ -125,7 +155,7 @@ mod tests {
     fn only_private_idle_native_chat_with_same_id_on_switch_and_list() -> anyhow::Result<()> {
         let list = json!([private()]);
         let switched = json!({"entry":{"key":"a","id":"original"}});
-        let target = Target::new(&list, "a").expect("private");
+        let target = Target::new(&list, "a").context("private session")?;
         target.validate_session(&list, &switched, "a")?;
         assert!(Target::new(&json!([private(), private()]), "a").is_none());
         assert!(target.validate_session(&list, &switched, "b").is_err());
@@ -141,9 +171,12 @@ mod tests {
                 .validate_session(&json!([replaced]), &switched, "a")
                 .is_err()
         );
-        for field in private().as_object().unwrap().keys() {
+        for field in private().as_object().context("session object")?.keys() {
             let mut invalid = private();
-            invalid.as_object_mut().unwrap().remove(field);
+            invalid
+                .as_object_mut()
+                .context("session object")?
+                .remove(field);
             assert!(Target::new(&json!([invalid]), "a").is_none(), "{field}");
             invalid[field] = json!(true);
             assert!(
@@ -185,13 +218,13 @@ mod tests {
             session: "a".into(),
             selection: 3,
         };
-        let target = Target::new(&json!([private()]), "a").unwrap();
+        let target = Target::new(&json!([private()]), "a").context("private session")?;
         let prompt = json!({"token":target.token,"message":"dummy task"});
         let turn: Turn = serde_json::from_value(prompt.clone())?;
         assert!(target.accepts(&turn));
         assert!(
             !Target::new(&json!([private()]), "a")
-                .unwrap()
+                .context("new private session")?
                 .accepts(&turn)
         );
         let blank: Turn = serde_json::from_value(json!({"token":target.token,"message":"  "}))?;
@@ -245,7 +278,7 @@ mod tests {
             assert!(!ready(&denied));
         }
         let ack = json!({"ok":true,"runId":"test"});
-        assert!(accepted(&ack));
+
         for (key, val) in [
             ("queued", json!(true)),
             ("rejected", json!(true)),
@@ -255,7 +288,21 @@ mod tests {
         ] {
             let mut rejected = ack.clone();
             rejected[key] = val;
-            assert!(!accepted(&rejected));
+            let mut delivery = Delivery::AwaitingAck;
+            assert!(delivery.acknowledge(&rejected).is_err());
+            assert_eq!(delivery, Delivery::AwaitingAck);
         }
+    }
+
+    #[test]
+    fn accepted_turn_survives_failed_watch_refresh() -> anyhow::Result<()> {
+        let mut delivery = Delivery::AwaitingAck;
+        assert!(delivery.failure().contains("unconfirmed"));
+        delivery.acknowledge(&json!({"ok":true,"runId":"test-run"}))?;
+        assert_eq!(delivery, Delivery::Accepted);
+        assert!(delivery.failure().contains("Watch refresh failed"));
+        assert!(!delivery.failure().contains("unconfirmed"));
+        assert!(!Delivery::WatchOnly.failure().contains("turn"));
+        Ok(())
     }
 }

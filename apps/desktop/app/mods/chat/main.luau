@@ -526,8 +526,9 @@ local function guest_panel(state: State, guest: any): any
 		running and not private and guest.frame and ui.image {
 			src = guest.frame, height = if state.guest_draft ~= nil then 140 else 260, fit = "contain",
 		},
-		guest.turn_sent and not guest.pending and ui.text {
-			"Guest turn sent. Refresh Watch to authorize another turn.", size = "small", wrap = true,
+		guest.turn_sent and ui.text {
+			if guest.pending then "Guest turn sent. Refreshing Watch…" else "Guest turn sent. Refresh Watch to authorize another turn.",
+			size = "small", wrap = true,
 		},
 		state.guest_turn and turn_editor(state, state.guest_turn),
 	}
