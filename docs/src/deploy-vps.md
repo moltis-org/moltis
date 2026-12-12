@@ -100,8 +100,28 @@ destination you use in your terminal, set the remote port to `13131`, and
 turn off gateway TLS. SSH encrypts the connection. The host publishes the gateway on
 loopback. Sign in with the password you created.
 
-For upgrades, set `MOLTIS_VERSION` to the next release and repeat the same
-command. Compose recreates the container and reattaches its named state
+For unattended operation, save the vault recovery key shown once during
+password setup. On the Docker host, put it in a secret file outside the state
+volume and the checkout. Restrict its parent directory to the operator (mode
+`0700`) and grant the container's `moltis` UID read access to the file.
+Keep a separate backup of the key. Anyone with both the key and the database
+can decrypt its secrets.
+
+Copy `deploy/compose.ssh-unseal.yml` beside `compose.ssh.yml`. Set the path
+to your secret file and apply both files together:
+
+```bash
+export MOLTIS_RECOVERY_KEY_FILE=/absolute/private/path/vault-recovery-key
+docker compose -f compose.ssh.yml -f compose.ssh-unseal.yml up -d --wait
+```
+
+Moltis reads the mounted key during startup, before loading stored channel
+credentials. Reconnect from Desktop with the saved API key to verify the
+unattended setup. Without auto-unseal, a password login or vault unlock is
+required after each restart even when the health check passes.
+
+For upgrades, set `MOLTIS_VERSION` to the next release and repeat the command
+with both files and the same secret path. Compose recreates the container and reattaches its named state
 volume, which holds configuration, credentials, databases and sessions. Keep
 the project name `moltis-remote` and back up its volume before upgrades.
 The service restarts with Docker after the host reboots.
