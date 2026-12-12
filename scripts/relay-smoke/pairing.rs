@@ -24,7 +24,8 @@ use {
             AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
             DuplexStream,
         },
-        net::TcpStream,
+        net::{TcpListener, TcpStream},
+        task::JoinSet,
         time::{sleep, timeout},
     },
     tokio_tungstenite::{
@@ -160,7 +161,12 @@ impl Host {
             .await?;
         self.offline(&pairing).await.context("invitation replay")?;
         let peer = server.remote;
-        control(json!({"op": "request", "peer": peer})).await?;
+        control(json!({
+            "op": "request", "peer": peer,
+            "clientCode": format!("{:06}", pairing_code(&client.hash)),
+            "hostCode": format!("{:06}", pairing_code(&server.hash)),
+        }))
+        .await?;
         self.offline(&dial).await.context("before approval")?;
         ensure!(
             pairing_code(&client.hash) == pairing_code(&server.hash),
@@ -291,6 +297,60 @@ async fn disconnected(mut socket: WebSocketStream<DuplexStream>) -> Result<()> {
     Ok(())
 }
 
+// Keep the native TCP bridges alive across both transitions. Only the actual
+// gateway restart or relay key removal should terminate a connected client.
+struct NativeClient {
+    proxy: TcpListener,
+    bridges: JoinSet<std::io::Result<(u64, u64)>>,
+}
+
+impl NativeClient {
+    async fn bind() -> Result<Self> {
+        Ok(Self {
+            proxy: TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?,
+            bridges: JoinSet::new(),
+        })
+    }
+
+    async fn wait(&mut self, host: &mut Host, device: &Device, operation: &str) -> Result<()> {
+        let mut request = json!({"op": operation});
+        if operation == "restart" {
+            // Forward only the grant received by the device over the pairing tunnel.
+            request["client"] = json!({
+                "port": self.proxy.local_addr()?.port(),
+                "bearer": device.bearer,
+                "session": device.session,
+                "fingerprint": device.host.fingerprint(),
+            });
+        }
+        let signal = control(request);
+        tokio::pin!(signal);
+        loop {
+            tokio::select! {
+                result = &mut signal => {
+                    result?;
+                    return Ok(());
+                }
+                Some(done) = self.bridges.join_next() => {
+                    // A peer may close its TCP stream without a graceful shutdown.
+                    let _ = done?;
+                }
+                accepted = self.proxy.accept(), if self.bridges.len() < 16 => {
+                    let (mut local, _) = accepted?;
+                    if host.approved.is_none() {
+                        host.offline(&device.dial).await?;
+                        continue;
+                    }
+                    let mut tunnel = host.open(device).await?;
+                    self.bridges.spawn(async move {
+                        tokio::io::copy_bidirectional(&mut local, &mut tunnel).await
+                    });
+                }
+            }
+        }
+    }
+}
+
 pub(crate) async fn run(port: u16) -> Result<()> {
     let relay = TestRelay::start()?;
     let endpoint = relay.endpoint().clone();
@@ -308,33 +368,46 @@ pub(crate) async fn run(port: u16) -> Result<()> {
     };
     let device = host.enroll().await?;
     let (first, id) = host.reconnect(&device).await?;
-    control(json!({"op": "restart"})).await?;
-    disconnected(first).await?;
-    let (second, new_id) = host.reconnect(&device).await?;
-    ensure!(id != new_id, "connection id reused");
-    eprintln!("Moltis gateway restarted, node reconnected and seeded session recovered");
     let address = relay.address();
     let mut status = host.listener.status();
     relay.stop();
     status
         .wait_for(|s| matches!(s, ListenerStatus::Unreachable(_)))
         .await?;
-    disconnected(second).await?;
+    disconnected(first).await?;
     let _restarted = TestRelay::start_with(Config {
         address,
         ..Config::default()
     })?;
     status.wait_for(|s| *s == ListenerStatus::Listening).await?;
+    let (second, new_id) = host.reconnect(&device).await?;
+    ensure!(id != new_id, "connection id reused after relay restart");
+    eprintln!("Relay restarted, node reconnected to the pinned host");
+    let mut client = if std::env::var_os("PROOF_EXTERNAL_CLIENT").is_some() {
+        let mut client = NativeClient::bind().await?;
+        client.wait(&mut host, &device, "restart").await?;
+        // Leave automatic reconnects queued until the replacement gateway is ready.
+        control(json!({"op": "restarting"})).await?;
+        Some(client)
+    } else {
+        control(json!({"op": "restart"})).await?;
+        None
+    };
+    disconnected(second).await?;
     let (node_socket, last_id) = host.reconnect(&device).await?;
     ensure!(
         last_id != new_id,
-        "connection id reused after relay restart"
+        "connection id reused after gateway restart"
     );
     let mut chat = open_chat(host.open(&device).await?, &device.bearer).await?;
     let connected = response(&mut chat, "connect").await?;
     ensure!(connected["ok"] == true && connected["payload"]["auth"]["role"] == "operator");
-    eprintln!("Relay restarted, node and chat connected to the pinned host");
-    control(json!({"op": "revoke"})).await?;
+    eprintln!("Gateway restarted, node and chat connected and seeded session recovered");
+    if let Some(client) = &mut client {
+        client.wait(&mut host, &device, "revoke").await?;
+    } else {
+        control(json!({"op": "revoke"})).await?;
+    }
     host.approved = None;
     ensure!(host.listener.set_dial_keys(vec![]).await? == Applied::Answered(Status::Ok));
     tokio::try_join!(disconnected(node_socket), disconnected(chat))?;
@@ -348,6 +421,9 @@ pub(crate) async fn run(port: u16) -> Result<()> {
         "expected revoked node rejection"
     );
     sessions(direct().await?, Some(&device.bearer), None).await?;
+    if let Some(client) = &mut client {
+        client.wait(&mut host, &device, "revoked").await?;
+    }
     eprintln!(
         "Live node and chat sockets closed, relay redial refused, node token and operator key rejected"
     );

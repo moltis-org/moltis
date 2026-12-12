@@ -1,0 +1,156 @@
+// Standalone macOS client for --pairing-only --confirm-on-client --client swift …
+import Foundation
+
+struct Failure: Error, CustomStringConvertible {
+    let description: String
+    init(_ message: String) { description = message }
+}
+
+func setting(_ name: String) throws -> String {
+    guard let value = ProcessInfo.processInfo.environment["TEST_RUNNER_MOLTIS_TEST_" + name],
+          !value.isEmpty else { throw Failure("Missing " + name) }
+    return value
+}
+
+struct Grant: Decodable {
+    let port: UInt16
+    let token: String
+    let session: String
+    let hostFingerprint: String
+}
+
+func control(
+    _ action: String, code: String? = nil, status: Int = 204, authenticated: Bool = true
+) async throws -> Data {
+    let port = try setting("CONTROL_PORT")
+    guard let url = URL(string: "http://127.0.0.1:\(port)/\(action)") else {
+        throw Failure("Invalid control URL")
+    }
+    var request = URLRequest(url: url, timeoutInterval: 30)
+    request.httpMethod = "POST"
+    request.httpBody = code.map { Data($0.utf8) }
+    if authenticated {
+        request.setValue("Bearer " + (try setting("CONTROL_TOKEN")), forHTTPHeaderField: "Authorization")
+    }
+    let (data, response) = try await URLSession.shared.data(for: request)
+    guard (response as? HTTPURLResponse)?.statusCode == status else {
+        throw Failure("Unexpected result from " + action)
+    }
+    return data
+}
+
+typealias Socket = URLSessionWebSocketTask
+typealias Object = [String: Any]
+
+func rpc(_ socket: Socket, _ method: String, _ params: Object) async throws -> Object {
+    let id = UUID().uuidString
+    let frame: Object = ["type": "req", "id": id, "method": method, "params": params]
+    let data = try JSONSerialization.data(withJSONObject: frame)
+    guard let request = String(data: data, encoding: .utf8) else { throw Failure("Invalid RPC encoding") }
+    try await socket.send(.string(request))
+    while true {
+        guard case let .string(text) = try await socket.receive(),
+              let reply = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? Object else {
+            throw Failure("Invalid WebSocket frame")
+        }
+        guard reply["id"] as? String == id else { continue }
+        guard reply["ok"] as? Bool == true, let payload = reply["payload"] as? Object else {
+            throw Failure("RPC failed for " + method)
+        }
+        return payload
+    }
+}
+
+struct Connection {
+    let socket: Socket
+    let id: String
+    let history: Data
+
+    init(_ grant: Grant) async throws {
+        guard let url = URL(string: "ws://127.0.0.1:\(grant.port)/ws/chat") else {
+            throw Failure("Invalid proxy URL")
+        }
+        var request = URLRequest(url: url, timeoutInterval: 10)
+        request.setValue("Bearer " + grant.token, forHTTPHeaderField: "Authorization")
+        let task = URLSession.shared.webSocketTask(with: request)
+        task.resume()
+        let hello = try await rpc(task, "connect", [
+            "minProtocol": 4, "maxProtocol": 4, "role": "operator",
+            "client": ["id": "relay-native", "version": "1", "platform": "macos", "mode": "operator"],
+            "auth": ["api_key": grant.token]
+        ])
+        guard let server = hello["server"] as? Object, let connection = server["connId"] as? String else {
+            throw Failure("Missing connection ID")
+        }
+        let selection = try await rpc(task, "sessions.switch", ["key": grant.session])
+        guard let entry = selection["entry"] as? Object, entry["key"] as? String == grant.session,
+              let rows = selection["history"] as? [Object],
+              let run = rows.first?["run_id"] as? String, !run.isEmpty,
+              rows.first?["role"] as? String == "user",
+              rows.contains(where: { $0["role"] as? String == "tool_result" && $0["run_id"] as? String == run })
+        else { throw Failure("Missing paired transcript") }
+        socket = task
+        id = connection
+        history = try JSONSerialization.data(withJSONObject: rows, options: .sortedKeys)
+    }
+
+    func requireLoss() async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        let guardTask = Task { [socket] in
+            try await Task.sleep(until: deadline, clock: .continuous)
+            socket.cancel()
+        }
+        defer { guardTask.cancel() }
+        do {
+            while true { _ = try await socket.receive() }
+        } catch {
+            guard ContinuousClock.now < deadline else { throw Failure("Live socket did not close") }
+        }
+    }
+}
+
+func exercise() async throws {
+    let code = try setting("PAIRING_CODE")
+    guard code.utf8.count == 6, code.allSatisfy(\.isNumber),
+          (try? setting("TOKEN")) == nil, (try? setting("PORT")) == nil else {
+        throw Failure("Expected a pending device without credentials")
+    }
+    _ = try await control("confirm", code: code, status: 401, authenticated: false)
+    _ = try await control("confirm", code: "1", status: 400)
+    _ = try await control("revoke", status: 409)
+    let response = try await control("confirm", code: code, status: 200)
+    let grant = try JSONDecoder().decode(Grant.self, from: response)
+    guard grant.hostFingerprint == (try setting("HOST_FINGERPRINT")) else {
+        throw Failure("Host identity changed")
+    }
+    _ = try await control("confirm", code: code, status: 409)
+    let first = try await Connection(grant)
+    _ = try await control("restart")
+    try await first.requireLoss()
+    let second = try await Connection(grant)
+    guard first.id != second.id, first.history == second.history else {
+        throw Failure("Expected a new connection and identical transcript")
+    }
+    print("Swift confirmed the grant and recovered the same transcript on a new connection")
+    _ = try await control("revoke")
+    try await second.requireLoss()
+    do {
+        _ = try await Connection(grant)
+    } catch let error as URLError where error.code != .timedOut && error.code != .cancelled {
+        print("Swift observed live revocation and refused reconnect")
+        return
+    }
+    throw Failure("Revoked grant still connected")
+}
+
+do {
+    try await exercise()
+} catch let failure as Failure {
+    print(failure.description)
+    exit(1)
+} catch {
+    // Never print requests, response bodies or credentials.
+    let error = error as NSError
+    print("Native client failed (\(error.domain) \(error.code))")
+    exit(1)
+}

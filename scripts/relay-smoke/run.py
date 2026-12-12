@@ -22,6 +22,20 @@ def free_port():
         return sock.getsockname()[1]
 
 
+def startup_error(path, reason):
+    # Keep diagnostics out of CI output. Logs can contain gateway setup codes.
+    with (
+        tempfile.NamedTemporaryFile(
+            prefix="moltis-relay-", suffix="-" + path.name, delete=False
+        ) as saved,
+        path.open("rb") as source,
+    ):
+        shutil.copyfileobj(source, saved)
+    return RuntimeError(
+        f"{path.name} {reason}. Private startup log saved at {saved.name}"
+    )
+
+
 @contextlib.contextmanager
 def serve(args, env, path, cwd, health):
     with (
@@ -31,7 +45,7 @@ def serve(args, env, path, cwd, health):
         try:
             for _ in range(240):
                 if proc.poll() is not None:
-                    raise RuntimeError(path.name + " exited")
+                    raise startup_error(path, f"exited with status {proc.returncode}")
                 try:
                     with urllib.request.urlopen(health, timeout=1) as res:
                         if res.status == 200:
@@ -40,7 +54,7 @@ def serve(args, env, path, cwd, health):
                     pass
                 time.sleep(0.25)
             else:
-                raise RuntimeError(path.name + " readiness timed out")
+                raise startup_error(path, "readiness timed out")
             yield
         finally:
             proc.terminate()
@@ -50,7 +64,17 @@ def serve(args, env, path, cwd, health):
                 proc.kill()
 
 
-def run(probe, model, hosted, moltis, inference, client):
+def run(
+    probe,
+    model,
+    hosted,
+    moltis,
+    inference,
+    client,
+    *,
+    confirm_on_client=False,
+    model_port=None,
+):
     with tempfile.TemporaryDirectory(prefix="moltis-relay-state-") as tmp:
         root = pathlib.Path(tmp)
         env = {
@@ -62,7 +86,7 @@ def run(probe, model, hosted, moltis, inference, client):
             "MOLTIS_NO_TLS": "true",
             "MOLTIS_BEHIND_PROXY": "true",
         }
-        model_port, gateway_port = free_port(), free_port()
+        model_port, gateway_port = model_port or free_port(), free_port()
         while gateway_port == model_port:
             gateway_port = free_port()
         (root / "config").mkdir()
@@ -105,7 +129,19 @@ deny = ["*"]
             )
 
         if model is None:
-            lifecycle.run(probe, gateway, gateway_port, env, root, moltis)
+            if client:
+                with (root / "config/moltis.toml").open("a") as config:
+                    config.write('[tools.exec]\napproval_mode = "always"\n')
+            lifecycle.run(
+                probe,
+                gateway,
+                gateway_port,
+                env,
+                root,
+                moltis,
+                client,
+                confirm_on_client,
+            )
             return
         with (
             serve(
@@ -239,8 +275,12 @@ def main():
     parser = argparse.ArgumentParser(
         description="Run an isolated chat or pairing test through a real Sheprd relay."
     )
-    parser.add_argument(
-        "--sheprd", type=pathlib.Path, required=True, help="Sheprd reference checkout"
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--sheprd", type=pathlib.Path, help="Sheprd reference checkout")
+    source.add_argument(
+        "--built-probe",
+        type=pathlib.Path,
+        help="Reuse a trusted relay probe built from this revision instead of building it",
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument(
@@ -260,6 +300,16 @@ def main():
         "--hosted", action="store_true", help="Use the hosted San Francisco relay"
     )
     parser.add_argument(
+        "--confirm-on-client",
+        action="store_true",
+        help="Require native confirmation before issuing a pairing grant",
+    )
+    parser.add_argument(
+        "--model-port",
+        type=int,
+        help="Use a test llama-server on loopback with alias relay-proof during pairing",
+    )
+    parser.add_argument(
         "--client",
         nargs=argparse.REMAINDER,
         help="Run a simulator test command against the verified relay proxy (last option)",
@@ -267,27 +317,47 @@ def main():
     args = parser.parse_args()
     moltis = shutil.which(args.moltis)
     inference = shutil.which("llama-server")
-    if args.pairing_only and (args.hosted or args.client is not None):
-        parser.error("--pairing-only runs on loopback without an external client")
+    if args.pairing_only and args.hosted:
+        parser.error("--pairing-only runs on loopback")
+    if args.client == []:
+        parser.error("--client requires a command")
+    if (args.confirm_on_client or args.model_port is not None) and not (
+        args.pairing_only and args.client
+    ):
+        parser.error(
+            "--confirm-on-client and --model-port require --pairing-only and --client"
+        )
+    if args.model_port is not None and not 1 <= args.model_port <= 65535:
+        parser.error("--model-port must be a valid TCP port")
     if not moltis:
         parser.error("Supply a Moltis binary with --moltis or on PATH.")
     if args.model and not (inference and args.model.is_file()):
         parser.error("Supply a local GGUF and llama-server on PATH for chat.")
-    sheprd = args.sheprd.resolve()
-    revision = subprocess.check_output(
-        ["git", "-C", sheprd, "rev-parse", "HEAD"], text=True
-    ).strip()
-    if revision != "137fec72cbeac8459009d87b2e22e0b7b372b632":
-        parser.error("Use the Sheprd revision specified in README.md.")
-    with tempfile.TemporaryDirectory(prefix="moltis-relay-build-") as tmp:
-        build = pathlib.Path(tmp)
+    with contextlib.ExitStack() as resources:
+        if args.built_probe:
+            probe = args.built_probe.resolve()
+            if not probe.is_file() or not os.access(probe, os.X_OK):
+                parser.error("--built-probe must point to an executable")
+        else:
+            sheprd = args.sheprd.resolve()
+            revision = subprocess.check_output(
+                ["git", "-C", sheprd, "rev-parse", "HEAD"], text=True
+            ).strip()
+            if revision != "137fec72cbeac8459009d87b2e22e0b7b372b632":
+                parser.error("Use the Sheprd revision specified in README.md.")
+            tmp = resources.enter_context(
+                tempfile.TemporaryDirectory(prefix="moltis-relay-build-")
+            )
+            probe = build_probe(sheprd, pathlib.Path(tmp))
         run(
-            build_probe(sheprd, build),
+            probe,
             args.model.resolve() if args.model else None,
             args.hosted,
             str(pathlib.Path(moltis).resolve()),
             inference,
             args.client,
+            confirm_on_client=args.confirm_on_client,
+            model_port=args.model_port,
         )
 
 
