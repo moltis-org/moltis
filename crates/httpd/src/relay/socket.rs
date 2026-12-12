@@ -184,7 +184,7 @@ async fn dispatch(
     }
     if method == "chat.send" {
         let turn = turn::prepare(state, key, conn, params).await?;
-        return Some(state.chat().send(turn).await);
+        return Some(state.chat().send(turn).await.and_then(send_receipt));
     }
     if fields.len() != 1 {
         return None;
@@ -209,6 +209,27 @@ async fn dispatch(
             Some(state.services.exec_approval.request(params).await)
         },
         _ => None,
+    }
+}
+
+// A successful RPC can still carry a policy rejection. Never forward the
+// host's hook reason or treat an unfamiliar service response as acceptance.
+fn send_receipt(payload: Value) -> ServiceResult {
+    match (
+        payload["ok"].as_bool(),
+        payload.get("rejected"),
+        payload.get("queued"),
+        payload["runId"].as_str(),
+        payload["mode"].as_str(),
+    ) {
+        (Some(false), Some(Value::Bool(true)), ..) => Ok(json!({
+            "ok":false, "rejected":true, "reason":"Message rejected",
+        })),
+        (Some(true), None, None, Some(run), None) => Ok(json!({"ok":true, "runId":run})),
+        (Some(true), None, Some(Value::Bool(true)), None, Some(mode)) => {
+            Ok(json!({"ok":true, "queued":true, "mode":mode}))
+        },
+        _ => Err("invalid chat receipt".into()),
     }
 }
 
@@ -259,4 +280,32 @@ fn transcript(history: &Value) -> Value {
             .filter_map(|doc| Some(json!({"display_name":doc["display_name"].as_str()?}))).collect::<Vec<_>>();
         Some(json!({"role":role,"content":content,"documents":documents,"run_id":message["run_id"].as_str()}))
     }).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::relay::socket::send_receipt;
+
+    #[test]
+    fn relay_send_receipt_exposes_only_known_outcomes() {
+        for receipt in [
+            json!({"ok":true,"runId":"run"}),
+            json!({"ok":true,"queued":true,"mode":"followup"}),
+        ] {
+            let mut raw = receipt.clone();
+            raw["internal"] = json!("private");
+            assert_eq!(send_receipt(raw).ok(), Some(receipt));
+        }
+        for invalid in [
+            json!({"ok":false,"reason":"private"}),
+            json!({"ok":true,"rejected":true,"runId":"run"}),
+            json!({"ok":true,"queued":true}),
+            json!({"ok":true,"rejected":"true","runId":"run"}),
+            json!({"runId":"run"}),
+        ] {
+            assert!(send_receipt(invalid).is_err());
+        }
+    }
 }

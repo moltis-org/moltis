@@ -296,8 +296,6 @@ pub async fn prepare_gateway_core_with_profile(
         services.logs = Arc::new(crate::logs::LiveLogsService::new(buf.clone()));
     }
 
-    services.exec_approval = Arc::new(LiveExecApprovalService::new(Arc::clone(&approval_manager)));
-
     // Wire browser service if enabled.
     if let Some(browser_svc) =
         crate::services::RealBrowserService::from_config(&config, browser_container_prefix)
@@ -685,6 +683,10 @@ pub async fn prepare_gateway_core_with_profile(
 
     let deferred_state: Arc<tokio::sync::OnceCell<Arc<GatewayState>>> =
         Arc::new(tokio::sync::OnceCell::new());
+
+    services.exec_approval = Arc::new(
+        LiveExecApprovalService::new(Arc::clone(&approval_manager)).with_gateway(&deferred_state),
+    );
 
     services =
         services.with_onboarding(Arc::new(crate::onboarding::GatewayOnboardingService::new(

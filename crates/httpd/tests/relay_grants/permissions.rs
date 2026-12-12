@@ -1,12 +1,13 @@
 //! The grant ceiling is enforced by the production router and live services.
-//! The provider registry is deliberately empty. An authorized turn reaches
-//! model selection and returns UNAVAILABLE without contacting a provider.
+//! No inference. Use an empty registry for service errors and a loopback-only
+//! model to exercise a real MessageReceived rejection after model selection.
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use {
     axum::{middleware::from_fn, routing::post},
     futures::{SinkExt, StreamExt},
     moltis_auth::{AuthMode, ResolvedAuth},
+    moltis_common::hooks::{HookAction, HookEvent, HookHandler, HookPayload, HookRegistry},
     moltis_gateway::{
         approval::LiveExecApprovalService,
         broadcast::{BroadcastOpts, broadcast},
@@ -22,7 +23,7 @@ use {
         server::{build_gateway_base, finalize_gateway_app},
         upload_routes::session_upload,
     },
-    moltis_providers::ProviderRegistry,
+    moltis_providers::{ModelCapabilities, ModelInfo, ProviderRegistry, openai::OpenAiProvider},
     moltis_sessions::{metadata::SqliteSessionMetadata, store::SessionStore},
     moltis_tools::approval::{ApprovalDecision, ApprovalManager},
     secrecy::ExposeSecret,
@@ -72,6 +73,107 @@ pub(crate) async fn rpc(addr: SocketAddr, bearer: &str, method: &str) -> Value {
         .json()
         .await
         .unwrap()
+}
+
+struct PrivatePolicy;
+
+#[async_trait::async_trait]
+impl HookHandler for PrivatePolicy {
+    fn name(&self) -> &str {
+        "private-policy"
+    }
+
+    fn events(&self) -> &[HookEvent] {
+        &[HookEvent::MessageReceived]
+    }
+
+    async fn handle(
+        &self,
+        _: HookEvent,
+        _: &HookPayload,
+    ) -> moltis_common::error::Result<HookAction> {
+        Ok(HookAction::Block("internal rule details".into()))
+    }
+}
+
+async fn check_rejection(
+    state: &Arc<GatewayState>,
+    ws: &mut Socket,
+    store: Arc<SessionStore>,
+    meta: Arc<SqliteSessionMetadata>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut providers = ProviderRegistry::empty();
+    let model = "relay-local";
+    providers.register(
+        ModelInfo {
+            id: model.into(),
+            display_name: model.into(),
+            provider: "local".into(),
+            created_at: None,
+            recommended: false,
+            capabilities: ModelCapabilities::infer(model),
+        },
+        Arc::new(OpenAiProvider::new_with_name(
+            secrecy::Secret::new(String::new()),
+            model.into(),
+            format!("http://{}/v1", listener.local_addr().unwrap()),
+            "local".into(),
+        )),
+    );
+    let mut hooks = HookRegistry::new();
+    hooks.register(Arc::new(PrivatePolicy));
+    let original = state.chat();
+    state.set_chat(Arc::new(
+        LiveChatService::new(
+            Arc::new(RwLock::new(providers)),
+            Default::default(),
+            GatewayChatRuntime::from_state(state.clone()),
+            store,
+            meta,
+        )
+        .with_hooks(hooks),
+    ));
+    let result = call(
+        ws,
+        "chat.send",
+        json!({"sessionKey":"session:a","text":"blocked"}),
+    )
+    .await;
+    state.set_chat(original);
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(
+        result["payload"],
+        json!({"ok":false, "rejected":true, "reason":"Message rejected"})
+    );
+    assert!(!result.to_string().contains("internal rule details"));
+    let endpoint = listener.into_std().unwrap();
+    assert_eq!(
+        endpoint.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+async fn expect_resolution(ws: &mut Socket, id: &str) {
+    let signal = receive(ws).await;
+    assert_eq!(signal["event"], "exec.approval.resolved");
+    assert_eq!(
+        signal["payload"],
+        json!({"sessionKey":"session:a","requestId":id})
+    );
+}
+
+// A marker follows any pending event through the same FIFO, so a missing
+// permission is verified without relying on timing or an idle socket.
+async fn expect_only_marker(state: &Arc<GatewayState>, ws: &mut Socket, session: &str) {
+    broadcast(
+        state,
+        "chat",
+        json!({"state":"delta","text":"marker","sessionKey":session}),
+        BroadcastOpts::default(),
+    )
+    .await;
+    assert_eq!(receive(ws).await["payload"]["text"], "marker");
 }
 
 #[tokio::test]
@@ -124,7 +226,9 @@ async fn only_selected_private_chats_and_opted_in_approvals_cross_the_grant() {
         )))
         .with_session_metadata(meta.clone())
         .with_session_store(store.clone());
-    services.exec_approval = Arc::new(LiveExecApprovalService::new(mgr.clone()));
+    let deferred = Arc::new(tokio::sync::OnceCell::new());
+    services.exec_approval =
+        Arc::new(LiveExecApprovalService::new(mgr.clone()).with_gateway(&deferred));
     services.model = Arc::new(LiveModelService::new(
         providers.clone(),
         disabled,
@@ -142,6 +246,7 @@ async fn only_selected_private_chats_and_opted_in_approvals_cross_the_grant() {
     gateway.behind_proxy = true;
     gateway.pairing_store = Some(db.pairing.clone());
     gateway.credential_store = Some(db.auth.clone());
+    assert!(deferred.set(state.clone()).is_ok());
     state.set_chat(Arc::new(LiveChatService::new(
         providers,
         Default::default(),
@@ -324,6 +429,7 @@ async fn only_selected_private_chats_and_opted_in_approvals_cross_the_grant() {
             let result = call(&mut ws, "chat.send", valid).await;
             assert_eq!(result["error"]["code"], "UNAVAILABLE", "{result}");
         }
+        check_rejection(&state, &mut ws, store.clone(), meta.clone()).await;
         for wrong in [&other, &global] {
             deny(
                 &mut ws,
@@ -376,6 +482,15 @@ async fn only_selected_private_chats_and_opted_in_approvals_cross_the_grant() {
             assert_eq!(list["error"]["code"], "FORBIDDEN");
             deny(&mut ws, "exec.approval.resolve", resolve).await;
             assert!(decision.try_recv().is_err());
+            let (external, mut result) = mgr.create_request("host", Some("session:a")).await;
+            state
+                .services
+                .exec_approval
+                .resolve(json!({"requestId":external,"decision":"denied"}))
+                .await
+                .unwrap();
+            assert_eq!(result.try_recv().unwrap(), ApprovalDecision::Denied);
+            expect_only_marker(&state, &mut ws, "session:a").await;
         } else {
             assert_eq!(list["payload"]["pending"], json!([id]));
             assert_eq!(list["payload"]["requests"][0]["command"], "selected");
@@ -385,11 +500,46 @@ async fn only_selected_private_chats_and_opted_in_approvals_cross_the_grant() {
             deny(&mut ws, "chat.history", current.clone()).await;
             assert_eq!(upload("").send().await.unwrap().status(), 403);
             meta.set_channel_binding("session:a", None).await;
+            let mut sibling = connect(addr, None, json!({"api_key":key}), true).await;
+            assert_eq!(
+                call(&mut sibling, "sessions.switch", json!({"key":"main"})).await["ok"],
+                true
+            );
+            assert_eq!(
+                call(&mut frame, "sessions.switch", json!({"key":"session:a"})).await["ok"],
+                true
+            );
             assert_eq!(
                 call(&mut ws, "exec.approval.resolve", resolve.clone()).await["ok"],
                 true
             );
             assert_eq!(decision.try_recv().unwrap(), ApprovalDecision::Approved);
+            expect_resolution(&mut frame, &id).await;
+            expect_resolution(&mut ws, &id).await;
+            expect_only_marker(&state, &mut sibling, "main").await;
+            let refreshed = call(&mut frame, "exec.approval.request", current.clone()).await;
+            assert_eq!(refreshed["payload"]["pending"], json!([]));
+
+            // An ordinary host decision must notify the same observers. The
+            // caller cannot redirect the event by supplying a session key.
+            let (external, mut host_decision) = mgr.create_request("host", Some("session:a")).await;
+            let result: Value = http
+                .post(format!("http://{addr}/api/rpc"))
+                .bearer_auth(&ordinary)
+                .json(&json!({"method":"exec.approval.resolve","params":{
+                    "requestId": external, "decision": "denied", "sessionKey":"main"
+                }}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(result["ok"], true, "{result}");
+            assert_eq!(host_decision.try_recv().unwrap(), ApprovalDecision::Denied);
+            expect_resolution(&mut frame, &external).await;
+            expect_resolution(&mut ws, &external).await;
+            expect_only_marker(&state, &mut sibling, "main").await;
             deny(&mut ws, "exec.approval.resolve", resolve).await;
             for new_key in [
                 uuid::Uuid::new_v4().to_string(),

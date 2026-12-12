@@ -38,7 +38,11 @@ The router classifies an operator by its verified API key row and a node by its 
 
 Eligible sessions are private `main`, UUID or `session:` chats without channel, project, node, external agent or parent bindings. New sessions use `main`, a UUID, or `session:` followed by a UUID. Turns allow text, supported base64 image blocks and one document. They reject slash commands and use public context with all tools denied. The transcript omits tool messages and raw attachment contents.
 
-The permissions test runs the real router, session service, approval manager and chat service with an empty provider registry. Valid sends reach the service and return `UNAVAILABLE`. Invalid sends fail with `FORBIDDEN`. The provider-free test does not exercise inference. The confirmed-peer test below additionally checks HTTP liveness and denied channel and node operations through encrypted streams.
+The outer `chat.send` response confirms RPC delivery. Inspect the inner payload before clearing a draft. Accepted turns carry `{"ok":true,"runId":"…"}` or `{"ok":true,"queued":true,"mode":"…"}`. A policy block returns outer `ok:true` and payload `{"ok":false,"rejected":true,"reason":"Message rejected"}`. The host keeps the hook's reason private. Unknown receipts and service errors return `UNAVAILABLE`.
+
+Treat `exec.approval.requested` and `exec.approval.resolved` as refresh signals. Each payload contains only `sessionKey` and `requestId`. Query `exec.approval.request` again for the selected session, including after reconnecting. A resolution can originate from a different client.
+
+The permissions test runs the real router, session service, approval manager and chat service. An empty registry exercises `UNAVAILABLE`, malformed turns exercise `FORBIDDEN`, and a blocking hook rejects a turn after model selection without contacting the loopback model endpoint. The confirmed-peer test below additionally checks HTTP liveness and denied channel and node operations through encrypted streams.
 
 ### Confirmed peer against the daemon grant authority
 
