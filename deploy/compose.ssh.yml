@@ -1,0 +1,22 @@
+# Existing hosts and desktop-managed Droplets share this service layout.
+name: moltis-remote
+services:
+  moltis:
+    image: ghcr.io/moltis-org/moltis:${MOLTIS_VERSION:?set MOLTIS_VERSION to a release tag}
+    restart: unless-stopped
+    command: ["--bind", "0.0.0.0", "--port", "13131", "--no-tls"]
+    ports:
+      - "127.0.0.1:${MOLTIS_SSH_PORT:-13131}:13131"
+    environment:
+      MOLTIS_CONFIG_DIR: /home/moltis/.moltis
+      MOLTIS_DATA_DIR: /home/moltis/.moltis
+    volumes:
+      - state:/home/moltis/.moltis
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--max-time", "4", "http://127.0.0.1:13131/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+volumes:
+  state:

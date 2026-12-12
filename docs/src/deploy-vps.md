@@ -80,6 +80,32 @@ Moltis to serve HTTPS directly on a public domain, configure `tls.cert_path` and
 Log in with the password you set, then configure your LLM provider in
 Settings.
 
+### Private service for Moltis Desktop over SSH
+
+On a Docker host, copy `deploy/compose.ssh.yml` to a directory you manage.
+Choose a published Moltis release and start the service there:
+
+```bash
+export MOLTIS_VERSION=20261023.01
+docker compose -f compose.ssh.yml up -d --wait
+```
+
+For first-time setup, run `ssh -N -L 127.0.0.1:23131:127.0.0.1:13131 user@host`
+on your Mac. Open `http://127.0.0.1:23131` and set a password with the code
+from `docker compose -f compose.ssh.yml logs moltis` on the server. Close the
+forward after setup.
+
+In Moltis Desktop, open **Servers**, add an **SSH Tunnel**, enter the same SSH
+destination you use in your terminal, set the remote port to `13131`, and
+turn off gateway TLS. SSH encrypts the connection. The host publishes the gateway on
+loopback. Sign in with the password you created.
+
+For upgrades, set `MOLTIS_VERSION` to the next release and repeat the same
+command. Compose recreates the container and reattaches its named state
+volume, which holds configuration, credentials, databases and sessions. Keep
+the project name `moltis-remote` and back up its volume before upgrades.
+The service restarts with Docker after the host reboots.
+
 ## Option B: Binary + systemd
 
 For servers without Docker, install the binary directly.
