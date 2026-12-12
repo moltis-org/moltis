@@ -252,12 +252,20 @@ pub struct DiscoveredHookInfo {
 
 // ── Client registry (separate lock for WS client operations) ────────────────
 
+/// Attachments are usable only by the grant that uploaded them while
+/// this connection had the destination selected.
+pub struct RelaySelection {
+    pub key_id: i64,
+    pub uploads: std::collections::VecDeque<(String, String)>,
+}
+
 /// Client connection tracking, split from GatewayInner to avoid lock contention.
 /// broadcast() only needs this read lock — no longer contends with node/config/session writes.
 #[derive(Default)]
 pub struct ClientRegistryInner {
     pub clients: HashMap<String, ConnectedClient>,
     pub active_sessions: HashMap<String, String>,
+    pub relay_operators: HashMap<String, RelaySelection>,
     pub active_projects: HashMap<String, String>,
 }
 
@@ -266,6 +274,7 @@ impl ClientRegistryInner {
         Self {
             clients: HashMap::new(),
             active_sessions: HashMap::new(),
+            relay_operators: HashMap::new(),
             active_projects: HashMap::new(),
         }
     }
@@ -278,6 +287,7 @@ impl ClientRegistryInner {
 
     pub fn remove_client(&mut self, conn_id: &str) -> (Option<ConnectedClient>, usize) {
         self.active_sessions.remove(conn_id);
+        self.relay_operators.remove(conn_id);
         self.active_projects.remove(conn_id);
         let removed = self.clients.remove(conn_id);
         (removed, self.clients.len())

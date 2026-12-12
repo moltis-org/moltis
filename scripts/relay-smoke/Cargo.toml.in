@@ -1,0 +1,22 @@
+[package]
+name = "moltis-relay-proof"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "moltis-relay-proof"
+path = "probe.rs"
+
+[dependencies]
+anyhow = "1"
+futures-util = { version = "0.3", features = ["sink"] }
+getrandom = "0.4"
+p256 = { version = "0.14", features = ["ecdsa"] }
+serde_json = "1"
+sheprd-relay = { path = @RELAY@, default-features = false, features = ["testing", "client-ws"] }
+sheprd-tunnel = { path = @TUNNEL@, features = ["tokio"] }
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.30"
+
+[workspace]

@@ -55,6 +55,7 @@ fn upload_error(code: &str, error: impl Into<String>) -> serde_json::Value {
 pub async fn session_upload(
     identity: Option<Extension<AuthIdentity>>,
     State(state): State<crate::server::AppState>,
+    relay: Option<Extension<crate::relay::Operator>>,
     Path(session_key): Path<String>,
     Query(query): Query<UploadQuery>,
     headers: HeaderMap,
@@ -64,6 +65,12 @@ pub async fn session_upload(
         crate::auth_middleware::require_scope(identity.as_deref(), moltis_protocol::scopes::WRITE)
     {
         return resp.into_response();
+    }
+
+    if let Some(Extension(operator)) = relay
+        && !crate::relay::can_upload(&state.gateway, operator.key_id, &session_key).await
+    {
+        return StatusCode::FORBIDDEN.into_response();
     }
 
     // Reject empty body.
@@ -133,7 +140,40 @@ pub async fn session_upload(
 
     // Save the file.
     let size = body.len();
-    if let Err(e) = store.save_media(&session_key, &filename, &body).await {
+    if let Some(Extension(operator)) = relay {
+        use tokio::io::AsyncWriteExt;
+        if headers.get("x-filename").and_then(|v| v.to_str().ok()) != Some(filename.as_str()) {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let Ok(path) = store.media_path_for(&session_key, &filename) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let Some(parent) = path.parent() else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if tokio::fs::create_dir_all(parent).await.is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        let Ok(mut file) = tokio::fs::File::create_new(&path).await else {
+            return StatusCode::CONFLICT.into_response();
+        };
+        if file.write_all(&body).await.is_err() || file.flush().await.is_err() {
+            let _ = tokio::fs::remove_file(path).await;
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        if !crate::relay::record_upload(
+            &state.gateway,
+            operator.key_id,
+            &session_key,
+            &filename,
+            content_type,
+        )
+        .await
+        {
+            let _ = tokio::fs::remove_file(path).await;
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    } else if let Err(e) = store.save_media(&session_key, &filename, &body).await {
         warn!(session_key, filename, error = %e, "failed to save uploaded media");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
