@@ -925,9 +925,26 @@ mod tests {
         SledStore::open(dir.path()).unwrap()
     }
 
-    fn close_store(store: SledStore) {
+    fn close_store(store: SledStore, dir: &tempfile::TempDir) {
         store.db.flush().unwrap();
         drop(store);
+
+        // sled 0.34 tries a nonblocking lock on <dir>/db. Dropping the last
+        // tree can return before the OS releases that lock (sled#1289).
+        // Wait for ownership once, bounding the wait so a leaked handle fails the test.
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(dir.path().join("db"))
+            .unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(file.lock().and_then(|()| file.unlock()));
+        });
+        receive
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1057,7 +1074,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            close_store(store);
+            close_store(store, &dir);
         }
 
         {
@@ -1238,7 +1255,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            close_store(store);
+            close_store(store, &dir);
         }
 
         {
@@ -1314,7 +1331,7 @@ mod tests {
             store.put_session("addr", b"session-data").await.unwrap();
             let id = store.create().await.unwrap();
             assert_eq!(id, 0);
-            close_store(store);
+            close_store(store, &dir);
         }
 
         // Reopen and verify.
