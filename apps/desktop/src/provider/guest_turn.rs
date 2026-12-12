@@ -30,25 +30,67 @@ pub(super) fn supported(hello: &HelloOk) -> bool {
             .all(|method| hello.features.methods.iter().any(|m| m == *method))
 }
 
-// The sessions.switch entry omits channelBinding. Require the full, explicit
-// sessions.list shape instead of interpreting missing metadata as privacy.
+// Serde also accepts positional arrays for structs. Only object replies
+// belong to this protocol.
+fn response<'a, T: Deserialize<'a>>(value: &'a Value) -> Option<T> {
+    T::deserialize(value.as_object()?).ok()
+}
+
+#[derive(Deserialize)]
+struct SessionKey<'a> {
+    key: &'a str,
+}
+
+#[derive(Deserialize)]
+struct SwitchReply<'a> {
+    #[serde(borrow)]
+    entry: SwitchedSession<'a>,
+}
+
+#[derive(Deserialize)]
+struct SwitchedSession<'a> {
+    id: &'a str,
+    // Flatten requires an object even for this nested entry.
+    #[serde(flatten, borrow)]
+    session: SessionKey<'a>,
+}
+
+// Only the selected sessions.list row needs to be private. Other rows may
+// legitimately be channel sessions. Unit fields require an explicit JSON
+// null, unlike Option which would also accept missing privacy metadata.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PrivateSession<'a> {
+    id: &'a str,
+    archived: bool,
+    active_channel: bool,
+    replying: bool,
+    #[serde(rename = "channelBinding")]
+    _channel_binding: (),
+    #[serde(rename = "externalAgentKind")]
+    _external_agent_kind: (),
+    #[serde(rename = "externalSessionId")]
+    _external_session_id: (),
+}
+
 fn private_id<'a>(sessions: &'a Value, key: &str) -> Option<&'a str> {
-    let mut matches = sessions
-        .as_array()?
-        .iter()
-        .filter(|e| e["key"].as_str() == Some(key));
-    let entry = matches.next()?;
-    if matches.next().is_some()
-        || entry["archived"] != false
-        || entry["activeChannel"] != false
-        || entry["replying"] != false
-        || !entry.get("channelBinding")?.is_null()
-        || !entry.get("externalAgentKind")?.is_null()
-        || !entry.get("externalSessionId")?.is_null()
-    {
-        return None;
+    let mut selected = None;
+    for row in sessions.as_array()? {
+        if response::<SessionKey>(row)?.key != key {
+            continue;
+        }
+        let entry = response::<PrivateSession>(row)?;
+        if selected.is_some()
+            || entry.id.trim().is_empty()
+            || entry.archived
+            || entry.active_channel
+            || entry.replying
+        {
+            return None;
+        }
+        selected = Some(entry.id);
     }
-    entry["id"].as_str().filter(|id| !id.is_empty())
+    selected
 }
 
 impl Target {
@@ -69,10 +111,11 @@ impl Target {
         switch: &Value,
         key: &str,
     ) -> Result<()> {
-        let entry = &switch["entry"];
+        let switched = response::<SwitchReply>(switch)
+            .ok_or_else(|| anyhow::anyhow!("Invalid session switch reply"))?;
         ensure!(
-            entry["key"] == key
-                && entry["id"] == self.session_id
+            switched.entry.session.key == key
+                && switched.entry.id == self.session_id
                 && private_id(sessions, key) == Some(self.session_id.as_str()),
             "Private chat changed or busy"
         );
@@ -91,11 +134,32 @@ impl Turn {
     }
 }
 
+#[derive(Deserialize)]
+struct PermissionReply {
+    ok: bool,
+    version: u32,
+    screen_recording: bool,
+    accessibility: bool,
+}
+
 pub(super) fn ready(reply: &Value) -> bool {
-    reply["ok"] == true
-        && reply["version"] == 1
-        && reply["screen_recording"] == true
-        && reply["accessibility"] == true
+    response::<PermissionReply>(reply).is_some_and(|permissions| {
+        permissions.ok
+            && permissions.version == 1
+            && permissions.screen_recording
+            && permissions.accessibility
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SendReply<'a> {
+    ok: bool,
+    run_id: &'a str,
+    #[serde(default)]
+    queued: bool,
+    #[serde(default)]
+    rejected: bool,
 }
 
 /// Delivery and screen refresh are independent. A failed status poll cannot
@@ -113,13 +177,9 @@ impl Delivery {
     pub(super) fn acknowledge(&mut self, reply: &Value) -> Result<()> {
         ensure!(
             *self == Self::AwaitingAck
-                && reply["ok"] == true
-                && reply["runId"]
-                    .as_str()
-                    .is_some_and(|id| !id.trim().is_empty())
-                && ["queued", "rejected"]
-                    .iter()
-                    .all(|key| reply.get(*key).is_none_or(|flag| flag == false)),
+                && response::<SendReply>(reply).is_some_and(|ack| {
+                    ack.ok && !ack.run_id.trim().is_empty() && !ack.queued && !ack.rejected
+                }),
             "Guest turn was not accepted"
         );
         *self = Self::Accepted;
@@ -194,6 +254,39 @@ mod tests {
                     .is_err(),
                 "{field}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn switch_requires_a_named_entry_and_list_checks_only_the_selected_chat() -> anyhow::Result<()>
+    {
+        let other = json!({"key":"other","channelBinding":{"channel":"teams"}});
+        let list = json!([other, private()]);
+        let target = Target::new(&list, "a").context("private chat alongside channel")?;
+        target.validate_session(
+            &list,
+            &json!({"entry":{"key":"a","id":"original","version":3},"history":[]}),
+            "a",
+        )?;
+        for invalid in [
+            json!({}),
+            json!({"entry":{"id":"original"}}),
+            json!({"entry":{"key":"a"}}),
+            json!({"entry":{"id":"original","key":"other"}}),
+            json!({"entry":["original","a"]}),
+            json!([{"id":"original","key":"a"}]),
+        ] {
+            assert!(target.validate_session(&list, &invalid, "a").is_err());
+        }
+        let mut malformed = private();
+        malformed["id"] = json!(" ");
+        assert!(Target::new(&json!([malformed]), "a").is_none());
+        assert!(Target::new(&json!([private(), {"key":"a"}]), "a").is_none());
+        for value in [json!({}), json!([]), json!(""), json!(false)] {
+            let mut bound = private();
+            bound["channelBinding"] = value;
+            assert!(Target::new(&json!([bound]), "a").is_none());
         }
         Ok(())
     }
@@ -279,19 +372,35 @@ mod tests {
     }
 
     #[test]
-    fn require_guest_permissions_and_unambiguous_run_acknowledgement() {
+    fn require_guest_permissions_and_unambiguous_run_acknowledgement() -> anyhow::Result<()> {
         let hello = json!({"ok":true,"version":1,"screen_recording":true,"accessibility":true});
         assert!(ready(&hello));
+        assert!(ready(
+            &json!({"ok":true,"version":1,"screen_recording":true,
+            "accessibility":true,"width":1280,"height":800,"scale":2})
+        ));
+        assert!(!ready(&json!([true, 1, true, true])));
+        let mut unknown = hello.clone();
+        unknown["version"] = json!(2);
+        assert!(!ready(&unknown));
         for key in ["ok", "version", "screen_recording", "accessibility"] {
             let mut denied = hello.clone();
-            denied[key] = json!(false);
+            denied.as_object_mut().context("guest hello")?.remove(key);
             assert!(!ready(&denied));
+            for invalid in [Value::Null, json!(false), json!("true")] {
+                denied[key] = invalid;
+                assert!(!ready(&denied));
+            }
         }
         let ack = json!({"ok":true,"runId":"test"});
 
         for (key, val) in [
             ("queued", json!(true)),
             ("rejected", json!(true)),
+            ("queued", Value::Null),
+            ("rejected", Value::Null),
+            ("runId", json!(1)),
+            ("runId", json!("  ")),
             ("queued", json!("false")),
             ("runId", json!("")),
             ("ok", Value::Null),
@@ -302,6 +411,18 @@ mod tests {
             assert!(delivery.acknowledge(&rejected).is_err());
             assert_eq!(delivery, Delivery::AwaitingAck);
         }
+        let mut pending = Delivery::AwaitingAck;
+        for invalid in [
+            json!({"ok":true}),
+            json!({"runId":"test"}),
+            json!([true, "test", false, false]),
+        ] {
+            assert!(pending.acknowledge(&invalid).is_err());
+            assert_eq!(pending, Delivery::AwaitingAck);
+        }
+        pending.acknowledge(&json!({"ok":true,"runId":"test","queued":false,"rejected":false}))?;
+        assert_eq!(pending, Delivery::Accepted);
+        Ok(())
     }
 
     #[test]
