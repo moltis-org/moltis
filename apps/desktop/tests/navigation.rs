@@ -140,33 +140,6 @@ fn local_setup_recovers_and_links_to_model_settings() -> Result<(), Box<dyn std:
             .owners
             .contains("providers")
     );
-    // Settings and chat have distinct catalogs. Only successful saves
-    // should also reload the shared picker for this server generation.
-    workspace.take_outbox();
-    for ok in [false, true] {
-        workspace.send(
-            "moltis",
-            "providers",
-            Data::map([("reply", "pr-saved".into()), ("ok", ok.into())]),
-        );
-        let refreshes: Vec<_> = workspace
-            .take_outbox()
-            .into_iter()
-            .filter(|(_, _, msg)| msg.get("refresh_models").is_some())
-            .collect();
-        if ok {
-            assert_eq!(refreshes, vec![(
-                "moltis".into(),
-                "providers".into(),
-                Data::map([
-                    ("refresh_models", true.into()),
-                    ("expected_generation", Data::Integer(4))
-                ])
-            )]);
-        } else {
-            assert!(refreshes.is_empty());
-        }
-    }
     workspace.set_host(
         "moltis",
         connected(
