@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import GuestCapacity
 import XCTest
@@ -118,10 +119,16 @@ final class AdmissionTests: XCTestCase {
 
     func testPeerExitReclaimsKernelLockedReservation() throws {
         let store = try GuestLeaseStore(directory: root, headroomBytes: 4)
-        let guests = [candidate("linux")]
+        let host = HostCapacity(externalMacGuests: 0, availableBytes: 12)
+        let live = try store.reserve(request("live"), candidates: [candidate("live", os: .macOS)]) { host }
+        defer { withExtendedLifetime(live) {} }
+        let liveMarker = root.appendingPathComponent(live.reservation.leaseID.uuidString + ".running")
+        try Data().write(to: liveMarker, options: .atomic)
+        let guests = [candidate("mac", os: .macOS)]
         var lease: GuestLease? = try store.reserve(request("first"), candidates: guests) { host }
         let leaseID = try XCTUnwrap(lease?.reservation.leaseID)
         let file = root.appendingPathComponent(leaseID.uuidString + ".lease")
+        let marker = root.appendingPathComponent(leaseID.uuidString + ".running")
         // Let a separate process hold this exact reservation, then exit without cleanup.
         let child = Process()
         child.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
@@ -142,14 +149,28 @@ final class AdmissionTests: XCTestCase {
             child.waitUntilExit()
         }
         lease = nil
-        XCTAssertEqual(ready.fileHandleForReading.readData(ofLength: 1), Data("R".utf8))
+        guard ready.fileHandleForReading.readData(ofLength: 1) == Data("R".utf8) else {
+            return XCTFail("Peer exited before taking the lease lock")
+        }
+        try Data().write(to: marker, options: .atomic)
         XCTAssertThrowsError(try store.reserve(request("next"), candidates: guests) { host }) {
             XCTAssertEqual($0 as? GuestWaitReason, .guestBusy)
         }
-        try exitSignal.fileHandleForWriting.write(contentsOf: Data([1]))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: liveMarker.path))
+        guard kill(child.processIdentifier, SIGKILL) == 0 else { return XCTFail("Cannot stop lease holder") }
         child.waitUntilExit()
-        let retry = try store.reserve(request("next"), candidates: guests) { host }
+        XCTAssertEqual(child.terminationReason, .uncaughtSignal)
+        XCTAssertEqual(child.terminationStatus, SIGKILL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+        let retry = try store.reserve(request("first"), candidates: [candidate("linux")]) { host }
         XCTAssertNotEqual(retry.reservation.leaseID, leaseID)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: liveMarker.path))
+        XCTAssertThrowsError(try store.reserve(request("live"), candidates: guests) { host }) {
+            XCTAssertEqual($0 as? GuestWaitReason, .sessionBusy)
+        }
     }
 
     @MainActor
