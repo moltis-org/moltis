@@ -9,6 +9,7 @@ import socket
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 import lifecycle
@@ -37,24 +38,32 @@ def startup_error(path, reason):
 
 
 @contextlib.contextmanager
-def serve(args, env, path, cwd, health):
+def serve(args, env, path, cwd, health, *, readiness_attempts=240):
     with (
         path.open("wb") as log,
         subprocess.Popen(args, stdout=log, stderr=log, env=env, cwd=cwd) as proc,
     ):
         try:
-            for _ in range(240):
+            # Both readiness URLs point at the disposable loopback services.
+            local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            last_probe = "no response"
+            for _ in range(readiness_attempts):
                 if proc.poll() is not None:
                     raise startup_error(path, f"exited with status {proc.returncode}")
                 try:
-                    with urllib.request.urlopen(health, timeout=1) as res:
+                    with local.open(health, timeout=1) as res:
                         if res.status == 200:
                             break
-                except OSError:
-                    pass
+                        last_probe = f"HTTP {res.status}"
+                except urllib.error.HTTPError as exc:
+                    last_probe = f"HTTP {exc.code}"
+                    exc.close()
+                except OSError as exc:
+                    # Retry during startup. Do not expose URLs or response bodies.
+                    last_probe = type(exc).__name__
                 time.sleep(0.25)
             else:
-                raise startup_error(path, "readiness timed out")
+                raise startup_error(path, f"readiness timed out ({last_probe})")
             yield
         finally:
             proc.terminate()
