@@ -1,6 +1,27 @@
-# Sheprd relay chat interoperability test
+# Sheprd relay interoperability tests
 
-Run this from the Moltis checkout with Python 3.10+, Rust 1.99.0, a GraphQL-enabled Moltis binary, llama-server, and a local chat GGUF. Supply a clean Sheprd reference checkout at commit `137fec72cbeac8459009d87b2e22e0b7b372b632`. The launcher builds the probe separately with two Cargo jobs because the reference crates require a newer compiler than Moltis.
+Run from the Moltis checkout with Python 3.10+, Rust 1.99.0 and a GraphQL-enabled Moltis binary. Supply a clean Sheprd reference checkout at commit `137fec72cbeac8459009d87b2e22e0b7b372b632`. The launcher builds the probe separately with two Cargo jobs because the reference crates require a newer compiler than Moltis. Each run uses a temporary home and fresh test identities.
+
+## Pairing, reconnect and live revocation
+
+```sh
+python3 scripts/relay-smoke/run.py \
+  --sheprd /path/to/sheprd --pairing-only --moltis /path/to/moltis
+```
+
+This mode needs no model. It runs the upstream WebSocket relay on loopback so the test can restart it and check refused dials. It cannot be combined with `--hosted` or `--client`.
+
+1. The fixture encodes and scans a v1 `moltis-pair:` invitation. The scanner accepts only the local test relay. Both the scanner and relay reject an expired one-second invitation.
+2. A fresh 120-second invitation starts a Sheprd pairing tunnel. Replay and permanent-key access before approval must fail. The host creates a pending Moltis request using the authenticated tunnel peer as the device ID. The test compares both confirmation codes automatically and checks the full host identity against the invitation.
+3. The host approves the request and sends the device token and a separate scoped operator key inside the encrypted tunnel. The node connects to `/ws` and the operator queries `/graphql`. The host admin credential stays in the launcher.
+4. The test restarts the gateway with its original data, then restarts the relay. Each time it requires a new node connection ID and the original session in GraphQL. It also opens `/ws/chat` as the operator.
+5. The launcher revokes the device token and deletes the associated operator key. The listener removes the device's dial key. Both live sockets must close within five seconds and redial must return `Offline`. Direct checks against the disposable gateway verify that it rejects both credentials independently of the relay.
+
+The test process owns the listener, peer mapping and host identity across restarts. Moltis persists its own device and key records. Production host key storage, coordinated revocation in the daemon and native confirmation screens remain separate work.
+
+## Streamed chat
+
+Chat requires llama-server and a local chat GGUF.
 
 ```sh
 python3 scripts/relay-smoke/run.py \
@@ -13,7 +34,7 @@ The default starts the upstream WebSocket relay on loopback. Add `--hosted` to u
 
 The probe opens separate end-to-end encrypted Sheprd sessions for anonymous GraphQL, authenticated GraphQL, and chat. It checks that the anonymous query is denied, the authenticated query returns the seeded session, and the WebSocket reply includes a text delta and final event for the acknowledged run. The gateway runs in behind-proxy mode so a relayed request arriving on loopback still needs its Moltis credentials.
 
-The test supplies both peers' keys before dialing. Device enrollment, revocation, reconnect and physical iOS access have separate acceptance criteria in the v2 roadmap. The probe's host listener runs in the test process.
+Chat and simulator mode supply both peers' keys before dialing. Use the separate local pairing mode to exercise enrollment.
 
 ## Simulator client
 

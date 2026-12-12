@@ -1,3 +1,5 @@
+mod pairing;
+
 use {
     anyhow::{Context, Result, ensure},
     futures_util::{SinkExt, StreamExt},
@@ -30,8 +32,85 @@ async fn main() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(240), run()).await?
 }
 
+async fn sessions(
+    mut io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    api_key: Option<&str>,
+    expected_session: Option<&str>,
+) -> Result<()> {
+    let query = json!({"query":"{ sessions { list { key } } }"}).to_string();
+    let auth = if let Some(api_key) = api_key {
+        format!("Authorization: Bearer {api_key}\r\n")
+    } else {
+        String::new()
+    };
+    let request = format!(
+        "POST /graphql HTTP/1.0\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{query}",
+        query.len()
+    );
+    io.write_all(request.as_bytes()).await?;
+    let mut response = String::new();
+    io.take(1024 * 1024).read_to_string(&mut response).await?;
+    let (headers, body) = response
+        .split_once("\r\n\r\n")
+        .context("bad HTTP response")?;
+    let Some(session_key) = expected_session else {
+        let status = headers.lines().next().unwrap_or_default();
+        let login = status.contains(" 303 ")
+            && headers
+                .lines()
+                .any(|h| h.eq_ignore_ascii_case("location: /login"));
+        ensure!(
+            status.contains(" 401 ") || login,
+            "unauthorized query must be refused: {status}"
+        );
+        return Ok(());
+    };
+    ensure!(
+        headers
+            .lines()
+            .next()
+            .is_some_and(|line| line.contains(" 200 ")),
+        "authenticated query failed"
+    );
+    let value: Value = serde_json::from_str(body)?;
+    ensure!(value.get("errors").is_none(), "GraphQL reported an error");
+    ensure!(
+        value["data"]["sessions"]["list"]
+            .as_array()
+            .context("session list")?
+            .iter()
+            .any(|s| s["key"] == session_key),
+        "missing test session"
+    );
+    Ok(())
+}
+
+async fn open_chat<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    io: S,
+    api_key: &str,
+) -> Result<tokio_tungstenite::WebSocketStream<S>> {
+    let mut request = "ws://localhost/ws/chat".into_client_request()?;
+    request
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {api_key}").parse()?);
+    let (mut ws, _) = tokio_tungstenite::client_async(request, io).await?;
+    let hello = json!({
+        "type": "req", "id": "connect", "method": "connect",
+        "params": {
+            "minProtocol": 4, "maxProtocol": 4, "role": "operator",
+            "client": {"id": "relay-proof", "version": "1", "platform": "cli", "mode": "operator"},
+            "auth": {"api_key": api_key}
+        }
+    });
+    ws.send(Message::text(hello.to_string())).await?;
+    Ok(ws)
+}
+
 async fn run() -> Result<()> {
     let port: u16 = env::var("PROOF_GATEWAY_PORT")?.parse()?;
+    if env::var_os("PROOF_PAIRING").is_some() {
+        return pairing::run(port).await;
+    }
     let api_key = env::var("PROOF_API_KEY")?;
     let session_key = env::var("PROOF_SESSION")?;
     let relay = if env::var_os("PROOF_HOSTED").is_none() {
@@ -100,69 +179,10 @@ async fn run() -> Result<()> {
         }
     });
     let open = || TcpStream::connect(address);
-    let query = json!({"query":"{ sessions { list { key } } }"}).to_string();
-    for authenticated in [false, true] {
-        let mut io = open().await?;
-        let auth = if authenticated {
-            format!("Authorization: Bearer {api_key}\r\n")
-        } else {
-            String::new()
-        };
-        let request = format!(
-            "POST /graphql HTTP/1.0\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{query}",
-            query.len()
-        );
-        io.write_all(request.as_bytes()).await?;
-        let mut response = String::new();
-        io.take(1024 * 1024).read_to_string(&mut response).await?;
-        let (headers, body) = response
-            .split_once("\r\n\r\n")
-            .context("bad HTTP response")?;
-        if !authenticated {
-            let status = headers.lines().next().unwrap_or_default();
-            let login = status.contains(" 303 ")
-                && headers
-                    .lines()
-                    .any(|h| h.eq_ignore_ascii_case("location: /login"));
-            ensure!(
-                status.contains(" 401 ") || login,
-                "anonymous query must be refused: {status}"
-            );
-            continue;
-        }
-        ensure!(
-            headers
-                .lines()
-                .next()
-                .is_some_and(|line| line.contains(" 200 ")),
-            "authenticated query failed"
-        );
-        let value: Value = serde_json::from_str(body)?;
-        ensure!(value.get("errors").is_none(), "GraphQL reported an error");
-        ensure!(
-            value["data"]["sessions"]["list"]
-                .as_array()
-                .context("session list")?
-                .iter()
-                .any(|s| s["key"] == session_key),
-            "missing test session"
-        );
-        println!("Authenticated session query passed");
-    }
-    let mut request = "ws://localhost/ws/chat".into_client_request()?;
-    request
-        .headers_mut()
-        .insert("Authorization", format!("Bearer {api_key}").parse()?);
-    let (mut ws, _) = tokio_tungstenite::client_async(request, open().await?).await?;
-    let hello = json!({
-        "type": "req", "id": "connect", "method": "connect",
-        "params": {
-            "minProtocol": 4, "maxProtocol": 4, "role": "operator",
-            "client": {"id": "relay-proof", "version": "1", "platform": "cli", "mode": "operator"},
-            "auth": {"api_key": api_key}
-        }
-    });
-    ws.send(Message::text(hello.to_string())).await?;
+    sessions(open().await?, None, None).await?;
+    sessions(open().await?, Some(&api_key), Some(&session_key)).await?;
+    println!("Authenticated session query passed");
+    let mut ws = open_chat(open().await?, &api_key).await?;
     let mut delta = false;
     let mut sent = false;
     let mut accepted_run = None;

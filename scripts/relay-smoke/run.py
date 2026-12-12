@@ -3,7 +3,6 @@ import contextlib
 import json
 import os
 import pathlib
-import re
 import secrets
 import shutil
 import socket
@@ -11,6 +10,8 @@ import subprocess
 import tempfile
 import time
 import urllib.request
+
+import lifecycle
 
 SOURCE = pathlib.Path(__file__).resolve().parent
 
@@ -86,6 +87,26 @@ enabled = false
 [tools.policy]
 deny = ["*"]
 """)
+
+        def gateway():
+            return serve(
+                [
+                    moltis,
+                    "--no-tls",
+                    "--bind",
+                    "127.0.0.1",
+                    "--port",
+                    str(gateway_port),
+                ],
+                env,
+                root / "gateway.log",
+                root,
+                f"http://127.0.0.1:{gateway_port}/health",
+            )
+
+        if model is None:
+            lifecycle.run(probe, gateway, gateway_port, env, root, moltis)
+            return
         with (
             serve(
                 [
@@ -119,41 +140,11 @@ deny = ["*"]
                 root,
                 f"http://127.0.0.1:{model_port}/health",
             ),
-            serve(
-                [
-                    moltis,
-                    "--no-tls",
-                    "--bind",
-                    "127.0.0.1",
-                    "--port",
-                    str(gateway_port),
-                ],
-                env,
-                root / "gateway.log",
-                root,
-                f"http://127.0.0.1:{gateway_port}/health",
-            ),
+            gateway(),
         ):
-            key_result = subprocess.run(
-                [
-                    moltis,
-                    "auth",
-                    "create-api-key",
-                    "--label",
-                    "relay-proof",
-                    "--scopes",
-                    "operator.read,operator.write",
-                ],
-                capture_output=True,
-                text=True,
-                env=env,
-                cwd=root,
-                check=True,
+            key = lifecycle.create_key(
+                moltis, env, root, "relay-proof", "operator.read,operator.write"
             )
-            match = re.search(r"\bmk_[A-Za-z0-9_-]+", key_result.stdout)
-            if not match:
-                raise RuntimeError("Moltis did not issue a test API key")
-            key = match.group()
             session_key = "session:" + secrets.token_hex(16)
             init_req = urllib.request.Request(
                 f"http://127.0.0.1:{gateway_port}/api/rpc",
@@ -216,18 +207,51 @@ deny = ["*"]
                     raise RuntimeError("Relay fixture failed")
 
 
+def build_probe(sheprd, build):
+    manifest = (SOURCE / "Cargo.toml.in").read_text()
+    for marker, crate in [
+        ("@RELAY@", "sheprd-relay"),
+        ("@TUNNEL@", "sheprd-tunnel"),
+    ]:
+        manifest = manifest.replace(marker, json.dumps(str(sheprd / "crates" / crate)))
+    (build / "Cargo.toml").write_text(manifest)
+    for source in ["probe.rs", "pairing.rs", "Cargo.lock"]:
+        shutil.copyfile(SOURCE / source, build / source)
+    subprocess.run(
+        [
+            "cargo",
+            "+1.99.0",
+            "build",
+            "--release",
+            "--locked",
+            "-j2",
+            "--target-dir",
+            str(build / "target"),
+        ],
+        cwd=build,
+        env=dict(os.environ, CARGO_BUILD_BUILD_DIR=str(build / "target/build")),
+        check=True,
+    )
+    return build / "target/release/moltis-relay-proof"
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description="Run an isolated authenticated chat through a real Sheprd relay."
+        description="Run an isolated chat or pairing test through a real Sheprd relay."
     )
     parser.add_argument(
         "--sheprd", type=pathlib.Path, required=True, help="Sheprd reference checkout"
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
         "--model",
         type=pathlib.Path,
-        required=True,
         help="Local chat GGUF for llama-server",
+    )
+    mode.add_argument(
+        "--pairing-only",
+        action="store_true",
+        help="Test enrollment and revocation on a local relay without inference",
     )
     parser.add_argument(
         "--moltis", default="moltis", help="Moltis binary with GraphQL support"
@@ -243,8 +267,12 @@ def main():
     args = parser.parse_args()
     moltis = shutil.which(args.moltis)
     inference = shutil.which("llama-server")
-    if not (moltis and inference and args.model.is_file()):
-        parser.error("Supply a local GGUF, a Moltis binary, and llama-server on PATH.")
+    if args.pairing_only and (args.hosted or args.client is not None):
+        parser.error("--pairing-only runs on loopback without an external client")
+    if not moltis:
+        parser.error("Supply a Moltis binary with --moltis or on PATH.")
+    if args.model and not (inference and args.model.is_file()):
+        parser.error("Supply a local GGUF and llama-server on PATH for chat.")
     sheprd = args.sheprd.resolve()
     revision = subprocess.check_output(
         ["git", "-C", sheprd, "rev-parse", "HEAD"], text=True
@@ -253,34 +281,9 @@ def main():
         parser.error("Use the Sheprd revision specified in README.md.")
     with tempfile.TemporaryDirectory(prefix="moltis-relay-build-") as tmp:
         build = pathlib.Path(tmp)
-        manifest = (SOURCE / "Cargo.toml.in").read_text()
-        for marker, crate in [
-            ("@RELAY@", "sheprd-relay"),
-            ("@TUNNEL@", "sheprd-tunnel"),
-        ]:
-            manifest = manifest.replace(
-                marker, json.dumps(str(sheprd / "crates" / crate))
-            )
-        (build / "Cargo.toml").write_text(manifest)
-        for source in ["probe.rs", "Cargo.lock"]:
-            shutil.copyfile(SOURCE / source, build / source)
-        subprocess.run(
-            [
-                "cargo",
-                "+1.99.0",
-                "build",
-                "--release",
-                "--locked",
-                "-j2",
-                "--target-dir",
-                str(build / "target"),
-            ],
-            cwd=build,
-            check=True,
-        )
         run(
-            build / "target/release/moltis-relay-proof",
-            args.model.resolve(),
+            build_probe(sheprd, build),
+            args.model.resolve() if args.model else None,
             args.hosted,
             str(pathlib.Path(moltis).resolve()),
             inference,

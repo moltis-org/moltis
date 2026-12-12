@@ -1,0 +1,355 @@
+//! Local end-to-end pairing proof. The launcher owns the gateway's admin credential.
+use {
+    crate::{key, open_chat, sessions},
+    anyhow::{Context, Result, ensure},
+    futures_util::{SinkExt, StreamExt},
+    p256::ecdsa::SigningKey,
+    serde_json::{Value, json},
+    sheprd_relay::{
+        Endpoint, RouteId,
+        client_ws::{self, Applied, Listener, ListenerConfig, ListenerStatus},
+        route::pairing_dial_key,
+        testing::{Config, TestRelay},
+        wire::{KEY_LEN, Key, Status},
+    },
+    sheprd_tunnel::{
+        Identity, Initiator, Keys, Responder,
+        handshake::pairing_code,
+        keys::IDENTITY_LEN,
+        stream::{self, Tunnel},
+    },
+    std::{net::Ipv4Addr, time::Duration},
+    tokio::{
+        io::{
+            AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+            DuplexStream,
+        },
+        net::TcpStream,
+        time::{sleep, timeout},
+    },
+    tokio_tungstenite::{
+        WebSocketStream,
+        tungstenite::{Error, Message, error::ProtocolError},
+    },
+};
+
+async fn control(request: Value) -> Result<Value> {
+    let mut output = tokio::io::stdout();
+    output.write_all(format!("{request}\n").as_bytes()).await?;
+    output.flush().await?;
+    let mut response = String::new();
+    BufReader::new(tokio::io::stdin())
+        .read_line(&mut response)
+        .await?;
+    Ok(serde_json::from_str(&response)?)
+}
+
+struct Host {
+    listener: Listener,
+    endpoint: Endpoint,
+    keys: Keys,
+    port: u16,
+    approved: Option<Peer>,
+}
+
+struct Peer {
+    dial: Key,
+    x25519: [u8; 32],
+}
+
+enum Access<'a> {
+    Pairing(&'a [u8; 32]),
+    Session,
+}
+
+struct Device {
+    keys: Keys,
+    dial: SigningKey,
+    host: Identity,
+    route: RouteId,
+    id: String,
+    token: String,
+    bearer: String,
+    session: String,
+}
+
+impl Host {
+    async fn invite(&self, operation: &str, seconds: u16) -> Result<([u8; 32], Value)> {
+        let mut secret = [0; 32];
+        getrandom::fill(&mut secret)?;
+        let host = self.keys.identity();
+        let scan = control(json!({
+            "op": operation, "relay": self.endpoint.to_string(), "route": self.listener.route().to_string(),
+            "x": host.x25519(), "fingerprint": host.fingerprint(), "secret": secret, "seconds": seconds
+        })).await?;
+        let public = client_ws::public(&pairing_dial_key(&secret));
+        ensure!(
+            self.listener.add_pairing_key(public, seconds).await? == Applied::Answered(Status::Ok)
+        );
+        Ok((secret, scan))
+    }
+
+    async fn offline(&self, dial: &SigningKey) -> Result<()> {
+        let result = client_ws::dial(&self.endpoint, &self.listener.route(), dial).await;
+        ensure!(
+            matches!(result, Err(client_ws::Error::Refused(Status::Offline))),
+            "expected an offline refusal"
+        );
+        Ok(())
+    }
+
+    async fn tunnels(
+        &mut self,
+        route: RouteId,
+        key: &SigningKey,
+        start: (Initiator, Vec<u8>),
+        host: [u8; 32],
+        access: Access<'_>,
+    ) -> Result<(Tunnel, Tunnel)> {
+        let (client, incoming) = tokio::try_join!(
+            async { Ok::<_, anyhow::Error>(client_ws::dial(&self.endpoint, &route, key).await?) },
+            async { Ok(self.listener.accept().await.context("listener stopped")??) }
+        )?;
+        let host_route = self.listener.route();
+        let (responder, allowed) = match access {
+            Access::Pairing(secret) => {
+                ensure!(incoming.key == client_ws::public(&pairing_dial_key(secret)));
+                (
+                    Responder::pairing(&self.keys, host_route.as_bytes(), secret)?,
+                    None,
+                )
+            },
+            Access::Session => {
+                let peer = self.approved.as_ref().context("no approved device")?;
+                ensure!(incoming.key == peer.dial);
+                (
+                    Responder::session(&self.keys, host_route.as_bytes())?,
+                    Some(peer.x25519),
+                )
+            },
+        };
+        Ok(tokio::try_join!(
+            stream::connect(client, start.0, &start.1, host),
+            stream::accept(incoming.session, &self.keys, responder, |peer| allowed
+                .is_none_or(|id| id == *peer))
+        )?)
+    }
+
+    async fn enroll(&mut self) -> Result<Device> {
+        let (_, stale) = self.invite("short", 1).await?;
+        sleep(Duration::from_millis(1100)).await;
+        let stale_secret = serde_json::from_value(stale["secret"].clone())?;
+        self.offline(&pairing_dial_key(&stale_secret)).await?;
+        let (secret, scan) = self.invite("fresh", 120).await?;
+        eprintln!("Expired invitation rejected by relay and scanner");
+        let route = RouteId::from_bytes(serde_json::from_value(scan["route"].clone())?);
+        let x = serde_json::from_value(scan["hostX25519"].clone())?;
+        let fingerprint = serde_json::from_value(scan["hostFingerprint"].clone())?;
+        let scanned = serde_json::from_value(scan["secret"].clone())?;
+        let pairing = pairing_dial_key(&scanned);
+        let keys = Keys::generate()?;
+        let dial = key()?;
+        let (mut client, mut server) = self
+            .tunnels(
+                route,
+                &pairing,
+                Initiator::pairing(&keys, &x, &fingerprint, route.as_bytes(), &scanned)?,
+                x,
+                Access::Pairing(&secret),
+            )
+            .await?;
+        self.offline(&pairing).await.context("invitation replay")?;
+        let peer = server.remote;
+        control(json!({"op": "request", "peer": peer})).await?;
+        self.offline(&dial).await.context("before approval")?;
+        ensure!(
+            pairing_code(&client.hash) == pairing_code(&server.hash),
+            "confirmation mismatch"
+        );
+
+        // Exchange durable public keys only on the confirmed pairing stream.
+        client.io.write_all(&client_ws::public(&dial)).await?;
+        let mut public = [0; KEY_LEN];
+        server.io.read_exact(&mut public).await?;
+        server
+            .io
+            .write_all(&self.keys.identity().to_bytes())
+            .await?;
+        let mut bytes = [0; IDENTITY_LEN];
+        client.io.read_exact(&mut bytes).await?;
+        let host = Identity::from_bytes(&bytes)?;
+        ensure!(host.fingerprint() == fingerprint && host.x25519() == x);
+        let grant = control(json!({"op":"confirmed"})).await?.to_string();
+        server.io.write_u16(u16::try_from(grant.len())?).await?;
+        server.io.write_all(grant.as_bytes()).await?;
+        let mut bytes = vec![0; usize::from(client.io.read_u16().await?)];
+        client.io.read_exact(&mut bytes).await?;
+        let received: Value = serde_json::from_slice(&bytes)?;
+        self.approved = Some(Peer {
+            dial: public,
+            x25519: peer,
+        });
+        ensure!(self.listener.set_dial_keys(vec![public]).await? == Applied::Answered(Status::Ok));
+        eprintln!("Single-use pairing, pending request, matched codes and Moltis approval passed");
+        Ok(Device {
+            keys,
+            dial,
+            host,
+            route,
+            id: received["device"].as_str().context("device id")?.into(),
+            token: received["token"].as_str().context("device token")?.into(),
+            bearer: received["bearer"].as_str().context("operator key")?.into(),
+            session: received["session"].as_str().context("session")?.into(),
+        })
+    }
+
+    async fn open(&mut self, device: &Device) -> Result<DuplexStream> {
+        let (client, mut server) = self
+            .tunnels(
+                device.route,
+                &device.dial,
+                Initiator::session(&device.keys, &device.host, device.route.as_bytes())?,
+                device.host.x25519(),
+                Access::Session,
+            )
+            .await?;
+        let mut gateway = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).await?;
+        tokio::spawn(
+            async move { tokio::io::copy_bidirectional(&mut server.io, &mut gateway).await },
+        );
+        Ok(client.io)
+    }
+
+    async fn reconnect(
+        &mut self,
+        device: &Device,
+    ) -> Result<(WebSocketStream<DuplexStream>, String)> {
+        sessions(
+            self.open(device).await?,
+            Some(&device.bearer),
+            Some(&device.session),
+        )
+        .await?;
+        let (socket, response) = node(self.open(device).await?, device).await?;
+        ensure!(
+            response["ok"] == true && response["payload"]["auth"]["role"] == "node",
+            "node auth failed"
+        );
+        let id = response["payload"]["server"]["connId"]
+            .as_str()
+            .context("connection id")?;
+        Ok((socket, id.to_owned()))
+    }
+}
+
+async fn node<S: AsyncRead + AsyncWrite + Unpin>(
+    io: S,
+    device: &Device,
+) -> Result<(WebSocketStream<S>, Value)> {
+    let (mut ws, _) = tokio_tungstenite::client_async("ws://localhost/ws", io).await?;
+    let hello = json!({
+        "type": "req", "id": "node", "method": "connect",
+        "params": {"minProtocol": 4, "maxProtocol": 4, "role": "node",
+            "client": {"id": device.id, "version": "1", "platform": "ios", "mode": "node"},
+            "auth": {"deviceToken": device.token}}
+    });
+    ws.send(Message::text(hello.to_string())).await?;
+    let frame = response(&mut ws, "node").await?;
+    Ok((ws, frame))
+}
+
+async fn response<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    id: &str,
+) -> Result<Value> {
+    while let Some(message) = ws.next().await {
+        let message = message?;
+        if message.is_text() {
+            let frame: Value = serde_json::from_str(message.to_text()?)?;
+            if frame["type"] == "res" && frame["id"] == id {
+                return Ok(frame);
+            }
+        }
+    }
+    anyhow::bail!("disconnected before handshake response")
+}
+
+async fn disconnected(mut socket: WebSocketStream<DuplexStream>) -> Result<()> {
+    timeout(Duration::from_secs(5), async {
+        while let Some(result) = socket.next().await {
+            match result {
+                Ok(Message::Close(_))
+                | Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)) => break,
+                Err(error) => return Err(error),
+                _ => {},
+            }
+        }
+        Ok(())
+    })
+    .await
+    .context("live socket remained connected")??;
+    Ok(())
+}
+
+pub(crate) async fn run(port: u16) -> Result<()> {
+    let relay = TestRelay::start()?;
+    let endpoint = relay.endpoint().clone();
+    let listener = Listener::spawn(ListenerConfig::new(endpoint.clone(), key()?));
+    listener
+        .status()
+        .wait_for(|s| *s == ListenerStatus::Listening)
+        .await?;
+    let mut host = Host {
+        listener,
+        endpoint,
+        keys: Keys::generate()?,
+        port,
+        approved: None,
+    };
+    let device = host.enroll().await?;
+    let (first, id) = host.reconnect(&device).await?;
+    control(json!({"op": "restart"})).await?;
+    disconnected(first).await?;
+    let (second, new_id) = host.reconnect(&device).await?;
+    ensure!(id != new_id, "connection id reused");
+    eprintln!("Moltis gateway restarted, node reconnected and seeded session recovered");
+    let address = relay.address();
+    let mut status = host.listener.status();
+    relay.stop();
+    status
+        .wait_for(|s| matches!(s, ListenerStatus::Unreachable(_)))
+        .await?;
+    disconnected(second).await?;
+    let _restarted = TestRelay::start_with(Config {
+        address,
+        ..Config::default()
+    })?;
+    status.wait_for(|s| *s == ListenerStatus::Listening).await?;
+    let (node_socket, last_id) = host.reconnect(&device).await?;
+    ensure!(
+        last_id != new_id,
+        "connection id reused after relay restart"
+    );
+    let mut chat = open_chat(host.open(&device).await?, &device.bearer).await?;
+    let connected = response(&mut chat, "connect").await?;
+    ensure!(connected["ok"] == true && connected["payload"]["auth"]["role"] == "operator");
+    eprintln!("Relay restarted, node and chat connected to the pinned host");
+    control(json!({"op": "revoke"})).await?;
+    host.approved = None;
+    ensure!(host.listener.set_dial_keys(vec![]).await? == Applied::Answered(Status::Ok));
+    tokio::try_join!(disconnected(node_socket), disconnected(chat))?;
+    host.offline(&device.dial).await.context("revoked dial")?;
+
+    // Verify both credentials independently of the relay's refusal.
+    let direct = || TcpStream::connect((Ipv4Addr::LOCALHOST, port));
+    let (_, denied) = node(direct().await?, &device).await?;
+    ensure!(
+        denied["ok"] == false && denied["error"]["code"] == "UNAUTHORIZED",
+        "expected revoked node rejection"
+    );
+    sessions(direct().await?, Some(&device.bearer), None).await?;
+    eprintln!(
+        "Live node and chat sockets closed, relay redial refused, node token and operator key rejected"
+    );
+    Ok(())
+}
