@@ -195,14 +195,12 @@ impl MoltisProvider {
                     return;
                 },
                 "models" => {
-                    if let Some(client) = self.ctx(host).live_client()
-                        && let Ok(models) = client.models_list().await
-                    {
-                        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.models = Some(models);
-                        drop(guard);
-                        self.publish(host);
-                    }
+                    let generation = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .generation;
+                    self.ctx(host).refresh_models(generation);
                     self.send_ok_reply(host, from, reply_id);
                     return;
                 },
@@ -1136,6 +1134,12 @@ impl AsyncNative for MoltisProvider {
                 .generation
                 != expected
         {
+            return;
+        }
+        if from == "providers" && obj.get("refresh_models") == Some(&Value::Bool(true)) {
+            if let Some(generation) = obj.get("expected_generation").and_then(Value::as_u64) {
+                self.ctx(host).refresh_models(generation);
+            }
             return;
         }
         if obj.contains_key("answer") && obj.contains_key("permission") {

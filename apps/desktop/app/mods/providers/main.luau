@@ -47,6 +47,19 @@ local function load_all(): { any }
 	}
 end
 
+-- Settings loads the full catalog. Chat needs the enabled models from
+-- models.list as well, even when the gateway emits no models.updated event.
+local function reload_catalog(state: State): { any }
+	local requests = load_all()
+	if state.generation ~= nil then
+		table.insert(requests, {
+			to = "provider:moltis",
+			msg = { refresh_models = true, expected_generation = state.generation },
+		})
+	end
+	return requests
+end
+
 local function initial_state(): State
 	return {
 		tab = "providers",
@@ -202,7 +215,7 @@ return mod {
 				state.show_custom = false
 				state.form_api_key = ""
 				state.notice = "Provider configuration saved"
-				return state, load_all()
+				return state, reload_catalog(state)
 			else
 				state.error = msg.error or "Failed to save provider"
 			end
@@ -210,7 +223,7 @@ return mod {
 			if msg.ok and type(msg.data) == "table" then
 				if msg.data.alreadyAuthenticated then
 					state.notice = "Already signed in"
-					return state, load_all()
+					return state, reload_catalog(state)
 				end
 				local url = msg.data.authUrl or msg.data.verificationUriComplete or msg.data.verificationUri
 				if type(url) == "string" and string.match(url, "^https?://") then
@@ -231,7 +244,7 @@ return mod {
 			state.detecting = false
 			if msg.ok then
 				state.notice = "Model detection completed"
-				return state, load_all()
+				return state, reload_catalog(state)
 			else
 				state.error = msg.error or "Detection failed"
 			end
@@ -245,7 +258,7 @@ return mod {
 		elseif type(msg) == "table" and msg.reply == "pr-mutated" then
 			if msg.ok then
 				state.notice = "Updated providers & models"
-				return state, load_all()
+				return state, reload_catalog(state)
 			else
 				state.error = msg.error or "Action failed"
 			end

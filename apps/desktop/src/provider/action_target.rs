@@ -62,17 +62,17 @@ pub(super) enum Service {
 
 #[cfg(test)]
 mod tests {
-    use {crate::provider::action_target::Target, serde_json::json};
+    use {crate::provider::action_target::Target, anyhow::Context, serde_json::json};
 
     #[test]
-    fn queued_login_cannot_follow_a_different_profile() {
+    fn queued_login_cannot_follow_a_different_profile() -> anyhow::Result<()> {
         let target = Target {
             server: Some("a"),
             generation: 2,
             demo: false,
         };
         let msg = json!({"generation":2,"server_id":"a","login_password":"dummy"});
-        let msg = msg.as_object().unwrap();
+        let msg = msg.as_object().context("expected login object")?;
         assert!(target.login(msg));
         assert!(
             !Target {
@@ -96,11 +96,12 @@ mod tests {
             .login(msg)
         );
         assert!(!target.login(&Default::default()));
+        Ok(())
     }
 
     #[cfg(feature = "local-daemon")]
     #[test]
-    fn queued_daemon_commands_require_the_original_local_profile() {
+    fn queued_daemon_commands_require_the_original_local_profile() -> anyhow::Result<()> {
         use crate::provider::action_target::Service;
         let local = Target {
             server: Some("local"),
@@ -115,7 +116,7 @@ mod tests {
         ] {
             let mut message =
                 json!({"generation":7,"server_id":"local",format!("{key}_local_daemon"):true});
-            let msg = message.as_object_mut().unwrap();
+            let msg = message.as_object_mut().context("expected service object")?;
             assert_eq!(local.service(msg, true, false), Some(action));
             assert_eq!(local.service(msg, false, false), None);
             assert_eq!(
@@ -154,5 +155,6 @@ mod tests {
             msg.remove("generation");
             assert_eq!(first.service(msg, false, true), None);
         }
+        Ok(())
     }
 }
