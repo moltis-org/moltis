@@ -3,6 +3,8 @@
 //! Pairing state is persisted to SQLite so it survives gateway restarts.
 //! An in-memory cache provides fast reads; all mutations write through to DB.
 
+pub mod relay;
+
 use std::time::Duration;
 
 use {
@@ -132,12 +134,14 @@ pub enum PinPublicKeyResult {
 pub struct PairingStore {
     pool: SqlitePool,
     pair_ttl: Duration,
+    grant_changes: tokio::sync::watch::Sender<()>,
 }
 
 impl PairingStore {
     pub fn new(pool: SqlitePool) -> Self {
         Self {
             pool,
+            grant_changes: tokio::sync::watch::channel(()).0,
             pair_ttl: Duration::from_secs(300), // 5 min
         }
     }
@@ -232,6 +236,7 @@ impl PairingStore {
 
     /// Approve a pending pair request. Issues a device token.
     pub async fn approve(&self, pair_id: &str) -> Result<DeviceToken> {
+        let mut tx = self.pool.begin().await?;
         // Load and validate the request.
         let row: Option<(
             String,
@@ -245,7 +250,7 @@ impl PairingStore {
                  FROM pair_requests WHERE id = ?",
         )
         .bind(pair_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
 
         let (device_id, display_name, platform, public_key, status, expires_at) =
@@ -260,15 +265,16 @@ impl PairingStore {
         if is_expired(&expires_at) {
             sqlx::query("UPDATE pair_requests SET status = 'expired' WHERE id = ?")
                 .bind(pair_id)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
+            tx.commit().await?;
             return Err(Error::PairRequestExpired);
         }
 
         // Mark request as approved.
         sqlx::query("UPDATE pair_requests SET status = 'approved' WHERE id = ?")
             .bind(pair_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
 
         // Upsert the paired device.
@@ -286,7 +292,7 @@ impl PairingStore {
         .bind(&display_name)
         .bind(&platform)
         .bind(&public_key)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
         // Issue a device token.
@@ -309,9 +315,10 @@ impl PairingStore {
         .bind(token_prefix)
         .bind(&device_id)
         .bind(&scopes_json)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
+        tx.commit().await?;
         Ok(DeviceToken {
             token: raw_token,
             device_id,
@@ -393,11 +400,13 @@ impl PairingStore {
 
     /// Rotate a device token: revoke all existing tokens, issue new.
     pub async fn rotate_token(&self, device_id: &str) -> Result<DeviceToken> {
+        let mut tx = self.pool.begin().await?;
         // Verify device exists and is active.
         let exists: Option<(String,)> =
-            sqlx::query_as("SELECT status FROM paired_devices WHERE device_id = ?")
+            sqlx::query_as("SELECT status FROM paired_devices WHERE device_id = ? AND status = 'active'
+                 AND NOT EXISTS (SELECT 1 FROM relay_grants WHERE device_id = paired_devices.device_id)")
                 .bind(device_id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *tx)
                 .await?;
 
         if exists.is_none() {
@@ -409,7 +418,7 @@ impl PairingStore {
             "SELECT scopes FROM device_tokens WHERE device_id = ? AND revoked = 0 LIMIT 1",
         )
         .bind(device_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
 
         let scopes = scopes_row
@@ -425,7 +434,7 @@ impl PairingStore {
         // Revoke all existing tokens.
         sqlx::query("UPDATE device_tokens SET revoked = 1 WHERE device_id = ? AND revoked = 0")
             .bind(device_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
 
         // Issue new token.
@@ -443,9 +452,10 @@ impl PairingStore {
         .bind(token_prefix)
         .bind(device_id)
         .bind(&scopes_json)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
+        tx.commit().await?;
         Ok(DeviceToken {
             token: raw_token,
             device_id: device_id.to_string(),
@@ -457,28 +467,22 @@ impl PairingStore {
 
     /// Revoke all tokens for a device and mark device as revoked.
     pub async fn revoke_token(&self, device_id: &str) -> Result<()> {
-        let exists: Option<(String,)> =
-            sqlx::query_as("SELECT status FROM paired_devices WHERE device_id = ?")
-                .bind(device_id)
-                .fetch_optional(&self.pool)
-                .await?;
-
-        if exists.is_none() {
-            return Err(Error::DeviceNotFound);
-        }
-
-        sqlx::query("UPDATE device_tokens SET revoked = 1 WHERE device_id = ?")
-            .bind(device_id)
-            .execute(&self.pool)
-            .await?;
-
-        sqlx::query(
+        let mut tx = self.pool.begin().await?;
+        let updated = sqlx::query(
             "UPDATE paired_devices SET status = 'revoked', revoked_at = datetime('now') WHERE device_id = ?",
         )
         .bind(device_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-
+        if updated.rows_affected() == 0 {
+            return Err(Error::DeviceNotFound);
+        }
+        sqlx::query("UPDATE device_tokens SET revoked = 1 WHERE device_id = ? AND revoked = 0")
+            .bind(device_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        self.notify_grant_change();
         Ok(())
     }
 

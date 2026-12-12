@@ -1,8 +1,10 @@
+mod grants;
+
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
 use {
     axum::extract::ws::{Message, WebSocket},
-    futures::{SinkExt, stream::StreamExt},
+    futures::stream::StreamExt,
     tokio::sync::mpsc,
     tracing::{debug, info, warn},
 };
@@ -23,7 +25,7 @@ use moltis_gateway::{
     nodes::NodeSession,
     pairing::{
         PinPublicKeyResult, generate_challenge_nonce, public_key_fingerprint,
-        verify_ed25519_challenge,
+        relay::RelayCredential, verify_ed25519_challenge,
     },
     state::{ConnectedClient, GatewayState},
 };
@@ -80,27 +82,19 @@ pub async fn handle_connection(
     remote_addr: SocketAddr,
     accept_language: Option<String>,
     remote_ip: Option<String>,
-    header_identity: Option<AuthIdentity>,
+    header_identity: Option<(AuthIdentity, Option<i64>)>,
     is_local: bool,
 ) {
     let conn_id = uuid::Uuid::new_v4().to_string();
     let conn_remote_ip = remote_addr.ip().to_string();
     debug!(conn_id = %conn_id, remote_ip = %conn_remote_ip, "ws: new connection");
 
-    let (mut ws_tx, mut ws_rx) = socket.split();
-    // Bounded channel prevents unbounded memory growth from slow clients.
-    let (client_tx, mut client_rx) = mpsc::channel::<String>(512);
-
-    // Spawn write loop: forwards frames from the client_tx channel to the WebSocket.
-    let write_conn_id = conn_id.clone();
-    let write_handle = tokio::spawn(async move {
-        while let Some(msg) = client_rx.recv().await {
-            if ws_tx.send(Message::Text(msg.into())).await.is_err() {
-                debug!(conn_id = %write_conn_id, "ws: write loop closed");
-                break;
-            }
-        }
-    });
+    let (ws_tx, mut ws_rx) = socket.split();
+    let (client_tx, client_rx) = mpsc::channel::<String>(512);
+    let (revoke_tx, revoke_rx) = tokio::sync::oneshot::channel();
+    let mut write_handle = tokio::spawn(grants::write_frames(ws_tx, client_rx, revoke_rx));
+    let (header_identity, key_id) = header_identity.unzip();
+    let mut credential = key_id.flatten().map(RelayCredential::Operator);
 
     // ── Handshake phase ──────────────────────────────────────────────────
 
@@ -611,7 +605,7 @@ pub async fn handle_connection(
 
     // Check device token (used by paired nodes, legacy path).
     if !authenticated
-        && let Some(ref dt) = params.auth.as_ref().and_then(|a| a.device_token.clone())
+        && let Some(dt) = params.auth.as_ref().and_then(|a| a.device_token.as_deref())
         && let Some(ref store) = state.pairing_store
     {
         if params
@@ -707,6 +701,7 @@ pub async fn handle_connection(
                 }
 
                 authenticated = true;
+                credential = Some(RelayCredential::Device(dt));
                 api_key_scopes = Some(verification.scopes.clone());
                 device_token_device_id = Some(verification.device_id.clone());
 
@@ -732,7 +727,7 @@ pub async fn handle_connection(
                 && let Ok(Some(verification)) = cred_store.verify_api_key(api_key).await
             {
                 authenticated = true;
-                // Store the scopes from the API key (empty = no access)
+                credential = Some(RelayCredential::Operator(verification.key_id));
                 api_key_scopes = Some(verification.scopes);
             }
             // Check password against DB hash.
@@ -772,6 +767,16 @@ pub async fn handle_connection(
         }
     }
 
+    let lease = match (&state.pairing_store, credential) {
+        (Some(store), Some(credential)) => match store.relay_lease(credential).await {
+            Ok(lease) => lease,
+            Err(_) => {
+                authenticated = false;
+                None
+            },
+        },
+        _ => None,
+    };
     if !authenticated {
         let setup_complete = state
             .credential_store
@@ -1066,7 +1071,24 @@ pub async fn handle_connection(
 
     // ── Message loop ─────────────────────────────────────────────────────
 
-    while let Some(msg) = ws_rx.next().await {
+    let revoked = grants::wait_for_revoke(lease);
+    tokio::pin!(revoked);
+    loop {
+        let msg = tokio::select! {
+            biased;
+            confirmed = &mut revoked => {
+                if confirmed {
+                    let _ = revoke_tx.send(());
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), &mut write_handle).await;
+                }
+                write_handle.abort();
+                break;
+            }
+            frame = ws_rx.next() => match frame {
+                Some(msg) => msg,
+                None => break,
+            },
+        };
         let text = match msg {
             Ok(Message::Text(t)) => t.to_string(),
             Ok(Message::Close(_)) => break,

@@ -1,3 +1,5 @@
+use secrecy::{ExposeSecret, Secret};
+
 use crate::{
     Result,
     credential_store::{
@@ -6,22 +8,35 @@ use crate::{
     },
 };
 
-impl CredentialStore {
-    /// Generate a new API key with optional scopes. Returns (id, raw_key).
-    /// The raw key is only shown once, we store its HMAC-SHA256 hash with a per-key random salt.
-    pub async fn create_api_key(
-        &self,
+/// A freshly generated credential that is unusable until its transaction commits.
+pub struct PendingApiKey(Secret<String>);
+
+impl PendingApiKey {
+    #[must_use]
+    pub fn generate() -> Self {
+        Self(Secret::new(format!("mk_{}", generate_token())))
+    }
+
+    pub fn secret(&self) -> &Secret<String> {
+        &self.0
+    }
+
+    /// Store only the salted verifier, alongside any records owned by the caller.
+    pub async fn insert(
+        self,
+        connection: &mut sqlx::SqliteConnection,
         label: &str,
         scopes: Option<&[String]>,
-    ) -> Result<(i64, String)> {
-        let raw_key = format!("mk_{}", generate_token());
+    ) -> Result<i64> {
+        let raw_key = self.0.expose_secret();
         let prefix = &raw_key[..raw_key.len().min(11)];
         let salt = generate_token();
-        let hash = hmac_sha256_hex(&raw_key, &salt);
+        let hash = hmac_sha256_hex(raw_key, &salt);
 
         let scopes_json = scopes
             .filter(|s| !s.is_empty())
-            .map(|s| serde_json::to_string(s).unwrap_or_default());
+            .map(serde_json::to_string)
+            .transpose()?;
 
         let result = sqlx::query(
             "INSERT INTO api_keys (label, key_hash, key_prefix, scopes, key_salt) VALUES (?, ?, ?, ?, ?)",
@@ -31,9 +46,25 @@ impl CredentialStore {
         .bind(prefix)
         .bind(&scopes_json)
         .bind(&salt)
-        .execute(&self.pool)
+        .execute(connection)
         .await?;
-        Ok((result.last_insert_rowid(), raw_key))
+        Ok(result.last_insert_rowid())
+    }
+}
+
+impl CredentialStore {
+    /// Generate a new API key with optional scopes. Returns (id, raw_key).
+    pub async fn create_api_key(
+        &self,
+        label: &str,
+        scopes: Option<&[String]>,
+    ) -> Result<(i64, String)> {
+        let key = PendingApiKey::generate();
+        let raw = key.secret().expose_secret().clone();
+        let id = key
+            .insert(&mut *self.pool.acquire().await?, label, scopes)
+            .await?;
+        Ok((id, raw))
     }
 
     /// List all API keys (active only, not revoked).

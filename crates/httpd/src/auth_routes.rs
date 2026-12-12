@@ -801,6 +801,9 @@ async fn revoke_api_key_handler(
 ) -> impl IntoResponse {
     match state.credential_store.revoke_api_key(id).await {
         Ok(()) => {
+            if let Some(store) = &state.gateway_state.pairing_store {
+                store.notify_grant_change();
+            }
             state
                 .credential_store
                 .audit_log("key_revoked", None, Some(&format!("id={id}")))

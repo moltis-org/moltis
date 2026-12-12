@@ -53,49 +53,53 @@ pub async fn check_auth(
     headers: &HeaderMap,
     is_local: bool,
 ) -> AuthResult {
-    if store.is_auth_disabled() {
+    check_auth_with_key(store, headers, is_local).await.0
+}
+
+/// Keep the verified key ID for long-lived connections, never the bearer.
+pub(crate) async fn check_auth_with_key(
+    store: &CredentialStore,
+    headers: &HeaderMap,
+    is_local: bool,
+) -> (AuthResult, Option<i64>) {
+    if store.is_auth_disabled() || !store.is_setup_complete() {
         return if is_local {
-            AuthResult::Allowed(AuthIdentity {
-                method: AuthMethod::Loopback,
-                scopes: Vec::new(),
-            })
+            (
+                AuthResult::Allowed(AuthIdentity {
+                    method: AuthMethod::Loopback,
+                    scopes: Vec::new(),
+                }),
+                None,
+            )
         } else {
-            AuthResult::SetupRequired
+            (AuthResult::SetupRequired, None)
         };
     }
 
-    if !store.is_setup_complete() {
-        return if is_local {
-            AuthResult::Allowed(AuthIdentity {
-                method: AuthMethod::Loopback,
-                scopes: Vec::new(),
-            })
-        } else {
-            AuthResult::SetupRequired
-        };
-    }
-
-    // Check session cookie.
     if let Some(token) = cookie_header(headers).and_then(|h| parse_cookie(h, SESSION_COOKIE))
         && store.validate_session(token).await.unwrap_or(false)
     {
-        return AuthResult::Allowed(AuthIdentity {
-            method: AuthMethod::Password,
-            scopes: Vec::new(),
-        });
+        return (
+            AuthResult::Allowed(AuthIdentity {
+                method: AuthMethod::Password,
+                scopes: Vec::new(),
+            }),
+            None,
+        );
     }
-
-    // Check Bearer API key.
     if let Some(key) = bearer_token(headers)
         && let Some(verification) = store.verify_api_key(key).await.ok().flatten()
     {
-        return AuthResult::Allowed(AuthIdentity {
-            method: AuthMethod::ApiKey,
-            scopes: verification.scopes,
-        });
+        return (
+            AuthResult::Allowed(AuthIdentity {
+                method: AuthMethod::ApiKey,
+                scopes: verification.scopes,
+            }),
+            Some(verification.key_id),
+        );
     }
 
-    AuthResult::Unauthorized
+    (AuthResult::Unauthorized, None)
 }
 
 /// Resolve caller [`AuthIdentity`] from request extensions (inserted by

@@ -134,7 +134,7 @@ force the connection to be treated as remote.
 
 - Created in Settings > Security > API Keys
 - Prefixed with `mk_` for identification
-- Stored as SHA-256 hash (the raw key is shown once at creation)
+- New keys use a salted HMAC-SHA256 verifier. The raw key is shown once at creation.
 - Passed via `Authorization: Bearer <key>` header (HTTP) or in the
   `connect` handshake `auth.api_key` field (WebSocket)
 - **Must have at least one scope** — keys without scopes are denied
@@ -154,6 +154,30 @@ Use the minimum necessary scopes. A monitoring integration only needs
 `operator.read`. A CI pipeline that triggers agent runs needs
 `operator.read` and `operator.write`.
 ```
+
+## Relay device grants
+
+The gateway has an internal grant interface for a trusted relay transport.
+It does not expose an enrollment endpoint. The transport must verify the host
+and peer and obtain host approval before requesting credentials.
+
+A grant binds one host fingerprint, peer X25519 public key and compressed
+dial public key to a node token and an operator API key. The operator has
+`operator.read` and `operator.write`. The host can also grant
+`operator.approvals`. The node connects to `/ws` with `auth.deviceToken`.
+The operator sends its bearer at the `/ws/chat` upgrade or uses
+`auth.api_key` in the `/ws` connect frame.
+
+Both credentials remain inactive until the peer acknowledges receipt on the
+authenticated channel within 120 seconds. After a restart the transport can
+recover the grant for the same verified peer without reissuing credentials.
+It must recheck the host pin before sending a bearer.
+
+Revoking the device with `device.token.revoke` or deleting the linked API key
+revokes both credentials and removes the grant. Active gateway WebSockets
+receive close code `4003` (`device revoked`) when delivery is possible.
+Only trust that signal on an authenticated connection. Treat a dropped
+connection as unreachable until the transport can verify the grant again.
 
 ## Public Paths
 

@@ -249,11 +249,11 @@ pub(super) async fn websocket_header_authenticate(
     headers: &axum::http::HeaderMap,
     credential_store: Option<&Arc<auth::CredentialStore>>,
     is_local: bool,
-) -> Option<auth::AuthIdentity> {
+) -> Option<(auth::AuthIdentity, Option<i64>)> {
     let store = credential_store?;
 
-    match crate::auth_middleware::check_auth(store, headers, is_local).await {
-        crate::auth_middleware::AuthResult::Allowed(identity) => Some(identity),
+    match crate::auth_middleware::check_auth_with_key(store, headers, is_local).await {
+        (crate::auth_middleware::AuthResult::Allowed(identity), key) => Some((identity, key)),
         _ => None,
     }
 }
