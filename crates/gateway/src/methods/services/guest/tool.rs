@@ -6,7 +6,7 @@ use {
     anyhow::{Context, Result, ensure},
     async_trait::async_trait,
     base64::{Engine, engine::general_purpose::STANDARD},
-    moltis_agents::tool_registry::AgentTool,
+    moltis_agents::{multimodal::MAX_IMAGE_URL_BYTES, tool_registry::AgentTool},
     moltis_protocol::{ErrorShape, error_codes},
     serde::{Deserialize, Serialize},
     serde_json::{Value, json},
@@ -194,13 +194,16 @@ fn result(input: &Input, raw: Value) -> Result<Value> {
         },
         Input::Screenshot => {
             let png = reply.png.context("Missing guest PNG")?;
+            const PREFIX: &str = "data:image/png;base64,";
+            ensure!(
+                png.len() <= MAX_IMAGE_URL_BYTES - PREFIX.len(),
+                "Guest PNG exceeds image size limit"
+            );
             let bytes = STANDARD.decode(&png).context("Invalid guest PNG")?;
             ensure!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "Invalid guest PNG");
             let width = reply.width.context("Missing guest width")?;
             let height = reply.height.context("Missing guest height")?;
-            return Ok(
-                json!({"width":width, "height":height, "image":format!("data:image/png;base64,{png}")}),
-            );
+            return Ok(json!({"width":width, "height":height, "image":format!("{PREFIX}{png}")}));
         },
         Input::Click { .. } | Input::Key { .. } | Input::Type { .. } => {},
     }
@@ -409,6 +412,14 @@ mod tests {
             assert!(result(&Input::Hello, missing).is_err());
         }
         let screenshot = Input::Screenshot;
+        let oversized = "A".repeat(moltis_agents::multimodal::MAX_IMAGE_URL_BYTES);
+        let error = result(
+            &screenshot,
+            json!({"ok":true,"width":1,"height":1,"png":oversized}),
+        )
+        .err()
+        .context("oversized guest PNG accepted")?;
+        assert!(error.to_string().contains("image size limit"));
         for invalid in [
             json!({"requestError":"stale"}),
             json!({"ok":false}),

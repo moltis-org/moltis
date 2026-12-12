@@ -145,6 +145,7 @@ pub async fn run_agent_loop_with_context_and_limits(
         messages.extend(hist);
     }
 
+    crate::runner::helpers::bound_history_images(&mut messages, user_content)?;
     messages.push(ChatMessage::User {
         content: user_content.clone(),
         name: sender_name,
@@ -305,6 +306,7 @@ pub async fn run_agent_loop_with_context_and_limits(
                 },
                 Ok(HookAction::ModifyPayload(modified_payload)) => {
                     apply_before_llm_call_modify_payload(&mut messages, modified_payload);
+                    crate::runner::helpers::enforce_image_budget(&messages)?;
                 },
                 Ok(HookAction::Continue) => {},
                 Err(e) => {

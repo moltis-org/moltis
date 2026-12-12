@@ -53,6 +53,12 @@ base_url = "https://my-service.example.com/v1"
 models = ["my-model"]
 ```
 
+## Chat images
+
+Send up to 16 images per message. Each image URL, including its base64 data, can be at most 8 MiB. All image URLs together can be at most 16 MiB. If a message exceeds these limits, resize the images or send fewer at a time. Providers may impose lower limits.
+
+The agent applies the same limits to each prompt. It keeps the current message and gives recent attachments priority over older ones. Omitted images remain in stored history.
+
 ## Configuration
 
 ### Via Web UI (Recommended)
