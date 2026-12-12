@@ -2,7 +2,7 @@
 
 use crate::{
     model::{ChatMessage, ContentPart, ToolCall, UserContent},
-    multimodal::parse_data_uri,
+    multimodal::{MAX_IMAGE_URL_BYTES, parse_data_uri},
     runner::sanitize_tool_result,
     tool_registry::ToolSource,
 };
@@ -42,7 +42,9 @@ impl ToolMessages {
             let uri = image.take();
             if self.vision
                 && success
-                && let Some(("image/png", data)) = uri.as_str().and_then(parse_data_uri)
+                && let Some(url) = uri.as_str()
+                && url.len() <= MAX_IMAGE_URL_BYTES
+                && let Some(("image/png", data)) = parse_data_uri(url)
             {
                 self.screenshot = Some((call.id.clone(), data.to_owned()));
                 *image = "Only the latest screenshot is attached after tool results".into();
@@ -93,9 +95,13 @@ impl ToolMessages {
 mod tests {
     use {
         crate::{
-            model::{ChatMessage, ContentPart, ToolCall},
+            model::{ChatMessage, ContentPart, ToolCall, UserContent},
+            multimodal::MAX_IMAGE_URL_BYTES,
             runner::{
-                helpers::{enforce_tool_result_context_budget, estimate_message_tokens},
+                helpers::{
+                    bound_history_images, enforce_tool_result_context_budget,
+                    estimate_message_tokens,
+                },
                 tool_messages::ToolMessages,
             },
             tool_registry::ToolSource,
@@ -178,6 +184,72 @@ mod tests {
         ));
         assert!(enforce_tool_result_context_budget(&mut messages, &[], 128_000, 80, 90).is_err());
         Ok(())
+    }
+
+    fn image_with_url_size(bytes: usize) -> ContentPart {
+        ContentPart::Image {
+            media_type: "image/png".into(),
+            data: "A".repeat(bytes - "data:image/png;base64,".len()),
+        }
+    }
+
+    #[test]
+    fn image_limits_apply_before_cloning_and_without_tools_or_context_metadata()
+    -> anyhow::Result<()> {
+        let oversized = UserContent::Multimodal(vec![image_with_url_size(MAX_IMAGE_URL_BYTES + 1)]);
+        assert!(bound_history_images(&mut [], &oversized).is_err());
+        let mut messages = vec![ChatMessage::User {
+            name: None,
+            content: oversized,
+        }];
+        assert!(enforce_tool_result_context_budget(&mut messages, &[], 0, 0, 90).is_err());
+        let mut messages = vec![ChatMessage::user_multimodal(vec![
+            image_with_url_size(MAX_IMAGE_URL_BYTES),
+            image_with_url_size(MAX_IMAGE_URL_BYTES),
+        ])];
+        enforce_tool_result_context_budget(&mut messages, &[], 0, 0, 90)?;
+        messages.push(ChatMessage::user_multimodal(vec![image_with_url_size(100)]));
+        assert!(enforce_tool_result_context_budget(&mut messages, &[], 128_000, 0, 90).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn history_prefers_current_and_recent_images_without_erasing_text() -> anyhow::Result<()> {
+        let mut history = vec![
+            ChatMessage::user_multimodal(vec![
+                ContentPart::Text("keep me".into()),
+                image_with_url_size(100),
+            ]),
+            ChatMessage::user_multimodal(vec![image_with_url_size(MAX_IMAGE_URL_BYTES)]),
+        ];
+        let current = UserContent::Multimodal(vec![image_with_url_size(MAX_IMAGE_URL_BYTES)]);
+        bound_history_images(&mut history, &current)?;
+        assert_eq!(
+            history[0].to_openai_value()["content"][0]["text"],
+            "keep me"
+        );
+        assert_eq!(history[0].to_openai_value()["content"][1]["type"], "text");
+        assert!(
+            matches!(&history[1], ChatMessage::User { content: UserContent::Multimodal(parts), .. } if matches!(parts.as_slice(), [ContentPart::Image { .. }]))
+        );
+        history.push(ChatMessage::User {
+            content: current,
+            name: None,
+        });
+        enforce_tool_result_context_budget(&mut history, &[], 128_000, 0, 90)?;
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_post_hook_guest_image_cannot_reach_provider_or_trace() {
+        let mut batch = ToolMessages::new(true, 1024);
+        let mut output = json!({"result":{"image":format!("data:image/png;base64,{}", "A".repeat(MAX_IMAGE_URL_BYTES))}});
+        let text = batch.push(&screenshot(), Some(ToolSource::Builtin), true, &mut output);
+        let mut messages = Vec::new();
+        batch.append_to(&mut messages);
+        assert!(!text.contains("base64"));
+        assert!(!output.to_string().contains("base64"));
+        assert_eq!(messages.len(), 1);
     }
 
     #[test]

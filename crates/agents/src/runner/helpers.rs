@@ -11,6 +11,7 @@ use crate::{
         ChatMessage, ContentPart, ToolCall, ToolCallArgumentDiagnostic, ToolCallArgumentSource,
         Usage, UserContent, provider_values_to_chat_messages,
     },
+    multimodal::ImageBudget,
     response_sanitizer::clean_response,
     tool_loop_detector::{
         LoopDetectorAction, ToolLoopDetector, format_intervention_message,
@@ -648,6 +649,65 @@ pub(crate) fn compact_tool_results_oldest_first_in_place(
     reduced
 }
 
+fn fits_image_budget(budget: &mut ImageBudget, part: &ContentPart) -> bool {
+    match part {
+        ContentPart::Text(_) => true,
+        ContentPart::Image { media_type, data } => budget.reserve(
+            "data:;base64,"
+                .len()
+                .saturating_add(media_type.len())
+                .saturating_add(data.len()),
+        ),
+    }
+}
+
+fn charge_images(budget: &mut ImageBudget, content: &UserContent) -> Result<(), AgentRunError> {
+    if let UserContent::Multimodal(parts) = content
+        && !parts.iter().all(|part| fits_image_budget(budget, part))
+    {
+        return Err(AgentRunError::ContextWindowExceeded(
+            "Image budget exceeded. Send fewer or smaller images.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Reserve current input before cloning it. Older sessions can contain large
+/// attachments predating intake limits. Omit only excess images from this
+/// request, newest first in priority, so the session remains usable.
+pub(crate) fn bound_history_images(
+    history: &mut [ChatMessage],
+    current: &UserContent,
+) -> Result<(), AgentRunError> {
+    let mut budget = ImageBudget::default();
+    charge_images(&mut budget, current)?;
+    for message in history.iter_mut().rev() {
+        if let ChatMessage::User {
+            content: UserContent::Multimodal(parts),
+            ..
+        } = message
+        {
+            for part in parts.iter_mut().rev() {
+                if !fits_image_budget(&mut budget, part) {
+                    *part =
+                        ContentPart::Text("[Earlier image omitted to fit the image budget]".into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn enforce_image_budget(messages: &[ChatMessage]) -> Result<(), AgentRunError> {
+    let mut budget = ImageBudget::default();
+    for message in messages {
+        if let ChatMessage::User { content, .. } = message {
+            charge_images(&mut budget, content)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn enforce_tool_result_context_budget(
     messages: &mut [ChatMessage],
     tool_schemas: &[serde_json::Value],
@@ -655,6 +715,8 @@ pub(crate) fn enforce_tool_result_context_budget(
     compaction_ratio: usize,
     overflow_ratio: usize,
 ) -> Result<(), AgentRunError> {
+    // Image transport limits also apply without tools or a known context size.
+    enforce_image_budget(messages)?;
     let context_window = context_window as usize;
     if context_window == 0 || !has_tool_result_messages(messages) {
         return Ok(());
