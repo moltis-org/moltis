@@ -35,6 +35,14 @@ rpc() {
 }
 rpc '{"method":"sessions.resolve","params":{"key":"upgrade-check"}}' | jq -e '.ok' >/dev/null
 rpc '{"method":"sessions.patch","params":{"key":"upgrade-check","label":"Before upgrade"}}' | jq -e '.ok' >/dev/null
+# The Teams webhook channel can load its settings without contacting a provider.
+rpc '{
+    "method":"channels.add",
+    "params":{"type":"msteams","account_id":"upgrade-test","config":{
+        "app_id":"offline-upgrade-test","app_password":"disposable-fixture",
+        "group_policy":"disabled","dm_policy":"disabled"
+    }}
+}' | jq -e '.ok' >/dev/null
 export MOLTIS_VERSION="$upgrade_version"
 "${compose[@]}" up -d --force-recreate --wait --wait-timeout 100
 probe
@@ -45,5 +53,9 @@ printf '{"password":"%s"}' "$password" |
         --data-binary @- "http://$addr/api/auth/login" >/dev/null
 rpc '{"method":"sessions.resolve","params":{"key":"upgrade-check"}}' |
     jq -e '.ok and .payload.entry.label == "Before upgrade"' >/dev/null
+rpc '{"method":"channels.list"}' |
+    jq -e '.ok and any(.payload.channels[];
+        .account_id == "upgrade-test" and .type == "msteams" and
+        .config.dm_policy == "disabled" and .config.group_policy == "disabled")' >/dev/null
 "${compose[@]}" up -d --wait --wait-timeout 100
 [[ "$after" == "$("${compose[@]}" ps -q moltis)" ]]
