@@ -21,7 +21,6 @@ struct SettingsView: View {
                     if !connectionStore.state.isDisconnected {
                         Button("Disconnect", role: .destructive) {
                             authManager.disconnect()
-                            Task { await connectionStore.disconnect() }
                         }
                     }
                 }

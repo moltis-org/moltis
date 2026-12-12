@@ -34,7 +34,6 @@ struct ContentView: View {
 
             Button {
                 authManager.disconnect()
-                Task { await connectionStore.disconnect() }
             } label: {
                 Text("Cancel")
                     .font(.subheadline.weight(.medium))

@@ -47,10 +47,6 @@ actor MoltisWSClient {
         handler(state)
     }
 
-    func clearEventHandlers() {
-        eventHandlers.removeAll()
-    }
-
     // MARK: - Connect
 
     func connect(to server: ServerConnection) async throws -> HelloOkPayload {
@@ -88,7 +84,7 @@ actor MoltisWSClient {
 
         // Start receive loop
         receiveTask = Task { [weak self] in
-            await self?.receiveLoop()
+            await self?.receiveLoop(on: task)
         }
 
         // Capture device info (MainActor-isolated)
@@ -114,7 +110,9 @@ actor MoltisWSClient {
             role: "operator"
         )
 
+        guard task === webSocketTask else { throw CancellationError() }
         let response = try await sendRequest(method: "connect", params: connectParams)
+        guard task === webSocketTask else { throw CancellationError() }
 
         guard response.ok == true, let payload = response.payload else {
             let errorMsg = response.error?.message ?? "Connection rejected"
@@ -148,7 +146,10 @@ actor MoltisWSClient {
         helloPayload = nil
         updateState(.disconnected)
 
-        // Fail all pending requests
+        failPendingRequests()
+    }
+
+    private func failPendingRequests() {
         for (_, continuation) in pendingRequests {
             continuation.resume(throwing: CancellationError())
         }
@@ -189,11 +190,17 @@ actor MoltisWSClient {
         let data = try JSONEncoder().encode(payload)
         let message = URLSessionWebSocketTask.Message.string(String(data: data, encoding: .utf8) ?? "")
 
-        try await webSocketTask.send(message)
-
         let response = try await withCheckedThrowingContinuation { continuation in
             pendingRequests[requestId] = continuation
             pendingRequestMethods[requestId] = method
+            Task {
+                do {
+                    try await webSocketTask.send(message)
+                } catch {
+                    pendingRequestMethods.removeValue(forKey: requestId)
+                    pendingRequests.removeValue(forKey: requestId)?.resume(throwing: error)
+                }
+            }
         }
 
         if response.ok == false || response.error != nil {
@@ -207,12 +214,12 @@ actor MoltisWSClient {
 
     // MARK: - Receive loop
 
-    private func receiveLoop() async {
-        guard let webSocketTask else { return }
+    private func receiveLoop(on webSocketTask: URLSessionWebSocketTask) async {
 
         while !Task.isCancelled {
             do {
                 let message = try await webSocketTask.receive()
+                guard webSocketTask === self.webSocketTask else { return }
                 switch message {
                 case .string(let text):
                     handleMessage(text)
@@ -224,7 +231,10 @@ actor MoltisWSClient {
                     break
                 }
             } catch {
-                if !Task.isCancelled {
+                if !Task.isCancelled, webSocketTask === self.webSocketTask {
+                    session?.invalidateAndCancel()
+                    self.webSocketTask = nil
+                    failPendingRequests()
                     logger.warning("WebSocket receive error: \(self.connectionErrorDetails(error), privacy: .public)")
                     if shouldReconnect {
                         scheduleReconnect()
@@ -336,7 +346,7 @@ actor MoltisWSClient {
                 _ = try await performConnect(server: server, apiKey: apiKey)
             } catch {
                 logger.warning("Reconnect failed: \(self.connectionErrorDetails(error), privacy: .public)")
-                scheduleReconnect()
+                if shouldReconnect { scheduleReconnect() }
             }
         }
     }

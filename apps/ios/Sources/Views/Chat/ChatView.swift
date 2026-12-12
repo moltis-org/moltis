@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct ChatView: View {
+    @EnvironmentObject var sessionStore: SessionStore
     @EnvironmentObject var chatStore: ChatStore
     @EnvironmentObject var connectionStore: ConnectionStore
     @EnvironmentObject var settingsStore: SettingsStore
@@ -81,8 +82,8 @@ struct ChatView: View {
         HStack(spacing: 10) {
             circleTopButton(systemImage: "line.3.horizontal") {
                 isInputFocused = false
-                if connectionStore.sessionStore.sessions.isEmpty {
-                    Task { await connectionStore.sessionStore.loadSessions() }
+                if sessionStore.sessions.isEmpty {
+                    Task { await sessionStore.loadSessions() }
                 }
                 withAnimation {
                     isSessionDrawerOpen = true
@@ -165,7 +166,7 @@ struct ChatView: View {
     }
 
     private var visibleSessions: [ChatSession] {
-        connectionStore.sessionStore.sessions.filter { !$0.archived }
+        sessionStore.sessions.filter { !$0.archived }
     }
 
     private func closeSessionDrawer() {
@@ -184,23 +185,35 @@ struct ChatView: View {
 
     private func createSession() {
         Task {
-            if let key = await connectionStore.sessionStore.createSession() {
+            if let key = await sessionStore.createSession() {
                 await chatStore.switchSession(key: key)
-                await connectionStore.sessionStore.loadSessions()
+                await sessionStore.loadSessions()
             }
             closeSessionDrawer()
         }
     }
 
     private func deleteSession(_ session: ChatSession) {
-        Task { await connectionStore.sessionStore.deleteSession(key: session.key) }
+        Task { await sessionStore.deleteSession(key: session.key) }
     }
 
     private func sessionsDrawer(width: CGFloat) -> some View {
         VStack(spacing: 0) {
             HStack {
-                Text("Sessions")
-                    .font(.headline)
+                Menu {
+                    ForEach(authManager.servers) { server in
+                        Button {
+                            authManager.switchServer(server)
+                        } label: {
+                            Label(server.name, systemImage: server.id == authManager.activeServer?.id ? "checkmark" : "server.rack")
+                        }
+                        .disabled(server.apiKey == nil)
+                    }
+                } label: {
+                    Label(authManager.activeServer?.name ?? "Sessions", systemImage: "server.rack")
+                        .font(.headline)
+                }
+                .accessibilityLabel("Choose session server")
                 Spacer()
                 Button {
                     createSession()
@@ -251,7 +264,7 @@ struct ChatView: View {
                         try? await Task.sleep(for: .milliseconds(300))
                         guard !Task.isCancelled else { return }
                     }
-                    await connectionStore.sessionStore.searchSessions(query: trimmed)
+                    await sessionStore.searchSessions(query: trimmed)
                 }
             }
 
@@ -287,7 +300,7 @@ struct ChatView: View {
         .background(.regularMaterial)
         .shadow(color: .black.opacity(0.2), radius: 20, x: 0, y: 8)
         .onAppear {
-            Task { await connectionStore.sessionStore.loadSessions() }
+            Task { await sessionStore.loadSessions() }
         }
     }
 
@@ -339,7 +352,7 @@ struct ChatView: View {
         let trimmedDraft = chatStore.draftMessage.trimmingCharacters(
             in: .whitespacesAndNewlines
         )
-        let canSend = !trimmedDraft.isEmpty
+        let canSend = connectionStore.state.isConnected && chatStore.sessionReady && !trimmedDraft.isEmpty
 
         return HStack(spacing: 8) {
             TextField("Message...", text: $chatStore.draftMessage, axis: .vertical)

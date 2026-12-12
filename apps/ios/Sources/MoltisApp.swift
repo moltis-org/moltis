@@ -2,41 +2,53 @@ import SwiftUI
 
 @main
 struct MoltisApp: App {
-    @Environment(\.scenePhase) private var scenePhase
-
     @StateObject private var authManager = AuthManager()
-    @StateObject private var connectionStore = ConnectionStore()
     @StateObject private var settingsStore = SettingsStore()
-    @StateObject private var locationSharingStore = LocationSharingStore()
 
     var body: some Scene {
         WindowGroup {
             Group {
-                if authManager.activeServer != nil {
-                    ContentView()
+                if let server = authManager.activeServer {
+                    ServerChatView(server: server)
+                        .id(server.id)
                 } else {
                     ConnectView()
                 }
             }
             .environmentObject(authManager)
-            .environmentObject(connectionStore)
             .environmentObject(settingsStore)
+            .task { authManager.loadSavedServers() }
+        }
+    }
+}
+
+private struct ServerChatView: View {
+    let server: ServerConnection
+
+    @EnvironmentObject private var authManager: AuthManager
+    @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var connectionStore = ConnectionStore()
+    @StateObject private var locationSharingStore = LocationSharingStore()
+
+    var body: some View {
+        ContentView()
+            .environmentObject(connectionStore)
+            .environmentObject(connectionStore.sessionStore)
             .environmentObject(locationSharingStore)
             .task {
-                authManager.loadSavedServers()
                 locationSharingStore.configure(connectionStore: connectionStore)
                 locationSharingStore.setAppIsActive(scenePhase == .active)
-                if let server = authManager.activeServer {
-                    await connectionStore.connect(to: server, authManager: authManager)
-                }
+                await connectionStore.connect(to: server, authManager: authManager)
+            }
+            .onChange(of: scenePhase) { _, phase in
+                locationSharingStore.setAppIsActive(phase == .active)
+            }
+            .onChange(of: connectionStore.state) {
                 locationSharingStore.handleConnectionStateChange()
             }
-            .onChange(of: scenePhase) { _, newPhase in
-                locationSharingStore.setAppIsActive(newPhase == .active)
+            .onDisappear {
+                locationSharingStore.setAppIsActive(false)
+                Task { await connectionStore.disconnect() }
             }
-            .onChange(of: connectionStore.state) { _, _ in
-                locationSharingStore.handleConnectionStateChange()
-            }
-        }
     }
 }

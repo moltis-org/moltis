@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Switch saved servers from the sessions drawer and reopen each server’s last conversation after reconnecting.
+
 - Initial iOS app with full chat, session management, and Live Activities
 - WebSocket RPC client for real-time chat streaming (protocol v3)
 - GraphQL client for sessions, models, and server status queries

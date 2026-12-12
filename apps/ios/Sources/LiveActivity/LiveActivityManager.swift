@@ -4,8 +4,6 @@ import os
 
 @MainActor
 final class LiveActivityManager {
-    static let shared = LiveActivityManager()
-
     private let logger = Logger(subsystem: "org.moltis.ios", category: "live-activity")
     private var currentActivity: Activity<MoltisActivityAttributes>?
     private var lastUpdateDate = Date.distantPast
@@ -17,8 +15,6 @@ final class LiveActivityManager {
 
     private var stepHistory: [String] = []
     private var currentStepNumber = 0
-
-    private init() {}
 
     // MARK: - Start
 

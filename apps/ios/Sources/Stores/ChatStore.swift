@@ -6,17 +6,19 @@ final class ChatStore: ObservableObject {
     @Published var messages: [ChatMessage] = []
     @Published var isStreaming = false
     @Published var activeToolCalls: [ToolCallInfo] = []
-    @Published var currentSessionKey: String = "main"
+    @Published private(set) var currentSessionKey: String = "main"
+    @Published private(set) var sessionReady = false
+    private var selectionRevision = UUID()
+    var selection: SavedSessionSelection?
     @Published var draftMessage = ""
     @Published var currentThinkingText: String?
     @Published var peekResult: PeekResult?
 
     private weak var connectionStore: ConnectionStore?
     private let logger = Logger(subsystem: "org.moltis.ios", category: "chat")
-    private let liveActivityManager = LiveActivityManager.shared
+    private let liveActivityManager = LiveActivityManager()
     private var currentRunId: String?
     private var streamingMessageId: UUID?
-    private var pendingUserMessageEcho: (sessionKey: String, text: String)?
 
     init(connectionStore: ConnectionStore) {
         self.connectionStore = connectionStore
@@ -26,15 +28,10 @@ final class ChatStore: ObservableObject {
 
     func sendMessage() async {
         let text = draftMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        guard connectionStore?.state.isConnected == true, sessionReady, !text.isEmpty else { return }
 
+        let revision = selectionRevision
         draftMessage = ""
-        pendingUserMessageEcho = (sessionKey: currentSessionKey, text: text)
-
-        // Add user message locally
-        let userMessage = ChatMessage(role: .user, text: text)
-        messages.append(userMessage)
-
         // Start Live Activity
         let agentName = connectionStore?.agentName ?? "Moltis"
         liveActivityManager.startActivity(agentName: agentName, userMessage: text)
@@ -44,12 +41,12 @@ final class ChatStore: ObservableObject {
 
         do {
             let params: [String: AnyCodable] = [
-                "message": AnyCodable(text),
+                "text": AnyCodable(text),
                 "sessionKey": AnyCodable(currentSessionKey)
             ]
             _ = try await wsClient.send(method: "chat.send", params: params)
         } catch {
-            pendingUserMessageEcho = nil
+            guard revision == selectionRevision else { return }
             logger.error("Failed to send message: \(error.localizedDescription)")
             messages.append(ChatMessage(role: .error, text: error.localizedDescription))
             liveActivityManager.endActivity(success: false)
@@ -89,45 +86,17 @@ final class ChatStore: ObservableObject {
         liveActivityManager.endActivity(success: false)
     }
 
-    // MARK: - Load history
-
-    func loadHistory(for sessionKey: String) async {
-        guard let wsClient = connectionStore?.wsClient else { return }
-        do {
-            let params: [String: AnyCodable] = [
-                "sessionKey": AnyCodable(sessionKey)
-            ]
-            let response = try await wsClient.send(method: "chat.history", params: params)
-            if let payload = response.payload,
-               let historyArray = payload.value as? [[String: Any]] {
-                messages = historyArray.compactMap { parseHistoryMessage($0) }
-            }
-        } catch {
-            logger.error("Failed to load history: \(error.localizedDescription)")
-        }
-    }
-
     // MARK: - Event handling
 
     func handleChatEvent(_ payload: ChatEventPayload) {
-        guard let state = payload.state else { return }
+        guard payload.sessionKey == currentSessionKey, let state = payload.state else { return }
 
         switch state {
         case .userMessage:
             guard let text = payload.text, !text.isEmpty else { return }
-            let sessionKey = payload.sessionKey ?? currentSessionKey
-            let shouldSuppressEcho =
-                pendingUserMessageEcho?.sessionKey == sessionKey &&
-                pendingUserMessageEcho?.text == text &&
-                messages.last?.role == .user &&
-                messages.last?.text == text
-            if shouldSuppressEcho {
-                pendingUserMessageEcho = nil
-            } else if sessionKey == currentSessionKey {
-                messages.append(ChatMessage(role: .user, text: text))
-            }
+            messages.append(ChatMessage(role: .user, text: text))
             connectionStore?.sessionStore.updatePreview(
-                for: sessionKey,
+                for: currentSessionKey,
                 preview: text,
                 model: nil
             )
@@ -196,6 +165,7 @@ final class ChatStore: ObservableObject {
             if let msgId = streamingMessageId,
                let idx = messages.firstIndex(where: { $0.id == msgId }) {
                 messages[idx].isStreaming = false
+                if let text = payload.text, !text.isEmpty { messages[idx].text = text }
                 messages[idx].inputTokens = payload.inputTokens
                 messages[idx].outputTokens = payload.outputTokens
                 messages[idx].durationMs = payload.durationMs
@@ -251,8 +221,16 @@ final class ChatStore: ObservableObject {
     // MARK: - Switch session
 
     func switchSession(key: String) async {
+        let revision = UUID()
+        selectionRevision = revision
+        sessionReady = false
+        if currentSessionKey != key {
+            draftMessage = ""
+            messages.removeAll()
+        }
         currentSessionKey = key
-        messages.removeAll()
+        currentThinkingText = nil
+        peekResult = nil
         isStreaming = false
         activeToolCalls.removeAll()
         streamingMessageId = nil
@@ -261,9 +239,27 @@ final class ChatStore: ObservableObject {
         guard let wsClient = connectionStore?.wsClient else { return }
         do {
             let params: [String: AnyCodable] = ["key": AnyCodable(key)]
-            _ = try await wsClient.send(method: "sessions.switch", params: params)
-            await loadHistory(for: key)
+            let response = try await wsClient.send(method: "sessions.switch", params: params)
+            guard revision == selectionRevision else { return }
+            guard let result = response.payload?.value as? [String: Any],
+                  let history = result["history"] as? [[String: Any]] else {
+                throw AuthError.serverError(0, "Missing session history")
+            }
+            let streaming = messages.last(where: { $0.id == streamingMessageId })
+            messages = history.compactMap(parseHistoryMessage)
+            if let streaming { messages.append(streaming) }
+            if result["replying"] as? Bool == true, streamingMessageId == nil {
+                let reply = ChatMessage(role: .assistant, text: "", isStreaming: true)
+                messages.append(reply)
+                streamingMessageId = reply.id
+                isStreaming = true
+                currentThinkingText = result["thinkingText"] as? String
+            }
+            selection?.save(key)
+            sessionReady = true
         } catch {
+            guard revision == selectionRevision else { return }
+            messages.append(ChatMessage(role: .error, text: error.localizedDescription))
             logger.error("Failed to switch session: \(error.localizedDescription)")
         }
     }

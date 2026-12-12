@@ -52,43 +52,30 @@ final class ConnectionStore: ObservableObject {
     lazy var sessionStore: SessionStore = SessionStore(connectionStore: self)
     lazy var modelStore: ModelStore = ModelStore(connectionStore: self)
 
-    init() {
-        Task { [weak self] in
-            await self?.wsClient.onStateChange { [weak self] wsState in
-                Task { @MainActor in
-                    self?.applyWSState(wsState)
-                }
-            }
-        }
-    }
+    private var initialSelection: String?
 
     // MARK: - Connect
 
     func connect(to server: ServerConnection, authManager: AuthManager) async {
         state = .connecting
+        let selection = SavedSessionSelection(serverID: server.id)
+        initialSelection = selection.key
+        chatStore.selection = selection
         await graphqlClient.configure(server: server)
+        await wsClient.onStateChange { [weak self] state in
+            Task { @MainActor in self?.applyWSState(state) }
+        }
+        await wsClient.onEvent { [weak self] event, payload in
+            Task { @MainActor in self?.handleEvent(event: event, payload: payload) }
+        }
+        guard !Task.isCancelled else { return }
 
         do {
             let hello = try await wsClient.connect(to: server)
             serverVersion = hello.server?.version
             serverHost = hello.server?.host
-            state = .connected
-
-            // Register event handlers
-            await wsClient.clearEventHandlers()
-            await wsClient.onEvent { [weak self] event, payload in
-                Task { @MainActor in
-                    self?.handleEvent(event: event, payload: payload)
-                }
-            }
-
-            // Fetch identity
             await fetchIdentity()
             authManager.updateServerEmoji(agentEmoji, for: server.id)
-
-            // Load initial data
-            await sessionStore.loadSessions()
-            await modelStore.loadModels()
 
         } catch {
             let userMessage = await connectionFailureMessage(
@@ -130,8 +117,10 @@ final class ConnectionStore: ObservableObject {
 
     /// Reload data after a successful reconnection.
     private func onReconnected() {
+        let key = initialSelection ?? chatStore.currentSessionKey
+        initialSelection = nil
         Task {
-            await fetchIdentity()
+            await chatStore.switchSession(key: key)
             await sessionStore.loadSessions()
             await modelStore.loadModels()
             // Location sharing reconnection is handled by MoltisApp via

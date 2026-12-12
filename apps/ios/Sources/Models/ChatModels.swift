@@ -60,7 +60,7 @@ struct ChatMessage: Identifiable, Equatable {
 // MARK: - Chat session
 
 struct ChatSession: Identifiable, Equatable {
-    let id: UUID
+    var id: String { key }
     let key: String
     var title: String
     var preview: String?
@@ -71,7 +71,6 @@ struct ChatSession: Identifiable, Equatable {
     var archived: Bool
 
     init(
-        id: UUID = UUID(),
         key: String = "main",
         title: String,
         preview: String? = nil,
@@ -81,7 +80,6 @@ struct ChatSession: Identifiable, Equatable {
         model: String? = nil,
         archived: Bool = false
     ) {
-        self.id = id
         self.key = key
         self.title = title
         self.preview = preview
