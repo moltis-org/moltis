@@ -88,7 +88,7 @@ pub fn snapshot(state: &mut ProviderState) -> Option<Value> {
         "revision": state.guest.revision,
         "lifecycle": status.map(|s|s.lifecycle(&state.guest.capabilities)),
         "cancelling": panel.is_some_and(|p|p.cancelling),
-        "control": status.is_some_and(Status::running),
+        "control": status.is_some_and(Status::controllable),
         "turn_token": panel.and_then(|p|p.target.as_ref()).map(|target| &target.token),
         "turn_sent": panel.is_some_and(|p|p.delivery == Delivery::Accepted),
         "error": panel.and_then(|p|p.error.as_ref()),
@@ -311,7 +311,7 @@ impl Operation {
                         .await?,
                 )?;
                 ensure!(
-                    changed.running()
+                    changed.controllable()
                         && changed.boot_id == live.boot_id
                         && changed.owner != live.owner
                         && changed.generation != live.generation,

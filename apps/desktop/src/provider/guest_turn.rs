@@ -248,6 +248,7 @@ mod tests {
         for (key, value) in [
             ("owner", json!("human")),
             ("setupOpen", json!(true)),
+            ("inputUncertain", json!(true)),
             ("setupOpen", Value::Null),
             ("bootID", json!("malformed")),
             ("phase", json!("stopped")),

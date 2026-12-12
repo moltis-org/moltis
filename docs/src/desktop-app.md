@@ -180,6 +180,10 @@ status. Each lifecycle action requires a separate click.
 - **Stop** asks macOS to shut down normally. Wait for the stopped status
   before starting again. Watch never forces a power-off.
 
+If the virtual Mac helper is unavailable, install or update it on the host.
+If an input goes unacknowledged, Watch keeps the display available and blocks
+further control. Stop and start the virtual Mac before resuming.
+
 If the host cannot verify a prerequisite, Watch explains what to check.
 Use **Refresh** after resolving it. If an installation is interrupted,
 check the status and choose **Install** to try again. A completed
