@@ -3,10 +3,10 @@ package org.moltis.android;
 import android.content.SharedPreferences;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
-import android.util.Base64;
 
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.util.Base64;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
@@ -32,12 +32,15 @@ final class ServerStore {
     }
 
     synchronized void save(String id, String token) throws Exception {
+        preferences.edit().putString(id, encrypt(key(), id, token)).apply();
+    }
+
+    static String encrypt(SecretKey key, String id, String token) throws Exception {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-        cipher.init(Cipher.ENCRYPT_MODE, key());
+        cipher.init(Cipher.ENCRYPT_MODE, key);
         cipher.updateAAD(id.getBytes(StandardCharsets.UTF_8));
         byte[] encrypted = cipher.doFinal(token.getBytes(StandardCharsets.UTF_8));
-        preferences.edit().putString(id, Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP)
-                + "." + Base64.encodeToString(encrypted, Base64.NO_WRAP)).apply();
+        return Base64.getEncoder().encodeToString(cipher.getIV()) + "." + Base64.getEncoder().encodeToString(encrypted);
     }
 
     synchronized String load(String id, String legacyOrigin) throws Exception {
@@ -53,12 +56,15 @@ final class ServerStore {
     }
 
     private String decrypt(String id) throws Exception {
-        String stored = preferences.getString(id, "");
+        return decrypt(key(), id, preferences.getString(id, ""));
+    }
+
+    static String decrypt(SecretKey key, String id, String stored) throws Exception {
         String[] parts = stored.split("\\.", 2);
         if (parts.length != 2) throw new IllegalStateException("Enter the API key again");
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-        cipher.init(Cipher.DECRYPT_MODE, key(), new GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP)));
+        cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, Base64.getDecoder().decode(parts[0])));
         cipher.updateAAD(id.getBytes(StandardCharsets.UTF_8));
-        return new String(cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), StandardCharsets.UTF_8);
+        return new String(cipher.doFinal(Base64.getDecoder().decode(parts[1])), StandardCharsets.UTF_8);
     }
 }

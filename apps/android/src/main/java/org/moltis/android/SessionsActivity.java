@@ -41,6 +41,7 @@ public final class SessionsActivity extends Activity {
     private Button send, attach;
     private Uri selectedFile;
     private boolean visible, connected, sending;
+    private ScreenOwner pendingResult;
     private String liveRun;
     private Button stop;
     private TextView live;
@@ -67,15 +68,17 @@ public final class SessionsActivity extends Activity {
         serverId = navigation.getString("server", null);
         if (serverId != null && servers.contains(serverId)) {
             session = navigation.getString("session." + serverId, null);
+            ScreenOwner owner = new ScreenOwner(serverId, session);
+            boolean sameScreen = state != null && owner.matches(state.getString("draftServer"), state.getString("draftSession"));
             if (session != null) {
                 conversation();
-                if (state != null && serverId.equals(state.getString("draftServer"))
-                        && session.equals(state.getString("draftSession"))) {
+                if (sameScreen) {
                     composer.setText(state.getString("draftText", ""));
                     selectedFile = state.getParcelable("draftFile");
                     if (selectedFile != null) attach.setText("Remove attachment");
                 }
             } else list();
+            if (sameScreen && state.getBoolean("pendingResult")) pendingResult = owner;
         } else picker("");
     }
 
@@ -101,6 +104,8 @@ public final class SessionsActivity extends Activity {
         disconnect();
         generation++;
         main.removeCallbacksAndMessages(null);
+        // A notification can change screens while Android owns a picker or permission dialog.
+        pendingResult = null;
         selectedFile = null;
         page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
@@ -228,8 +233,8 @@ public final class SessionsActivity extends Activity {
         notifications.setText("Notify about replies and approvals while connected");
         notifications.setChecked(alerts.enabled(serverId));
         notifications.setOnClickListener(view -> {
-            if (notifications.isChecked()) alerts.enable(serverId);
-            else alerts.forget(serverId);
+            if (!notifications.isChecked()) alerts.forget(serverId);
+            else if (alerts.requestEnable(serverId)) pendingResult = new ScreenOwner(serverId, null);
         });
         page.addView(notifications);
         LinearLayout items = scrolling();
@@ -267,6 +272,7 @@ public final class SessionsActivity extends Activity {
         attach = button(page, "Attach file", () -> {
             if (selectedFile != null) { selectedFile = null; attach.setText("Attach file"); return; }
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
+            pendingResult = new ScreenOwner(serverId, session);
             startActivityForResult(intent, 1);
         });
         LinearLayout actions = new LinearLayout(this);
@@ -297,7 +303,7 @@ public final class SessionsActivity extends Activity {
         controls();
         request((server, token) -> {
             JSONObject params = SessionSocket.fields("text", text);
-            if (attachment != null) Attachment.prepare(params, getContentResolver(), attachment, text, server, token, selected);
+            if (attachment != null) Attachment.prepare(params, getContentResolver(), attachment, server, token, selected);
             return params;
         }, params -> {
             if (socket != target) return;
@@ -400,9 +406,10 @@ public final class SessionsActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(code, permissions, results);
-        if (code == 2 && serverId != null && notifications != null) {
+        if (code == 2 && pendingResult != null && pendingResult.matches(serverId, null)) {
+            pendingResult = null;
             if (results.length == 1 && results[0] == PackageManager.PERMISSION_GRANTED) {
-                alerts.enable(serverId);
+                alerts.enableGranted(serverId);
             } else alerts.forget(serverId);
             notifications.setChecked(alerts.enabled(serverId));
             if (!notifications.isChecked()) status.setText("Notifications are disabled in Android settings");
@@ -411,8 +418,10 @@ public final class SessionsActivity extends Activity {
 
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
-        if (session == null || composer == null) return;
+        if (serverId == null) return;
         state.putString("draftServer", serverId);
+        state.putBoolean("pendingResult", pendingResult != null && pendingResult.matches(serverId, session));
+        if (session == null || composer == null) return;
         state.putString("draftSession", session);
         state.putString("draftText", composer.getText().toString());
         state.putParcelable("draftFile", selectedFile);
@@ -456,7 +465,9 @@ public final class SessionsActivity extends Activity {
     }
     @Override protected void onActivityResult(int code, int result, Intent data) {
         super.onActivityResult(code, result, data);
-        if (code == 1 && result == RESULT_OK && data != null && data.getData() != null && session != null) {
+        if (code != 1 || session == null || pendingResult == null || !pendingResult.matches(serverId, session)) return;
+        pendingResult = null;
+        if (result == RESULT_OK && data != null && data.getData() != null) {
             if (!"content".equals(data.getData().getScheme())) {
                 status.setText("Choose a file from the Android file picker");
                 return;

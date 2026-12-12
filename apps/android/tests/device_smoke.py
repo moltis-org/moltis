@@ -239,13 +239,15 @@ class Device:
             time.sleep(0.2)
         raise AssertionError("Unexpected Android notification state")
 
-    def screen(self, label, timeout=15, *, enabled=None, contains=False):
+    def screen(self, label, timeout=15, *, enabled=None, contains=False, rotation=None):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             dump = self.adb("exec-out", "uiautomator", "dump", "/dev/tty")
             if "</hierarchy>" not in dump:
                 continue
             tree = ET.fromstring(dump[: dump.index("</hierarchy>") + len("</hierarchy>")])
+            if rotation is not None and tree.get("rotation") != str(rotation):
+                continue
             for view in tree.iter("node"):
                 text = view.get("text", "").casefold().replace("’", "'")
                 matches = label.casefold() in text if contains else label.casefold() == text
@@ -280,6 +282,24 @@ class Device:
         labels = [node.get("text", "") for node in tree.iter("node")]
         if gateway.origin not in labels or not any(gateway.seed in label for label in labels):
             raise AssertionError("Ready conversation did not match its server and transcript")
+
+    def rotate_draft(self, gateway):
+        previous = self.shell("wm user-rotation")
+        if not re.fullmatch(r"free|lock [0-3]", previous):
+            raise AssertionError("Cannot restore the emulator's rotation setting")
+        draft = "unsent-" + secrets.token_hex(8)
+        self.tap("Message")
+        self.type(draft)
+        tree, _ = self.screen(draft)
+        initial = int(tree.get("rotation"))
+        try:
+            for rotation in ((initial + 1) % 4, initial):
+                self.shell(f"wm user-rotation lock {rotation}")
+                self.screen(draft, rotation=rotation)
+        finally:
+            self.shell("wm user-rotation " + previous)
+        self.conversation(gateway)
+        print("Unsent draft survived rotation and returned to its owning server.", flush=True)
 
     def profile(self):
         files = self.shell(f"run-as {PACKAGE} ls shared_prefs").splitlines()
@@ -423,6 +443,7 @@ def exercise(device, first, second, *, preview_only):
     device.tap("Allow")
     device.tap("main")
     device.conversation(first)
+    device.rotate_draft(first)
     device.shell("am force-stop " + PACKAGE)
     device.start()
     device.conversation(first)

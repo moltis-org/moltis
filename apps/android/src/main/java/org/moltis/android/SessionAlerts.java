@@ -31,12 +31,17 @@ final class SessionAlerts {
         return preferences.getBoolean("enabled." + id, false) && manager.areNotificationsEnabled();
     }
 
-    void enable(String id) {
+    boolean requestEnable(String id) {
         if (Build.VERSION.SDK_INT >= 33 && activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED) {
             activity.requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 2);
-            return;
+            return true;
         }
+        enableGranted(id);
+        return false;
+    }
+
+    void enableGranted(String id) {
         preferences.edit().putBoolean("enabled." + id, true).apply();
     }
 

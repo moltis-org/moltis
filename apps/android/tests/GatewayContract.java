@@ -2,12 +2,74 @@ package org.moltis.android;
 
 import java.net.URI;
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.io.InputStreamReader;
+import java.util.Base64;
+import javax.crypto.AEADBadTagException;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 /** Runs the Android transport against the disposable Moltis process started by gateway_contract.py. */
 public final class GatewayContract {
+    private static void checkScreenOwners() {
+        ScreenOwner picker = new ScreenOwner("alpha", "main");
+        ScreenOwner permission = new ScreenOwner("alpha", null);
+        if (!picker.matches("alpha", "main") || picker.matches("beta", "main")
+                || picker.matches("alpha", "other") || picker.matches("alpha", null)
+                || !permission.matches("alpha", null) || permission.matches("beta", null)
+                || permission.matches("alpha", "main") || permission.matches(null, null))
+            throw new AssertionError("Draft, file or permission result crossed its owning screen");
+    }
+
+    private static void checkCredentials(String token) throws Exception {
+        SecretKey key = KeyGenerator.getInstance("AES").generateKey();
+        String stored = ServerStore.encrypt(key, "server-a", token);
+        if (stored.contains(token) || !token.equals(ServerStore.decrypt(key, "server-a", stored))
+                || stored.equals(ServerStore.encrypt(key, "server-a", token)))
+            throw new AssertionError("Credential round-trip or nonce reuse");
+        try {
+            ServerStore.decrypt(key, "server-b", stored);
+            throw new AssertionError("Credential crossed server identities");
+        } catch (AEADBadTagException expected) {}
+        int offset = stored.indexOf('.') + 1;
+        String modified = stored.substring(0, offset) + (stored.charAt(offset) == 'A' ? 'B' : 'A')
+                + stored.substring(offset + 1);
+        try {
+            ServerStore.decrypt(key, "server-a", modified);
+            throw new AssertionError("Tampered credential decrypted");
+        } catch (AEADBadTagException expected) {}
+        System.out.println("Credential encryption rejected tampering and cross-server use.");
+    }
+
+    private static void checkAttachments(URI server, String token) throws Exception {
+        byte[] document = "Android document".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        JSONObject message = new JSONObject().put("text", "Review");
+        Attachment.prepare(message, new ByteArrayInputStream(document), "notes.txt", "text/plain", server, token, "main");
+        JSONObject uploaded = message.getJSONArray("_document_files").getJSONObject(0);
+        if (uploaded.getLong("size_bytes") != document.length || !uploaded.getString("stored_filename").endsWith("notes.txt")
+                || !"notes.txt".equals(uploaded.getString("display_name")) || message.has("content"))
+            throw new AssertionError("Wrong uploaded document metadata");
+        String gif = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+        JSONObject image = new JSONObject().put("text", "Caption");
+        Attachment.prepare(image, new ByteArrayInputStream(Base64.getDecoder().decode(gif)),
+                "pixel.gif", "image/gif", server, token, "main");
+        JSONArray parts = image.getJSONArray("content");
+        if (!"Caption".equals(parts.getJSONObject(0).getString("text")) || image.has("_document_files")
+                || !("data:image/gif;base64," + gif).equals(parts.getJSONObject(1).getJSONObject("image_url").getString("url")))
+            throw new AssertionError("Wrong inline image or caption");
+        try {
+            Attachment.prepare(new JSONObject(), new ByteArrayInputStream(new byte[1024 * 1024 + 1]),
+                    "large.png", "image/png", server, token, "main");
+            throw new AssertionError("Oversized image accepted");
+        } catch (IOException expected) {
+            if (!expected.getMessage().contains("1 MiB")) throw expected;
+        }
+        System.out.println("Prepared document upload and inline image with caption, rejected oversized image.");
+    }
+
     private static void checkAlertRoutes() {
         String key = "session:shared/with # and 日本語";
         AlertRoute first = new AlertRoute(java.util.UUID.randomUUID().toString(), key);
@@ -41,6 +103,8 @@ public final class GatewayContract {
             }
         }
         checkAlertRoutes();
+        checkScreenOwners();
+        checkCredentials(token);
         for (String invalid : new String[]{"http://example.com", "https://user@example.com", "https://example.com/a",
                 "https://example.com/?key=secret", "https://example.com/#fragment", "https://example.com:99999"}) {
             try {
@@ -61,10 +125,7 @@ public final class GatewayContract {
             throw new AssertionError("Expected the seeded Moltis transcript");
         JSONArray other = (JSONArray) Gateway.call(server, token, "chat.history", new JSONObject().put("sessionKey", "other"));
         if (!Gateway.transcript(other).isEmpty()) throw new AssertionError("Cross-session history");
-        byte[] document = "Android document".getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        JSONObject uploaded = Gateway.upload(server, token, "main", "notes.txt", "text/plain", new java.io.ByteArrayInputStream(document));
-        if (uploaded.getLong("size_bytes") != document.length || !uploaded.getString("stored_filename").endsWith("notes.txt"))
-            throw new AssertionError("Wrong uploaded document metadata");
+        checkAttachments(server, token);
         JSONObject stopped = (JSONObject) Gateway.call(server, token, "chat.abort", a);
         if (stopped.getBoolean("aborted")) throw new AssertionError("Unexpected active turn");
         try {

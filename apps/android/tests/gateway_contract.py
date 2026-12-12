@@ -1,9 +1,7 @@
 """Compile the app's gateway client and exercise it against an isolated local Moltis."""
 import argparse
-from contextlib import ExitStack
 import json
 import os
-from pathlib import Path
 import re
 import secrets
 import shutil
@@ -11,12 +9,15 @@ import socket
 import subprocess
 import tempfile
 import time
+from contextlib import ExitStack
+from pathlib import Path
 from threading import Event, Thread
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--android-runtime", type=Path, required=True, help="Android framework runtime jar containing org.json")
+parser.add_argument("--android-sdk", help="Android SDK boot classpath for javac")
 parser.add_argument("--socket-classpath", help="Resolved Android WebSocket runtime dependencies")
 parser.add_argument("--relay", action="store_true", help="Use the pre-enrolled Sheprd relay fixture")
 parser.add_argument("--model", type=Path, help="Existing local chat GGUF for token streaming")
@@ -46,12 +47,22 @@ with tempfile.TemporaryDirectory(prefix="moltis-android-test-") as temp, ExitSta
     root = Path(temp)
     sources = tests.parent / "src/main/java/org/moltis/android"
     jars = [str(args.android_runtime)]
-    files = [sources / "Gateway.java", sources / "AlertRoute.java", sources / "PairingInvitation.java",
-             tests / "GatewayContract.java", tests / "InvitationContract.java"]
+    files = [tests / "GatewayContract.java", tests / "InvitationContract.java"]
     if args.socket_classpath:
         jars.append(args.socket_classpath)
-        files.extend([sources / "SessionSocket.java", tests / "SocketContract.java"])
-    subprocess.run([jdk / "javac", "-cp", os.pathsep.join(jars), "-d", root, *files], check=True)
+        files.extend([*sources.glob("*.java"), tests / "SocketContract.java"])
+    else:
+        files.extend(sources / f"{name}.java" for name in
+                     ("Gateway", "AlertRoute", "PairingInvitation", "Attachment", "ServerStore", "ScreenOwner"))
+    # Instrumented Android runtimes provide executable org.json, but their
+    # framework classes need extra test machinery. Compile against SDK stubs.
+    sdk = args.android_sdk
+    if not sdk and (home := os.environ.get("ANDROID_HOME")):
+        platform = Path(home) / "platforms/android-35/android.jar"
+        if platform.is_file():
+            sdk = str(platform)
+    compile_path = [sdk or jars[0], *jars[1:]]
+    subprocess.run([jdk / "javac", "-cp", os.pathsep.join(compile_path), "-d", root, *files], check=True)
     subprocess.run([jdk / "java", "-cp", os.pathsep.join([str(root), *jars]),
                     "org.moltis.android.InvitationContract"], check=True, timeout=10)
     if args.relay:
@@ -68,11 +79,13 @@ with tempfile.TemporaryDirectory(prefix="moltis-android-test-") as temp, ExitSta
     contents = '[tools.exec]\napproval_mode = "always"\n[tools.exec.sandbox]\nmode = "off"\n'
     if args.model:
         model_port = free_port()
-        log = resources.enter_context(open(root / "model.log", "w"))
-        model = subprocess.Popen(["llama-server", "--host", "127.0.0.1", "--port", str(model_port),
-                                  "-m", args.model.resolve(), "-a", "android-test", "-c", "16384", "-np", "1",
-                                  "--reasoning", "off", "-n", "64", "-t", "2", "-tb", "2", "--no-webui"],
-                                 cwd=root, env={k: os.environ[k] for k in ("HOME", "PATH", "TMPDIR") if k in os.environ}, stdout=log, stderr=log)
+        with (root / "model.log").open("w") as log:
+            model = subprocess.Popen(
+                ["llama-server", "--host", "127.0.0.1", "--port", str(model_port),
+                 "-m", args.model.resolve(), "-a", "android-test", "-c", "16384", "-np", "1",
+                 "--reasoning", "off", "-n", "64", "-t", "2", "-tb", "2", "--no-webui"],
+                cwd=root, env={"HOME": str(root), "PATH": os.environ["PATH"]}, stdout=log, stderr=log,
+            )
         resources.callback(stop, model)
         for _ in range(120):
             if model.poll() is not None:
@@ -108,6 +121,8 @@ deny = ["*"]
     base = f"http://127.0.0.1:{port}"
     cmd = [binary, "--config-dir", config, "--data-dir", root / "data"]
     env = {k: os.environ[k] for k in ("PATH", "TMPDIR", "MOLTIS_SHARE_DIR") if k in os.environ}
+    env["HOME"] = str(root)
+    env["TOKIO_WORKER_THREADS"] = "2"
     env["MOLTIS_PASSWORD"] = secrets.token_urlsafe(32)
     with open(root / "gateway.log", "w") as log:
         def start_gateway():

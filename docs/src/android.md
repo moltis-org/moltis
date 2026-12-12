@@ -27,7 +27,9 @@ Use a local Moltis executable on PATH and set `JAVA_HOME` to the JDK. Pass an An
 gradle -p apps/android gatewayContract -PandroidRuntimeJar=/path/to/android-all.jar
 ```
 
-The JVM tests cover the v1 invitation format, expiry, binding a six-digit comparison to a single invitation, and checking both public identity pins. The test starts a disposable loopback gateway with ephemeral credentials. It exercises file upload, session isolation, notification routing, reconnect after a daemon restart, recovery and resolution of pending approvals, and key revocation on an active socket. Add `-PlocalModel=/path/to/chat.gguf` with `llama-server` on PATH to verify a nonempty delta and final event for the accepted run, reopen the saved answer, and stop a second live run.
+The JVM tests compile the app against the Android SDK. They cover the v1 invitation format, expiry, binding a six-digit comparison to a single invitation, and checking both public identity pins. Credential tests use a disposable AES key to check encryption, tampering and server isolation. The device smoke exercises Android Keystore.
+
+The test starts a disposable loopback gateway with ephemeral credentials. It prepares inline images and documents, checks that Stop receives a response while an upload is blocked, then sends the uploaded document with a turn. It also exercises session isolation, notification routing, reconnect after a daemon restart, recovery and resolution of pending approvals, and key revocation on an active socket. Add `-PlocalModel=/path/to/chat.gguf` with `llama-server` on PATH to verify a nonempty delta and final event for the accepted run, reopen the saved answer, and stop a second live run.
 
 ## Paired transport test
 
@@ -66,4 +68,4 @@ Preparation builds a temporary copy of the debug app that trusts only the test g
 
 The runner enters generated invitations with emulator key events, leaving the clipboard untouched. It checks masking, cancellation, invalid and expired errors, the enrollment warning and the exact public preview. A loopback listener detects attempts to contact the advertised relay. The runner compares app preference hashes, notification permission, API key scopes and pairing records before and after preview. Add `--preview-only` to the `--serial` command to switch servers, verify the original transcript and finish before requesting notification permission.
 
-The test then switches between saved servers, drives the Android permission dialog, restarts the app and gateway, and taps a notification after the app process exits. It checks that the correct transcript opens, that remote denial withdraws the alert and that revoking one credential preserves the other server. The runner uninstalls its app and stops both gateways. Discard the temporary directory, including its test key, and the emulator after testing.
+The test then switches between saved servers, drives the Android permission dialog, rotates the emulator with an unsent draft, restarts the app and gateway, and taps a notification after the app process exits. It checks that the correct transcript opens, that remote denial withdraws the alert and that revoking one credential preserves the other server. The runner uninstalls its app and stops both gateways. Discard the temporary directory, including its test key, and the emulator after testing.

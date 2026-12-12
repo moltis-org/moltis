@@ -3,6 +3,8 @@ package org.moltis.android;
 import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.InputStreamReader;
+import java.io.PipedInputStream;
+import java.io.PipedOutputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
@@ -51,8 +53,12 @@ public final class SocketContract {
         }
 
         String send(String text) throws Exception {
+            return send(SessionSocket.fields("text", text));
+        }
+
+        String send(JSONObject message) throws Exception {
             CompletableFuture<String> ack = new CompletableFuture<>();
-            executor.execute(() -> socket.send(SessionSocket.fields("text", text), (value, error) -> {
+            executor.execute(() -> socket.send(message, (value, error) -> {
                 if (error != null) ack.completeExceptionally(new AssertionError(error));
                 else ack.complete(((JSONObject) value).optString("runId"));
             }));
@@ -225,6 +231,42 @@ public final class SocketContract {
         }
     }
 
+    private static JSONObject prepareWhileStopping(Probe session, URI origin, String token, String key)
+            throws Exception {
+        // The real HTTP request must consume the first bytes and wait for EOF
+        // while the independent chat socket acknowledges Stop.
+        ExecutorService uploads = Executors.newSingleThreadExecutor();
+        try (PipedInputStream input = new PipedInputStream();
+             PipedOutputStream output = new PipedOutputStream(input)) {
+            byte[] bytes = "Android attachment".getBytes(StandardCharsets.UTF_8);
+            output.write(bytes);
+            Future<JSONObject> upload = uploads.submit(() -> {
+                JSONObject message = SessionSocket.fields("text", "/sh printf android-denied");
+                Attachment.prepare(message, input, "message.txt", "text/plain", origin, token, key);
+                return message;
+            });
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (input.available() != 0 && !upload.isDone()) {
+                if (System.nanoTime() >= deadline) throw new AssertionError("Upload did not start");
+                Thread.sleep(10);
+            }
+            CompletableFuture<Boolean> idle = new CompletableFuture<>();
+            session.executor.execute(() -> session.socket.stop((value, error) -> idle.complete(
+                    error == null && !((JSONObject) value).getBoolean("aborted"))));
+            if (!idle.get(5, TimeUnit.SECONDS) || upload.isDone())
+                throw new AssertionError("Stop did not complete independently of upload");
+            output.close();
+            JSONObject message = upload.get(10, TimeUnit.SECONDS);
+            JSONObject file = message.getJSONArray("_document_files").getJSONObject(0);
+            if (file.getLong("size_bytes") != bytes.length || !file.getString("stored_filename").endsWith("message.txt"))
+                throw new AssertionError("Wrong document on queued turn");
+            System.out.println("Stop acknowledged while the HTTP document upload was blocked.");
+            return message;
+        } finally {
+            uploads.shutdownNow();
+        }
+    }
+
     private static void local(OkHttpClient http, String[] args) throws Exception {
         URI origin = URI.create(args[0]);
         BufferedReader input = new BufferedReader(new InputStreamReader(System.in));
@@ -261,7 +303,7 @@ public final class SocketContract {
                     if (System.nanoTime() > deadline) throw new AssertionError("Expected one accepted turn and its command result");
                     Thread.sleep(50);
                 }
-                String deniedRun = second.send("/sh printf android-denied");
+                String deniedRun = second.send(prepareWhileStopping(second, origin, token, session));
                 String deny = until(second.pending, rows -> rows.containsValue("printf android-denied"), 10).keySet().iterator().next();
                 second.decide(deny, false);
                 until(second.pending, Map::isEmpty, 10);
