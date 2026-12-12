@@ -8,10 +8,11 @@ struct PairingInvitation: Identifiable {
     let expiresAt: Date
 
     enum Failure: LocalizedError {
-        case invalid, unsupported, expired
+        case invalid, unsupported, expired, identityChanged
 
         var errorDescription: String? {
             switch self {
+            case .identityChanged: return "The host identity changed. Cancel pairing and check the host."
             case .invalid: return "This pairing invitation is invalid."
             case .unsupported: return "This invitation requires a different version of Moltis."
             case .expired: return "This invitation expired. Create another on the host."
@@ -50,6 +51,10 @@ struct PairingInvitation: Identifiable {
         hostFingerprint = fingerprint
     }
 
+    func requireValid(at date: Date) throws {
+        guard expiresAt > date else { throw Failure.expired }
+    }
+
     private static func decode(_ value: String) -> Data? {
         guard !value.isEmpty, !value.contains("=") else { return nil }
         let base64 = value.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
@@ -73,4 +78,27 @@ private struct PairingEnvelope: Decodable {
     let hostFingerprint: String
     let secret: String
     let expiresAt: String
+}
+
+/// Only the authenticated handshake can supply a comparison code.
+/// The invitation secret and fingerprint cannot be used to derive it locally.
+struct PairingComparison {
+    private let code: String
+    private let invitationID: UUID
+
+    init(invitation: PairingInvitation, code: String, verifiedHostFingerprint: Data) throws {
+        guard code.utf8.count == 6, code.utf8.allSatisfy({ (48...57).contains($0) }),
+              verifiedHostFingerprint.count == 32 else { throw PairingInvitation.Failure.invalid }
+        guard verifiedHostFingerprint == invitation.hostFingerprint else {
+            throw PairingInvitation.Failure.identityChanged
+        }
+        self.code = code
+        invitationID = invitation.id
+    }
+
+    func displayCode(for invitation: PairingInvitation, at date: Date) throws -> String {
+        try invitation.requireValid(at: date)
+        guard invitation.id == invitationID else { throw PairingInvitation.Failure.identityChanged }
+        return code
+    }
 }

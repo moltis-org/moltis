@@ -2,7 +2,36 @@ import SwiftUI
 
 struct PairingInvitationView: View {
     let invitation: PairingInvitation
+    let comparison: PairingComparison?
     @Environment(\.dismiss) private var dismiss
+
+    init(invitation: PairingInvitation, comparison: PairingComparison? = nil) {
+        self.invitation = invitation
+        self.comparison = comparison
+    }
+
+    @ViewBuilder
+    private func instructions(at date: Date) -> some View {
+        if date >= invitation.expiresAt {
+            Label(PairingInvitation.Failure.expired.localizedDescription, systemImage: "clock.badge.exclamationmark")
+                .foregroundStyle(.orange)
+        } else if let comparison {
+            if let code = try? comparison.displayCode(for: invitation, at: date) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(verbatim: code)
+                        .font(.largeTitle.monospacedDigit())
+                        .accessibilityLabel(code.map(String.init).joined(separator: " "))
+                    Text("Compare these digits with the host. Approve on the host only if both codes match.")
+                }
+            } else {
+                Text(PairingInvitation.Failure.identityChanged.localizedDescription)
+                    .foregroundStyle(.red)
+            }
+        } else {
+            Text("This build can preview the invitation. Connecting requires relay enrollment support.")
+                .foregroundStyle(.secondary)
+        }
+    }
 
     private var fingerprint: String {
         let bytes = invitation.hostFingerprint
@@ -14,6 +43,9 @@ struct PairingInvitationView: View {
     var body: some View {
         NavigationStack {
             List {
+                TimelineView(.explicit([Date(), invitation.expiresAt])) { context in
+                    instructions(at: context.date)
+                }
                 Section("Host fingerprint") {
                     Text(fingerprint)
                         .font(.body.monospaced())
@@ -27,8 +59,6 @@ struct PairingInvitationView: View {
                 LabeledContent("Expires") {
                     Text(invitation.expiresAt, format: .dateTime.hour().minute().second())
                 }
-                Text("Connecting with this invitation requires a build with relay enrollment support.")
-                    .foregroundStyle(.secondary)
             }
             .navigationTitle("Pairing invitation")
             .toolbar { Button("Done") { dismiss() } }

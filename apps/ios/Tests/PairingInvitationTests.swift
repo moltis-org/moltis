@@ -23,6 +23,27 @@ final class PairingInvitationTests: XCTestCase {
         XCTAssertEqual(invitation.expiresAt.timeIntervalSince(now), 60.123, accuracy: 0.001)
     }
 
+    func testComparisonRequiresLiveInvitationMatchingPinAndSixASCIIDigits() throws {
+        let invitation = try parse()
+        let pin = invitation.hostFingerprint
+        let challenge = try PairingComparison(invitation: invitation, code: "001234", verifiedHostFingerprint: pin)
+        XCTAssertEqual(try challenge.displayCode(for: invitation, at: now), "001234")
+        XCTAssertThrowsError(try challenge.displayCode(for: invitation, at: invitation.expiresAt))
+        let changed = Data(repeating: 1, count: 32)
+        XCTAssertThrowsError(try PairingComparison(
+            invitation: invitation, code: "001234", verifiedHostFingerprint: changed
+        ))
+        XCTAssertThrowsError(try challenge.displayCode(for: parse(), at: now))
+        for invalid in ["", "12345", "1234567", "１２３４５６", "12345a", "12345 "] {
+            XCTAssertThrowsError(try PairingComparison(
+                invitation: invitation, code: invalid, verifiedHostFingerprint: pin
+            ))
+        }
+        XCTAssertThrowsError(try PairingComparison(
+            invitation: invitation, code: "001234", verifiedHostFingerprint: Data()
+        ))
+    }
+
     func testRelayFixtureUTCOffset() throws {
         let invitation = try parse(["expiresAt": "2027-01-15T08:01:00.123+00:00"])
         XCTAssertEqual(invitation.expiresAt.timeIntervalSince(now), 60.123, accuracy: 0.001)
