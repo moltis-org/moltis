@@ -19,6 +19,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+## [20261211.01] - 2026-12-11
+### Added
+- [desktop] Rebuild desktop app on Moonframe with full web UI parity (#1344)
+
+
+### Fixed
+- [providers] Enable GPT-6.2 prompt caching and native OpenAI GPT-6 support (#1336)
+- [tools] Harden ExecTool approval against safe-bin and shell-chaining bypasses (#1335)
+- [tls] Restrict ALPN to HTTP/1.1 to preserve WebSocket upgrades (#1334)
+- [auth] Require setup code for remote setup after auth reset and restart (#1339)
+- [mcp] Negotiate modern protocol versions and recover remote startups/sessions (#1337)
+- [channels] Enforce chat access policy on channel-bound turns and preserve Matrix 1:1 DM classification (#1340)
+- [skills,gateway] Replace 19 expiring ElevenLabs Default voice IDs (#1348)
+- [exec,providers,desktop] Align paired-node exec, DeepSeek Flash reasoning, and desktop model picker (#1351)
+- [cron] Enforce heartbeat active_hours and wire tool_controls (#1352)
+- [tools] Support reading PDF text in sandboxed sessions (#1328) (#1347)
+- [runtime] Inject datetime, send web_fetch User-Agent, quote skill YAML, and dispatch lifecycle hooks (#1350)
+- [tools] Ignore empty active_tools and add provider failover for spawn_agent (#1349)
+
+
+### Security
+- [ci] Resolve CodSpeed, Playwright ubuntu-26.04, ClawHub live test, and docs test race (#1345)
+- [deps] Upgrade wasmtime and remediate Rust & npm security alerts (#1338)
+- [security] Harden unsandboxed host execution paths in process, mcp, and hooks (#1341)
+- [security] Enforce API-key scopes across auth, REST, GraphQL, and terminal routes (#1343)
+- [deps] Upgrade zip 9.9 and eliminate legacy rustls 0.22 / rustls-webpki 0.102 (#1346)
+- [security] Harden SSRF guards, restricted-host sandbox, SVG media, and proxy XFF parsing (#1342)
+- [security] Resolve open CodeQL security scanning alerts (#1353)
+- [packaging] Fix Nix flake, Docker update banner, Windows hooks, and Apple Container proxy/DNS (#1354)
+- [security] Harden local-LLM templates, webhooks, and container-less exec (#1355)
+
 ## [20261023.01] - 2026-10-23
 ### Fixed
 - [providers] Correct DeepSeek thinking tests and refresh Z.AI models (#1317)
