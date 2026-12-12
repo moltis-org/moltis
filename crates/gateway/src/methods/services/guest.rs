@@ -1,4 +1,6 @@
 //! Session-scoped access to the local, signed Virtualization.framework helper.
+mod tool;
+
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -31,6 +33,7 @@ enum Action {
     Observe,
     HumanInput,
     AgentInput,
+    AgentTool,
 }
 
 #[derive(Deserialize)]
@@ -81,12 +84,15 @@ struct Request<'a> {
     session: &'a str,
     action: Action,
     generation: Option<Uuid>,
-    input: Option<Input>,
+    input: Option<&'a Input>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    binding: Option<tool::Binding>,
 }
 
 pub(crate) fn register(reg: &mut MethodRegistry) {
     // Administrative scopes are required for guest lifecycle and input. The
     // dispatcher defaults unlisted methods to operator.admin.
+    reg.register("guest.send", Box::new(|ctx| Box::pin(tool::send(ctx))));
     for (method, action) in [
         ("guest.status", Action::Status),
         ("guest.install", Action::Install),
@@ -104,33 +110,51 @@ pub(crate) fn register(reg: &mut MethodRegistry) {
     }
 }
 
-async fn dispatch(ctx: MethodContext, action: Action) -> MethodResult {
-    let session = {
-        // HTTP RPC uses a shared synthetic connection. Only a live WebSocket
-        // connection has its own selected session and can acquire guest control.
-        let registry = ctx.state.client_registry.read().await;
-        if !registry.clients.contains_key(&ctx.client_conn_id) {
-            return Err(ErrorShape::new(
-                error_codes::FORBIDDEN,
-                "Guest control requires a live WebSocket connection",
-            ));
-        }
-        registry
-            .active_sessions
-            .get(&ctx.client_conn_id)
-            .filter(|key| !key.trim().is_empty() && !key.contains('\0'))
-            .cloned()
-            .ok_or_else(|| {
-                ErrorShape::new(
-                    error_codes::INVALID_REQUEST,
-                    "Select a session with sessions.switch first",
-                )
-            })?
+async fn selected_session(
+    state: &crate::state::GatewayState,
+    connection: &str,
+) -> Result<String, ErrorShape> {
+    // HTTP RPC uses a shared synthetic connection. Only a live WebSocket
+    // connection has its own selected session and can acquire guest control.
+    let registry = state.client_registry.read().await;
+    let Some(client) = registry.clients.get(connection) else {
+        return Err(ErrorShape::new(
+            error_codes::FORBIDDEN,
+            "Guest control requires a live WebSocket connection",
+        ));
     };
-    let params = Params::for_session(ctx.params, &session)?;
-    let helper = std::env::current_exe()
+    if client.role() != moltis_protocol::roles::OPERATOR
+        || !client.has_scope(moltis_protocol::scopes::ADMIN)
+        || client.sender.is_closed()
+    {
+        return Err(ErrorShape::new(
+            error_codes::FORBIDDEN,
+            "Active administrator connection required",
+        ));
+    }
+    registry
+        .active_sessions
+        .get(connection)
+        .filter(|key| !key.trim().is_empty() && !key.contains('\0'))
+        .cloned()
+        .ok_or_else(|| {
+            ErrorShape::new(
+                error_codes::INVALID_REQUEST,
+                "Select a session with sessions.switch first",
+            )
+        })
+}
+
+fn helper_path() -> Result<PathBuf, ErrorShape> {
+    std::env::current_exe()
         .map(|path| path.with_file_name("moltis-virtual-mac"))
-        .map_err(|err| ErrorShape::new(error_codes::UNAVAILABLE, err.to_string()))?;
+        .map_err(|err| ErrorShape::new(error_codes::UNAVAILABLE, err.to_string()))
+}
+
+async fn dispatch(ctx: MethodContext, action: Action) -> MethodResult {
+    let session = selected_session(&ctx.state, &ctx.client_conn_id).await?;
+    let params = Params::for_session(ctx.params, &session)?;
+    let helper = helper_path()?;
     let data = moltis_config::data_dir();
     control(&helper, &data, &session, action, params)
         .await
@@ -172,6 +196,7 @@ async fn control(
     let status = Request {
         session,
         action: Action::Status,
+        binding: None,
         generation: None,
         input: None,
     };
@@ -190,7 +215,8 @@ async fn control(
         session,
         action,
         generation: params.generation,
-        input: params.input,
+        input: params.input.as_ref(),
+        binding: None,
     })
     .await
 }
@@ -304,14 +330,17 @@ mod tests {
             .await
             .active_sessions
             .insert("http-rpc".into(), "other-session".into());
-        for (scope, expected) in [
-            ("operator.admin", "FORBIDDEN"),
-            ("operator.write", "UNAUTHORIZED"),
+        for (method, scope, expected) in [
+            ("guest.boot", "operator.admin", "FORBIDDEN"),
+            ("guest.boot", "operator.write", "UNAUTHORIZED"),
+            ("guest.send", "operator.admin", "FORBIDDEN"),
+            ("guest.send", "operator.write", "UNAUTHORIZED"),
+            ("guest.send", "operator.read", "UNAUTHORIZED"),
         ] {
             let response = registry
                 .dispatch(MethodContext {
                     request_id: "test".into(),
-                    method: "guest.boot".into(),
+                    method: method.into(),
                     params: serde_json::Value::Null,
                     client_conn_id: "http-rpc".into(),
                     client_role: "operator".into(),

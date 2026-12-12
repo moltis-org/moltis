@@ -43,6 +43,16 @@ An authenticated operator with admin scope selects a session with `sessions.swit
 - `guest.observe` takes `{"expectedSession":"work","input":{"op":"hello"}}` or `{"expectedSession":"work","input":{"op":"screenshot"}}`. The guest-side v1 agent listens on virtio port 7470. It needs guest Accessibility permission for input and Screen Recording permission for screenshots.
 - `guest.humanInput` and `guest.agentInput` accept the owner's current generation and an `input` object with a `click`, `key`, or `type` operation. Send text in batches of up to 512 characters. Example payload: `{"expectedSession":"work","generation":"<uuid>","input":{"op":"type","text":"hello"}}`. The host sends only to the selected VM's virtio socket. An unreachable guest agent returns an error.
 
+### One guest-only chat turn
+
+With the installed v1 agent reporting both permissions, select a private native session on a live admin WebSocket. Read `guest.status` and confirm `phase=running`, `owner=agent` and `setupOpen=false`. Send `guest.send` with `{"expectedSession":"work","generation":"<current UUID>","message":"Open the downloaded PDF in Preview"}`. This returns ordinary chat run admission and uses chat events. Guest screenshots are sent to the selected model. Keep secrets out of the guest.
+
+The gateway checks the session record, connection and administrator scope on each operation. Only the native turn receives the trusted `virtual_mac` tool, subject to configured tool policy. No shell, host browser, session overlay, steering or queued grant is available. Example model calls include `{"input":{"op":"screenshot"}}`, `{"input":{"op":"click","x":90,"y":120}}`, `{"input":{"op":"key","key":"l","modifiers":["cmd"]}}` and `{"input":{"op":"type","text":"example.org"}}`.
+
+The private helper command `agentTool` checks the original supervisor, boot, lease and generation at execution. Transfer waits for the previous input acknowledgement. A human takeover or handback invalidates the turn's guest access, including screenshots. Inspect the guest before explicitly authorizing another turn. An uncertain input requires a guest restart. Older helpers reject the command.
+
+Run `swift test --package-path apps/virtual-mac --jobs 2 --filter ToolBindingTests` and `cargo test --locked -p moltis-gateway --lib --jobs 2 methods::services::guest` without starting a VM.
+
 ## First login and guest-only permissions
 
 An Apple restore stops at Setup Assistant. The local setup view works before the guest has an account, a browser, or an agent. It uses the VM's virtual display and input devices. The supervisor does not open a window on install, boot, reconnect or a remote control transfer.
@@ -73,7 +83,7 @@ The disk is raw HFS+ containing a diagnostic package with an ad hoc signed guest
 6. Request `guest.observe` with `{"expectedSession":"work","input":{"op":"hello"}}` using your session key. Require version 1, `accessibility: true` and `screen_recording: true`. A reset connection means the guest service is unavailable. Check guest login and the installer. A denied operation returns `ok: false` with the permission name. There is no fallback to host input.
 7. Close the console when ready. While open, it blocks remote screenshots, remote input and handback. Closing it leaves human control in place. Fetch `guest.status` again and explicitly call `guest.returnControl` with the **new** generation. Confirm the same boot and lease, and an agent owner. Closing and reopening the console invalidates previous generations.
 
-The v1 agent only accepts the hypervisor peer on virtio port 7470. It has no TCP listener, command execution or clipboard operation. Coordinates are guest screenshot pixels. For interactive QA, open a disposable browser tab, take control, return it with the same tab visible, then open a downloaded PDF in guest Preview. A continuous Watch stream, desktop controls and automatic browser-tool routing are separate work.
+The v1 agent only accepts the hypervisor peer on virtio port 7470. It has no TCP listener, command execution or clipboard operation. Coordinates are guest screenshot pixels. For interactive QA, open a disposable browser tab, take control, return it with the same tab visible, then open a downloaded PDF in guest Preview. A normal chat turn has no automatic access to the virtual Mac.
 
 ## Hardware test
 

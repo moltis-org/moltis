@@ -116,7 +116,7 @@ async fn steering_task_is_aborted_when_guard_is_dropped() {
         }
     }
 
-    let guard = AbortTask::new(tokio::spawn(async move {
+    let guard = steering::AbortTask(tokio::spawn(async move {
         let _notice = DropNotice(Some(dropped_tx));
         let _ = started_tx.send(());
         std::future::pending::<()>().await;

@@ -353,6 +353,7 @@ async fn execute_mode(
             None,
             None,
             true,
+            true,
         )
         .await;
         assert_eq!(*tool_calls.lock().unwrap(), 1);
@@ -681,6 +682,7 @@ async fn message_lifecycle_tools_empty_zero_token_response_has_no_completion_hoo
         &terminal,
         None,
         None,
+        true,
         true,
     )
     .await;

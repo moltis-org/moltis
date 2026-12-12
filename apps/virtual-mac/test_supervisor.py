@@ -94,9 +94,9 @@ class SupervisorTests(unittest.TestCase):
         server = subprocess.Popen([HELPER, "serve", self.root, "2", "512", "64"], env=self.env)
         self.addCleanup(server.wait, 5)
         self.addCleanup(server.terminate)
-        def rpc(session, action):
+        def rpc(session, action, **fields):
             return subprocess.run([HELPER, "rpc", self.root], capture_output=True, text=True, timeout=5,
-                                  input=json.dumps({"session": session, "action": action}))
+                                  input=json.dumps({"session": session, "action": action, **fields}))
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             if rpc("first", "status").returncode == 0:
@@ -105,6 +105,10 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(json.loads(rpc("first", "status").stdout)["phase"], "stopped")
         for session, action in [("other", "status"), ("other", "install"), ("first", "takeControl")]:
             self.assertNotEqual(rpc(session, action).returncode, 0)
+        for op in ("hello", "screenshot", "click", "type", "key"):
+            result = rpc("first", "agentTool", input={"op": op})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(json.loads(result.stdout)["requestError"], "Session guest unavailable")
         for session in ("first", "other"):
             setup = subprocess.run([HELPER, "setup", self.root, session],
                                    capture_output=True, text=True, timeout=5)

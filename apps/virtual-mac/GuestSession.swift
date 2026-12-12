@@ -3,11 +3,25 @@ import GuestCapacity
 
 enum ControlOwner: String, Codable { case agent, human }
 
+// The gateway captures this once when the user authorizes a turn. Compare it
+// on the supervisor queue, after all earlier transfers have completed.
+struct ToolBinding: Codable, Equatable {
+    let supervisorID: UUID
+    let bootID: UUID
+    let leaseID: UUID
+    let generation: UUID
+
+    func permits(_ request: SessionCommand, owner: ControlOwner, uncertain: Bool) -> Bool {
+        owner == .agent && !uncertain && request.binding == self
+    }
+}
+
 struct SessionCommand: Codable {
     let session: String
     let action: String
     let generation: UUID?
     let input: GuestInput?
+    var binding: ToolBinding?
 }
 
 final class GuestSession {

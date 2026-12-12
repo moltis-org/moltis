@@ -51,10 +51,37 @@ use super::{
     *,
 };
 
+enum Admission {
+    QueueIfBusy,
+    Immediate,
+    Isolated(Box<dyn moltis_agents::tool_registry::AgentTool>),
+}
+
+impl LiveChatService {
+    /// A server-authorized capability lives for one turn. Never serialize it
+    /// into request parameters, store it in an overlay or replay it from a queue.
+    pub async fn send_with_isolated_tool(
+        &self,
+        session: &str,
+        connection: &str,
+        message: &str,
+        tool: Box<dyn moltis_agents::tool_registry::AgentTool>,
+    ) -> ServiceResult {
+        if session.trim().is_empty() || connection.is_empty() || message.trim().is_empty() {
+            return Err("missing session, connection or message".into());
+        }
+        let params = serde_json::json!({
+            "_session_key": session, "_conn_id": connection, "message": message,
+        });
+        self.send_impl(params, None, Admission::Isolated(tool))
+            .await
+    }
+}
+
 #[async_trait]
 impl ChatService for LiveChatService {
     async fn send(&self, params: Value) -> ServiceResult {
-        self.send_impl(params, None, true).await
+        self.send_impl(params, None, Admission::QueueIfBusy).await
     }
 
     async fn send_sync(&self, params: Value) -> ServiceResult {
@@ -71,7 +98,9 @@ impl ChatService for LiveChatService {
                 .map_err(ServiceError::message)?;
         }
         let (completion_tx, completion_rx) = oneshot::channel();
-        let started = self.send_impl(params, Some(completion_tx), false).await?;
+        let started = self
+            .send_impl(params, Some(completion_tx), Admission::Immediate)
+            .await?;
         if started.get("queued").and_then(Value::as_bool) == Some(true) {
             return Err("session already has an active turn".into());
         }
