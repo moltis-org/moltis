@@ -40,10 +40,10 @@ def invitation(host):
     return "moltis-pair:" + encode(json.dumps(wire, separators=(",", ":")).encode())
 
 
-def scan(text, local_relay):
+def scan(text, expected_relay):
     scheme, _, data = text.partition(":")
     wire = json.loads(decode(data))
-    if scheme != "moltis-pair" or wire["v"] != 1 or wire["relays"] != [local_relay]:
+    if scheme != "moltis-pair" or wire["v"] != 1 or wire["relays"] != [expected_relay]:
         raise ValueError("Expected a v1 invitation for the test relay")
     expires = dt.datetime.fromisoformat(wire["expiresAt"])
     if expires <= dt.datetime.now(UTC):
@@ -232,7 +232,7 @@ def native_client(command, code, fingerprint, confirm, restart, revoke):
                     client.kill()
 
 
-def exercise(probe, host, restart, client, confirm_on_client):
+def exercise(probe, host, restart, client, confirm_on_client, hosted):
     # Only the fixture controller uses these pipes. Never log their contents.
     def receive(operation):
         line = probe.stdout.readline()
@@ -246,18 +246,23 @@ def exercise(probe, host, restart, client, confirm_on_client):
     def reply(value):
         print(json.dumps(value), file=probe.stdin, flush=True)
 
-    short = receive("short")
-    expired = invitation(short)
-    reply(scan(expired, short["relay"]))
-    fresh = receive("fresh")
-    deadline = time.monotonic() + fresh["seconds"]
-    try:
-        scan(expired, short["relay"])
-    except TimeoutError:
-        pass
+    if hosted:
+        relay = "https://sfo3.relay.sheprd.org"
+        fresh = receive("fresh")
     else:
-        raise RuntimeError("Client accepted an expired invitation")
-    reply(scan(invitation(fresh), fresh["relay"]))
+        short = receive("short")
+        relay = short["relay"]
+        expired = invitation(short)
+        reply(scan(expired, relay))
+        fresh = receive("fresh")
+        try:
+            scan(expired, relay)
+        except TimeoutError:
+            print("Expired invitation rejected by relay and scanner", flush=True)
+        else:
+            raise RuntimeError("Client accepted an expired invitation")
+    deadline = time.monotonic() + fresh["seconds"]
+    reply(scan(invitation(fresh), relay))
 
     request = receive("request")
     device = encode(request["peer"])
@@ -349,7 +354,7 @@ def exercise(probe, host, restart, client, confirm_on_client):
         revoke()
 
 
-def run(binary, gateway, port, env, root, moltis, client, confirm_on_client):
+def run(binary, gateway, port, env, root, moltis, client, confirm_on_client, hosted):
     with contextlib.ExitStack() as servers:
 
         def restart():
@@ -359,6 +364,8 @@ def run(binary, gateway, port, env, root, moltis, client, confirm_on_client):
         restart()
         host = Gateway(port, moltis, env, root)
         probe_env = {"PROOF_PAIRING": "1", "PROOF_GATEWAY_PORT": str(port)}
+        if hosted:
+            probe_env["PROOF_HOSTED"] = "1"
         if client:
             probe_env["PROOF_EXTERNAL_CLIENT"] = "1"
         with subprocess.Popen(
@@ -370,7 +377,7 @@ def run(binary, gateway, port, env, root, moltis, client, confirm_on_client):
             text=True,
         ) as probe:
             try:
-                exercise(probe, host, restart, client, confirm_on_client)
+                exercise(probe, host, restart, client, confirm_on_client, hosted)
                 probe.stdin.close()
                 if probe.wait(timeout=15):
                     raise RuntimeError("Pairing lifecycle failed")

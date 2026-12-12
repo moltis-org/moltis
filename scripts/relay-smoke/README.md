@@ -11,12 +11,12 @@ python3 scripts/relay-smoke/run.py \
   --sheprd /path/to/sheprd --pairing-only --moltis /path/to/moltis
 ```
 
-This mode needs no model. It runs the upstream WebSocket relay on loopback so the test can restart it and check refused dials. It cannot be combined with `--hosted`.
+This mode needs no model. The default runs the upstream WebSocket relay on loopback. Add `--hosted` before `--client` to use the San Francisco relay over WSS. Hosted mode only restarts the disposable Moltis gateway. The one-second expiry probe, pre-approval dial and relay restart run exclusively on loopback.
 
-1. The fixture encodes and scans a v1 `moltis-pair:` invitation. The scanner accepts only the local test relay. Both the scanner and relay reject an expired one-second invitation.
+1. The fixture encodes and scans a v1 `moltis-pair:` invitation. The scanner requires the selected test relay. On loopback both the scanner and relay reject an expired one-second invitation.
 2. A fresh 120-second invitation starts a Sheprd pairing tunnel. Replay and permanent-key access before approval must fail. The host creates a pending Moltis request using the authenticated tunnel peer as the device ID. The test compares both confirmation codes automatically and checks the full host identity against the invitation.
 3. The host approves the request and sends the device token and a separate scoped operator key inside the encrypted tunnel. The node connects to `/ws` and the operator queries `/graphql`. The host admin credential stays in the launcher.
-4. The test restarts the relay, then restarts the gateway with its original data. Each time it requires a new node connection ID and the original session in GraphQL. It also opens `/ws/chat` as the operator.
+4. The test restarts the local relay when applicable, then restarts the gateway with its original data. Each time it requires a new node connection ID and the original session in GraphQL. It also opens `/ws/chat` as the operator.
 5. The launcher revokes the device token and deletes the associated operator key. The listener removes the device's dial key. Both live sockets must close within five seconds and redial must return `Offline`. Direct checks against the disposable gateway verify that it rejects both credentials independently of the relay.
 
 The test process owns the listener, peer mapping and host identity across restarts. Moltis persists its own device and key records. Production host key storage, coordinated revocation in the daemon and native confirmation screens remain separate work.
@@ -28,6 +28,14 @@ On macOS, run the standalone Swift Foundation client from the repository root.
 ```sh
 python3 -B scripts/relay-smoke/run.py --sheprd /path/to/sheprd \
   --pairing-only --confirm-on-client --client swift scripts/relay-smoke/PairedClient.swift
+```
+
+To verify a staged daemon through the existing hosted relay, supply the executable from the staged app.
+
+```sh
+python3 -B scripts/relay-smoke/run.py --sheprd /path/to/sheprd \
+  --moltis "/path/to/Moltis Desktop.app/Contents/MacOS/moltis" \
+  --hosted --pairing-only --confirm-on-client --client swift scripts/relay-smoke/PairedClient.swift
 ```
 
 The fixture submits and denies a disposable `printf` request through Moltis to persist a real turn without executing it. The client starts with no gateway credential. It confirms the pairing code, compares the returned host fingerprint with the invitation, and selects the session over an authenticated WebSocket. It checks that a gateway restart closes the socket and produces a new connection ID with identical history, including the original run ID. It then asks the host to revoke the device while the new socket is open and verifies closure and refusal of another connection.

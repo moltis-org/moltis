@@ -141,6 +141,7 @@ deny = ["*"]
                 moltis,
                 client,
                 confirm_on_client,
+                hosted,
             )
             return
         with (
@@ -291,7 +292,7 @@ def main():
     mode.add_argument(
         "--pairing-only",
         action="store_true",
-        help="Test enrollment and revocation on a local relay without inference",
+        help="Test enrollment, reconnect and live revocation without starting inference",
     )
     parser.add_argument(
         "--moltis", default="moltis", help="Moltis binary with GraphQL support"
@@ -317,8 +318,6 @@ def main():
     args = parser.parse_args()
     moltis = shutil.which(args.moltis)
     inference = shutil.which("llama-server")
-    if args.pairing_only and args.hosted:
-        parser.error("--pairing-only runs on loopback")
     if args.client == []:
         parser.error("--client requires a command")
     if (args.confirm_on_client or args.model_port is not None) and not (

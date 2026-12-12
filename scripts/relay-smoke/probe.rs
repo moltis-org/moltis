@@ -108,11 +108,6 @@ async fn open_chat<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 
 async fn run() -> Result<()> {
     let port: u16 = env::var("PROOF_GATEWAY_PORT")?.parse()?;
-    if env::var_os("PROOF_PAIRING").is_some() {
-        return pairing::run(port).await;
-    }
-    let api_key = env::var("PROOF_API_KEY")?;
-    let session_key = env::var("PROOF_SESSION")?;
     let relay = if env::var_os("PROOF_HOSTED").is_none() {
         Some(TestRelay::start()?)
     } else {
@@ -122,6 +117,11 @@ async fn run() -> Result<()> {
         Some(local) => local.endpoint().clone(),
         None => Endpoint::parse("https://sfo3.relay.sheprd.org")?,
     };
+    if env::var_os("PROOF_PAIRING").is_some() {
+        return pairing::run(port, endpoint, relay).await;
+    }
+    let api_key = env::var("PROOF_API_KEY")?;
+    let session_key = env::var("PROOF_SESSION")?;
     let host = Arc::new(Keys::generate()?);
     let phone = Arc::new(Keys::generate()?);
     let dial = Arc::new(key()?);

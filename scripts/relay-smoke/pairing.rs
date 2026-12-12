@@ -136,13 +136,16 @@ impl Host {
         )?)
     }
 
-    async fn enroll(&mut self) -> Result<Device> {
+    async fn check_expiry(&self) -> Result<()> {
         let (_, stale) = self.invite("short", 1).await?;
         sleep(Duration::from_millis(1100)).await;
         let stale_secret = serde_json::from_value(stale["secret"].clone())?;
         self.offline(&pairing_dial_key(&stale_secret)).await?;
+        Ok(())
+    }
+
+    async fn enroll(&mut self, local: bool) -> Result<Device> {
         let (secret, scan) = self.invite("fresh", 120).await?;
-        eprintln!("Expired invitation rejected by relay and scanner");
         let route = RouteId::from_bytes(serde_json::from_value(scan["route"].clone())?);
         let x = serde_json::from_value(scan["hostX25519"].clone())?;
         let fingerprint = serde_json::from_value(scan["hostFingerprint"].clone())?;
@@ -167,7 +170,9 @@ impl Host {
             "hostCode": format!("{:06}", pairing_code(&server.hash)),
         }))
         .await?;
-        self.offline(&dial).await.context("before approval")?;
+        if local {
+            self.offline(&dial).await.context("before approval")?;
+        }
         ensure!(
             pairing_code(&client.hash) == pairing_code(&server.hash),
             "confirmation mismatch"
@@ -338,7 +343,8 @@ impl NativeClient {
                 accepted = self.proxy.accept(), if self.bridges.len() < 16 => {
                     let (mut local, _) = accepted?;
                     if host.approved.is_none() {
-                        host.offline(&device.dial).await?;
+                        // Revocation already required an explicit Offline response.
+                        // Keep client retries local until the test exits.
                         continue;
                     }
                     let mut tunnel = host.open(device).await?;
@@ -351,9 +357,7 @@ impl NativeClient {
     }
 }
 
-pub(crate) async fn run(port: u16) -> Result<()> {
-    let relay = TestRelay::start()?;
-    let endpoint = relay.endpoint().clone();
+pub(crate) async fn run(port: u16, endpoint: Endpoint, relay: Option<TestRelay>) -> Result<()> {
     let listener = Listener::spawn(ListenerConfig::new(endpoint.clone(), key()?));
     listener
         .status()
@@ -366,23 +370,39 @@ pub(crate) async fn run(port: u16) -> Result<()> {
         port,
         approved: None,
     };
-    let device = host.enroll().await?;
-    let (first, id) = host.reconnect(&device).await?;
-    let address = relay.address();
-    let mut status = host.listener.status();
-    relay.stop();
-    status
-        .wait_for(|s| matches!(s, ListenerStatus::Unreachable(_)))
-        .await?;
-    disconnected(first).await?;
-    let _restarted = TestRelay::start_with(Config {
-        address,
-        ..Config::default()
-    })?;
-    status.wait_for(|s| *s == ListenerStatus::Listening).await?;
-    let (second, new_id) = host.reconnect(&device).await?;
-    ensure!(id != new_id, "connection id reused after relay restart");
-    eprintln!("Relay restarted, node reconnected to the pinned host");
+    if relay.is_some() {
+        host.check_expiry().await?;
+    }
+    let device = host.enroll(relay.is_some()).await?;
+    let (mut socket, mut connection_id) = host.reconnect(&device).await?;
+    let _restarted = if let Some(local) = relay {
+        let address = local.address();
+        let mut status = host.listener.status();
+        local.stop();
+        status
+            .wait_for(|s| matches!(s, ListenerStatus::Unreachable(_)))
+            .await?;
+        disconnected(socket).await?;
+        let restarted = TestRelay::start_with(Config {
+            address,
+            ..Config::default()
+        })?;
+        status.wait_for(|s| *s == ListenerStatus::Listening).await?;
+        let previous = connection_id;
+        (socket, connection_id) = host.reconnect(&device).await?;
+        ensure!(
+            previous != connection_id,
+            "connection id reused after relay restart"
+        );
+        eprintln!("Relay restarted, node reconnected to the pinned host");
+        Some(restarted)
+    } else {
+        eprintln!(
+            "Authenticated session through hosted relay {}",
+            host.endpoint
+        );
+        None
+    };
     let mut client = if std::env::var_os("PROOF_EXTERNAL_CLIENT").is_some() {
         let mut client = NativeClient::bind().await?;
         client.wait(&mut host, &device, "restart").await?;
@@ -393,10 +413,10 @@ pub(crate) async fn run(port: u16) -> Result<()> {
         control(json!({"op": "restart"})).await?;
         None
     };
-    disconnected(second).await?;
+    disconnected(socket).await?;
     let (node_socket, last_id) = host.reconnect(&device).await?;
     ensure!(
-        last_id != new_id,
+        last_id != connection_id,
         "connection id reused after gateway restart"
     );
     let mut chat = open_chat(host.open(&device).await?, &device.bearer).await?;
