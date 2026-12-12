@@ -147,6 +147,15 @@ without credentials. Because an SSH tunnel terminates on remote loopback, finish
 setup (set a password) on any daemon reachable over SSH.
 ```
 
+For the [private Docker service](deploy-vps.md#private-service-for-moltis-desktop-over-ssh),
+select **SSH Tunnel**, use remote port `13131` and set **Remote TLS** to **Off**.
+The SSH destination publishes HTTP at `127.0.0.1:13131`. For unattended restarts,
+configure the host's vault recovery-key file as described in the VPS guide.
+After an upgrade, reconnect with the existing saved profile. Its ID identifies the local keychain
+entry (`moltis-desktop://<profile-id>`). The remote gateway keeps its credential
+records, sessions and channel configuration in the `moltis-remote_state`
+volume. A conversation is identified by its session key on that server.
+
 ### Review DigitalOcean compute costs
 
 In **Servers → DigitalOcean deployment review**, open the cost review, enter a
@@ -155,7 +164,10 @@ region and size slug. Desktop checks the current regional availability and
 shows the provider's hourly and monthly USD base rates. The estimate excludes
 additional usage and taxes. Desktop saves the estimate and deployment ID on
 this computer. Reopen the cost review to recover it after restart, or discard
-it to fetch a fresh quote. This step does not order a Droplet.
+it to fetch a fresh quote. Desktop stores the review UUID as `deployment_id`
+in `<config_dir>/desktop/digitalocean/review.json`. It identifies the saved
+estimate. The existing-host connection uses its own server profile ID. This
+step does not order a Droplet.
 
 ## Signing In
 
