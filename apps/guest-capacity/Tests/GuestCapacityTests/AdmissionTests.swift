@@ -37,6 +37,28 @@ final class AdmissionTests: XCTestCase {
         }
     }
 
+    func testThirdSessionWaitsForSmallestLinuxGuestThenRetriesAtExactBudget() throws {
+        let store = try GuestLeaseStore(directory: root, headroomBytes: 4)
+        let ample = HostCapacity(externalMacGuests: 0, availableBytes: 32)
+        let macs = [candidate("first", os: .macOS), candidate("second", os: .macOS)]
+        let leases = try macs.map { mac in
+            try store.reserve(request(mac.guestID, mac: true), candidates: [mac]) { ample }
+        }
+        try withExtendedLifetime(leases) {
+            let catalog = macs + [candidate("small", memory: 2), candidate("large", memory: 8)]
+            let third = request("third")
+            XCTAssertThrowsError(try store.reserve(third, candidates: catalog) {
+                HostCapacity(externalMacGuests: 0, availableBytes: 13)
+            }) {
+                XCTAssertEqual($0 as? GuestWaitReason, .memory(requiredBytes: 2, availableBytes: 1))
+            }
+            let admitted = try store.reserve(third, candidates: catalog) {
+                HostCapacity(externalMacGuests: 0, availableBytes: 14)
+            }
+            XCTAssertEqual(admitted.reservation.guest.guestID, "small")
+        }
+    }
+
     func testConcurrentStartsReserveMemoryBeforeBootAndReleaseAllowsRetry() throws {
         let store = try GuestLeaseStore(directory: root, headroomBytes: 4)
         let lock = NSLock()

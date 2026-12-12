@@ -75,6 +75,7 @@ enum Admission {
 
         let macCount = active.filter { $0.guest.os == .macOS }.count
         var firstReason: GuestWaitReason?
+        var smallestMemoryRequest: UInt64?
         for guest in candidates where (!request.requiresMac || guest.os == .macOS)
             && request.requiredCapabilities.isSubset(of: guest.capabilities) {
             let reason: GuestWaitReason
@@ -91,8 +92,14 @@ enum Admission {
                 return guest
             }
             // RAM is actionable when a compatible, idle guest could otherwise start.
-            if case .memory = reason { firstReason = reason }
-            else if firstReason == nil { firstReason = reason }
+            if case let .memory(required, _) = reason {
+                smallestMemoryRequest = min(smallestMemoryRequest ?? required, required)
+            } else if firstReason == nil {
+                firstReason = reason
+            }
+        }
+        if let smallestMemoryRequest {
+            throw GuestWaitReason.memory(requiredBytes: smallestMemoryRequest, availableBytes: remaining)
         }
         throw firstReason ?? GuestWaitReason.noCompatibleGuest
     }
