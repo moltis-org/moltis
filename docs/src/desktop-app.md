@@ -156,6 +156,12 @@ The **Servers** screen (`⌘⇧S`) manages:
 - **Saved servers**: Direct HTTPS or SSH-tunneled remote servers.
 - **Nearby**: LAN daemons advertising `_moltis._tcp` via Bonjour/mDNS.
 
+**Restart** and **Stop** appear in Servers only while All-in-One is connected
+to **This computer**. A saved SSH tunnel or direct connection to a forwarded
+`127.0.0.1` port stays remote across reconnects, even if you name it
+“This computer.” Select the built-in local profile to manage the service
+on this Mac.
+
 ### Direct (HTTPS)
 
 Enter `https://host:port`. Moltis daemons serve certificates from their own CA,

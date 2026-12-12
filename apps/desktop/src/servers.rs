@@ -166,7 +166,8 @@ impl ServerProfile {
 
     #[must_use]
     pub fn is_local(&self) -> bool {
-        self.id == LOCAL_ID
+        // A forward terminates on loopback, but its service belongs to the remote host.
+        self.id == LOCAL_ID && matches!(self.kind, ServerKind::Direct { .. })
     }
 
     /// Keychain entry holding this server's API key.
@@ -236,7 +237,7 @@ impl ServerStore {
     /// Load from `path`; a missing or unreadable file starts empty.
     #[must_use]
     pub fn load(path: Option<PathBuf>) -> Self {
-        let file = path
+        let mut file: StoreFile = path
             .as_deref()
             .and_then(|path| std::fs::read_to_string(path).ok())
             .and_then(|text| match serde_json::from_str(&text) {
@@ -247,6 +248,9 @@ impl ServerStore {
                 },
             })
             .unwrap_or_default();
+        // Only discovery can supply the local profile. Its ID is valid as a
+        // last-used selection, never as an entry in the saved server list.
+        file.servers.retain(|profile| profile.id != LOCAL_ID);
         Self { path, file }
     }
 
@@ -294,6 +298,10 @@ impl ServerStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => StoreFile::default(),
             Err(error) => return Err(error.into()),
         };
+        anyhow::ensure!(
+            file.servers.iter().all(|profile| profile.id != LOCAL_ID),
+            "A saved server uses the reserved local daemon ID. Repair servers.json before adding a gateway."
+        );
         let mut store = Self {
             path: Some(path.to_owned()),
             file,
@@ -314,8 +322,7 @@ impl ServerStore {
                     "A saved SSH profile uses different TLS or identity settings. Select that profile instead."
                 );
                 anyhow::ensure!(
-                    !existing.is_local()
-                        && !existing.id.is_empty()
+                    !existing.id.is_empty()
                         && store
                             .servers()
                             .iter()
@@ -348,7 +355,7 @@ impl ServerStore {
 
     /// Insert or replace by id. The local daemon is never stored.
     pub fn upsert(&mut self, profile: ServerProfile) {
-        if profile.is_local() {
+        if profile.id == LOCAL_ID {
             return;
         }
         match self.file.servers.iter_mut().find(|s| s.id == profile.id) {
@@ -549,6 +556,72 @@ mod tests {
             identity_file: None,
             tls: false,
         }
+    }
+
+    #[cfg(feature = "ssh")]
+    #[test]
+    fn saved_forwards_stay_remote_after_reconnect_and_switch() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("servers.json");
+        let (mut store, ssh) = ServerStore::handoff_ssh(
+            &path,
+            ssh_target(),
+            Some("This computer".into()),
+            |_| Ok(()),
+        )?;
+        let forwarded = ServerProfile::direct("This computer", endpoint("http://127.0.0.1:13131"));
+        store.upsert(forwarded.clone());
+        for profile in [&ssh, &forwarded, &ssh] {
+            store.set_last_used(&profile.id);
+            store.save()?;
+            store = ServerStore::load(Some(path.clone()));
+            let selected = store.get(store.last_used().unwrap()).unwrap();
+            assert_eq!(selected, profile);
+            assert!(!selected.is_local());
+            #[cfg(feature = "local-daemon")]
+            {
+                let local = ServerProfile::local_for(&Default::default(), dir.path())?;
+                assert!(!selected.is_unconfigured_local());
+                assert!(selected.reloaded(Some(local)).is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "ssh")]
+    #[test]
+    fn saved_profiles_cannot_claim_the_local_daemon_id() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("servers.json");
+        let (mut store, ssh) = ServerStore::handoff_ssh(&path, ssh_target(), None, |_| Ok(()))?;
+        let mut reserved = ssh.clone();
+        reserved.id = LOCAL_ID.into();
+        assert!(!reserved.is_local());
+        store.upsert(reserved.clone());
+        assert!(store.get(LOCAL_ID).is_none());
+
+        let mut direct = ServerProfile::direct("Forward", endpoint("https://localhost:1234"));
+        direct.id = LOCAL_ID.into();
+        let invalid = serde_json::to_vec(&StoreFile {
+            servers: vec![reserved, direct, ssh.clone()],
+            last_used: Some(ssh.id.clone()),
+        })?;
+        std::fs::write(&path, &invalid)?;
+        let loaded = ServerStore::load(Some(path.clone()));
+        assert_eq!(loaded.servers(), std::slice::from_ref(&ssh));
+        assert_eq!(loaded.last_used(), Some(ssh.id.as_str()));
+        let other = SshTarget {
+            destination: "other".into(),
+            ..ssh_target()
+        };
+        assert!(
+            ServerStore::handoff_ssh(&path, other, None, |_| panic!(
+                "unexpected credential write"
+            ))
+            .is_err()
+        );
+        assert_eq!(std::fs::read(path)?, invalid);
+        Ok(())
     }
 
     #[cfg(feature = "ssh")]

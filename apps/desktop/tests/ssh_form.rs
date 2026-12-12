@@ -1,9 +1,89 @@
 #![cfg(feature = "ssh")]
 
 use {
-    moonframe::moonframe_core::{Data, Roots, Workspace},
+    moonframe::moonframe_core::{Acting, Action, Data, Roots, ViewAct, Workspace},
     std::path::Path,
 };
+
+#[test]
+fn daemon_buttons_require_and_bind_the_active_local_profile() -> Result<(), String> {
+    let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("app");
+    let mut workspace = Workspace::open(Roots::new([app]), false);
+    let server = |id: &str, kind: &str, local: bool| {
+        Data::map([
+            ("id", id.into()),
+            ("name", "This computer".into()),
+            ("address", "http://127.0.0.1:13131".into()),
+            ("kind", kind.into()),
+            ("is_local", local.into()),
+        ])
+    };
+    let local = server("local", "direct", true);
+    let ssh = server("remote", "ssh", false);
+    let forward = server("forward", "direct", false);
+    let servers = Data::List(vec![local.clone(), ssh.clone(), forward.clone()]);
+    let snapshot = |generation, active: &Data| {
+        Data::map([
+            ("servers", servers.clone()),
+            ("active_server", active.clone()),
+            ("generation", Data::Integer(generation)),
+            ("connected", true.into()),
+            ("allows_local", true.into()),
+        ])
+    };
+    let mut check = |value: Data, visible: bool| -> Result<(), String> {
+        let generation = value
+            .get("generation")
+            .cloned()
+            .ok_or("missing generation")?;
+        workspace.set_host("moltis", value);
+        let tree = workspace.view_tree("servers", &|_| true, &|_, _| None)?;
+        for (label, field) in [
+            ("Restart", "restart_local_daemon"),
+            ("Stop", "stop_local_daemon"),
+        ] {
+            let mut buttons = tree.nodes.iter().filter(|node| node.name == label);
+            let button = buttons.next();
+            assert_eq!(
+                button.is_some(),
+                visible,
+                "{label} at generation {generation:?}"
+            );
+            assert!(buttons.next().is_none());
+            let Some(button) = button else {
+                continue;
+            };
+            let Acting::Send {
+                action: Action::Send { to: Some(to), msg },
+                ..
+            } = workspace.view_act("servers", &|_| true, &button.reference, &ViewAct::Click)?
+            else {
+                return Err(format!("missing {label} action"));
+            };
+            assert_eq!(to, "provider:moltis");
+            assert_eq!(msg.get(field), Some(&Data::Bool(true)));
+            assert_eq!(msg.get("server_id").and_then(Data::as_str), Some("local"));
+            assert_eq!(msg.get("generation"), Some(&generation));
+        }
+        Ok(())
+    };
+    check(snapshot(1, &local), true)?;
+    check(snapshot(2, &ssh), false)?;
+    check(snapshot(3, &forward), false)?;
+    check(snapshot(4, &server("local", "ssh", false)), false)?;
+    for (field, flag) in [
+        ("allows_local", false),
+        ("demo", true),
+        ("connected", false),
+    ] {
+        let Data::Map(mut state) = snapshot(5, &local) else {
+            return Err("expected snapshot map".into());
+        };
+        state.insert(field.into(), flag.into());
+        check(Data::Map(state), false)?;
+    }
+    check(snapshot(5, &local), true)
+}
 
 #[test]
 fn server_drafts_survive_refresh_but_clear_on_external_switch() -> Result<(), String> {

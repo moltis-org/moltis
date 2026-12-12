@@ -199,7 +199,10 @@ return mod {
 	view = function(state: State, app: any)
 		local m = app.moltis
 		local servers = (m and m.servers) or {}
-		local active_id = m and m.active_server and m.active_server.id
+		local active = m and m.active_server
+		local active_id = active and active.id
+		local manage_local = active_id and active.is_local == true and active.kind == "direct"
+			and m.allows_local == true and m.connected == true and not m.demo and type(m.generation) == "number"
 		local nearby = (m and m.nearby) or {}
 		local scanning = m and m.scanning_nearby == true
 		local supports_ssh = m and m.supports_ssh == true
@@ -237,7 +240,7 @@ return mod {
 							tone = "muted",
 						},
 					},
-					srv.is_local and is_active and m and m.connected and ui.row {
+					manage_local and is_active and srv.is_local and srv.kind == "direct" and ui.row {
 						gap = "small",
 						ui.button {
 							"Restart",
@@ -246,7 +249,7 @@ return mod {
 							variant = "outline",
 							tooltip = "Restart the background Moltis daemon service",
 							to = "provider:moltis",
-							msg = { restart_local_daemon = true },
+							msg = { restart_local_daemon = true, server_id = active_id, generation = m.generation },
 						},
 						ui.button {
 							"Stop",
@@ -255,7 +258,7 @@ return mod {
 							variant = "ghost",
 							tooltip = "Stop the background Moltis daemon service",
 							to = "provider:moltis",
-							msg = { stop_local_daemon = true },
+							msg = { stop_local_daemon = true, server_id = active_id, generation = m.generation },
 						},
 					},
 					not is_active and ui.button {
