@@ -11,6 +11,8 @@ private struct Status: Encodable {
     let bootID: UUID?
     let phase: Phase
     let installed: Bool
+    let installerAttached: Bool
+    let setupOpen: Bool
     let installationProgress: Double?
     let lastError: String?
     let requestError: String?
@@ -34,6 +36,8 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
     private var vm: VZVirtualMachine?
     private var installer: VZMacOSInstaller?
     private var poweringOff = false
+    private var console: SetupConsole?
+    private var installerAttached = false
 
     init(root: URL, resources: Resources, restoreImage: URL?) throws {
         session = try GuestSession(root: root, memory: resources.memory)
@@ -57,6 +61,9 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
             guard request.session == session.id, phase == .running, let vm,
                   let device = vm.socketDevices.first as? VZVirtioSocketDevice,
                   let input = request.input else { throw HelperError("Session guest unavailable") }
+            guard console == nil || (request.action == "observe" && input.op == .hello) else {
+                throw HelperError("Local guest setup is private")
+            }
             // The guest emits Unicode key events individually. Bound each batch so
             // typing can finish within the acknowledgement deadline.
             if input.op == .type, let text = input.text, text.count > 512 {
@@ -118,8 +125,11 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
                 guard installed else { throw HelperError("Install the guest before booting") }
                 try session.reserve()
                 let machine: VZVirtualMachine
-                do { machine = try guest.machine(resources: resources) }
-                catch { session.release(); throw error }
+                do {
+                    let media = try InstallerMedia.device()
+                    machine = try guest.machine(resources: resources, installer: media)
+                    installerAttached = media != nil
+                } catch { session.release(); throw error }
                 inputUncertain = false
                 bootID = UUID()
                 vm = machine
@@ -135,7 +145,25 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
                     case .failure(let error): self.fail(error)
                     }
                 }
+            case "setup":
+                // Only a local helper client can request a window. There is no
+                // remote gateway method that can surface UI on the host.
+                guard phase == .running, let vm, installerAttached else {
+                    throw HelperError("Boot a virtual Mac with Moltis Guest Agent media first")
+                }
+                guard console == nil, !inputUncertain, session.owner == .human,
+                      request?.generation == session.generation else {
+                    throw HelperError("Take control before opening local guest setup")
+                }
+                session.rotateGeneration()
+                let window = SetupConsole { [weak self] in
+                    self?.console = nil
+                    self?.session.rotateGeneration()
+                }
+                console = window
+                window.show(machine: vm)
             case "takeControl", "returnControl":
+                guard console == nil else { throw HelperError("Close local guest setup before transferring control") }
                 guard phase == .running else { throw HelperError("Guest is not running") }
                 guard !inputUncertain else { throw HelperError("Previous input was not acknowledged; restart the guest before transfer") }
                 try session.transfer(to: request?.action == "takeControl" ? .human : .agent, expected: request?.generation)
@@ -175,6 +203,7 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
             requestError = requestError ?? waitReason
         } catch { requestError = error.localizedDescription }
         let status = Status(supervisorID: id, bootID: bootID, phase: phase, installed: installed,
+                            installerAttached: installerAttached, setupOpen: console != nil,
                             installationProgress: installer?.progress.fractionCompleted,
                             lastError: failure, requestError: requestError,
                             leaseID: session.lease?.reservation.leaseID, owner: session.lease == nil ? nil : session.owner,
@@ -215,6 +244,8 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
     }
 
     private func fail(_ error: Error) {
+        console?.close()
+        installerAttached = false
         let nsError = error as NSError
         phase = nsError.domain == VZErrorDomain && nsError.code == VZError.virtualMachineLimitExceeded.rawValue
             ? .waitingForMacSlot : .failed
@@ -227,6 +258,8 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
 
     func guestDidStop(_ virtualMachine: VZVirtualMachine) {
         guard virtualMachine === vm else { return }
+        console?.close()
+        installerAttached = false
         phase = .stopped
         session.release()
         vm = nil
