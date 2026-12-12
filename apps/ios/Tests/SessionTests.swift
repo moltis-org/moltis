@@ -113,20 +113,68 @@ final class SessionTests: XCTestCase {
         XCTAssertTrue(chat.isStreaming)
     }
 
-    func testFailedSendRestoresDraftOnlyInOriginalEmptyComposer() {
+    func testFailedSendPreservesDraftAndEditsInOriginalComposer() {
         let connection = ConnectionStore()
         let chat = connection.chatStore
         let revision = chat.selectionRevision
         let rejected = AuthError.serverError(0, "No model")
-        chat.handleSendFailure(rejected, submitted: " exact draft ", revision: revision)
+        chat.draftMessage = " exact draft "
+        chat.handleSendFailure(rejected, revision: revision)
         XCTAssertEqual(chat.draftMessage, " exact draft ")
+        XCTAssertEqual(chat.messages.last?.role, .error)
         chat.draftMessage = "newer edit"
-        chat.handleSendFailure(rejected, submitted: "stale", revision: revision)
+        chat.handleSendFailure(rejected, revision: revision)
         XCTAssertEqual(chat.draftMessage, "newer edit")
         chat.beginSessionRestore(key: "other")
-        chat.handleSendFailure(rejected, submitted: "private", revision: revision)
+        chat.handleSendFailure(rejected, revision: revision)
         XCTAssertTrue(chat.draftMessage.isEmpty)
         XCTAssertTrue(chat.messages.isEmpty)
+    }
+
+    func testOnlyMatchingAcknowledgmentCanClearDraftAndPick() throws {
+        let connection = ConnectionStore()
+        let chat = connection.chatStore
+        let file = try ChatAttachment(name: "note.txt", data: Data("note".utf8))
+        let response = Data(#"{"type":"res","ok":true,"payload":{"runId":"r1"}}"#.utf8)
+        let ack = try JSONDecoder().decode(RPCResponse.self, from: response)
+        let old = chat.selectionRevision
+        chat.draftMessage = " first "
+        chat.attachment = file
+        chat.connectionLost()
+        chat.acknowledgeSend(ack, submitted: " first ", file: file, revision: old)
+        XCTAssertTrue(chat.messages.isEmpty)
+        XCTAssertEqual(chat.draftMessage, " first ")
+        XCTAssertEqual(chat.attachment?.id, file.id)
+        chat.draftMessage = "newer edit"
+        chat.acknowledgeSend(ack, submitted: " first ", file: file, revision: chat.selectionRevision)
+        XCTAssertEqual(chat.draftMessage, "newer edit")
+        XCTAssertNil(chat.attachment)
+        XCTAssertEqual(chat.messages.map(\.text), ["first"])
+        XCTAssertEqual(chat.messages.first?.attachments, ["note.txt"])
+    }
+
+    func testLossDuringReplyStopsLiveStateAndPreservesUnacknowledgedDraft() throws {
+        let connection = ConnectionStore()
+        let chat = connection.chatStore
+        let revision = chat.selectionRevision
+        chat.draftMessage = " keep this "
+        chat.attachment = try ChatAttachment(name: "note.txt", data: Data("note".utf8))
+        let pick = try XCTUnwrap(chat.attachment?.id)
+        let delta = #"{"sessionKey":"main","state":"delta","runId":"r1","text":"partial"}"#
+        chat.handleChatEvent(try JSONDecoder().decode(ChatEventPayload.self, from: Data(delta.utf8)))
+        XCTAssertTrue(chat.isStreaming)
+        chat.connectionLost()
+        chat.handleSendFailure(CancellationError(), revision: revision)
+        XCTAssertFalse(chat.isStreaming)
+        XCTAssertNil(chat.streamingMessageId)
+        XCTAssertEqual(chat.messages.map(\.text), ["partial"])
+        XCTAssertFalse(try XCTUnwrap(chat.messages.first).isStreaming)
+        chat.beginSessionRestore(key: "main")
+        chat.installHistory([["role": "assistant", "run_id": "r1", "content": "complete"]],
+                            replying: false, thinkingText: nil)
+        XCTAssertEqual(chat.messages.map(\.text), ["complete"])
+        XCTAssertEqual(chat.draftMessage, " keep this ")
+        XCTAssertEqual(chat.attachment?.id, pick)
     }
 
     func testLateAbortCannotStopNextReplyInSameSession() throws {

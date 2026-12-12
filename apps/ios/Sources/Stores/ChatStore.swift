@@ -44,23 +44,28 @@ final class ChatStore: ObservableObject {
                 text: text, session: key, server: server, httpClient: connectionStore.httpClient
             ) ?? ["text": AnyCodable(text), "sessionKey": AnyCodable(key)]
             guard revision == selectionRevision else { return }
-            if draftMessage == submitted { draftMessage = "" }
             liveActivityManager.startActivity(agentName: connectionStore.agentName ?? "Moltis", userMessage: text)
             let response = try await connectionStore.wsClient.send(method: "chat.send", params: params)
-            guard revision == selectionRevision else { return }
-            if attachment?.id == file?.id { attachment = nil }
-            if let result = response.payload?.value as? [String: Any],
-               let runID = result["runId"] as? String {
-                recordUserMessage(text, runID: runID, attachmentName: file?.name)
-            }
+            acknowledgeSend(response, submitted: submitted, file: file, revision: revision)
         } catch {
-            handleSendFailure(error, submitted: submitted, revision: revision)
+            handleSendFailure(error, revision: revision)
         }
     }
 
-    func handleSendFailure(_ error: Error, submitted: String, revision: UUID) {
+    func acknowledgeSend(_ response: RPCResponse, submitted: String, file: ChatAttachment?, revision: UUID) {
+        // A disconnect can invalidate this revision before the RPC throws.
+        // Keep the draft until acceptance, without clearing edits made in flight.
+        guard revision == selectionRevision, response.ok == true else { return }
+        if draftMessage == submitted { draftMessage = "" }
+        if attachment?.id == file?.id { attachment = nil }
+        if let result = response.payload?.value as? [String: Any], let runID = result["runId"] as? String {
+            let text = submitted.trimmingCharacters(in: .whitespacesAndNewlines)
+            recordUserMessage(text, runID: runID, attachmentName: file?.name)
+        }
+    }
+
+    func handleSendFailure(_ error: Error, revision: UUID) {
         guard revision == selectionRevision else { return }
-        if draftMessage.isEmpty { draftMessage = submitted }
         logger.error("Failed to send message: \(error.localizedDescription)")
         messages.append(ChatMessage(role: .error, text: error.localizedDescription))
         liveActivityManager.endActivity(success: false)
@@ -87,12 +92,7 @@ final class ChatStore: ObservableObject {
 
     func acknowledgeAbort(for revision: UUID, replyID: UUID?) {
         guard revision == selectionRevision, replyID == streamingMessageId else { return }
-        finalizeAbort()
-    }
-
-    func leaveServer() {
-        connectionLost()
-        liveActivityManager.dismiss()
+        finishReply(success: false)
     }
 
     func connectionLost() {
@@ -100,29 +100,32 @@ final class ChatStore: ObservableObject {
         restoringEvents = nil
         sending = false
         sessionReady = false
-    }
-
-    private func finalizeAbort() {
-        if let idx = replyIndex {
-            messages[idx].isStreaming = false
-            if messages[idx].text.isEmpty {
-                messages.remove(at: idx)
-            }
-        }
-        finishReply(success: false)
+        // The terminal event may never arrive, even if we rejoin this session.
+        liveActivityManager.dismiss()
+        resetReply()
     }
 
     private func finishReply(success: Bool) {
+        resetReply()
+        liveActivityManager.endActivity(success: success)
+    }
+
+    private func resetReply() {
+        if let index = replyIndex {
+            messages[index].isStreaming = false
+            if messages[index].text.isEmpty { messages.remove(at: index) }
+        }
         isStreaming = false
         streamingMessageId = nil
         currentRunId = nil
         currentThinkingText = nil
         activeToolCalls.removeAll()
-        liveActivityManager.endActivity(success: success)
     }
+}
 
-    // MARK: - Event handling
+// MARK: - Event handling
 
+extension ChatStore {
     func handleChatEvent(_ payload: ChatEventPayload) {
         guard payload.sessionKey == currentSessionKey, let state = payload.state else { return }
 
@@ -143,10 +146,10 @@ final class ChatStore: ObservableObject {
         case .error:
             receiveError(payload.error?.message ?? payload.message ?? "Unknown error")
         case .aborted:
-            finalizeAbort()
+            finishReply(success: false)
         case .sessionCleared:
             messages.removeAll()
-            finalizeAbort()
+            finishReply(success: false)
         default:
             handleProgress(state, payload)
         }
@@ -207,7 +210,6 @@ final class ChatStore: ObservableObject {
     private func receiveFinal(_ payload: ChatEventPayload) {
         if let text = payload.text, !text.isEmpty { beginReply(payload) }
         if let index = replyIndex {
-            messages[index].isStreaming = false
             if let text = payload.text, !text.isEmpty { messages[index].text = text }
             messages[index].inputTokens = payload.inputTokens
             messages[index].outputTokens = payload.outputTokens
@@ -221,7 +223,6 @@ final class ChatStore: ObservableObject {
 
     private func receiveError(_ message: String) {
         if let index = replyIndex {
-            messages[index].isStreaming = false
             messages[index].text = message
             messages[index].role = .error
         } else {
@@ -299,12 +300,8 @@ extension ChatStore {
         connectionStore?.approvals.select(key, serverID: selection?.serverID)
         connectionStore?.modelStore.restoreSession(key: key, model: nil)
         currentSessionKey = key
-        currentThinkingText = nil
         peekResult = nil
-        isStreaming = false
-        activeToolCalls.removeAll()
-        streamingMessageId = nil
-        currentRunId = nil
+        resetReply()
     }
 
     func switchSession(key: String) async {
@@ -340,6 +337,7 @@ extension ChatStore {
             $0.state == .final_ || $0.state == .error || $0.state == .aborted || $0.state == .sessionCleared
         } == true
         replayRestoreEvents()
+        if !replying, !isStreaming { liveActivityManager.dismiss() }
         guard replying, !ended, streamingMessageId == nil else { return }
         let reply = ChatMessage(role: .assistant, text: "", isStreaming: true)
         messages.append(reply)

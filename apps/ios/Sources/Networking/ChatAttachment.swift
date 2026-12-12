@@ -1,8 +1,7 @@
 import Foundation
 import UniformTypeIdentifiers
 
-/// A user-picked file stays local until Send. Each pick gets its own storage name
-/// so two identically named documents cannot overwrite one another in the session.
+/// A user-picked file stays local until Send. The pick ID is stable across retries.
 struct ChatAttachment: Identifiable, Sendable {
     static let limit = 20 * 1024 * 1024
     let id = UUID()
@@ -63,17 +62,24 @@ struct ChatAttachment: Identifiable, Sendable {
         return params
     }
 
-    private func upload(session: String, server: ServerConnection, client: URLSession) async throws -> [String: Any] {
+    // The relay creates files exclusively and forgets upload authorizations on
+    // reconnect. Retrying the same pick must use a fresh name for each POST.
+    func uploadRequest(baseURL: URL, session: String) throws -> URLRequest {
         guard !session.isEmpty, session != ".", session != ".." else { throw Failure.invalid }
-        guard let key = server.apiKey else { throw AuthError.noApiKey }
-        let url = server.baseURL.appending(path: "api/sessions").appending(component: session).appending(path: "upload")
+        let url = baseURL.appending(path: "api/sessions").appending(component: session).appending(path: "upload")
         let suffix = (name as NSString).pathExtension.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.prefix(16)
-        let storageName = id.uuidString + (suffix.isEmpty ? "" : "." + suffix)
+        let storageName = UUID().uuidString + (suffix.isEmpty ? "" : "." + suffix)
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
         request.setValue(mimeType, forHTTPHeaderField: "Content-Type")
         request.setValue(storageName, forHTTPHeaderField: "X-Filename")
+        return request
+    }
+
+    private func upload(session: String, server: ServerConnection, client: URLSession) async throws -> [String: Any] {
+        var request = try uploadRequest(baseURL: server.baseURL, session: session)
+        guard let key = server.apiKey else { throw AuthError.noApiKey }
+        request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
         let (body, response) = try await client.upload(for: request, from: data, delegate: RejectRedirect())
         struct Receipt: Decodable {
             let ok: Bool
@@ -83,9 +89,12 @@ struct ChatAttachment: Identifiable, Sendable {
         }
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let receipt = try? JSONDecoder().decode(Receipt.self, from: body), receipt.ok,
-              receipt.size == data.count, receipt.filename == storageName,
+              receipt.size == data.count, receipt.filename == request.value(forHTTPHeaderField: "X-Filename"),
               receipt.contentType == mimeType else { throw Failure.upload }
-        return ["display_name": name, "stored_filename": storageName, "size_bytes": data.count, "mime_type": mimeType]
+        return [
+            "display_name": name, "stored_filename": receipt.filename,
+            "size_bytes": data.count, "mime_type": mimeType
+        ]
     }
 }
 

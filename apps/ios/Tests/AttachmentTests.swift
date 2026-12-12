@@ -51,4 +51,20 @@ final class AttachmentTests: XCTestCase {
             XCTAssertThrowsError(try ChatAttachment(name: name, data: Data([1])))
         }
     }
+
+    func testRetryOfSamePickUsesFreshRelayUploadName() throws {
+        let file = try ChatAttachment(name: "private note.txt", data: Data("note".utf8))
+        let base = try XCTUnwrap(URL(string: "https://example.invalid"))
+        let names = try (0..<2).map { _ in
+            let request = try file.uploadRequest(baseURL: base, session: "session:a")
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.url?.path, "/api/sessions/session:a/upload")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), file.mimeType)
+            let name = try XCTUnwrap(request.value(forHTTPHeaderField: "X-Filename"))
+            XCTAssertTrue(name.hasSuffix(".txt"))
+            XCTAssertNotNil(UUID(uuidString: String(name.dropLast(4))))
+            return name
+        }
+        XCTAssertNotEqual(names[0], names[1])
+    }
 }

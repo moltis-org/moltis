@@ -111,7 +111,7 @@ final class ConnectionStore: ObservableObject {
     func disconnect() async {
         connectionAttempt = UUID()
         server = nil
-        chatStore.leaveServer()
+        chatStore.connectionLost()
         await wsClient.disconnect()
         state = .disconnected
         serverVersion = nil
@@ -129,7 +129,7 @@ final class ConnectionStore: ObservableObject {
             if let server { SessionNotifications.clear(serverID: server.id) }
             server = nil
             approvals.select(nil)
-            chatStore.leaveServer()
+            chatStore.connectionLost()
             httpClient.invalidateAndCancel()
             Task { await graphqlClient.clear() }
         } else if !wsState.isConnected {
