@@ -243,7 +243,17 @@ const UNSAVED: &str = "Could not save servers. Check disk space and permissions,
 /// Keep the original name so existing SSH handoffs also participate.
 struct RegistryLock<'a> {
     path: &'a Path,
-    _lock: std::fs::File,
+    file: std::fs::File,
+}
+
+impl Drop for RegistryLock<'_> {
+    fn drop(&mut self) {
+        // A concurrent fork can keep the open file description alive until
+        // exec. Release ownership now, even if a child still has a descriptor.
+        if let Err(error) = self.file.unlock() {
+            crate::logging::warn!(%error, "failed to unlock the server registry");
+        }
+    }
 }
 
 impl<'a> RegistryLock<'a> {
@@ -261,9 +271,9 @@ impl<'a> RegistryLock<'a> {
 
     // Ordinary actions hold provider state. Never wait there for a credential prompt.
     fn try_acquire(path: &'a Path) -> anyhow::Result<Self> {
-        let lock = Self::open(path).context(UNSAVED)?;
-        match lock.try_lock() {
-            Ok(()) => Ok(Self { path, _lock: lock }),
+        let file = Self::open(path).context(UNSAVED)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { path, file }),
             Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(BUSY),
             Err(std::fs::TryLockError::Error(error)) => Err(error).context(UNSAVED),
         }
@@ -271,9 +281,9 @@ impl<'a> RegistryLock<'a> {
 
     #[cfg(feature = "ssh")]
     fn acquire(path: &'a Path) -> anyhow::Result<Self> {
-        let lock = Self::open(path).context(UNSAVED)?;
-        lock.lock().context(UNSAVED)?;
-        Ok(Self { path, _lock: lock })
+        let file = Self::open(path).context(UNSAVED)?;
+        file.lock().context(UNSAVED)?;
+        Ok(Self { path, file })
     }
 
     fn read(&self) -> anyhow::Result<StoreFile> {
@@ -946,6 +956,36 @@ mod tests {
             );
             assert_eq!(ServerStore::load(Some(path)).servers().len(), 2);
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_holding_a_registry_descriptor_does_not_extend_the_write_lock() -> anyhow::Result<()> {
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("servers.json");
+        let mut store = ServerStore::load(Some(path.clone()));
+        let profile = ServerProfile::direct("One", endpoint("https://one.test"));
+        let guard = RegistryLock::try_acquire(&path)?;
+        // Keep a duplicate open across the next save, just as a concurrent
+        // fork can between fork and exec. No data is sent to the child.
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(guard.file.try_clone()?)
+            .spawn()?;
+        let during = store.add_and_select(&profile);
+        drop(guard);
+        let after = store.add_and_select(&profile);
+        let running = child.try_wait()?.is_none();
+        assert!(child.wait()?.success());
+        assert!(running);
+        assert_eq!(during.unwrap_err().to_string(), BUSY);
+        after?;
+        let saved = ServerStore::load(Some(path));
+        assert_eq!(saved.last_used(), Some(profile.id.as_str()));
+        assert_eq!(saved.servers(), &[profile]);
         Ok(())
     }
 
