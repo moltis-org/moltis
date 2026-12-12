@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Stop automatic and manual retries after a confirmed device revocation. Keep retry available after a network drop.
+
 ### Added
 
 - Attach a file from Files, preview its name and size, and see attachments in restored chats.

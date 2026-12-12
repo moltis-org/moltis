@@ -9,6 +9,7 @@ from ios_pairing_evidence import (
     TEST,
     digest,
     simulator_evidence,
+    simulator_report,
     verify_daemon,
     verify_transport,
 )
@@ -65,6 +66,21 @@ class ResultTests(unittest.TestCase):
         for diagnostics in (hosted, revoked, b"", hosted + b".example.net\n" + revoked):
             with self.assertRaises(ValueError):
                 verify_transport(True, diagnostics)
+
+    def test_loopback_and_hosted_reports_cannot_claim_physical_delivery(self):
+        self.device["deviceName"] = "Physical iPhone on cellular"
+        revoked = b"Live node closed, relay redial refused, node token and operator key rejected"
+        sfo = b"Authenticated session through hosted relay https://sfo3.relay.sheprd.org\n"
+        for hosted, log in ((False, revoked), (True, sfo + revoked)):
+            self.device["platform"] = "iOS Simulator"
+            report = simulator_report(self.results, "private-id", hosted, log)
+            self.assertEqual(report["device"]["platform"], "iOS Simulator")
+            self.assertEqual(report["physical_cellular"], "untested")
+            self.assertNotIn(self.device["deviceName"], json.dumps(report))
+            self.assertEqual("loopback" in report["transport"], not hosted)
+            self.device["platform"] = "iOS"
+            with self.assertRaises(ValueError):
+                simulator_report(self.results, "private-id", hosted, log)
 
     def test_only_device_class_model_and_os_are_published(self):
         result = simulator_evidence(self.results, "private-id")

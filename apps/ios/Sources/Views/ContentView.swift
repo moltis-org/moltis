@@ -34,13 +34,13 @@ struct ContentView: View {
             Spacer(minLength: 10)
 
             VStack {
-                if connectionStore.state != .connecting {
+                if connectionStore.state.canRetry {
                     Button("Retry") {
                         Task { await connectionStore.retry(authManager: authManager) }
                     }
                     .buttonStyle(.borderedProminent)
                 }
-                Button("Cancel") {
+                Button(connectionStore.state == .revoked ? "Servers" : "Cancel") {
                     if notifications.opened?.serverID == authManager.activeServer?.id {
                         notifications.opened = nil
                     }
@@ -77,6 +77,10 @@ struct ContentView: View {
                 title: "\(name) unavailable",
                 subtitle: "Retrying in \(seconds)s (attempt \(attempt))...",
                 tint: .orange
+            )
+        case .revoked:
+            return BannerStyle(
+                title: "Device access revoked", subtitle: "Sign in to \(name) again to restore access.", tint: .red
             )
         case .error(let message):
             return BannerStyle(title: "\(name) unavailable", subtitle: message, tint: .red)

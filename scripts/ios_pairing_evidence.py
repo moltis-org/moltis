@@ -155,15 +155,20 @@ def verify_transport(hosted, diagnostics):
 
 
 def acceptance(bundle, udid, hosted, diagnostics):
-    verify_transport(hosted, diagnostics)
     results = json.loads(
         subprocess.check_output(
             ["xcrun", "xcresulttool", "get", "test-results", "tests", "--path", bundle],
             stderr=subprocess.PIPE,
         )
     )
+    return simulator_report(results, udid, hosted, diagnostics)
+
+
+def simulator_report(results, udid, hosted, diagnostics):
+    verify_transport(hosted, diagnostics)
     return {
         "result": "passed",
+        "physical_cellular": "untested",
         "device": simulator_evidence(results, udid),
         "client": "Moltis iOS XCTest, Apollo GraphQL, WebSocket, URLSession",
         "transport": f"Sheprd encrypted test bridge over WSS to {SFO}"

@@ -45,8 +45,7 @@ final class ApprovalStore: ObservableObject {
         revision = refreshID
         do {
             let hello = await client.connectedServer
-            guard let scopes = hello?.auth?.scopes,
-                  scopes.contains("operator.approvals") || scopes.contains("operator.admin") else { return }
+            guard refreshID == revision, hello?.auth?.permitsApprovals == true else { return }
             let response = try await client.send(
                 method: "exec.approval.request", params: ["sessionKey": AnyCodable(key)]
             )
@@ -69,7 +68,9 @@ final class ApprovalStore: ObservableObject {
     }
 
     func resolve(_ request: SessionApproval, decision: ApprovalDecision) async {
-        guard request.sessionKey == selectedKey, requests.contains(request),
+        let hello = await client.connectedServer
+        guard hello?.auth?.permitsApprovals == true,
+              request.sessionKey == selectedKey, requests.contains(request),
               resolving.insert(request.id).inserted else { return }
         defer { resolving.remove(request.id) }
         do {

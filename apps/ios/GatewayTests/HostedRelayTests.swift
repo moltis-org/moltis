@@ -38,7 +38,7 @@ final class HostedRelayTests: XCTestCase {
             guard name == "chat", event.sessionKey == key else { return }
             Task { await events.record(event) }
         }
-        await connection.connect(to: server, authManager: AuthManager())
+        await connection.connect(to: server, authManager: AuthManager(), relayAccess: .chat)
         let sessions = try await connection.graphqlClient.fetchSessions()
         XCTAssertTrue(sessions.contains { $0.key == key })
         let selectionDeadline = ContinuousClock.now + .seconds(15)

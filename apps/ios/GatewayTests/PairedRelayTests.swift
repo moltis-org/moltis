@@ -29,7 +29,7 @@ final class PairedRelayTests: XCTestCase {
             guard name == "chat", event.sessionKey == key else { return }
             Task { await events.record(event) }
         }
-        await connection.connect(to: server, authManager: AuthManager())
+        await connection.connect(to: server, authManager: AuthManager(), relayAccess: .chatAndApprovals)
         let chat = connection.chatStore
         try await waitUntil("initial session") { chat.sessionReady && chat.currentSessionKey == key }
         let hello = await connection.wsClient.connectedServer

@@ -20,3 +20,21 @@ The first command needs only the artifacts and checkout. The second starts a two
 A pass requires the expected XCTest on the requested simulator, fresh enrollment, command approval and output, a document turn, local alerts, matching history after restart, live disconnect and rejected access after revocation. Share only the JSON summary. Raw fixture diagnostics and Xcode bundles can include transient credentials or conversation data.
 
 Run the parser and artifact tests with `python3 -B scripts/test_ios_pairing_evidence.py`.
+
+## Host-only close and scope check
+
+Run the production connection policy with the macOS Swift interpreter. The check uses a real WebSocket bound to loopback. It requires no gateway, simulator, account or app signing.
+
+```sh
+cat apps/ios/Sources/Networking/RPCTypes.swift scripts/check-ios-socket.swift | swift -
+```
+
+An authenticated operator WebSocket closed with code `4003` loses access. The client cancels retries and retires only the matching saved credential. A close before authentication, another code or TCP loss leaves the server eligible for retry. The close reason text alone never revokes a credential.
+
+## Physical enrollment boundary
+
+The production invitation view currently validates a preview. A physical run requires an authenticated mobile transport and desktop listener. The test controller and its loopback endpoint are confined to simulator acceptance. Both hosted and local reports record physical cellular coverage as untested.
+
+After comparing the handshake code and confirming on the host, store the pending node and operator credentials in Keychain before acknowledging the issuance on that same verified stream. The host requires the acknowledgment in less than 120 seconds. Wait for commit before using either credential. On a lost receipt, reconnect to the pinned peer and check the same issuance, host fingerprint, peer X25519 key, compressed dial key and access. The agreed `grantId` is an opaque 32-byte value encoded as unpadded base64url. The initial grant authority at `c291719af` lacks this pre-commit identifier. The follow-up at `116bb2113` implements it for the internal authority and a separate test probe. The Watch proof-v5 fixture cannot deliver it.
+
+A saved profile uses a local UUID and a separate last-session key. Never persist the transient proxy origin. The operator bearer authorizes the chat WebSocket upgrade, GraphQL and document uploads. The authenticated hello must match exactly read and write, plus approvals only when granted. The gateway must also enforce permitted operations on each API and event stream before physical enrollment.
