@@ -36,6 +36,7 @@
 - [Voice](voice.md)
 - [Remote Access](remote-access.md)
 - [Desktop App](desktop-app.md)
+  - [Moltis v2 Roadmap](moltis-v2-roadmap.md)
 - [Channels](channels.md)
   - [Telegram](telegram.md)
   - [Microsoft Teams](teams.md)
