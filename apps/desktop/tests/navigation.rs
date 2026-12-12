@@ -493,3 +493,55 @@ fn management_pages_share_a_window_while_chat_stays_mounted()
     );
     Ok(())
 }
+
+#[test]
+fn login_never_publishes_password_or_key_in_the_view() -> Result<(), Box<dyn std::error::Error>> {
+    let mut ws = desktop()?;
+    let login = |generation| {
+        Data::map([
+            ("generation", Data::Integer(generation)),
+            ("phase", Data::map([("kind", "needs_login".into())])),
+        ])
+    };
+    ws.set_host("moltis", login(1));
+    for (tab, field, action, key) in [
+        ("password", "password", "submit-password", "login_password"),
+        ("key", "api-key", "submit-api-key", "login_api_key"),
+    ] {
+        ws.send("chat", "chat", Data::map([("auth_tab", tab.into())]));
+        let edit = Data::map([
+            ("msg", field.into()),
+            ("value", "dummy-editor-value".into()),
+        ]);
+        ws.send("chat", "chat", edit.clone());
+        let tree = ws.view_tree("chat", &|_| true, &|_, _| Some("dummy-live-value".into()))?;
+        assert!(tree.nodes.iter().any(|n| n.role == "textbox"));
+        assert!(!format!("{tree:?}").contains("dummy-"));
+        ws.take_outbox();
+        ws.send("chat", "chat", action.into());
+        assert!(
+            ws.take_outbox().iter().any(
+                |(_, _, msg)| msg.get(key).and_then(Data::as_str) == Some("dummy-editor-value")
+            )
+        );
+        ws.send("chat", "chat", action.into());
+        assert!(ws.take_outbox().is_empty());
+        ws.send("chat", "chat", edit);
+        ws.send("chat", "chat", Data::map([("auth_tab", "password".into())]));
+        ws.send("chat", "chat", action.into());
+        assert!(ws.take_outbox().is_empty());
+    }
+    ws.send(
+        "chat",
+        "chat",
+        Data::map([
+            ("msg", "password".into()),
+            ("value", "dummy-interrupted".into()),
+        ]),
+    );
+    ws.set_host("moltis", login(2));
+    ws.take_outbox();
+    ws.send("chat", "chat", "submit-password".into());
+    assert!(ws.take_outbox().is_empty());
+    Ok(())
+}

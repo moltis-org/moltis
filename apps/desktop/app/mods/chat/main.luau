@@ -6,7 +6,6 @@
 -- Local Daemon / TLS TOFU / Sign-in flows.
 
 local agent_chat = use "agent-chat"
-local secret_field = use "secret-field"
 local dropdown = use "dropdown"
 
 type State = {
@@ -164,6 +163,8 @@ local function untrusted_cert_view(m: any, phase: any): any
 	}
 end
 
+-- Named inputs and bound text are both readable by the view inspector.
+-- Keep credentials in the masked editor and only send a value to reset it.
 local function needs_login_view(state: State, m: any, phase: any): any
 	local server = m and m.active_server
 	local busy = phase.busy == true
@@ -207,9 +208,9 @@ local function needs_login_view(state: State, m: any, phase: any): any
 			},
 			not show_key and ui.column {
 				gap = "small",
-				secret_field {
-					id = "login-password",
-					value = state.password,
+				ui.input {
+					secret = true,
+					value = if state.password == "" then "" else nil,
 					placeholder = "Daemon password",
 					change = "password",
 					submit = "submit-password",
@@ -234,9 +235,9 @@ local function needs_login_view(state: State, m: any, phase: any): any
 			},
 			show_key and ui.column {
 				gap = "small",
-				secret_field {
-					id = "login-api-key",
-					value = state.api_key,
+				ui.input {
+					secret = true,
+					value = if state.api_key == "" then "" else nil,
 					placeholder = "mk_…",
 					change = "api-key",
 					submit = "submit-api-key",
@@ -594,6 +595,10 @@ return mod {
 				if not msg.value.connected then return state end
 			end
 			local m = msg.value
+			if not m or not m.phase or m.phase.kind ~= "needs_login" then
+				state.password = ""
+				state.api_key = ""
+			end
 			if state.web_url ~= (m and m.web_url) or state.session_key ~= (m and m.selected_session) then
 				state.share_url = nil
 			end
@@ -615,6 +620,8 @@ return mod {
 		elseif type(msg) == "table" and msg.msg == "api-key" then
 			state.api_key = msg.value or ""
 		elseif type(msg) == "table" and msg.auth_tab then
+			state.password = ""
+			state.api_key = ""
 			state.auth_tab = msg.auth_tab
 		elseif msg == "submit-password" or (type(msg) == "table" and msg.msg == "submit-password") then
 			local pw = state.password
