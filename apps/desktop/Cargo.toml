@@ -40,6 +40,7 @@ path = "../../crates/client/tests/ca_distrust.rs"
 
 [workspace.dependencies]
 anyhow      = "1"
+base64      = "0.22"
 futures     = "0.3"
 gethostname = "1"
 keyring     = "3"
@@ -68,6 +69,7 @@ uuid               = { features = ["v4"], version = "1" }
 
 [dependencies]
 anyhow          = { workspace = true }
+base64          = { workspace = true }
 futures         = { workspace = true }
 gethostname     = { workspace = true }
 moltis-client   = { workspace = true }

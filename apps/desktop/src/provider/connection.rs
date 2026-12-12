@@ -652,6 +652,8 @@ async fn handle_update(
                     .to_string();
                 (key, guard.data_epoch)
             };
+            // Invalidate pending provider forms before the asynchronous reload.
+            ctx.publish();
             let ctx_clone = ctx.clone();
             let client_clone = client.clone();
             tokio::spawn(async move {

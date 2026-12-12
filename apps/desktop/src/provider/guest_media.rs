@@ -46,42 +46,20 @@ pub async fn frame(data: Value) -> Result<Frame> {
 
 #[cfg(unix)]
 fn decode(root: &Path, png: &str) -> Result<Frame> {
-    use std::{
-        fs::{self, OpenOptions},
-        io::{Read, Write},
-        os::unix::fs::OpenOptionsExt,
-        process::{Command, Stdio},
+    use {
+        base64::{Engine, engine::general_purpose::STANDARD},
+        std::{
+            fs::{self, OpenOptions},
+            io::Write,
+            os::unix::fs::OpenOptionsExt,
+        },
     };
-    fs::create_dir_all(root)?;
-    let path = root.join(format!("guest-{}.png", uuid::Uuid::new_v4()));
-    let output = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path)?;
-    let frame = Frame(path);
-    let flag = if cfg!(target_os = "macos") {
-        "-D"
-    } else {
-        "-d"
-    };
-    let mut child = Command::new("/usr/bin/base64")
-        .arg(flag)
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(output)
-        .stderr(Stdio::null())
-        .spawn()?;
-    let sent = child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("No decoder pipe"))?
-        .write_all(png.as_bytes());
-    let exit = child.wait()?;
-    sent?;
-    ensure!(exit.success(), "Invalid screenshot encoding");
-    let mut header = [0; 24];
-    fs::File::open(frame.path())?.read_exact(&mut header)?;
+    let bytes = STANDARD
+        .decode(png)
+        .map_err(|_| anyhow::anyhow!("Invalid screenshot encoding"))?;
+    let header = bytes
+        .get(..24)
+        .ok_or_else(|| anyhow::anyhow!("Truncated PNG"))?;
     ensure!(
         &header[..16] == b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR",
         "Expected a PNG"
@@ -92,6 +70,15 @@ fn decode(root: &Path, png: &str) -> Result<Frame> {
         width > 0 && height > 0 && u64::from(width) * u64::from(height) <= 16_777_216,
         "Invalid guest dimensions"
     );
+    fs::create_dir_all(root)?;
+    let path = root.join(format!("guest-{}.png", uuid::Uuid::new_v4()));
+    let mut output = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)?;
+    let frame = Frame(path);
+    output.write_all(&bytes)?;
     Ok(frame)
 }
 
@@ -190,10 +177,28 @@ mod tests {
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
         )?;
         assert_eq!(frame.path().metadata()?.permissions().mode() & 0o777, 0o600);
+        let bytes = std::fs::read(frame.path())?;
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
         drop(frame);
         assert!(decode(dir.path(), "aGVsbG8=").is_err());
         assert!(decode(dir.path(), "not a frame").is_err());
         assert!(dir.path().read_dir()?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_capture_never_leaves_a_frame() -> anyhow::Result<()> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let root = tempfile::tempdir()?;
+        let mut header = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        assert!(decode(root.path(), &STANDARD.encode(&header)).is_err());
+        for (width, height) in [(0_u32, 1_u32), (1, 0), (4097, 4096), (u32::MAX, u32::MAX)] {
+            header.truncate(16);
+            header.extend(width.to_be_bytes());
+            header.extend(height.to_be_bytes());
+            assert!(decode(root.path(), &STANDARD.encode(&header)).is_err());
+        }
+        assert!(root.path().read_dir()?.next().is_none());
         Ok(())
     }
 }
