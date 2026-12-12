@@ -219,24 +219,33 @@ volume. A conversation is identified by its session key on that server.
 
 ### Review DigitalOcean compute costs
 
-In **Servers → DigitalOcean deployment review**, open the cost review, enter a
-DigitalOcean read token with `sizes:read` and `regions:read`, and choose a
-region and size slug. Desktop checks the current regional availability and
-shows the provider's hourly and monthly USD base rates. The estimate excludes
-additional usage and taxes. Desktop saves the estimate and deployment ID on
-this computer. Reopen the cost review to recover it after restart, or discard
-the estimate to fetch a fresh quote. Desktop stores the review UUID as
-`deployment_id` in `<config_dir>/desktop/digitalocean/review.json`. The
-existing-host connection uses its own server profile ID. The review screen
-cannot order a Droplet. The read token is used for the lookup and is never
-saved in the review or sent to a Moltis server.
+Open **Servers → DigitalOcean deployment review**. Enter a DigitalOcean
+read token with `account:read`, `sizes:read` and `regions:read`, then choose a
+region and size slug. Desktop checks the owner, regional availability and
+hourly and monthly USD base rates. Additional usage and taxes can change the
+bill. This screen cannot order a Droplet.
+
+The saved estimate is shared across windows on this computer. Desktop writes
+the account or team identifier, estimate and deployment UUID to
+`<config_dir>/desktop/digitalocean/review.json`. The existing-host connection
+has its own server profile ID. Desktop never saves the read token in the
+review or sends it to a Moltis server.
+
+Reopen a review to see the historical price. Discard the estimate and look it
+up again for a current price or a different owner. Older estimates without an
+owner remain viewable. Discard leaves a revision marker so a late lookup in
+another window cannot restore the discarded estimate. Cancelling a lookup,
+switching servers or reconnecting clears the token and closes the review.
+Reopen it to see what was saved before the change.
 
 If the saved record indicates a creation request may already have been sent,
 Desktop keeps its original ID and disables discard. Choose **Check for existing
 Droplet** with a token for the original DigitalOcean team or account with
 `account:read`, `droplet:read` and `tag:read`. Desktop saves the Droplet ID
 only when exactly one Droplet has the tag `moltis-<deployment_id>` and matches
-the reviewed size and region. If nothing is visible yet, check again later.
+the reviewed size and region. Even when a saved ID is visible, checking it
+requires a fresh owner and resource match. A conflicting result cannot replace
+the saved ID. If nothing is visible yet, check again later.
 If the results conflict, inspect that tag in DigitalOcean before proceeding.
 Recovery never retries creation. Keep the saved record until the outcome is
 known.

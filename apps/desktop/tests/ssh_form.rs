@@ -88,7 +88,7 @@ fn daemon_buttons_require_and_bind_the_active_local_profile() -> Result<(), Stri
 }
 
 #[test]
-fn server_drafts_survive_refresh_but_clear_on_external_switch() -> Result<(), String> {
+fn ssh_draft_survives_refresh_but_clears_on_external_switch() -> Result<(), String> {
     let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("app");
     let mut workspace = Workspace::open(Roots::new([app]), false);
     let snapshot = |generation, id: &str, connected: bool| {
@@ -110,13 +110,6 @@ fn server_drafts_survive_refresh_but_clear_on_external_switch() -> Result<(), St
         "servers",
         Data::map([("msg", "destination".into()), ("value", "studio".into())]),
     );
-    workspace.send("servers", "servers", "cloud-open".into());
-    workspace.take_outbox();
-    workspace.send(
-        "provider:moltis",
-        "servers",
-        Data::map([("reply", "cloud-review".into()), ("ok", true.into())]),
-    );
     let marker = uuid::Uuid::new_v4().to_string();
     let check = |workspace: &Workspace, expected: &str| -> Result<(), String> {
         let state = workspace
@@ -124,34 +117,23 @@ fn server_drafts_survive_refresh_but_clear_on_external_switch() -> Result<(), St
             .and_then(|slot| slot.state())
             .ok_or("missing state")?
             .map_err(|e| e.to_string())?;
-        for field in ["gateway_key", "cloud_token"] {
-            assert!(
-                state.get(field).and_then(Data::as_str) == Some(expected),
-                "{field}"
-            );
-        }
+        assert!(state.get("gateway_key").and_then(Data::as_str) == Some(expected));
         let view = workspace.view_tree("servers", &|_| true, &|_, _| None)?;
-        for name in ["Verify & Connect", "Look up and save price"] {
-            assert!(
-                view.nodes
-                    .iter()
-                    .any(|node| node.name == name && node.disabled == expected.is_empty()),
-                "{name}"
-            );
-        }
+        assert!(view.nodes.iter().any(|node| node.name == "Verify & Connect" && node.disabled == expected.is_empty()));
         assert!(!view.lines().contains(&marker));
         Ok(())
     };
     for (generation, id, next_generation, next_id) in
         [(1, "first", 2, "first"), (2, "first", 2, "second")]
     {
-        for field in ["gateway-key", "cloud-token"] {
-            workspace.send(
-                "servers",
-                "servers",
-                Data::map([("msg", field.into()), ("value", marker.as_str().into())]),
-            );
-        }
+        workspace.send(
+            "servers",
+            "servers",
+            Data::map([
+                ("msg", "gateway-key".into()),
+                ("value", marker.as_str().into()),
+            ]),
+        );
         workspace.set_host("moltis", snapshot(generation, id, false));
         check(&workspace, &marker)?;
         workspace.set_host("moltis", snapshot(next_generation, next_id, true));

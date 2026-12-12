@@ -61,12 +61,17 @@ impl Owner {
     }
 }
 
-/// Keep the original flat estimate readable. Nest it once a request could be
-/// in flight so an older client cannot mistake a pending purchase for a draft.
+/// Keep legacy flat estimates readable. Distinct shapes keep older readers
+/// from treating owner-bound or submitted records as unowned drafts.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Saved {
+    // Legacy unowned estimates are historical and cannot be reserved.
     Estimate(Review),
+    Quoted {
+        estimate: Review,
+        estimated_for: Owner,
+    },
     Submitted {
         review: Review,
         owner: Owner,
@@ -77,37 +82,81 @@ pub enum Saved {
 impl Saved {
     pub fn review(&self) -> &Review {
         match self {
-            Self::Estimate(review) | Self::Submitted { review, .. } => review,
+            Self::Estimate(review)
+            | Self::Quoted {
+                estimate: review, ..
+            }
+            | Self::Submitted { review, .. } => review,
         }
     }
 }
 
+/// A discarded review must differ from an empty directory even after restart.
+/// Otherwise a lookup started before create + discard could recreate the draft.
+#[derive(Deserialize, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Record {
+    Saved(Saved),
+    Discarded { discarded: Uuid },
+}
+
+pub struct Snapshot {
+    pub revision: Uuid,
+    pub saved: Option<Saved>,
+}
+
 #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
-pub fn load(directory: &Path) -> Result<Option<Saved>, Error> {
+pub fn load(directory: &Path) -> Result<Snapshot, Error> {
     measured!("load", read(directory))
 }
 
-fn read(directory: &Path) -> Result<Option<Saved>, Error> {
+fn read(directory: &Path) -> Result<Snapshot, Error> {
     let bytes = match fs::read(directory.join("review.json")) {
         Ok(bytes) => bytes,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Ok(Snapshot {
+                revision: Uuid::nil(),
+                saved: None,
+            });
+        },
         Err(err) => return Err(err.into()),
     };
-    let saved: Saved = serde_json::from_slice(&bytes).map_err(|_| Error::InvalidRecord)?;
-    let review = saved.review();
-    if review.deployment_id.is_nil() || review.quote.validate().is_err() {
-        return Err(Error::InvalidRecord);
+    match serde_json::from_slice(&bytes).map_err(|_| Error::InvalidRecord)? {
+        Record::Discarded { discarded } if !discarded.is_nil() => Ok(Snapshot {
+            revision: discarded,
+            saved: None,
+        }),
+        Record::Discarded { .. } => Err(Error::InvalidRecord),
+        Record::Saved(saved) => {
+            let review = saved.review();
+            if review.deployment_id.is_nil() || review.quote.validate().is_err() {
+                return Err(Error::InvalidRecord);
+            }
+            if let Saved::Submitted { owner, .. }
+            | Saved::Quoted {
+                estimated_for: owner,
+                ..
+            } = &saved
+            {
+                owner.validate()?;
+            }
+            Ok(Snapshot {
+                revision: review.deployment_id,
+                saved: Some(saved),
+            })
+        },
     }
-    if let Saved::Submitted { owner, .. } = &saved {
-        owner.validate()?;
-    }
-    Ok(Some(saved))
 }
 
-fn update<T>(
-    directory: &Path,
-    change: impl FnOnce(Option<Saved>) -> Result<T, Error>,
-) -> Result<T, Error> {
+/// Acquire only after remote reads. Callers can recheck cancellation after
+/// waiting for other windows and before committing a single mutation.
+pub struct Locked<'a> {
+    directory: &'a Path,
+    _lock: fs::File,
+    snapshot: Snapshot,
+}
+
+pub fn lock(directory: &Path) -> Result<Locked<'_>, Error> {
     fs::create_dir_all(directory)?;
     let lock = fs::OpenOptions::new()
         .read(true)
@@ -116,65 +165,89 @@ fn update<T>(
         .truncate(false)
         .open(directory.join("review.lock"))?;
     lock.lock()?;
-    let result = change(read(directory)?)?;
-    #[cfg(unix)]
-    fs::File::open(directory)?.sync_all()?;
-    Ok(result)
+    Ok(Locked {
+        directory,
+        _lock: lock,
+        snapshot: read(directory)?,
+    })
 }
 
-fn persist(directory: &Path, saved: &Saved) -> Result<(), Error> {
+fn persist(directory: &Path, record: &Record) -> Result<(), Error> {
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    serde_json::to_writer(&mut file, saved).map_err(std::io::Error::other)?;
+    serde_json::to_writer(&mut file, record).map_err(std::io::Error::other)?;
     file.as_file().sync_all()?;
     file.persist(directory.join("review.json"))
         .map_err(|err| err.error)?;
+    #[cfg(unix)]
+    fs::File::open(directory)?.sync_all()?;
     Ok(())
 }
 
-#[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
-pub fn discard(directory: &Path, expected_id: Uuid) -> Result<(), Error> {
-    measured!(
-        "discard",
-        update(directory, |saved| {
-            let review = estimate(saved)?;
-            if review.deployment_id != expected_id {
-                return Err(Error::StaleReview);
-            }
-            fs::remove_file(directory.join("review.json"))?;
-            Ok(())
-        })
-    )
-}
-
-fn estimate(saved: Option<Saved>) -> Result<Review, Error> {
+fn estimate(saved: Option<Saved>) -> Result<(Review, Option<Owner>), Error> {
     match saved {
-        Some(Saved::Estimate(review)) => Ok(review),
+        Some(Saved::Estimate(review)) => Ok((review, None)),
+        Some(Saved::Quoted {
+            estimate,
+            estimated_for,
+        }) => Ok((estimate, Some(estimated_for))),
         Some(Saved::Submitted { .. }) => Err(Error::AlreadySubmitted),
         None => Err(Error::StaleReview),
     }
 }
 
-#[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
-pub fn save(directory: &Path, quote: Quote) -> Result<Saved, Error> {
-    measured!(
-        "save",
-        update(directory, |saved| {
-            quote.validate()?;
-            match saved {
-                Some(Saved::Submitted { .. }) => Err(Error::AlreadySubmitted),
-                Some(Saved::Estimate(review)) if review.quote != quote => Err(Error::StaleReview),
-                Some(existing) => Ok(existing),
-                None => {
-                    let saved = Saved::Estimate(Review {
-                        deployment_id: Uuid::new_v4(),
-                        quote,
-                    });
-                    persist(directory, &saved)?;
+impl Locked<'_> {
+    pub fn discard(self, expected_id: Uuid) -> Result<Snapshot, Error> {
+        let (review, _) = estimate(self.snapshot.saved)?;
+        if review.deployment_id != expected_id {
+            return Err(Error::StaleReview);
+        }
+        let revision = Uuid::new_v4();
+        measured!(
+            "discard",
+            persist(self.directory, &Record::Discarded {
+                discarded: revision
+            })
+        )?;
+        Ok(Snapshot {
+            revision,
+            saved: None,
+        })
+    }
+
+    pub fn save(self, expected_revision: Uuid, owner: Owner, quote: Quote) -> Result<Saved, Error> {
+        quote.validate()?;
+        owner.validate()?;
+        if self.snapshot.revision != expected_revision {
+            return Err(Error::StaleReview);
+        }
+        if let Some(saved) = self.snapshot.saved {
+            return match &saved {
+                Saved::Submitted { .. } => Err(Error::AlreadySubmitted),
+                Saved::Quoted {
+                    estimated_for,
+                    estimate,
+                } if estimated_for == &owner => {
+                    if estimate.quote != quote {
+                        return Err(Error::PriceChanged);
+                    }
                     Ok(saved)
                 },
-            }
-        })
-    )
+                _ => Err(Error::WrongOwner),
+            };
+        }
+        let saved = Saved::Quoted {
+            estimate: Review {
+                deployment_id: Uuid::new_v4(),
+                quote,
+            },
+            estimated_for: owner,
+        };
+        measured!(
+            "save",
+            persist(self.directory, &Record::Saved(saved.clone()))
+        )?;
+        Ok(saved)
+    }
 }
 
 /// Reserve the sole submission after explicit confirmation and a fresh price
@@ -187,66 +260,64 @@ pub fn reserve_submission(
     owner: Owner,
     current: &Quote,
 ) -> Result<String, Error> {
+    let locked = lock(directory)?;
+    let (review, estimated_for) = estimate(locked.snapshot.saved)?;
+    if &review != confirmed {
+        return Err(Error::StaleReview);
+    }
+    if estimated_for.as_ref() != Some(&owner) {
+        return Err(Error::WrongOwner);
+    }
+    if &review.quote != current {
+        return Err(Error::PriceChanged);
+    }
+    let tag = review.tag();
     measured!(
         "reserve",
-        update(directory, |saved| {
-            let review = estimate(saved)?;
-            if &review != confirmed {
-                return Err(Error::StaleReview);
-            }
-            if &review.quote != current {
-                return Err(Error::PriceChanged);
-            }
-            owner.validate()?;
-            let tag = review.tag();
-            persist(directory, &Saved::Submitted {
+        persist(
+            directory,
+            &Record::Saved(Saved::Submitted {
                 review,
                 owner,
-                droplet_id: None,
-            })?;
-            Ok(tag)
-        })
-    )
+                droplet_id: None
+            })
+        )
+    )?;
+    Ok(tag)
 }
 
-/// Compare against the live record after network I/O. A delayed response
-/// cannot retarget a deployment after another window has already recovered it.
-#[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
-pub fn bind(
-    directory: &Path,
-    expected: &Review,
-    account: &Owner,
-    id: NonZeroU64,
-) -> Result<Saved, Error> {
-    measured!(
-        "bind",
-        update(directory, |saved| {
-            let Some(Saved::Submitted {
-                review,
-                owner,
-                droplet_id,
-            }) = saved
-            else {
-                return Err(Error::StaleReview);
-            };
-            if &review != expected {
-                return Err(Error::StaleReview);
-            }
-            if &owner != account {
-                return Err(Error::WrongOwner);
-            }
-            if droplet_id.is_some_and(|known| known != id) {
-                return Err(Error::Conflict);
-            }
-            let saved = Saved::Submitted {
-                review,
-                owner,
-                droplet_id: Some(id),
-            };
-            if droplet_id.is_none() {
-                persist(directory, &saved)?;
-            }
-            Ok(saved)
-        })
-    )
+impl Locked<'_> {
+    /// Never replace the ID if another window recovered first.
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
+    pub fn bind(self, expected: &Review, account: &Owner, id: NonZeroU64) -> Result<Saved, Error> {
+        let Some(Saved::Submitted {
+            review,
+            owner,
+            droplet_id,
+        }) = self.snapshot.saved
+        else {
+            return Err(Error::StaleReview);
+        };
+        if &review != expected {
+            return Err(Error::StaleReview);
+        }
+        if &owner != account {
+            return Err(Error::WrongOwner);
+        }
+        if droplet_id.is_some_and(|known| known != id) {
+            return Err(Error::Conflict);
+        }
+        let saved = Saved::Submitted {
+            review,
+            owner,
+            droplet_id: Some(id),
+        };
+        if droplet_id.is_none() {
+            measured!(
+                "bind",
+                persist(self.directory, &Record::Saved(saved.clone()))
+            )?;
+        }
+        Ok(saved)
+    }
 }

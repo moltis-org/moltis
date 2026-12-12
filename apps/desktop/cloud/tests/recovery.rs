@@ -5,7 +5,7 @@ use std::{fs, num::NonZeroU64, path::Path, process::Command, thread};
 use {
     moltis_desktop_cloud::{
         error::Error,
-        review::{Owner, Quote, Saved, bind, discard, load, reserve_submission, save},
+        review::{Owner, Quote, Saved, load, lock, reserve_submission},
     },
     uuid::Uuid,
 };
@@ -23,34 +23,81 @@ fn owner() -> Owner {
     Owner::Team("team-a".into())
 }
 
+fn save(dir: &Path, quote: Quote) -> Result<Saved, Error> {
+    let revision = load(dir)?.revision;
+    lock(dir)?.save(revision, owner(), quote)
+}
+
 #[test]
 fn concurrent_reviews_resume_one_durable_identity() -> Result<(), Box<dyn std::error::Error>> {
     let temp = tempfile::tempdir()?;
     let dir = temp.path();
-    let ids = thread::scope(|scope| {
+    let initial = load(dir)?.revision;
+    let jobs = thread::scope(|scope| {
         let jobs: Vec<_> = (0..8)
-            .map(|_| scope.spawn(|| save(dir, quote()).map(|s| s.review().deployment_id)))
+            .map(|_| scope.spawn(|| lock(dir)?.save(initial, owner(), quote())))
             .collect();
         jobs.into_iter()
             .map(|job| job.join().unwrap())
-            .collect::<Result<Vec<_>, _>>()
-    })?;
-    let saved = load(dir)?.unwrap();
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(jobs.iter().filter(|j| j.is_ok()).count(), 1);
+    assert_eq!(
+        jobs.iter()
+            .filter(|j| matches!(j, Err(Error::StaleReview)))
+            .count(),
+        7
+    );
+    let saved = load(dir)?.saved.unwrap();
     let id = saved.review().deployment_id;
-    assert!(ids.iter().all(|other| *other == id));
+    assert_eq!(save(dir, quote())?.review(), saved.review());
     assert!(matches!(
         save(dir, Quote {
             monthly_usd: 7.0,
             ..quote()
         }),
-        Err(Error::StaleReview)
+        Err(Error::PriceChanged)
     ));
     assert!(matches!(
-        discard(dir, Uuid::new_v4()),
+        lock(dir)?.discard(Uuid::new_v4()),
         Err(Error::StaleReview)
     ));
-    discard(dir, id)?;
+    lock(dir)?.discard(id)?;
     assert_ne!(save(dir, quote())?.review().deployment_id, id);
+    Ok(())
+}
+
+#[test]
+fn discard_invalidates_empty_and_existing_lookups_across_restart()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let empty = load(dir)?.revision;
+    let saved = save(dir, quote())?;
+    let id = saved.review().deployment_id;
+    let identical_other = Owner::User("team-a".into());
+    assert!(matches!(
+        lock(dir)?.save(id, identical_other.clone(), quote()),
+        Err(Error::WrongOwner)
+    ));
+    assert!(matches!(
+        reserve_submission(dir, saved.review(), identical_other, &quote()),
+        Err(Error::WrongOwner)
+    ));
+    let discarded = lock(dir)?.discard(id)?;
+    let tombstone = fs::read(dir.join("review.json"))?;
+    for revision in [empty, id] {
+        assert!(matches!(
+            lock(dir)?.save(revision, owner(), quote()),
+            Err(Error::StaleReview)
+        ));
+        assert_eq!(fs::read(dir.join("review.json"))?, tombstone);
+    }
+    assert!(load(dir)?.saved.is_none());
+    assert_eq!(load(dir)?.revision, discarded.revision);
+    let recreated = lock(dir)?.save(discarded.revision, owner(), quote())?;
+    assert_ne!(recreated.review().deployment_id, id);
+    assert!(matches!(lock(dir)?.discard(id), Err(Error::StaleReview)));
     Ok(())
 }
 
@@ -93,27 +140,27 @@ fn only_one_submitter_wins_and_old_windows_cannot_retarget_it()
         assert_eq!(winners, 1);
     });
     assert!(matches!(
-        discard(dir, review.deployment_id),
+        lock(dir)?.discard(review.deployment_id),
         Err(Error::AlreadySubmitted)
     ));
     assert!(matches!(save(dir, quote()), Err(Error::AlreadySubmitted)));
     let id = NonZeroU64::new(123).unwrap();
     assert!(matches!(
-        bind(dir, review, &Owner::User("team-a".into()), id),
+        lock(dir)?.bind(review, &Owner::User("team-a".into()), id),
         Err(Error::WrongOwner)
     ));
     assert!(matches!(
-        bind(dir, &stale, &owner(), id),
+        lock(dir)?.bind(&stale, &owner(), id),
         Err(Error::StaleReview)
     ));
-    bind(dir, review, &owner(), id)?;
-    bind(dir, review, &owner(), id)?;
+    lock(dir)?.bind(review, &owner(), id)?;
+    lock(dir)?.bind(review, &owner(), id)?;
     assert!(matches!(
-        bind(dir, review, &owner(), NonZeroU64::new(456).unwrap()),
+        lock(dir)?.bind(review, &owner(), NonZeroU64::new(456).unwrap()),
         Err(Error::Conflict)
     ));
     assert!(
-        matches!(load(dir)?, Some(Saved::Submitted { droplet_id: Some(actual), .. }) if actual == id)
+        matches!(load(dir)?.saved, Some(Saved::Submitted { droplet_id: Some(actual), .. }) if actual == id)
     );
     assert!(matches!(
         reserve_submission(dir, review, owner(), &quote()),
@@ -128,7 +175,7 @@ fn interruption_after_reservation_survives_process_exit() -> Result<(), Box<dyn 
     const CHILD_DIR: &str = "MOLTIS_CLOUD_TEST_SUBMISSION_DIR";
     if let Some(path) = std::env::var_os(CHILD_DIR) {
         let dir = Path::new(&path);
-        let saved = load(dir)?.unwrap();
+        let saved = load(dir)?.saved.unwrap();
         reserve_submission(dir, saved.review(), owner(), &quote())?;
         // Simulate the creator exiting before a provider response is recorded.
         std::process::exit(42);
@@ -144,7 +191,7 @@ fn interruption_after_reservation_survives_process_exit() -> Result<(), Box<dyn 
         .env(CHILD_DIR, dir)
         .status()?;
     assert_eq!(result.code(), Some(42));
-    let resumed = load(dir)?.unwrap();
+    let resumed = load(dir)?.saved.unwrap();
     assert_eq!(resumed.review(), original.review());
     assert!(matches!(resumed, Saved::Submitted {
         droplet_id: None,
@@ -170,7 +217,7 @@ fn interruption_after_reservation_survives_process_exit() -> Result<(), Box<dyn 
         fs::write(&path, &bytes)?;
         assert!(matches!(save(dir, quote()), Err(Error::InvalidRecord)));
         assert!(matches!(
-            discard(dir, original.review().deployment_id),
+            lock(dir).and_then(|current| current.discard(original.review().deployment_id)),
             Err(Error::InvalidRecord)
         ));
         assert_eq!(fs::read(&path)?, bytes);
@@ -185,8 +232,13 @@ fn old_estimate_loads_and_invalid_records_fail_closed() -> Result<(), Box<dyn st
     let path = dir.join("review.json");
     let legacy = serde_json::json!({"deployment_id": Uuid::new_v4(), "quote": quote()});
     fs::write(&path, serde_json::to_vec(&legacy)?)?;
-    let saved = save(dir, quote())?;
+    let saved = load(dir)?.saved.unwrap();
     assert_eq!(serde_json::to_value(&saved)?, legacy);
+    assert!(matches!(
+        reserve_submission(dir, saved.review(), owner(), &quote()),
+        Err(Error::WrongOwner)
+    ));
+    assert!(matches!(save(dir, quote()), Err(Error::WrongOwner)));
     for bad in [
         "incomplete".into(),
         legacy

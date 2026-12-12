@@ -142,6 +142,7 @@ pub struct ProviderState {
     pub seq: u64,
     pub generation: u64,
     pub data_epoch: u64,
+    pub(crate) cloud_tickets: crate::provider::cloud::Tickets,
     pub toast: Option<String>,
 }
 
@@ -183,12 +184,14 @@ impl ProviderState {
             seq: 0,
             generation: 0,
             data_epoch: 0,
+            cloud_tickets: Default::default(),
             toast: None,
         }
     }
 
     pub fn invalidate_data(&mut self) {
         self.data_epoch += 1;
+        self.cloud_tickets = Default::default();
         self.transcripts.invalidate();
     }
 
@@ -396,6 +399,7 @@ impl ProviderState {
         json!({
             "mode": self.mode.as_str(),
             "generation": self.generation,
+            "data_epoch": self.data_epoch,
             "demo": self.demo,
             "allows_local": self.mode.allows_local_daemon(),
             "supports_ssh": cfg!(feature = "ssh"),

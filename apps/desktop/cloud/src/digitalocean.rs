@@ -110,11 +110,32 @@ impl Catalog {
 }
 
 #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
-pub async fn quote(token: &SecretString, size: &str, region: &str) -> Result<Quote, Error> {
+pub async fn quote(
+    token: &SecretString,
+    size: &str,
+    region: &str,
+) -> Result<(Owner, Quote), Error> {
     measured!(
         "quote",
-        async { quote_from(&client()?, API, token, size, region).await }.await
+        async { price_from(&client()?, API, token, size, region).await }.await
     )
+}
+
+async fn owner_from(client: &Client, api: &str, token: &SecretString) -> Result<Owner, Error> {
+    let identity: AccountResponse =
+        fetch(client, request(client, token, format!("{api}/account"))?).await?;
+    identity.account.owner()
+}
+
+async fn price_from(
+    client: &Client,
+    api: &str,
+    token: &SecretString,
+    size: &str,
+    region: &str,
+) -> Result<(Owner, Quote), Error> {
+    let owner = owner_from(client, api, token).await?;
+    Ok((owner, quote_from(client, api, token, size, region).await?))
 }
 
 #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
@@ -196,29 +217,40 @@ impl Matches {
     }
 }
 
-/// Resolve an uncertain submission using the original team and deployment tag.
-/// No match, pagination, or multiple matches must never authorize another POST.
+/// Always recheck the account and unique tagged resource, even for a
+/// previously bound record. A historical ID alone is not authorization.
 #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
 pub async fn lookup(
     token: &SecretString,
     review: &Review,
     expected: &Owner,
-) -> Result<NonZeroU64, Error> {
+    bound: Option<NonZeroU64>,
+) -> Result<(Owner, NonZeroU64), Error> {
     measured!(
         "lookup",
-        async {
-            let client = client()?;
-            let identity: AccountResponse =
-                fetch(&client, request(&client, token, format!("{API}/account"))?).await?;
-            if &identity.account.owner()? != expected {
-                return Err(Error::WrongOwner);
-            }
-            let path = format!("{API}/droplets?tag_name={}&per_page=2", review.tag());
-            let matches: Matches = fetch(&client, request(&client, token, path)?).await?;
-            matches.unique(review)
-        }
-        .await
+        async { lookup_from(&client()?, API, token, review, expected, bound).await }.await
     )
+}
+
+async fn lookup_from(
+    client: &Client,
+    api: &str,
+    token: &SecretString,
+    review: &Review,
+    expected: &Owner,
+    bound: Option<NonZeroU64>,
+) -> Result<(Owner, NonZeroU64), Error> {
+    let owner = owner_from(client, api, token).await?;
+    if &owner != expected {
+        return Err(Error::WrongOwner);
+    }
+    let path = format!("{api}/droplets?tag_name={}&per_page=2", review.tag());
+    let matches: Matches = fetch(client, request(client, token, path)?).await?;
+    let id = matches.unique(review)?;
+    if bound.is_some_and(|known| known != id) {
+        return Err(Error::Conflict);
+    }
+    Ok((owner, id))
 }
 
 #[cfg(test)]
@@ -228,7 +260,8 @@ mod tests {
     use {
         crate::{
             digitalocean::{
-                API, Account, Catalog, Matches, Page, check_status, client, quote_from,
+                API, Account, Catalog, Matches, Page, check_status, client, lookup_from,
+                price_from, quote_from,
             },
             error::Error,
             review::{Owner, Quote, Review},
@@ -240,7 +273,10 @@ mod tests {
 
     // Serve fixed HTTP responses over a real socket, exercising reqwest's
     // request serialization, response decoding and the complete page loop.
-    async fn lookup_pages(responses: &[(u16, &str)]) -> Result<Quote, Error> {
+    async fn exchange<T>(
+        responses: &[(String, u16, &str)],
+        read: impl AsyncFnOnce(&reqwest::Client, &str, &SecretString) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         use tokio::{
             io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
             net::TcpListener,
@@ -251,10 +287,10 @@ mod tests {
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let token = SecretString::new("fixture".into());
         let serve = async {
-            for (index, (status, body)) in responses.iter().enumerate() {
+            for (route, status, body) in responses {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut lines = BufReader::new(&mut socket).lines();
-                let path = format!("GET /v2/sizes?page={}&per_page=200 HTTP/1.1", index + 1);
+                let path = format!("GET /v2/{route} HTTP/1.1");
                 assert_eq!(lines.next_line().await.unwrap().unwrap(), path);
                 let mut authorized = false;
                 while let Some(line) = lines.next_line().await.unwrap() {
@@ -272,11 +308,79 @@ mod tests {
             }
         };
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let (result, ()) = tokio::join!(quote_from(&http, &api, &token, "s", "nyc3"), serve);
+            let (result, ()) = tokio::join!(read(&http, &api, &token), serve);
             result
         })
         .await
         .unwrap()
+    }
+
+    async fn lookup_pages(responses: &[(u16, &str)]) -> Result<Quote, Error> {
+        let pages: Vec<_> = responses
+            .iter()
+            .enumerate()
+            .map(|(i, (status, body))| {
+                (format!("sizes?page={}&per_page=200", i + 1), *status, *body)
+            })
+            .collect();
+        exchange(&pages, async |http, api, token| {
+            quote_from(http, api, token, "s", "nyc3").await
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn bound_recovery_rechecks_owner_and_exact_resource_over_http() -> Result<(), Error> {
+        let team = r#"{"account":{"uuid":"user","team":{"uuid":"same"}}}"#;
+        let user = r#"{"account":{"uuid":"same"}}"#;
+        let size = r#"{"meta":{"total":1},"sizes":[{"slug":"s","regions":["nyc3"],"available":true,"price_hourly":0.01,"price_monthly":6}]}"#;
+        let prices = async |account: &str| {
+            exchange(
+                &[
+                    ("account".into(), 200, account),
+                    ("sizes?page=1&per_page=200".into(), 200, size),
+                ],
+                async |http, api, token| price_from(http, api, token, "s", "nyc3").await,
+            )
+            .await
+        };
+        let (owner, quote) = prices(team).await?;
+        let (another, identical) = prices(user).await?;
+        assert_eq!(identical, quote);
+        assert!(owner != another);
+        let review = Review {
+            deployment_id: Uuid::new_v4(),
+            quote,
+        };
+        let bound = std::num::NonZeroU64::new(42);
+        let recover = async |http: &reqwest::Client, api: &str, token: &SecretString| {
+            lookup_from(http, api, token, &review, &owner, bound).await
+        };
+        assert!(matches!(
+            exchange(&[("account".into(), 200, user)], recover).await,
+            Err(Error::WrongOwner)
+        ));
+        assert!(matches!(
+            exchange(&[("account".into(), 403, "denied")], recover).await,
+            Err(Error::Denied)
+        ));
+        for id in [42, 43] {
+            let route = format!("droplets?tag_name={}&per_page=2", review.tag());
+            let body=serde_json::json!({"meta":{"total":1},"droplets":[{"id":id,"tags":[review.tag()],"region":{"slug":"nyc3"},"size_slug":"s"}]}).to_string();
+            let result = exchange(
+                &[("account".into(), 200, team), (route, 200, &body)],
+                recover,
+            )
+            .await;
+            if id == 42 {
+                let (verified, actual) = result?;
+                assert!(verified == owner);
+                assert_eq!(Some(actual), bound);
+            } else {
+                assert!(matches!(result, Err(Error::Conflict)));
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

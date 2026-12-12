@@ -11,6 +11,11 @@ type Review = {
 type State = {
 	generation: number?,
 	active_id: string?,
+	connected: boolean?,
+	data_epoch: number?,
+	cloud_serial: number,
+	cloud_ticket: string?,
+	cloud_revision: string?,
 	cloud_open: boolean,
 	cloud_busy: boolean,
 	cloud_token: string,
@@ -29,6 +34,21 @@ type State = {
 	error: string?,
 	server_error: string?,
 }
+
+local function context(state: State): any
+	return { generation = state.generation, server_id = state.active_id, data_epoch = state.data_epoch, connected = state.connected }
+end
+
+local function reset_cloud(state: State)
+	state.cloud_serial += 1
+	state.cloud_open = false
+	state.cloud_busy = false
+	state.cloud_token = ""
+	state.cloud_ticket = nil
+	state.cloud_revision = nil
+	state.cloud_review = nil
+	state.cloud_error = nil
+end
 
 return mod {
 	title = "Servers",
@@ -58,6 +78,7 @@ return mod {
 
 	init = function(): State
 		return {
+			cloud_serial = 0,
 			cloud_open = false,
 			cloud_busy = false,
 			cloud_token = "",
@@ -79,40 +100,74 @@ return mod {
 		if type(msg) == "table" and msg.topic == "provider/moltis" then
 			local generation = msg.value and msg.value.generation
 			local active_id = msg.value and msg.value.active_server and msg.value.active_server.id
+			local connected = msg.value and msg.value.connected == true
+			local epoch = msg.value and msg.value.data_epoch
 			if generation ~= state.generation or active_id ~= state.active_id then
 				state.gateway_key = ""
-				state.cloud_token = ""
+			end
+			if generation ~= state.generation or active_id ~= state.active_id
+				or connected ~= state.connected or epoch ~= state.data_epoch then
+				reset_cloud(state)
 				state.generation = generation
 				state.active_id = active_id
+				state.connected = connected
+				state.data_epoch = epoch
 			end
-		elseif msg == "cloud-open" or msg == "cloud-quote" or msg == "cloud-discard" or msg == "cloud-recover" then
-			if state.cloud_busy then return state end
-			local request: any = { action = "open" }
-			if msg == "cloud-quote" then
-				request = { action = "quote", token = state.cloud_token, size = state.cloud_size, region = state.cloud_region }
-			elseif msg == "cloud-recover" and state.cloud_review then
-				request = { action = "recover", deployment_id = state.cloud_review.deployment_id, token = state.cloud_token }
-			elseif msg == "cloud-discard" and state.cloud_review then
-				request = { action = "discard", deployment_id = state.cloud_review.deployment_id }
+		elseif type(msg) == "table" and msg.cloud_action then
+			if msg.serial ~= state.cloud_serial then return state end
+			local action = msg.cloud_action
+			local request: any = { action = action, context = context(state), ticket = state.cloud_ticket }
+			if action == "cancel" then
+				reset_cloud(state)
+				if not request.ticket then return state end
+			elseif state.cloud_busy then
+				return state
+			elseif action == "open" then
+				if state.cloud_open then return state end
+			elseif not request.ticket then
+				return state
+			elseif action == "quote" and not state.cloud_review and state.cloud_token ~= "" then
+				request.token = state.cloud_token
+				request.size = state.cloud_size
+				request.region = state.cloud_region
+				request.revision = state.cloud_revision
+			elseif action == "recover" and state.cloud_review and state.cloud_review.submitted and state.cloud_token ~= "" then
+				request.deployment_id = state.cloud_review.deployment_id
+				request.token = state.cloud_token
+			elseif action == "discard" and state.cloud_review and not state.cloud_review.submitted then
+				request.deployment_id = state.cloud_review.deployment_id
+			else
+				return state
 			end
-			state.cloud_token = ""
-			state.cloud_open = true
-			state.cloud_busy = true
-			state.cloud_error = nil
+			if action ~= "cancel" then
+				state.cloud_serial += 1
+				state.cloud_token = ""
+				state.cloud_open = true
+				state.cloud_busy = true
+				state.cloud_error = nil
+			end
+			request.serial = state.cloud_serial
 			return state, { { to = "provider:moltis", msg = { cloud_review = request } } }
 		elseif type(msg) == "table" and msg.reply == "cloud-review" then
-			state.cloud_busy = false
-			if msg.ok then
+			local target = msg.context
+			if not state.cloud_busy or msg.serial ~= state.cloud_serial or type(target) ~= "table"
+				or target.server_id ~= state.active_id or target.generation ~= state.generation
+				or target.data_epoch ~= state.data_epoch or target.connected ~= state.connected then
+				return state
+			end
+			reset_cloud(state)
+			if msg.ok and msg.ticket and msg.revision then
+				state.cloud_open = true
+				state.cloud_ticket = msg.ticket
+				state.cloud_revision = msg.revision
 				state.cloud_review = msg.data
 			else
 				state.cloud_error = msg.error or "Could not open deployment review"
 			end
-		elseif type(msg) == "table" and msg.msg == "cloud-token" then
-			state.cloud_token = msg.value or ""
-		elseif type(msg) == "table" and msg.msg == "cloud-size" then
-			state.cloud_size = msg.value or ""
-		elseif type(msg) == "table" and msg.msg == "cloud-region" then
-			state.cloud_region = msg.value or ""
+		elseif type(msg) == "table" and msg.serial == state.cloud_serial and state.cloud_ticket and not state.cloud_busy then
+			if msg.msg == "cloud-token" then state.cloud_token = msg.value or ""
+			elseif msg.msg == "cloud-size" then state.cloud_size = msg.value or ""
+			elseif msg.msg == "cloud-region" then state.cloud_region = msg.value or "" end
 		elseif type(msg) == "table" and msg.kind then
 			if state.adding then return state end
 			state.gateway_key = ""
@@ -208,6 +263,9 @@ return mod {
 
 	view = function(state: State, app: any)
 		local m = app.moltis
+		local function cloud(action: string): any
+			return { cloud_action = action, serial = state.cloud_serial }
+		end
 		local servers = (m and m.servers) or {}
 		local active = m and m.active_server
 		local active_id = active and active.id
@@ -396,34 +454,35 @@ return mod {
 			ui.column {
 				class = "srv-form",
 				ui.text { "DigitalOcean deployment review", weight = "semibold" },
-				(not state.cloud_open or state.cloud_error) and ui.button { "Open saved review", msg = "cloud-open", disabled = state.cloud_busy },
+				(not state.cloud_open or state.cloud_error) and ui.button { "Open saved review", msg = cloud("open"), disabled = state.cloud_busy },
+				state.cloud_open and ui.button { if state.cloud_busy then "Cancel lookup" else "Close review", msg = cloud("cancel") },
 				state.cloud_busy and ui.text { "Loading deployment review…" },
 				state.cloud_open and not state.cloud_busy and not state.cloud_review and ui.column {
 					gap = "small",
-					ui.text { "Look up current prices with a token scoped to sizes:read and regions:read. Reviewing a size is free.", wrap = true },
+					ui.text { "Look up current prices with a token scoped to account:read, sizes:read and regions:read. Reviewing a size is free.", wrap = true },
 					-- Let the masked editor own live text. An id or a bound secret
 					-- value also exposes that text through Moonframe's view tree.
-					ui.input { secret = true, value = if state.cloud_token == "" then "" else nil, placeholder = "DigitalOcean read token", change = "cloud-token" },
+					ui.input { secret = true, value = if state.cloud_token == "" then "" else nil, placeholder = "DigitalOcean read token", change = { msg = "cloud-token", serial = state.cloud_serial } },
 					ui.text { "Region" },
-					ui.input { id = "cloud-region", value = state.cloud_region, change = "cloud-region" },
+					ui.input { id = "cloud-region", value = state.cloud_region, change = { msg = "cloud-region", serial = state.cloud_serial } },
 					ui.text { "Droplet size" },
-					ui.input { id = "cloud-size", value = state.cloud_size, change = "cloud-size" },
-					ui.button { "Look up and save price", msg = "cloud-quote", disabled = state.cloud_token == "" or state.cloud_region == "" or state.cloud_size == "" },
+					ui.input { id = "cloud-size", value = state.cloud_size, change = { msg = "cloud-size", serial = state.cloud_serial } },
+					ui.button { "Look up and save price", msg = cloud("quote"), disabled = state.cloud_token == "" or state.cloud_region == "" or state.cloud_size == "" },
 				},
-				state.cloud_review and ui.column {
+				state.cloud_review and not state.cloud_busy and ui.column {
 					gap = "small",
 					ui.text { state.cloud_review.quote.size .. " in " .. state.cloud_review.quote.region },
 					ui.text { string.format("Base compute estimate: $%g/hour, $%g/month (USD)", state.cloud_review.quote.hourly_usd, state.cloud_review.quote.monthly_usd), wrap = true },
-					not state.cloud_review.submitted and ui.text { "Saved estimate. Additional usage and taxes may apply. No Droplet has been ordered.", wrap = true },
+					not state.cloud_review.submitted and ui.text { "Saved estimate only. Prices can change. Additional usage and taxes may apply. No Droplet has been ordered.", wrap = true },
 					ui.text { "Deployment ID: " .. state.cloud_review.deployment_id, size = "small" },
-					not state.cloud_review.submitted and ui.button { "Discard estimate", msg = "cloud-discard", disabled = state.cloud_busy },
+					not state.cloud_review.submitted and ui.button { "Discard estimate", msg = cloud("discard"), disabled = state.cloud_busy },
 					state.cloud_review.droplet_id and ui.text { "Droplet ID: " .. state.cloud_review.droplet_id },
-					state.cloud_review.submitted and not state.cloud_review.droplet_id and ui.column {
+					state.cloud_review.submitted and ui.column {
 						gap = "small",
-						ui.text { "The creation request may have reached DigitalOcean. Check the original account for this deployment before ordering another server.", wrap = true },
+						ui.text { if state.cloud_review.droplet_id then "Saved ID only. Check the original account to verify this Droplet again." else "The creation request may have reached DigitalOcean. Check the original account for this deployment.", wrap = true },
 						ui.text { "Use a token with account:read, droplet:read and tag:read.", wrap = true },
-						ui.input { secret = true, value = if state.cloud_token == "" then "" else nil, placeholder = "DigitalOcean read token", change = "cloud-token" },
-						ui.button { "Check for existing Droplet", msg = "cloud-recover", disabled = state.cloud_busy or state.cloud_token == "" },
+						ui.input { secret = true, value = if state.cloud_token == "" then "" else nil, placeholder = "DigitalOcean read token", change = { msg = "cloud-token", serial = state.cloud_serial } },
+						ui.button { "Check for existing Droplet", msg = cloud("recover"), disabled = state.cloud_busy or state.cloud_token == "" },
 					},
 				},
 				state.cloud_error and ui.text { state.cloud_error, wrap = true },
