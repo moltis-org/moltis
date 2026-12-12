@@ -300,3 +300,11 @@ Clear the service worker registration:
 2. Go to Application > Service Workers
 3. Click "Unregister" on the moltis service worker
 4. Reload the page
+
+## Native iOS app
+
+The native Moltis app connects to a saved gateway over GraphQL and WebSocket. Enable GraphQL on that gateway. Open the sessions drawer and tap the server name to switch hosts. Each saved server remembers its own last conversation. After a connection drops, the app reloads that conversation from the server. It does not automatically resend an interrupted message.
+
+Pending commands appear in the conversation that requested them. Review the command and choose **Allow once** or **Deny**. A saved API key needs the `operator.approvals` scope. Sign in again with a password or passkey to create a key with this scope, or supply an appropriately scoped API key.
+
+In the native app’s Settings, turn on **Reply and approval notifications**. Tapping one opens its saved server and session. These local notifications depend on the app receiving a gateway event. The installed web app’s push notifications, described above, can also arrive while that app is suspended.

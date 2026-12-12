@@ -22,6 +22,7 @@ enum ChatMessageRole: String, Codable {
 
 struct ChatMessage: Identifiable, Equatable {
     let id: UUID
+    let runID: String?
     var role: ChatMessageRole
     var text: String
     let createdAt: Date
@@ -34,6 +35,7 @@ struct ChatMessage: Identifiable, Equatable {
 
     init(
         id: UUID = UUID(),
+        runID: String? = nil,
         role: ChatMessageRole,
         text: String,
         createdAt: Date = Date(),
@@ -45,6 +47,7 @@ struct ChatMessage: Identifiable, Equatable {
         durationMs: Int? = nil
     ) {
         self.id = id
+        self.runID = runID
         self.role = role
         self.text = text
         self.createdAt = createdAt

@@ -215,7 +215,6 @@ actor MoltisWSClient {
     // MARK: - Receive loop
 
     private func receiveLoop(on webSocketTask: URLSessionWebSocketTask) async {
-
         while !Task.isCancelled {
             do {
                 let message = try await webSocketTask.receive()
@@ -279,7 +278,7 @@ actor MoltisWSClient {
                 // Handle tick (heartbeat)
                 if eventName == "tick" { return }
 
-                if eventName == "chat" {
+                if eventName == "chat" || eventName == "exec.approval.requested" {
                     guard let payloadValue = frame.payload else { return }
                     let payloadData = try JSONEncoder().encode(payloadValue)
                     let chatPayload = try JSONDecoder().decode(
@@ -303,12 +302,7 @@ actor MoltisWSClient {
                 break
             }
         } catch {
-            let preview = text.prefix(300)
-            if let decodingError = error as? DecodingError {
-                logger.warning("Failed to decode message: \(decodingError) raw=\(preview, privacy: .public)")
-            } else {
-                logger.warning("Failed to decode message: \(error.localizedDescription) raw=\(preview, privacy: .public)")
-            }
+            logger.warning("Could not decode WebSocket frame: \(error.localizedDescription)")
         }
     }
 

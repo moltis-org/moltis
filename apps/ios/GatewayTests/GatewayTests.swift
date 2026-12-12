@@ -24,11 +24,71 @@ final class GatewayTests: XCTestCase {
         XCTAssertTrue(first.chatStore.sessionReady)
         let sessions = try await first.graphqlClient.fetchSessions()
         XCTAssertTrue(sessions.contains { $0.key == key })
+        let command = "printf ios-session-test"
+        let turn = "/sh " + command
+        first.chatStore.draftMessage = turn
+        await first.chatStore.sendMessage()
+        let deadline = ContinuousClock.now + .seconds(10)
+        while first.approvals.requests.isEmpty, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let approval = try XCTUnwrap(first.approvals.requests.first)
+        XCTAssertEqual(approval.command, command)
+        XCTAssertEqual(approval.sessionKey, key)
+        // Lose the first connection while the gateway is waiting for a decision.
         await first.disconnect()
 
         let second = ConnectionStore()
         await second.connect(to: server, authManager: AuthManager())
         try await waitForSession(key, in: second)
+        await second.approvals.refresh()
+        let recovered = try XCTUnwrap(second.approvals.requests.first)
+        XCTAssertEqual(recovered, approval)
+        await second.approvals.resolve(recovered, decision: .approved)
+        XCTAssertTrue(second.approvals.requests.isEmpty)
+        let completion = ContinuousClock.now + .seconds(8)
+        var stdout: String?
+        while stdout == nil, ContinuousClock.now < completion {
+            let history = try await second.wsClient.send(
+                method: "chat.history", params: ["sessionKey": AnyCodable(key)]
+            )
+            let rows = try XCTUnwrap(history.payload?.value as? [[String: Any]])
+            stdout = rows.compactMap { ($0["result"] as? [String: Any])?["stdout"] as? String }.last
+            if stdout == nil { try await Task.sleep(for: .milliseconds(50)) }
+        }
+        XCTAssertEqual(stdout, "ios-session-test")
+        XCTAssertEqual(second.chatStore.messages.filter { $0.role == .user && $0.text == turn }.count, 1)
+        // Restart the actual gateway under the open socket. Keep the same client alive.
+        let restartPort = try XCTUnwrap(environment["MOLTIS_RESTART_PORT"].flatMap(UInt16.init))
+        let control = try XCTUnwrap(URL(string: "http://127.0.0.1:\(restartPort)/restart"))
+        let previous = await second.wsClient.connectedServer?.server?.connId
+        XCTAssertNotNil(previous)
+        var restart = URLRequest(url: control)
+        restart.httpMethod = "POST"
+        let (_, response) = try await URLSession.shared.data(for: restart)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 204)
+        let recovery = ContinuousClock.now + .seconds(20)
+        while ContinuousClock.now < recovery {
+            let current = await second.wsClient.connectedServer?.server?.connId
+            if current != nil, current != previous, second.chatStore.sessionReady { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let current = await second.wsClient.connectedServer?.server?.connId
+        XCTAssertNotNil(current)
+        XCTAssertNotEqual(previous, current)
+        try await waitForSession(key, in: second)
+        XCTAssertEqual(second.chatStore.messages.filter { $0.role == .user && $0.text == turn }.count, 1)
+
+        second.chatStore.draftMessage = "/sh printf second-approval"
+        await second.chatStore.sendMessage()
+        let secondDeadline = ContinuousClock.now + .seconds(8)
+        while second.approvals.requests.isEmpty, ContinuousClock.now < secondDeadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let next = try XCTUnwrap(second.approvals.requests.first)
+        XCTAssertEqual(next.command, "printf second-approval")
+        await second.approvals.resolve(next, decision: .denied)
+        XCTAssertTrue(second.approvals.requests.isEmpty)
         let other = SavedSessionSelection(serverID: UUID())
         XCTAssertEqual(other.key, "main")
         await second.disconnect()

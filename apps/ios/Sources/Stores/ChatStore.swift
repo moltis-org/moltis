@@ -8,7 +8,7 @@ final class ChatStore: ObservableObject {
     @Published var activeToolCalls: [ToolCallInfo] = []
     @Published private(set) var currentSessionKey: String = "main"
     @Published private(set) var sessionReady = false
-    private var selectionRevision = UUID()
+    private(set) var selectionRevision = UUID()
     var selection: SavedSessionSelection?
     @Published var draftMessage = ""
     @Published var currentThinkingText: String?
@@ -44,7 +44,12 @@ final class ChatStore: ObservableObject {
                 "text": AnyCodable(text),
                 "sessionKey": AnyCodable(currentSessionKey)
             ]
-            _ = try await wsClient.send(method: "chat.send", params: params)
+            let response = try await wsClient.send(method: "chat.send", params: params)
+            if revision == selectionRevision,
+               let result = response.payload?.value as? [String: Any],
+               let runID = result["runId"] as? String {
+                recordUserMessage(text, runID: runID)
+            }
         } catch {
             guard revision == selectionRevision else { return }
             logger.error("Failed to send message: \(error.localizedDescription)")
@@ -55,6 +60,7 @@ final class ChatStore: ObservableObject {
 
     func abortGeneration() async {
         guard let wsClient = connectionStore?.wsClient else { return }
+        let revision = selectionRevision
         do {
             let params: [String: AnyCodable] = [
                 "sessionKey": AnyCodable(currentSessionKey)
@@ -63,11 +69,21 @@ final class ChatStore: ObservableObject {
             if let payload = response.payload,
                let dict = payload.value as? [String: Any],
                dict["aborted"] as? Bool == true {
-                finalizeAbort()
+                acknowledgeAbort(for: revision)
             }
         } catch {
             logger.error("Failed to abort: \(error.localizedDescription)")
         }
+    }
+
+    func acknowledgeAbort(for revision: UUID) {
+        guard revision == selectionRevision else { return }
+        finalizeAbort()
+    }
+
+    func connectionLost() {
+        selectionRevision = UUID()
+        sessionReady = false
     }
 
     private func finalizeAbort() {
@@ -94,7 +110,7 @@ final class ChatStore: ObservableObject {
         switch state {
         case .userMessage:
             guard let text = payload.text, !text.isEmpty else { return }
-            messages.append(ChatMessage(role: .user, text: text))
+            recordUserMessage(text, runID: payload.runId)
             connectionStore?.sessionStore.updatePreview(
                 for: currentSessionKey,
                 preview: text,
@@ -106,7 +122,7 @@ final class ChatStore: ObservableObject {
             isStreaming = true
             // Create placeholder assistant message
             let msg = ChatMessage(
-                role: .assistant, text: "", isStreaming: true,
+                runID: payload.runId, role: .assistant, text: "", isStreaming: true,
                 provider: payload.provider, model: payload.model
             )
             streamingMessageId = msg.id
@@ -228,6 +244,8 @@ final class ChatStore: ObservableObject {
             draftMessage = ""
             messages.removeAll()
         }
+        connectionStore?.approvals.select(key)
+        connectionStore?.modelStore.restoreSession(key: key, model: nil)
         currentSessionKey = key
         currentThinkingText = nil
         peekResult = nil
@@ -255,8 +273,11 @@ final class ChatStore: ObservableObject {
                 isStreaming = true
                 currentThinkingText = result["thinkingText"] as? String
             }
+            let entry = result["entry"] as? [String: Any]
+            connectionStore?.modelStore.restoreSession(key: key, model: entry?["model"] as? String)
             selection?.save(key)
             sessionReady = true
+            await connectionStore?.approvals.refresh()
         } catch {
             guard revision == selectionRevision else { return }
             messages.append(ChatMessage(role: .error, text: error.localizedDescription))
@@ -299,6 +320,16 @@ final class ChatStore: ObservableObject {
 
     // MARK: - Private
 
+    private func recordUserMessage(_ text: String, runID: String?) {
+        if let runID, messages.contains(where: { $0.role == .user && $0.runID == runID }) { return }
+        let message = ChatMessage(runID: runID, role: .user, text: text)
+        if let runID, let index = messages.firstIndex(where: { $0.runID == runID }) {
+            messages.insert(message, at: index)
+        } else {
+            messages.append(message)
+        }
+    }
+
     private func parseHistoryMessage(_ dict: [String: Any]) -> ChatMessage? {
         guard let roleStr = dict["role"] as? String,
               let role = ChatMessageRole(rawValue: roleStr),
@@ -306,6 +337,7 @@ final class ChatStore: ObservableObject {
             return nil
         }
         return ChatMessage(
+            runID: dict["run_id"] as? String,
             role: role,
             text: text,
             provider: dict["provider"] as? String,

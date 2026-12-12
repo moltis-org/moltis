@@ -667,7 +667,7 @@ final class AuthManager: ObservableObject {
 
         let body: [String: Any] = [
             "label": "Moltis iOS (\(UIDevice.current.name))",
-            "scopes": ["operator.read", "operator.write"]
+            "scopes": ["operator.read", "operator.write", "operator.approvals"]
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 

@@ -48,16 +48,19 @@ final class ConnectionStore: ObservableObject {
 
     private let logger = Logger(subsystem: "org.moltis.ios", category: "connection")
 
+    lazy var approvals = ApprovalStore(client: wsClient)
     lazy var chatStore: ChatStore = ChatStore(connectionStore: self)
     lazy var sessionStore: SessionStore = SessionStore(connectionStore: self)
     lazy var modelStore: ModelStore = ModelStore(connectionStore: self)
 
+    private var server: ServerConnection?
     private var initialSelection: String?
 
     // MARK: - Connect
 
     func connect(to server: ServerConnection, authManager: AuthManager) async {
         state = .connecting
+        self.server = server
         let selection = SavedSessionSelection(serverID: server.id)
         initialSelection = selection.key
         chatStore.selection = selection
@@ -98,6 +101,10 @@ final class ConnectionStore: ObservableObject {
 
     private func applyWSState(_ wsState: MoltisWSClient.State) {
         let wasConnected = state.isConnected
+        if wsState != .connected {
+            chatStore.connectionLost()
+            approvals.select(nil)
+        }
         switch wsState {
         case .disconnected:
             state = .disconnected
@@ -133,7 +140,15 @@ final class ConnectionStore: ObservableObject {
     private func handleEvent(event: String, payload: ChatEventPayload) {
         switch event {
         case "chat":
+            if payload.state == .final_, let runID = payload.runId, let key = payload.sessionKey, let server {
+                SessionNotifications.post(title: "Reply ready", server: server, key: key, eventID: runID)
+            }
             chatStore.handleChatEvent(payload)
+        case "exec.approval.requested", "exec.approval.resolved":
+            if event == "exec.approval.requested", let id = payload.requestId, let key = payload.sessionKey, let server {
+                SessionNotifications.post(title: "Command approval requested", server: server, key: key, eventID: id)
+            }
+            Task { await approvals.refresh() }
         case "models.updated":
             Task { await modelStore.loadModels() }
         default:

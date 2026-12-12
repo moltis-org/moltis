@@ -1,11 +1,13 @@
 """Run the iOS gateway integration suite against a disposable loopback Moltis."""
 import argparse
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import os
 from pathlib import Path
 import re
 import socket
 import subprocess
 import tempfile
+from threading import Thread
 import time
 from urllib.error import URLError
 from urllib.request import urlopen
@@ -19,17 +21,24 @@ def main():
     with tempfile.TemporaryDirectory(prefix="moltis-ios-") as directory:
         config = Path(directory, "config")
         config.mkdir()
-        Path(config, "moltis.toml").write_text("[graphql]\nenabled = true\n")
+        Path(config, "moltis.toml").write_text(
+            '[graphql]\nenabled = true\n[tools.exec]\napproval_mode = "always"\n'
+            '[tools.exec.sandbox]\nmode = "off"\nnetwork = "blocked"\n'
+        )
         command = ["moltis", "--config-dir", str(config), "--data-dir", directory]
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             port = str(listener.getsockname()[1])
         # Keep provider credentials and user configuration out of the test daemon.
         daemon_env = {"PATH": os.environ["PATH"], "TMPDIR": directory}
-        daemon = subprocess.Popen(
-            [*command, "--bind", "127.0.0.1", "--port", port, "--no-tls", "gateway"],
-            env=daemon_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
+
+        def start_gateway():
+            return subprocess.Popen(
+                [*command, "--bind", "127.0.0.1", "--port", port, "--no-tls", "gateway"],
+                cwd=directory, env=daemon_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+
+        daemon = start_gateway()
         try:
             for _ in range(150):
                 if daemon.poll() is not None:
@@ -49,16 +58,40 @@ def main():
             token = re.search(r"^\s*(mk_\S+)\s*$", output, re.MULTILINE)
             if not token:
                 raise RuntimeError("Could not create disposable API key")
-            subprocess.run(
-                ["xcodebuild", "-quiet", "-project", "apps/ios/Moltis.xcodeproj",
-                 "-scheme", "MoltisGateway", "-destination", "id=" + args.simulator,
-                 "-derivedDataPath", "apps/ios/.derivedData-local-validate",
-                 "-parallel-testing-enabled", "NO", "test"],
-                check=True, cwd=root, env={
-                    **os.environ, "TEST_RUNNER_MOLTIS_TEST_PORT": port,
-                    "TEST_RUNNER_MOLTIS_TEST_TOKEN": token.group(1),
-                },
-            )
+
+            class RestartGateway(BaseHTTPRequestHandler):
+                def do_POST(self):
+                    nonlocal daemon
+                    if self.path != "/restart":
+                        self.send_error(404)
+                        return
+                    daemon.terminate()
+                    daemon.wait(timeout=5)
+                    daemon = start_gateway()
+                    self.send_response(204)
+                    self.end_headers()
+
+                def log_message(self, *_args):
+                    pass
+
+            with HTTPServer(("127.0.0.1", 0), RestartGateway) as control:
+                thread = Thread(target=control.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    subprocess.run(
+                        ["xcodebuild", "-quiet", "-project", "apps/ios/Moltis.xcodeproj",
+                         "-scheme", "MoltisGateway", "-destination", "id=" + args.simulator,
+                         "-derivedDataPath", "apps/ios/.derivedData-local-validate",
+                         "-parallel-testing-enabled", "NO", "-only-testing:MoltisGatewayTests/GatewayTests", "test"],
+                        check=True, cwd=root, env={
+                            **os.environ, "TEST_RUNNER_MOLTIS_TEST_PORT": port,
+                            "TEST_RUNNER_MOLTIS_TEST_TOKEN": token.group(1),
+                            "TEST_RUNNER_MOLTIS_RESTART_PORT": str(control.server_port),
+                        },
+                    )
+                finally:
+                    control.shutdown()
+                    thread.join()
         finally:
             daemon.terminate()
             try:

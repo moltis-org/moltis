@@ -1,12 +1,15 @@
 import SwiftUI
 
 struct ChatView: View {
+    @EnvironmentObject var modelStore: ModelStore
     @EnvironmentObject var sessionStore: SessionStore
     @EnvironmentObject var chatStore: ChatStore
     @EnvironmentObject var connectionStore: ConnectionStore
     @EnvironmentObject var settingsStore: SettingsStore
     @EnvironmentObject var locationSharingStore: LocationSharingStore
     @EnvironmentObject var authManager: AuthManager
+
+    @EnvironmentObject private var notifications: SessionNotifications
 
     @FocusState private var isInputFocused: Bool
     @State private var isSessionDrawerOpen = false
@@ -43,6 +46,8 @@ struct ChatView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
 
+                        SessionApprovalView(store: connectionStore.approvals)
+
                         // Input bar
                         inputBar
                     }
@@ -60,12 +65,14 @@ struct ChatView: View {
                     }
                 }
             }
+            .onChange(of: notifications.opened, initial: true) { openNotificationSession() }
+            .onChange(of: chatStore.sessionReady) { openNotificationSession() }
             .toolbar(.hidden, for: .navigationBar)
             .animation(.easeInOut(duration: 0.22), value: isSessionDrawerOpen)
             .sheet(isPresented: $showModelPicker) {
                 NavigationStack {
                     ModelPickerView()
-                        .environmentObject(connectionStore.modelStore)
+                        .environmentObject(modelStore)
                 }
             }
             .sheet(isPresented: $showSettings) {
@@ -75,6 +82,18 @@ struct ChatView: View {
                     .environmentObject(locationSharingStore)
                     .environmentObject(authManager)
             }
+        }
+    }
+
+    private func openNotificationSession() {
+        guard let route = notifications.opened, chatStore.sessionReady,
+              route.serverID == chatStore.selection?.serverID else { return }
+        notifications.opened = nil
+        closeSessionDrawer()
+        showSettings = false
+        showModelPicker = false
+        if chatStore.currentSessionKey != route.key {
+            Task { await chatStore.switchSession(key: route.key) }
         }
     }
 
@@ -92,7 +111,6 @@ struct ChatView: View {
 
             Button {
                 isInputFocused = false
-                connectionStore.modelStore.currentSessionKey = chatStore.currentSessionKey
                 showModelPicker = true
             } label: {
                 HStack(spacing: 8) {
@@ -102,7 +120,7 @@ struct ChatView: View {
                             .lineLimit(1)
                             .foregroundStyle(.primary)
 
-                        Text(modelSelection.provider)
+                        Text([authManager.activeServer?.name, modelSelection.provider].compactMap { $0 }.joined(separator: " · "))
                             .font(.caption)
                             .lineLimit(1)
                             .foregroundStyle(.secondary)
@@ -148,7 +166,7 @@ struct ChatView: View {
         if let selected = selectedModel {
             return (selected.name, selected.provider)
         }
-        if let selectedId = connectionStore.modelStore.selectedModelId {
+        if let selectedId = modelStore.selectedModelId {
             let parts = selectedId.components(separatedBy: "::")
             if parts.count >= 2 {
                 let provider = parts[0]
@@ -161,8 +179,8 @@ struct ChatView: View {
     }
 
     private var selectedModel: ModelInfo? {
-        guard let id = connectionStore.modelStore.selectedModelId else { return nil }
-        return connectionStore.modelStore.models.first { $0.id == id }
+        guard let id = modelStore.selectedModelId else { return nil }
+        return modelStore.models.first { $0.id == id }
     }
 
     private var visibleSessions: [ChatSession] {

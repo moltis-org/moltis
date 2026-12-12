@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Allow once or deny pending commands in the owning conversation. Opt into local reply and approval notifications in Settings. Tapping a notification opens that saved server and session.
 - Switch saved servers from the sessions drawer and reopen each server’s last conversation after reconnecting.
 
 - Initial iOS app with full chat, session management, and Live Activities

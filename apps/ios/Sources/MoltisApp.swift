@@ -2,6 +2,7 @@ import SwiftUI
 
 @main
 struct MoltisApp: App {
+    @UIApplicationDelegateAdaptor(SessionNotifications.self) private var notifications
     @StateObject private var authManager = AuthManager()
     @StateObject private var settingsStore = SettingsStore()
 
@@ -17,8 +18,19 @@ struct MoltisApp: App {
             }
             .environmentObject(authManager)
             .environmentObject(settingsStore)
-            .task { authManager.loadSavedServers() }
+            .environmentObject(notifications)
+            .task {
+                authManager.loadSavedServers()
+                openNotificationHost()
+            }
+            .onChange(of: notifications.opened) { openNotificationHost() }
         }
+    }
+    private func openNotificationHost() {
+        guard let route = notifications.opened,
+              let server = authManager.servers.first(where: { $0.id == route.serverID }),
+              server.apiKey != nil else { return }
+        if server.id != authManager.activeServer?.id { authManager.switchServer(server) }
     }
 }
 
@@ -34,6 +46,7 @@ private struct ServerChatView: View {
         ContentView()
             .environmentObject(connectionStore)
             .environmentObject(connectionStore.sessionStore)
+            .environmentObject(connectionStore.modelStore)
             .environmentObject(locationSharingStore)
             .task {
                 locationSharingStore.configure(connectionStore: connectionStore)

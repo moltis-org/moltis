@@ -21,6 +21,38 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(remote.key, "session:remote")
     }
 
+    func testNotificationRoutesDistinguishHostsWithTheSameSessionKey() {
+        let first = SessionRoute(serverID: UUID(), key: "session:one/two")
+        let second = SessionRoute(serverID: UUID(), key: first.key)
+        XCTAssertEqual(SessionRoute(userInfo: first.userInfo), first)
+        XCTAssertNotEqual(SessionRoute(userInfo: second.userInfo), first)
+        XCTAssertNil(SessionRoute(userInfo: ["sessionKey": first.key]))
+        XCTAssertNil(SessionRoute(userInfo: ["serverID": first.serverID.uuidString, "sessionKey": ""]))
+    }
+
+    func testDuplicateRunEchoIsSuppressedButIdenticalTurnsSurvive() throws {
+        let connection = ConnectionStore()
+        let chat = connection.chatStore
+        for id in ["one", "one", "two"] {
+            let data = Data(#"{"sessionKey":"main","state":"user_message","text":"same","runId":"\#(id)"}"#.utf8)
+            chat.handleChatEvent(try JSONDecoder().decode(ChatEventPayload.self, from: data))
+        }
+        XCTAssertEqual(chat.messages.map(\.text), ["same", "same"])
+    }
+
+    func testLateAbortResponseLeavesNewSessionStreaming() async throws {
+        let connection = ConnectionStore()
+        let chat = connection.chatStore
+        let old = chat.selectionRevision
+        await chat.switchSession(key: "session:other")
+        let data = Data(#"{"sessionKey":"session:other","state":"thinking","runId":"next"}"#.utf8)
+        chat.handleChatEvent(try JSONDecoder().decode(ChatEventPayload.self, from: data))
+        chat.acknowledgeAbort(for: old)
+        XCTAssertTrue(chat.isStreaming)
+        chat.acknowledgeAbort(for: chat.selectionRevision)
+        XCTAssertFalse(chat.isStreaming)
+    }
+
     func testForeignStreamCannotMutateSelectedTranscript() throws {
         let connection = ConnectionStore()
         let chat = connection.chatStore
