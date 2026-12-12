@@ -1,5 +1,9 @@
+#[path = "support/channel_input.rs"]
+mod channel_input;
+
 use {
-    moonframe::moonframe_core::{Data, Roots, Workspace},
+    channel_input::{channel_action, private_change},
+    moonframe::moonframe_core::{Acting, Data, Roots, Workspace},
     std::path::Path,
 };
 
@@ -44,9 +48,10 @@ fn channel_credentials_are_write_only_and_cleared_on_submit()
         send(&mut workspace, action("new-channel"));
         send(&mut workspace, Data::map([("pick_type", provider.into())]));
         send(&mut workspace, change("account-id".into(), "fixture"));
-        let input = || change(Data::map([("field", field.into())]), &marker);
-        send(&mut workspace, input());
-        send(&mut workspace, change("advanced-json".into(), &json));
+        let input = private_change(&workspace, field, &marker)?;
+        let advanced = private_change(&workspace, "advanced-json", &json)?;
+        send(&mut workspace, input.clone());
+        send(&mut workspace, advanced.clone());
         let old_id = format!("ch-field-{provider}-{field}");
         for live in [false, true] {
             let tree = workspace.view_tree("channels", &|_| true, &|_, id| {
@@ -62,8 +67,15 @@ fn channel_credentials_are_write_only_and_cleared_on_submit()
                 "exposed {provider} {field}, live={live}"
             );
         }
-        send(&mut workspace, action("save-channel"));
-        send(&mut workspace, action("save-channel"));
+        let Acting::Send {
+            owner,
+            action: save,
+        } = channel_action(&workspace, "Save Channel")?
+        else {
+            return Err("missing save action".into());
+        };
+        workspace.dispatch(&owner, &save);
+        workspace.dispatch(&owner, &save);
         let outbox = workspace.take_outbox();
         let [(_, _, request)] = outbox.as_slice() else {
             return Err("expected one save".into());
@@ -91,7 +103,7 @@ fn channel_credentials_are_write_only_and_cleared_on_submit()
             "provider:moltis",
             "channels",
             Data::map([
-                ("reply", "ch-save".into()),
+                ("reply", request.get("id").ok_or("missing save id")?.clone()),
                 ("ok", false.into()),
                 ("error", marker.clone().into()),
             ]),
@@ -103,20 +115,61 @@ fn channel_credentials_are_write_only_and_cleared_on_submit()
                 .iter()
                 .any(|n| n.name == "Save Channel" && n.disabled)
         );
-        send(&mut workspace, input());
-        send(&mut workspace, action("save-channel"));
+        send(&mut workspace, input);
+        send(&mut workspace, advanced);
+        workspace.dispatch(&owner, &save);
         assert!(workspace.take_outbox().is_empty());
-        send(&mut workspace, change("advanced-json".into(), &json));
+        let fresh = private_change(&workspace, field, &marker)?;
+        send(&mut workspace, fresh);
+        workspace.dispatch(&owner, &save);
+        assert!(workspace.take_outbox().is_empty());
+        let fresh = private_change(&workspace, "advanced-json", &json)?;
+        send(&mut workspace, fresh);
         let tree = workspace.view_tree("channels", &|_| true, &|_, _| None)?;
         assert!(
             tree.nodes
                 .iter()
                 .any(|n| n.name == "Save Channel" && !n.disabled)
         );
-        send(&mut workspace, "cancel-form".into());
+        // Even with replacement credentials, an old click cannot submit the new draft.
+        workspace.dispatch(&owner, &save);
+        assert!(workspace.take_outbox().is_empty());
+        let Acting::Send {
+            owner,
+            action: retry,
+        } = channel_action(&workspace, "Save Channel")?
+        else {
+            return Err("missing retry action".into());
+        };
+        workspace.dispatch(&owner, &retry);
+        let retried = workspace.take_outbox();
+        let [(_, _, new_request)] = retried.as_slice() else {
+            return Err("expected one retry".into());
+        };
+        let complete = |ws: &mut Workspace, req: &Data| -> Result<(), String> {
+            let reply = req.get("id").ok_or("missing save id")?.clone();
+            ws.send(
+                "provider:moltis",
+                "channels",
+                Data::map([("reply", reply), ("ok", true.into())]),
+            );
+            Ok(())
+        };
+        complete(&mut workspace, request)?;
+        assert!(workspace.take_outbox().is_empty());
+        assert!(
+            workspace
+                .view_tree("channels", &|_| true, &|_, _| None)?
+                .nodes
+                .iter()
+                .any(|n| n.name == "Saving…" && n.disabled)
+        );
+        complete(&mut workspace, new_request)?;
+        assert!(workspace.take_outbox().iter().any(|(_, _, req)| req.get("rpc").and_then(Data::as_str) == Some("channels.status")));
     }
     send(&mut workspace, action("new-channel"));
-    send(&mut workspace, change("advanced-json".into(), &json));
+    let advanced = private_change(&workspace, "advanced-json", &json)?;
+    send(&mut workspace, advanced);
     connect(&mut workspace, 2);
     let state = workspace
         .slot("channels")

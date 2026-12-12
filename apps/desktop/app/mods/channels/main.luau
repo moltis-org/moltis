@@ -118,6 +118,8 @@ end
 
 type State = {
 	generation: number?,
+	server_id: string?,
+	server_address: string?,
 	loading: boolean,
 	status_request: number,
 	channels: { any },
@@ -128,6 +130,7 @@ type State = {
 	form_type: string,
 	manager_username: string?,
 	form_account_id: string,
+	form_revision: number,
 	form_fields: { [string]: string },
 	advanced_json: string,
 	reenter: { [string]: boolean },
@@ -167,10 +170,24 @@ local function sender_rpc(state: State, method: string, params: any): any
 end
 
 local function reset_fields(state: State)
+	state.form_revision += 1
 	state.manager_username = nil
 	state.form_fields = {}
 	state.advanced_json = ""
 	state.reenter = {}
+end
+
+-- Invalidate queued editor changes as well as clearing the current inputs.
+local function clear_private_fields(state: State)
+	state.form_revision += 1
+	for _, field in def_for(state.form_type).fields do
+		if field.secret then
+			if string.find(state.form_fields[field.key] or "", "%S") then state.reenter[field.key] = true end
+			state.form_fields[field.key] = nil
+		end
+	end
+	if string.find(state.advanced_json, "%S") then state.reenter["advanced-json"] = true end
+	state.advanced_json = ""
 end
 
 local function needs_reentry(state: State): boolean
@@ -190,6 +207,7 @@ local function initial_state(): State
 		editing = false,
 		form_type = "telegram",
 		form_account_id = "default",
+		form_revision = 0,
 		form_fields = {},
 		advanced_json = "",
 		reenter = {},
@@ -243,12 +261,22 @@ return mod {
 			state.error = nil
 			return state, { status_rpc(state) }
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
-			if msg.value and (state.generation ~= msg.value.generation or not msg.value.connected) then
+			local server = msg.value and msg.value.active_server
+			if not server or not msg.value.connected or state.generation ~= msg.value.generation
+				or state.server_id ~= server.id or state.server_address ~= server.address then
+				-- Reconnecting to the same server can reuse a generation. Never
+				-- reuse an editor revision or request ID from the discarded form.
+				local previous = state
 				state = initial_state()
+				state.form_revision = previous.form_revision + 1
+				state.status_request = previous.status_request + 1
+				state.sender_request = previous.sender_request + 1
+				if not server or not msg.value.connected then return state end
 				state.generation = msg.value.generation
-				if not msg.value.connected then return state end
+				state.server_id = server.id
+				state.server_address = server.address
 			end
-			if msg.value and msg.value.connected and #state.channels == 0 and not state.loading then
+			if #state.channels == 0 and not state.loading then
 				return state, { status_rpc(state) }
 			end
 		elseif type(msg) == "table" and msg.action == "new-channel" and not state.saving then
@@ -266,27 +294,43 @@ return mod {
 			state.form_account_id = ch.account_id or "default"
 			reset_fields(state)
 			state.error = nil
-		elseif msg == "cancel-form" then
+		elseif msg == "cancel-form" or msg == "choose-server" then
 			reset_fields(state)
 			state.show_form = false
 			state.editing = false
-		elseif type(msg) == "table" and msg.pick_type then
+			state.saving = false
+			state.error = nil
+			if msg == "choose-server" then
+				return state, { { to = "settings-window", msg = { page = "servers" } } }
+			end
+		elseif type(msg) == "table" and msg.pick_type and state.show_form and not state.editing and not state.saving then
 			state.form_type = msg.pick_type
 			reset_fields(state)
+			state.error = nil
 		elseif msg == "use-manager" then
 			state.manager_username = ""
 		elseif type(msg) == "table" and msg.msg == "manager-username" then
 			state.manager_username = msg.value or ""
-		elseif type(msg) == "table" and msg.msg == "account-id" then
-			state.form_account_id = msg.value or ""
-		elseif type(msg) == "table" and type(msg.msg) == "table" and msg.msg.field and state.show_form and not state.saving then
-			state.form_fields[msg.msg.field] = msg.value or ""
-		elseif type(msg) == "table" and msg.msg == "advanced-json" and state.show_form and not state.saving then
-			state.advanced_json = msg.value or ""
+		elseif type(msg) == "table" and msg.msg == "account-id" and state.show_form and not state.editing and not state.saving then
+			local account = msg.value or ""
+			if account ~= state.form_account_id then
+				clear_private_fields(state)
+				state.form_account_id = account
+				state.error = if needs_reentry(state) then "Account changed. Re-enter private values for this account." else nil
+			end
+		elseif type(msg) == "table" and msg.field and state.show_form and not state.saving then
+			if msg.generation ~= state.generation or msg.revision ~= state.form_revision then return state end
+			if msg.field == "advanced-json" then
+				state.advanced_json = msg.value or ""
+			else
+				state.form_fields[msg.field] = msg.value or ""
+			end
+			if not needs_reentry(state) then state.error = nil end
 		elseif type(msg) == "table" and msg.action == "save-channel" and state.show_form and not state.saving then
-			if needs_reentry(state) then return state end
+			if msg.revision ~= state.form_revision or needs_reentry(state) then return state end
 			local account_id = string.gsub(state.form_account_id, "^%s*(.-)%s*$", "%1")
 			if account_id == "" then
+				clear_private_fields(state)
 				state.error = "Account ID is required"
 				return state
 			end
@@ -299,15 +343,8 @@ return mod {
 			end
 			state.saving = true
 			state.error = nil
-			for _, field in def_for(state.form_type).fields do
-				if field.secret then
-					if config[field.key] then state.reenter[field.key] = true end
-					state.form_fields[field.key] = nil
-				end
-			end
 			local advanced = state.advanced_json
-			if string.find(advanced, "%S") then state.reenter["advanced-json"] = true end
-			state.advanced_json = ""
+			clear_private_fields(state)
 			local method = if state.editing then "channels.update" else "channels.add"
 			return state, {
 				{
@@ -317,7 +354,7 @@ return mod {
 						expected_generation = state.generation,
 						params = { type = state.form_type, account_id = account_id, config = config },
 						json_field = { key = "config", text = advanced },
-						id = "ch-save",
+						id = { generation = state.generation, saved_form = state.form_revision },
 					},
 				},
 			}
@@ -353,7 +390,10 @@ return mod {
 			elseif not msg.ok then
 				state.error = msg.error or "Failed to load channels"
 			end
-		elseif type(msg) == "table" and msg.reply == "ch-save" then
+		elseif type(msg) == "table" and type(msg.reply) == "table" and msg.reply.saved_form then
+			if not state.saving or msg.reply.generation ~= state.generation or msg.reply.saved_form ~= state.form_revision then
+				return state
+			end
 			state.saving = false
 			if msg.ok then
 				state.show_form = false
@@ -396,7 +436,7 @@ return mod {
 	view = function(state: State, app: any)
 		local connected = app.moltis and app.moltis.connected == true
 		local server = app.moltis and app.moltis.active_server
-		local choose_server = ui.button { "Choose server", to = "settings-window", msg = { page = "servers" } }
+		local choose_server = ui.button { "Choose server", msg = "choose-server" }
 		if not connected or not server then
 			return ui.column {
 				class = "page-shell",
@@ -433,6 +473,7 @@ return mod {
 			table.insert(
 				field_inputs,
 				ui.column {
+					key = `ch-{def.id}-{f.key}`,
 					gap = "none",
 					ui.text { f.label, size = "small", tone = "muted" },
 					ui.input {
@@ -443,7 +484,7 @@ return mod {
 						disabled = state.saving,
 						placeholder = f.placeholder,
 						secret = f.secret == true,
-						change = { field = f.key },
+						change = { field = f.key, generation = state.generation, revision = state.form_revision },
 					},
 				}
 			)
@@ -591,6 +632,7 @@ return mod {
 			state.notice and ui.row { class = "notice-ok", ui.text { state.notice, size = "small" } },
 			state.error and ui.row { class = "error-box", ui.text { state.error, size = "small", wrap = true } },
 			state.show_form and ui.column {
+				key = "channel-form",
 				class = "page-form",
 				ui.text { if state.editing then `Edit {def.label}: {state.form_account_id}` else "Add Messaging Channel", weight = "semibold" },
 				ui.row { gap = "small", wrap = true, table.unpack(type_chips) },
@@ -617,27 +659,32 @@ return mod {
 						id = "ch-account-id",
 						value = state.form_account_id,
 						placeholder = "default",
-						disabled = state.editing,
+						disabled = state.editing or state.saving,
 						change = "account-id",
 					},
 				},
-				not web_pairing and ui.column { gap = "small", table.unpack(field_inputs) },
+				not web_pairing and ui.column { key = "channel-fields", gap = "small", table.unpack(field_inputs) },
 				not web_pairing and ui.column {
+					key = "channel-advanced",
 					gap = "none",
-					ui.text { "Advanced JSON Config (optional override / escape hatch)", size = "small", tone = "muted" },
+					ui.text { "Advanced JSON (optional, paste on one line)", size = "small", tone = "muted" },
 					ui.input {
 						secret = true,
 						disabled = state.saving,
 						value = if state.advanced_json == "" then "" else nil,
 						placeholder = def.json_hint,
-						multiline = true,
-						rows = 3,
-						change = "advanced-json",
+						change = { field = "advanced-json", generation = state.generation, revision = state.form_revision },
 					},
 				},
 				ui.row {
 					gap = "small",
-					not web_pairing and ui.button { if state.saving then "Saving…" else "Save Channel", icon = "check", variant = "primary", disabled = state.saving or needs_reentry(state), msg = { action = "save-channel", generation = app.moltis.generation } },
+					not web_pairing and ui.button {
+						if state.saving then "Saving…" else "Save Channel",
+						icon = "check",
+						variant = "primary",
+						disabled = state.saving or needs_reentry(state),
+						msg = { action = "save-channel", generation = app.moltis.generation, revision = state.form_revision },
+					},
 					ui.button { "Cancel", variant = "outline", disabled = state.saving, msg = "cancel-form" },
 				},
 			},
