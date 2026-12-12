@@ -34,7 +34,7 @@ The private Unix socket accepts one ASCII command per connection. The client clo
 
 ## Hardware test
 
-With one macOS slot and sufficient memory reserved, run the following on the same APFS volume as a shut-down Sheprd base image. The test clones only guest disk, auxiliary storage and hardware model. It creates a new machine identifier, reconnects to the running VM, requests shutdown, and explicitly powers off the disposable clone if guest shutdown times out. It measures exclusive file bytes and removes the clone on exit.
+With one macOS slot and sufficient memory reserved, use a shut-down Sheprd base image with a writable parent directory on APFS. The temporary clone is created alongside the base, regardless of the working directory or TMPDIR. The test clones only guest disk, auxiliary storage and hardware model. It creates a new machine identifier, reconnects to the running VM, requests shutdown, and explicitly powers off the disposable clone if guest shutdown times out. It measures exclusive file bytes and removes the clone on exit.
 
 ```sh
 python3 apps/virtual-mac/test_boot.py "$TMPDIR/moltis-virtual-mac" "$base_image_dir"

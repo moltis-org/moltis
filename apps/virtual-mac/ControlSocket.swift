@@ -43,10 +43,19 @@ private func sendBytes(_ fd: Int32, _ data: Data) throws {
     }
 }
 
-private func readBytes(_ fd: Int32, limit: Int) throws -> Data {
+private func readBytes(_ fd: Int32, limit: Int, deadline: DispatchTime? = nil) throws -> Data {
     var result = Data()
     var buffer = [UInt8](repeating: 0, count: 512)
     while result.count <= limit {
+        if let deadline {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadline.uptimeNanoseconds else { throw HelperError("Control request timed out") }
+            let millis = Int32((deadline.uptimeNanoseconds - now + 999_999) / 1_000_000)
+            var event = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&event, 1, millis)
+            if ready < 0 && errno == EINTR { continue }
+            guard ready > 0 else { throw HelperError("Control request timed out") }
+        }
         let n = read(fd, &buffer, buffer.count)
         if n < 0 && errno == EINTR { continue }
         guard n >= 0 else { throw systemError("read") }
@@ -113,21 +122,31 @@ final class ControlSocket {
     }
 
     func listenForCommands(_ handle: @escaping (String) -> Data) {
+        // A partial frame must never monopolize the accept loop. Bound both
+        // the number of peers and the total time allowed to submit a request.
+        let slots = DispatchSemaphore(value: 8)
         DispatchQueue.global(qos: .userInitiated).async {
             while true {
                 let peer = accept(self.fd, nil, nil)
                 if peer < 0 && errno == EINTR { continue }
                 guard peer >= 0 else { exit(EXIT_FAILURE) }
-                defer { close(peer) }
-                do {
-                    try setTimeouts(peer)
-                    let bytes = try readBytes(peer, limit: 64)
-                    let command = String(decoding: bytes, as: UTF8.self)
-                    let response = DispatchQueue.main.sync { handle(command) }
-                    try sendBytes(peer, response)
-                } catch {
-                    // A disconnected client has no effect on the VM lifecycle.
+                guard slots.wait(timeout: .now()) == .success else {
+                    close(peer)
                     continue
+                }
+                let deadline = DispatchTime.now() + 2
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { close(peer); slots.signal() }
+                    do {
+                        try setTimeouts(peer)
+                        let bytes = try readBytes(peer, limit: 64, deadline: deadline)
+                        let command = String(decoding: bytes, as: UTF8.self)
+                        let response = DispatchQueue.main.sync { handle(command) }
+                        try sendBytes(peer, response)
+                    } catch {
+                        // A malformed or disconnected client affects only its own request.
+                        return
+                    }
                 }
             }
         }

@@ -1,5 +1,6 @@
 """Run with HELPER and a shut-down Sheprd macOS base image after reserving a host slot."""
 
+from contextlib import contextmanager
 import ctypes
 import json
 from pathlib import Path
@@ -9,7 +10,6 @@ import sys
 import tempfile
 import time
 
-helper, base = map(lambda arg: Path(arg).resolve(), sys.argv[1:])
 libc = ctypes.CDLL(None, use_errno=True)
 
 
@@ -31,70 +31,82 @@ def private_bytes(path):
     return size
 
 
-with tempfile.TemporaryDirectory() as directory:
-    root = Path(directory).resolve()
-    disk = root / "guest"
-    disk.mkdir()
-    for name in ("hardware.bin", "auxiliary.bin", "disk.img"):
-        clone(base / name, disk / name)
-    subprocess.run(
-        ["xcrun", "swift", "-e", "import Foundation; import Virtualization; "
-         "try VZMacMachineIdentifier().dataRepresentation.write(to: "
-         "URL(fileURLWithPath: CommandLine.arguments[1]))", disk / "identity.bin"],
-        check=True, timeout=60,
-    )
+@contextmanager
+def cloned_guest(base):
+    # The shell's working directory and TMPDIR may both be on other volumes.
+    with tempfile.TemporaryDirectory(dir=base.parent) as directory:
+        root = Path(directory).resolve()
+        disk = root / "guest"
+        disk.mkdir()
+        for name in ("hardware.bin", "auxiliary.bin", "disk.img"):
+            clone(base / name, disk / name)
+        yield root, disk
 
-    def status(command="status", check=True):
-        result = subprocess.run([helper, command, root], capture_output=True,
-                                check=check, text=True, timeout=5)
-        return json.loads(result.stdout) if result.stdout else None
 
-    peak_usage = 0
+if __name__ == "__main__":
+    helper, base = map(lambda arg: Path(arg).resolve(), sys.argv[1:])
+    with cloned_guest(base) as (root, disk):
+        create_id = """
+import Foundation
+import Virtualization
+try VZMacMachineIdentifier().dataRepresentation.write(to: URL(fileURLWithPath: CommandLine.arguments[1]))
+"""
+        subprocess.run(
+            ["xcrun", "swift", "-e", create_id, disk / "identity.bin"],
+            check=True, timeout=60,
+        )
 
-    def wait_for(phase, timeout):
-        global peak_usage
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            used = sum(private_bytes(file) for file in disk.iterdir())
-            peak_usage = max(used, peak_usage)
-            if used > 4 * 1024**3:
-                raise RuntimeError(f"Guest exceeded COW budget: {used} bytes")
-            state = status(check=False)
-            if state and state["phase"] == phase:
-                return state
-            if state and state["phase"] in ("failed", "waitingForMacSlot"):
-                raise RuntimeError(state)
-            time.sleep(0.25)
-        raise TimeoutError(f"Guest did not reach {phase}: {state}")
+        def status(command="status", check=True):
+            result = subprocess.run([helper, command, root], capture_output=True,
+                                    check=check, text=True, timeout=5)
+            return json.loads(result.stdout) if result.stdout else None
 
-    process = subprocess.Popen([helper, "serve", root, "4", "8192", "64"])
-    try:
-        wait_for("stopped", 5)
-        first = status("boot")
-        running = wait_for("running", 45)
-        assert running["bootID"] == first["bootID"]
-        assert running["supervisorID"] == first["supervisorID"]
-        print("Fresh client reattached", running, flush=True)
-        # Give the guest time to reach the OS and accept an ACPI power request.
-        deadline = time.monotonic() + 90
-        while True:
-            wait_for("running", 3)
-            request = status("shutdown", check=False)
-            if request and request["phase"] == "stopping":
-                break
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"Guest refused shutdown: {request}")
-            time.sleep(1)
+        peak_usage = 0
+
+        def wait_for(phase, timeout):
+            global peak_usage
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                used = sum(private_bytes(file) for file in disk.iterdir())
+                peak_usage = max(used, peak_usage)
+                if used > 4 * 1024**3:
+                    raise RuntimeError(f"Guest exceeded COW budget: {used} bytes")
+                state = status(check=False)
+                if state and state["phase"] == phase:
+                    return state
+                if state and state["phase"] in ("failed", "waitingForMacSlot"):
+                    raise RuntimeError(state)
+                time.sleep(0.25)
+            raise TimeoutError(f"Guest did not reach {phase}: {state}")
+
+        process = subprocess.Popen([helper, "serve", root, "4", "8192", "64"])
         try:
-            wait_for("stopped", 30)
-            stop_method = "guest shutdown"
-        except TimeoutError:
-            # Only for this disposable clone. A real session keeps waiting
-            # until the user explicitly chooses poweroff.
-            status("poweroff")
-            wait_for("stopped", 30)
-            stop_method = "explicit poweroff"
-        print(f"Stopped via {stop_method}; peak exclusive guest data {peak_usage} bytes", flush=True)
-    finally:
-        process.terminate()
-        process.wait(timeout=10)
+            wait_for("stopped", 5)
+            first = status("boot")
+            running = wait_for("running", 45)
+            assert running["bootID"] == first["bootID"]
+            assert running["supervisorID"] == first["supervisorID"]
+            print("Fresh client reattached", running, flush=True)
+            # Give the guest time to reach the OS and accept an ACPI power request.
+            deadline = time.monotonic() + 90
+            while True:
+                wait_for("running", 3)
+                request = status("shutdown", check=False)
+                if request and request["phase"] == "stopping":
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Guest refused shutdown: {request}")
+                time.sleep(1)
+            try:
+                wait_for("stopped", 30)
+                stop_method = "guest shutdown"
+            except TimeoutError:
+                # Only for this disposable clone. A real session keeps waiting
+                # until the user explicitly chooses poweroff.
+                status("poweroff")
+                wait_for("stopped", 30)
+                stop_method = "explicit poweroff"
+            print(f"Stopped via {stop_method}; peak exclusive guest data {peak_usage} bytes", flush=True)
+        finally:
+            process.terminate()
+            process.wait(timeout=10)
