@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Review the fingerprint, relays and expiry of a Moltis v1 invitation from Camera or Paste on the connection screen.
 - Allow once or deny pending commands in the owning conversation. Opt into local reply and approval notifications in Settings. Tapping a notification opens that saved server and session.
 - Switch saved servers from the sessions drawer and reopen each server’s last conversation after reconnecting.
 

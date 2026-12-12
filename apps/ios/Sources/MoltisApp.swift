@@ -6,6 +6,9 @@ struct MoltisApp: App {
     @StateObject private var authManager = AuthManager()
     @StateObject private var settingsStore = SettingsStore()
 
+    @State private var invitation: PairingInvitation?
+    @State private var invitationError: String?
+
     var body: some Scene {
         WindowGroup {
             Group {
@@ -13,12 +16,23 @@ struct MoltisApp: App {
                     ServerChatView(server: server)
                         .id(server.id)
                 } else {
-                    ConnectView()
+                    ConnectView(reviewInvitation: reviewInvitation)
                 }
             }
             .environmentObject(authManager)
             .environmentObject(settingsStore)
             .environmentObject(notifications)
+            .onOpenURL { url in
+                guard url.scheme == "moltis-pair" else { return }
+                reviewInvitation(url.absoluteString)
+            }
+            .sheet(item: $invitation) { PairingInvitationView(invitation: $0) }
+            .alert("Pairing invitation", isPresented: Binding(
+                get: { invitationError != nil },
+                set: { if !$0 { invitationError = nil } }
+            )) {
+                Button("OK") { invitationError = nil }
+            } message: { Text(invitationError ?? "") }
             .task {
                 authManager.loadSavedServers()
                 openNotificationHost()
@@ -26,6 +40,16 @@ struct MoltisApp: App {
             .onChange(of: notifications.opened) { openNotificationHost() }
         }
     }
+    private func reviewInvitation(_ raw: String) {
+        do {
+            invitation = try PairingInvitation(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+            invitationError = nil
+        } catch {
+            invitation = nil
+            invitationError = error.localizedDescription
+        }
+    }
+
     private func openNotificationHost() {
         guard let route = notifications.opened,
               let server = authManager.servers.first(where: { $0.id == route.serverID }),

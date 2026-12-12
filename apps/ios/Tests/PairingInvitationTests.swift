@@ -1,0 +1,38 @@
+@testable import Moltis
+import XCTest
+
+final class PairingInvitationTests: XCTestCase {
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+    private let binary = String(repeating: "A", count: 43)
+
+    private func parse(_ fields: [String: Any] = [:]) throws -> PairingInvitation {
+        let envelope: [String: Any] = [
+            "v": 1, "route": binary, "hostX25519": binary, "hostFingerprint": binary,
+            "secret": binary, "relays": ["https://relay.example"], "expiresAt": "2027-01-15T08:01:00.123Z"
+        ]
+        let json = try JSONSerialization.data(withJSONObject: envelope.merging(fields) { _, new in new })
+        let encoded = json.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        return try PairingInvitation("moltis-pair:" + encoded, now: now)
+    }
+
+    func testVersionOnePreview() throws {
+        let invitation = try parse()
+        XCTAssertEqual(invitation.relays.map(\.absoluteString), ["https://relay.example"])
+        XCTAssertEqual(invitation.hostFingerprint, Data(repeating: 0, count: 32))
+        XCTAssertEqual(invitation.expiresAt.timeIntervalSince(now), 60.123, accuracy: 0.001)
+    }
+
+    func testRejectsMalformedExpiredAndUnknownInvitations() {
+        for fields: [String: Any] in [
+            ["v": 2], ["secret": "bad"], ["route": binary + "="], ["hostFingerprint": "x"],
+            ["hostX25519": String(repeating: "/", count: 43)], ["relays": []],
+            ["relays": Array(repeating: "https://example.org", count: 4)],
+            ["relays": ["https://user@example.org"]], ["relays": ["http://example.org"]],
+            ["relays": ["https://example.org/path"]], ["relays": ["https://example.org?param=1"]],
+            ["expiresAt": "2027-01-15T08:00:00Z"]
+        ] {
+            XCTAssertThrowsError(try parse(fields))
+        }
+    }
+}

@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct ConnectView: View {
+    let reviewInvitation: (String) -> Void
+
     @Environment(\.openURL) private var openURL
     @EnvironmentObject var authManager: AuthManager
     @StateObject private var bonjourBrowser = BonjourBrowser()
@@ -37,6 +39,12 @@ struct ConnectView: View {
                 if !authManager.servers.isEmpty {
                     Section("Saved Servers") {
                         ServerListView()
+                    }
+                }
+
+                Section("Pairing invitation") {
+                    PasteButton(payloadType: String.self) { values in
+                        if let text = values.first { reviewInvitation(text) }
                     }
                 }
 

@@ -308,3 +308,5 @@ The native Moltis app connects to a saved gateway over GraphQL and WebSocket. En
 Pending commands appear in the conversation that requested them. Review the command and choose **Allow once** or **Deny**. A saved API key needs the `operator.approvals` scope. Sign in again with a password or passkey to create a key with this scope, or supply an appropriately scoped API key.
 
 In the native app’s Settings, turn on **Reply and approval notifications**. Tapping one opens its saved server and session. These local notifications depend on the app receiving a gateway event. The installed web app’s push notifications, described above, can also arrive while that app is suspended.
+
+Open a version 1 Moltis pairing QR link in Camera, or use **Pairing invitation → Paste** on the connection screen. The preview shows the host fingerprint, relay origins and expiration. This build supports invitation review. Host confirmation and credential enrollment require the mobile relay transport.

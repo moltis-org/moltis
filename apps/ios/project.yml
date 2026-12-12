@@ -84,6 +84,17 @@ targets:
         CODE_SIGN_ENTITLEMENTS: Widget/MoltisWidgetExtension.entitlements
         TARGETED_DEVICE_FAMILY: "1,2"
 
+  MoltisUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: Moltis
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.moltis.ios.uitests
+        GENERATE_INFOPLIST_FILE: YES
+
   MoltisGatewayTests:
     type: bundle.unit-test
     platform: iOS
@@ -96,6 +107,13 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
 
 schemes:
+  MoltisUI:
+    build:
+      targets:
+        Moltis: all
+    test:
+      targets:
+        - MoltisUITests
   MoltisGateway:
     build:
       targets:
