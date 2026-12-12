@@ -146,6 +146,7 @@ pub async fn run_agent_loop_with_context_and_limits(
     }
 
     crate::runner::helpers::bound_history_images(&mut messages, user_content)?;
+    let mut history_len = messages.len();
     messages.push(ChatMessage::User {
         content: user_content.clone(),
         name: sender_name,
@@ -305,7 +306,7 @@ pub async fn run_agent_loop_with_context_and_limits(
                     )));
                 },
                 Ok(HookAction::ModifyPayload(modified_payload)) => {
-                    apply_before_llm_call_modify_payload(&mut messages, modified_payload);
+                    history_len = history_len.min(apply_before_llm_call_modify_payload(&mut messages, modified_payload));
                     crate::runner::helpers::enforce_image_budget(&messages)?;
                 },
                 Ok(HookAction::Continue) => {},
@@ -973,7 +974,7 @@ pub async fn run_agent_loop_with_context_and_limits(
             );
             trace!(tool = %tc.name, content_bytes = tool_result_str.len(), "tool result message prepared");
         }
-        batch.append_to(&mut messages);
+        batch.append_to(&mut messages, history_len)?;
 
         // Apply loop-detector intervention if one fired during this batch.
         apply_loop_detector_intervention(
