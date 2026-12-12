@@ -300,3 +300,15 @@ Clear the service worker registration:
 2. Go to Application > Service Workers
 3. Click "Unregister" on the moltis service worker
 4. Reload the page
+
+## Native iOS app
+
+The native Moltis app connects to a saved gateway over GraphQL and WebSocket. Enable GraphQL on that gateway. Open the sessions drawer and tap the server name to switch hosts. Each saved server remembers its own last conversation. When a saved host becomes unavailable, tap **Retry** to reconnect or **Cancel** to return to the server list. Cancel also clears any pending notification link for that host. Turn off **Auto-Reconnect** in Settings to wait for a manual retry after a connection drops. Once reconnected, the app reloads the conversation from the server without resending an interrupted message. If the host revokes device access, retries stop. Tap **Servers** and sign in again to regain access.
+
+Use the paperclip beside the message field to pick one file from Files (up to 20 MiB). Check its name and size or remove it before sending. The file stays on the phone until you tap Send. Images up to 170 KiB are sent as image content. Larger images and other files are uploaded as session documents. The gateway needs the `operator.write` scope for uploads. Switching conversations clears the pending attachment.
+
+Pending commands appear in the conversation that requested them. Review the command and choose **Allow once** or **Deny**. A saved API key needs the `operator.approvals` scope. Sign in again with a password or passkey to create a key with this scope, or supply an appropriately scoped API key.
+
+In the native app’s Settings, turn on **Reply and approval notifications**. Tapping one opens its saved server and session. Alerts show the server name and omit command and message text. The app removes an approval alert when it sees that the request was resolved. These local notifications depend on the app receiving a gateway event. The installed web app’s push notifications, described above, can also arrive while that app is suspended.
+
+Open a version 1 Moltis pairing QR link in Camera, or use **Pairing invitation → Paste** on the connection screen. The preview shows the host fingerprint, relay origins and expiration. If the invitation expires while the preview is open, request a fresh link from the host. Host confirmation and credential enrollment require the mobile relay transport.

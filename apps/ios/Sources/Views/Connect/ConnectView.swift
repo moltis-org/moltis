@@ -1,9 +1,10 @@
 import SwiftUI
 
 struct ConnectView: View {
+    let reviewInvitation: (String) -> Void
+
     @Environment(\.openURL) private var openURL
     @EnvironmentObject var authManager: AuthManager
-    @EnvironmentObject var connectionStore: ConnectionStore
     @StateObject private var bonjourBrowser = BonjourBrowser()
 
     @State private var serverURL = ""
@@ -38,6 +39,12 @@ struct ConnectView: View {
                 if !authManager.servers.isEmpty {
                     Section("Saved Servers") {
                         ServerListView()
+                    }
+                }
+
+                Section("Pairing invitation") {
+                    PasteButton(payloadType: String.self) { values in
+                        if let text = values.first { reviewInvitation(text) }
                     }
                 }
 
@@ -332,13 +339,11 @@ struct ConnectView: View {
         let name = identity?.normalizedName ?? url.host ?? "Server"
 
         do {
-            let server = try await authManager.loginWithPasskeyAndCreateApiKey(
+            _ = try await authManager.loginWithPasskeyAndCreateApiKey(
                 serverURL: url,
                 serverName: name
             )
             authManager.updateServerEmoji(identity?.normalizedEmoji, forURL: url)
-            await connectionStore.connect(to: server, authManager: authManager)
-            showConnectionErrorIfNeeded()
         } catch {
             if let message = passkeyDomainAssociationErrorMessage(error, serverURL: url) {
                 if authStatus?.hasPassword == true {
@@ -360,12 +365,10 @@ struct ConnectView: View {
         let name = identity?.normalizedName ?? url.host ?? "Server"
 
         do {
-            let server = try await authManager.loginAndCreateApiKey(
+            _ = try await authManager.loginAndCreateApiKey(
                 serverURL: url, password: password, serverName: name
             )
             authManager.updateServerEmoji(identity?.normalizedEmoji, forURL: url)
-            await connectionStore.connect(to: server, authManager: authManager)
-            showConnectionErrorIfNeeded()
         } catch {
             showError(message: error.localizedDescription)
         }
@@ -380,12 +383,10 @@ struct ConnectView: View {
         let name = identity?.normalizedName ?? url.host ?? "Server"
 
         do {
-            let server = try await authManager.connectWithApiKey(
+            _ = try await authManager.connectWithApiKey(
                 serverURL: url, apiKey: apiKey, serverName: name
             )
             authManager.updateServerEmoji(identity?.normalizedEmoji, forURL: url)
-            await connectionStore.connect(to: server, authManager: authManager)
-            showConnectionErrorIfNeeded()
         } catch {
             showError(message: error.localizedDescription)
         }
@@ -394,12 +395,6 @@ struct ConnectView: View {
     private func showError(message: String) {
         errorMessage = message
         showError = true
-    }
-
-    private func showConnectionErrorIfNeeded() {
-        if case .error(let message) = connectionStore.state {
-            showError(message: message)
-        }
     }
 
     private func normalizeURL(_ input: String) -> String {

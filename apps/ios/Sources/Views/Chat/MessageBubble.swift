@@ -158,6 +158,11 @@ struct MessageBubble: View {
                         .foregroundStyle(.tertiary)
                 }
 
+                ForEach(message.attachments.indices, id: \.self) { index in
+                    Label(message.attachments[index], systemImage: "paperclip")
+                        .font(.callout)
+                }
+
                 // Message text
                 if message.isStreaming && message.text.isEmpty {
                     StreamingIndicator()

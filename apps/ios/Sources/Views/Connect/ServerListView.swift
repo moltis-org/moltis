@@ -2,7 +2,6 @@ import SwiftUI
 
 struct ServerListView: View {
     @EnvironmentObject var authManager: AuthManager
-    @EnvironmentObject var connectionStore: ConnectionStore
 
     var body: some View {
         ForEach(authManager.servers) { server in
@@ -26,11 +25,6 @@ struct ServerListView: View {
                 } else if server.apiKey != nil {
                     Button("Connect") {
                         authManager.switchServer(server)
-                        Task {
-                            await connectionStore.connect(
-                                to: server, authManager: authManager
-                            )
-                        }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
