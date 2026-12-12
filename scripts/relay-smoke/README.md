@@ -44,6 +44,20 @@ Treat `exec.approval.requested` and `exec.approval.resolved` as refresh signals.
 
 The permissions test runs the real router, session service, approval manager and chat service. An empty registry exercises `UNAVAILABLE`, malformed turns exercise `FORBIDDEN`, and a blocking hook rejects a turn after model selection without contacting the loopback model endpoint. The confirmed-peer test below additionally checks HTTP liveness and denied channel and node operations through encrypted streams.
 
+### Native client against a scoped grant
+
+On macOS, build the current probe as below and compile the HTTPD integration test with GraphQL. Run the executable from Cargo's output with this driver. Both binary paths must point to trusted builds from this revision.
+
+```sh
+cargo test -p moltis-httpd --features graphql --test relay_grants --no-run
+python3 -B scripts/relay-smoke/paired.py --gateway-test "$RELAY_GRANTS" \
+    --probe "$PROBE" --client swift scripts/relay-smoke/PairedClient.swift
+```
+
+The driver always runs locally. It starts the real gateway router in the test executable, with a fresh directory, SQLite database and seeded private conversation. The probe carries the confirmed peer and receipt through the encrypted pairing stream. A private Unix socket connects the test host to the driver. The native client receives only the disposable control environment below with `RELAY=scoped`. No host API key, external inference or hosted relay is needed.
+
+Use the same authenticated POST sequence as the client-confirmed fixture, with two additional empty requests between `/confirm` and `/restart`. The first, `/approval`, returns 204 after the host creates and broadcasts a session-bound request labeled `Review test attachment`. Resolve that request over the paired WebSocket. The second, `/approved`, returns 204 only after the approval manager receives the approval. No command runs. A real message hook then blocks sends so clients can check draft retention. Restart discards the entire gateway runtime and reopens the saved session and grant. Revocation checks the live node close before dropping the dial key and independently checks both credentials at the gateway. The two-cycle test below covers fresh enrollment on the same database.
+
 ### Confirmed peer against the daemon grant authority
 
 Build the probe from this revision. The earlier Watch proof-v5 binary lacks the encrypted receipt exchange. The grant test uses only a local Sheprd relay, private subprocess pipes and the gateway's existing WebSocket routes. Use an absolute path to a trusted executable.

@@ -439,7 +439,9 @@ pub(crate) async fn run(port: u16, endpoint: Endpoint, relay: Option<TestRelay>)
     };
     if host.authority {
         ensure!(relay.is_some(), "the grant test requires the local relay");
-        return exercise_authority(host).await;
+        if std::env::var_os("PROOF_EXTERNAL_CLIENT").is_none() {
+            return exercise_authority(host).await;
+        }
     }
     if relay.is_some() {
         host.check_expiry().await?;
@@ -503,8 +505,15 @@ pub(crate) async fn run(port: u16, endpoint: Endpoint, relay: Option<TestRelay>)
         Some(chat)
     };
     host.approved = None;
-    ensure!(host.listener.set_dial_keys(vec![]).await? == Applied::Answered(Status::Ok));
-    disconnected(node_socket).await?;
+    if host.authority {
+        // Removing the dial key can reset open streams. Require the gateway's
+        // authenticated close before testing the independent relay refusal.
+        timeout(Duration::from_secs(5), revoked(node_socket)).await??;
+        ensure!(host.listener.set_dial_keys(vec![]).await? == Applied::Answered(Status::Ok));
+    } else {
+        ensure!(host.listener.set_dial_keys(vec![]).await? == Applied::Answered(Status::Ok));
+        disconnected(node_socket).await?;
+    }
     if let Some(chat) = chat {
         disconnected(chat).await?;
     }

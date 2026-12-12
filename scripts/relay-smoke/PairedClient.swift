@@ -82,12 +82,13 @@ struct Connection {
         guard let server = hello["server"] as? Object, let connection = server["connId"] as? String else {
             throw Failure("Missing connection ID")
         }
+        let expectedRole = try setting("RELAY") == "scoped" ? "assistant" : "tool_result"
         let selection = try await rpc(task, "sessions.switch", ["key": grant.session])
         guard let entry = selection["entry"] as? Object, entry["key"] as? String == grant.session,
               let rows = selection["history"] as? [Object],
               let run = rows.first?["run_id"] as? String, !run.isEmpty,
               rows.first?["role"] as? String == "user",
-              rows.contains(where: { $0["role"] as? String == "tool_result" && $0["run_id"] as? String == run })
+              rows.contains(where: { $0["role"] as? String == expectedRole && $0["run_id"] as? String == run })
         else { throw Failure("Missing paired transcript") }
         socket = task
         id = connection
@@ -161,6 +162,25 @@ func concurrentRequests(_ grant: Grant, connection: Connection) async throws {
     print("Concurrent upload and three GraphQL queries passed while the original chat stayed connected")
 }
 
+func checkScopedGrant(_ grant: Grant, connection: Connection) async throws {
+    _ = try await control("approved", status: 409)
+    _ = try await control("approval")
+    let socket = connection.socket
+    let pending = try await rpc(socket, "exec.approval.request", ["sessionKey": grant.session])
+    guard let rows = pending["requests"] as? [Object], rows.count == 1,
+          let row = rows.first, let request = row["id"] as? String,
+          row["session_key"] as? String == grant.session,
+          row["command"] as? String == "Review test attachment"
+    else { throw Failure("Missing host approval") }
+    _ = try await rpc(socket, "exec.approval.resolve", ["requestId": request, "decision": "approved"])
+    _ = try await control("approved")
+    let rejected = try await rpc(socket, "chat.send", ["sessionKey": grant.session, "text": "Review this"])
+    guard rejected["ok"] as? Bool == false, rejected["rejected"] as? Bool == true,
+          rejected["reason"] as? String == "Message rejected", rejected.count == 3
+    else { throw Failure("Expected a sanitized rejection") }
+    print("Host observed approval and the blocked turn kept a public rejection")
+}
+
 func exercise() async throws {
     let code = try setting("PAIRING_CODE")
     guard code.utf8.count == 6, code.allSatisfy(\.isNumber),
@@ -177,7 +197,9 @@ func exercise() async throws {
     }
     _ = try await control("confirm", code: code, status: 409)
     let first = try await Connection(grant)
-    if try setting("RELAY") == "local" {
+    if try setting("RELAY") == "scoped" {
+        try await checkScopedGrant(grant, connection: first)
+    } else if try setting("RELAY") == "local" {
         try await concurrentRequests(grant, connection: first)
     }
     _ = try await control("restart")

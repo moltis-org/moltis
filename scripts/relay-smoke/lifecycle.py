@@ -198,14 +198,18 @@ class Controls(http.server.HTTPServer):
             self.handle_request()
 
 
-def native_client(command, code, fingerprint, confirm, restart, revoke, *, hosted):
+def native_client(
+    command, code, fingerprint, confirm, restart, revoke, *, hosted, approval_steps=()
+):
     with Controls() as controls:
         env = dict(
             os.environ,
             TEST_RUNNER_MOLTIS_TEST_CONTROL_PORT=str(controls.server_port),
             TEST_RUNNER_MOLTIS_TEST_CONTROL_TOKEN=controls.token,
             TEST_RUNNER_MOLTIS_TEST_HOST_FINGERPRINT=fingerprint,
-            TEST_RUNNER_MOLTIS_TEST_RELAY="hosted" if hosted else "local",
+            TEST_RUNNER_MOLTIS_TEST_RELAY="scoped"
+            if approval_steps
+            else ("hosted" if hosted else "local"),
         )
         for field in ("PORT", "TOKEN", "SESSION", "PAIRING_CODE"):
             env.pop("TEST_RUNNER_MOLTIS_TEST_" + field, None)
@@ -224,6 +228,8 @@ def native_client(command, code, fingerprint, confirm, restart, revoke, *, hoste
             try:
                 if code:
                     controls.wait_for(client, "/confirm", confirm)
+                for operation, action in approval_steps:
+                    controls.wait_for(client, operation, action)
                 controls.wait_for(client, "/restart", restart)
                 controls.wait_for(client, "/revoke", revoke)
                 if client.wait(timeout=30):

@@ -96,12 +96,96 @@ impl HookHandler for PrivatePolicy {
     }
 }
 
+pub(crate) fn live_gateway(
+    db: &Stores,
+    store: Arc<SessionStore>,
+    meta: Arc<SqliteSessionMetadata>,
+    mgr: Arc<ApprovalManager>,
+) -> (Arc<GatewayState>, axum::Router) {
+    let providers = Arc::new(RwLock::new(ProviderRegistry::empty()));
+    let disabled = Default::default();
+    let mut services = GatewayServices::noop()
+        .with_session(Arc::new(LiveSessionService::new(
+            store.clone(),
+            meta.clone(),
+        )))
+        .with_session_metadata(meta.clone())
+        .with_session_store(store.clone());
+    let deferred = Arc::new(tokio::sync::OnceCell::new());
+    services.exec_approval = Arc::new(LiveExecApprovalService::new(mgr).with_gateway(&deferred));
+    services.model = Arc::new(LiveModelService::new(
+        providers.clone(),
+        disabled,
+        Vec::new(),
+    ));
+    let mut state = GatewayState::new(
+        ResolvedAuth {
+            mode: AuthMode::Token,
+            token: None,
+            password: None,
+        },
+        services,
+    );
+    let gateway = Arc::get_mut(&mut state).unwrap();
+    gateway.behind_proxy = true;
+    gateway.pairing_store = Some(db.pairing.clone());
+    gateway.credential_store = Some(db.auth.clone());
+    assert!(deferred.set(state.clone()).is_ok());
+    state.set_chat(Arc::new(LiveChatService::new(
+        providers,
+        Default::default(),
+        GatewayChatRuntime::from_state(state.clone()),
+        store.clone(),
+        meta.clone(),
+    )));
+    let (router, app) = build_gateway_base(
+        state.clone(),
+        Arc::new(MethodRegistry::new()),
+        #[cfg(feature = "push-notifications")]
+        None,
+        None,
+    );
+    let router = router.route(
+        "/api/sessions/{session_key}/upload",
+        post(session_upload).layer(from_fn(require_write_middleware)),
+    );
+    let app = finalize_gateway_app(router, app, false);
+    // Production onboarding holds the deferred state for the server lifetime.
+    (state, app.layer(axum::Extension(deferred)))
+}
+
 async fn check_rejection(
     state: &Arc<GatewayState>,
     ws: &mut Socket,
     store: Arc<SessionStore>,
     meta: Arc<SqliteSessionMetadata>,
 ) {
+    let original = state.chat();
+    let endpoint = install_blocking_hook(state, store, meta).await;
+    let result = call(
+        ws,
+        "chat.send",
+        json!({"sessionKey":"session:a","text":"blocked"}),
+    )
+    .await;
+    state.set_chat(original);
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(
+        result["payload"],
+        json!({"ok":false, "rejected":true, "reason":"Message rejected"})
+    );
+    assert!(!result.to_string().contains("internal rule details"));
+    assert_eq!(
+        endpoint.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+pub(crate) async fn install_blocking_hook(
+    state: &Arc<GatewayState>,
+    store: Arc<SessionStore>,
+    meta: Arc<SqliteSessionMetadata>,
+) -> std::net::TcpListener {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut providers = ProviderRegistry::empty();
     let model = "relay-local";
@@ -123,7 +207,6 @@ async fn check_rejection(
     );
     let mut hooks = HookRegistry::new();
     hooks.register(Arc::new(PrivatePolicy));
-    let original = state.chat();
     state.set_chat(Arc::new(
         LiveChatService::new(
             Arc::new(RwLock::new(providers)),
@@ -134,24 +217,7 @@ async fn check_rejection(
         )
         .with_hooks(hooks),
     ));
-    let result = call(
-        ws,
-        "chat.send",
-        json!({"sessionKey":"session:a","text":"blocked"}),
-    )
-    .await;
-    state.set_chat(original);
-    assert_eq!(result["ok"], true, "{result}");
-    assert_eq!(
-        result["payload"],
-        json!({"ok":false, "rejected":true, "reason":"Message rejected"})
-    );
-    assert!(!result.to_string().contains("internal rule details"));
-    let endpoint = listener.into_std().unwrap();
-    assert_eq!(
-        endpoint.accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
+    listener.into_std().unwrap()
 }
 
 async fn expect_resolution(ws: &mut Socket, id: &str) {
@@ -217,55 +283,7 @@ async fn only_selected_private_chats_and_opted_in_approvals_cross_the_grant() {
         .await
         .unwrap();
     let mgr = Arc::new(ApprovalManager::default());
-    let providers = Arc::new(RwLock::new(ProviderRegistry::empty()));
-    let disabled = Default::default();
-    let mut services = GatewayServices::noop()
-        .with_session(Arc::new(LiveSessionService::new(
-            store.clone(),
-            meta.clone(),
-        )))
-        .with_session_metadata(meta.clone())
-        .with_session_store(store.clone());
-    let deferred = Arc::new(tokio::sync::OnceCell::new());
-    services.exec_approval =
-        Arc::new(LiveExecApprovalService::new(mgr.clone()).with_gateway(&deferred));
-    services.model = Arc::new(LiveModelService::new(
-        providers.clone(),
-        disabled,
-        Vec::new(),
-    ));
-    let mut state = GatewayState::new(
-        ResolvedAuth {
-            mode: AuthMode::Token,
-            token: None,
-            password: None,
-        },
-        services,
-    );
-    let gateway = Arc::get_mut(&mut state).unwrap();
-    gateway.behind_proxy = true;
-    gateway.pairing_store = Some(db.pairing.clone());
-    gateway.credential_store = Some(db.auth.clone());
-    assert!(deferred.set(state.clone()).is_ok());
-    state.set_chat(Arc::new(LiveChatService::new(
-        providers,
-        Default::default(),
-        GatewayChatRuntime::from_state(state.clone()),
-        store.clone(),
-        meta.clone(),
-    )));
-    let (router, app) = build_gateway_base(
-        state.clone(),
-        Arc::new(MethodRegistry::new()),
-        #[cfg(feature = "push-notifications")]
-        None,
-        None,
-    );
-    let router = router.route(
-        "/api/sessions/{session_key}/upload",
-        post(session_upload).layer(from_fn(require_write_middleware)),
-    );
-    let app = finalize_gateway_app(router, app, false);
+    let (state, app) = live_gateway(&db, store.clone(), meta.clone(), mgr.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {

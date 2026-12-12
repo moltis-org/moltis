@@ -3,6 +3,9 @@
 
 #[path = "relay_grants/confirmed.rs"]
 mod confirmed;
+#[cfg(unix)]
+#[path = "relay_grants/native.rs"]
+mod native;
 #[path = "relay_grants/permissions.rs"]
 mod permissions;
 #[path = "relay_grants/upgrade.rs"]
