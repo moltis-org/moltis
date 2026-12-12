@@ -58,6 +58,11 @@ public struct GuestLeaseStore {
         headroom = headroomBytes
     }
 
+    /// Advisory only. Binding admission samples again under the same ledger lock.
+    public func preflight(_ plan: GuestDiskPlan) throws -> GuestDiskReadiness {
+        try withReservations { active in try plan.assess(active: active).readiness }
+    }
+
     /// Samples host capacity inside the admission lock. A failed sample or unreadable
     /// live lease aborts admission. Busy lease files become reclaimable on helper exit.
     public func reserve(_ request: GuestRequest, candidates: [GuestCandidate],
@@ -66,6 +71,19 @@ public struct GuestLeaseStore {
               candidates.allSatisfy({ !$0.guestID.isEmpty && $0.memoryBytes > 0 }) else {
             throw CocoaError(.validationMissingMandatoryProperty)
         }
+        return try withReservations { active in
+            let reservation = try Admission.select(request, candidates: candidates, active: active,
+                                                   host: sample(), headroom: headroom)
+            let url = directory.appendingPathComponent(reservation.leaseID.uuidString + ".lease")
+            let file = try LockedFile(url, create: true, exclusive: true)
+            _ = try file.lock(wait: true)
+            let handle = FileHandle(fileDescriptor: file.fd, closeOnDealloc: false)
+            try handle.write(contentsOf: JSONEncoder().encode(reservation))
+            return GuestLease(reservation, lock: file)
+        }
+    }
+
+    private func withReservations<T>(_ body: ([GuestReservation]) throws -> T) throws -> T {
         let gate = try LockedFile(directory.appendingPathComponent("admission.lock"), create: true)
         _ = try gate.lock(wait: true)
         return try withExtendedLifetime(gate) {
@@ -79,15 +97,7 @@ public struct GuestLeaseStore {
                     active.append(try JSONDecoder().decode(GuestReservation.self, from: Data(contentsOf: url)))
                 }
             }
-            let guest = try Admission.select(request, candidates: candidates, active: active,
-                                             host: sample(), headroom: headroom)
-            let reservation = GuestReservation(leaseID: UUID(), request: request, guest: guest)
-            let url = directory.appendingPathComponent(reservation.leaseID.uuidString + ".lease")
-            let file = try LockedFile(url, create: true, exclusive: true)
-            _ = try file.lock(wait: true)
-            let handle = FileHandle(fileDescriptor: file.fd, closeOnDealloc: false)
-            try handle.write(contentsOf: JSONEncoder().encode(reservation))
-            return GuestLease(reservation, lock: file)
+            return try body(active)
         }
     }
 }
