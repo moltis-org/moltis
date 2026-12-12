@@ -3,7 +3,7 @@ mod channel_input;
 
 use {
     channel_input::channel_action,
-    moonframe::moonframe_core::{Acting, AppLayer, Data, Request, Roots, Workspace},
+    moonframe::moonframe_core::{Acting, AppLayer, Data, Request, Roots, WindowState, Workspace},
     std::{path::Path, process::Command},
 };
 
@@ -326,25 +326,7 @@ fn sender_approval_stays_with_the_open_account() -> Result<(), Box<dyn std::erro
             .ok_or("missing sender request")
     };
     let deliver = |workspace: &mut Workspace, reply: Data, peer: &str| {
-        workspace.send(
-            "provider:moltis",
-            "channels",
-            Data::map([
-                ("reply", reply),
-                ("ok", true.into()),
-                (
-                    "data",
-                    Data::map([(
-                        "senders",
-                        Data::List(vec![Data::map([
-                            ("peer_id", peer.into()),
-                            ("allowed", false.into()),
-                            ("otp_pending", Data::map([("code", "123456".into())])),
-                        ])]),
-                    )]),
-                ),
-            ]),
-        );
+        pending_sender(workspace, reply, peer, "123456");
     };
     let first = open(&mut workspace, "first", 4)?;
     let second = open(&mut workspace, "second", 4)?;
@@ -453,6 +435,7 @@ fn status_request(workspace: &mut Workspace) -> Result<Data, Box<dyn std::error:
     workspace
         .take_outbox()
         .into_iter()
+        .rev()
         .find(|(_, _, req)| req.get("rpc").and_then(Data::as_str) == Some("channels.status"))
         .and_then(|(_, _, req)| req.get("id").cloned())
         .ok_or_else(|| "missing channel status request".into())
@@ -480,6 +463,178 @@ fn telegram_status(workspace: &mut Workspace, reply: Data, account: &str, extra:
             ),
         ]),
     );
+}
+
+const SETTINGS: &str = "settings-window";
+
+fn open_channel_window(workspace: &mut Workspace) -> Result<(), Box<dyn std::error::Error>> {
+    workspace.send("sidebar", "shell", Data::map([("page", "channels".into())]));
+    workspace.set_mod_window(SETTINGS, Some(WindowState::default()));
+    let status = status_request(workspace)?;
+    telegram_status(workspace, status, "shared", Data::Nil);
+    Ok(())
+}
+
+fn sender_list(workspace: &mut Workspace) -> Result<Data, Box<dyn std::error::Error>> {
+    click(workspace, "Senders & OTP")?;
+    workspace
+        .take_outbox()
+        .into_iter()
+        .find(|(_, _, req)| req.get("rpc").and_then(Data::as_str) == Some("channels.senders.list"))
+        .and_then(|(_, _, req)| req.get("id").cloned())
+        .ok_or_else(|| "missing list request".into())
+}
+
+fn pending_sender(workspace: &mut Workspace, reply: Data, peer: &str, code: &str) {
+    let row = Data::map([
+        ("peer_id", peer.into()),
+        ("allowed", false.into()),
+        ("otp_pending", Data::map([("code", code.into())])),
+    ]);
+    workspace.send(
+        "provider:moltis",
+        "channels",
+        Data::map([
+            ("reply", reply),
+            ("ok", true.into()),
+            ("data", Data::map([("senders", Data::List(vec![row]))])),
+        ]),
+    );
+}
+
+#[test]
+fn native_close_discards_draft_but_focus_and_resize_keep_it()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut ws = Workspace::open(bundled_roots()?, false);
+    connect(&mut ws, "Laptop", "http://localhost:13131", 4);
+    open_channel_window(&mut ws)?;
+    click(&mut ws, "Add to Laptop")?;
+    ws.send(
+        "channels",
+        "channels",
+        Data::map([("msg", "account-id".into()), ("value", "shared".into())]),
+    );
+    let marker = uuid::Uuid::new_v4().to_string();
+    let json = format!(r#"{{"key":"{marker}"}}"#);
+    for (field, value) in [("token", &marker), ("advanced-json", &json)] {
+        let edit = channel_input::private_change(&ws, field, value)?;
+        ws.send("channels", "channels", edit);
+    }
+    let Acting::Send { owner, action } = channel_action(&ws, "Save Channel")? else {
+        return Err("missing save".into());
+    };
+    let draft = |ws: &Workspace| -> Result<Data, Box<dyn std::error::Error>> {
+        Ok(ws
+            .slot("channels")
+            .and_then(|slot| slot.state())
+            .ok_or("missing draft")??)
+    };
+    for window in [
+        WindowState {
+            active: false,
+            ..WindowState::default()
+        },
+        WindowState {
+            size: Some((900, 700)),
+            ..WindowState::default()
+        },
+        WindowState::default(),
+    ] {
+        ws.set_mod_window(SETTINGS, Some(window));
+        let state = draft(&ws)?;
+        assert!(
+            state
+                .get("form_fields")
+                .and_then(|fields| fields.get("token"))
+                .and_then(Data::as_str)
+                == Some(marker.as_str())
+        );
+        assert!(state.get("advanced_json").and_then(Data::as_str) == Some(json.as_str()));
+    }
+    // Native release calls set_mod_window(None) even when the two windows
+    // have identical geometry, activation state and decorations.
+    ws.set_mod_window(SETTINGS, None);
+    assert!(!format!("{:?}", draft(&ws)?).contains(&marker));
+    open_channel_window(&mut ws)?;
+    ws.dispatch(&owner, &action);
+    assert!(ws.take_outbox().is_empty());
+    assert!(channel_action(&ws, "Save Channel").is_err());
+    Ok(())
+}
+
+#[test]
+fn native_close_revokes_the_rendered_approval() -> Result<(), Box<dyn std::error::Error>> {
+    let mut ws = Workspace::open(bundled_roots()?, false);
+    connect(&mut ws, "Laptop", "http://localhost:13131", 4);
+    open_channel_window(&mut ws)?;
+    let id = sender_list(&mut ws)?;
+    pending_sender(&mut ws, id, "101", "123456");
+    let Acting::Send { owner, action } = channel_action(&ws, "Approve")? else {
+        return Err("missing approval".into());
+    };
+    ws.set_mod_window(
+        SETTINGS,
+        Some(WindowState {
+            active: false,
+            ..WindowState::default()
+        }),
+    );
+    assert!(
+        ws.view_tree(SETTINGS, &|_| true, &|_, _| None)?
+            .lines()
+            .contains("Pending OTP: 123456")
+    );
+    ws.set_mod_window(SETTINGS, None);
+    open_channel_window(&mut ws)?;
+    ws.dispatch(&owner, &action);
+    assert!(ws.take_outbox().is_empty());
+    assert!(
+        !ws.view_tree(SETTINGS, &|_| true, &|_, _| None)?
+            .lines()
+            .contains("123456")
+    );
+    Ok(())
+}
+
+#[test]
+fn native_close_drops_late_sender_lists_before_and_after_reopen()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut ws = Workspace::open(bundled_roots()?, false);
+    connect(&mut ws, "Laptop", "http://localhost:13131", 4);
+    open_channel_window(&mut ws)?;
+    let old = sender_list(&mut ws)?;
+    ws.set_mod_window(SETTINGS, None);
+    pending_sender(&mut ws, old.clone(), "101", "123456");
+    let state = ws
+        .slot("channels")
+        .and_then(|slot| slot.state())
+        .ok_or("missing state")??;
+    assert!(!format!("{state:?}").contains("123456"));
+    connect(&mut ws, "Remote", "https://remote.test", 5);
+    open_channel_window(&mut ws)?;
+    let current = sender_list(&mut ws)?;
+    pending_sender(&mut ws, current, "101", "654321");
+    pending_sender(&mut ws, old, "101", "123456");
+    let view = ws.view_tree(SETTINGS, &|_| true, &|_, _| None)?.lines();
+    assert!(view.contains("Pending OTP: 654321") && !view.contains("123456"));
+    click(&mut ws, "Approve")?;
+    let outbox = ws.take_outbox();
+    let [(_, _, request)] = outbox.as_slice() else {
+        return Err("expected one approval".into());
+    };
+    assert_eq!(
+        request.get("rpc").and_then(Data::as_str),
+        Some("channels.senders.approve")
+    );
+    assert_eq!(request.get("expected_generation"), Some(&Data::Integer(5)));
+    assert_eq!(
+        request
+            .get("params")
+            .and_then(|p| p.get("account_id"))
+            .and_then(Data::as_str),
+        Some("shared")
+    );
+    Ok(())
 }
 
 #[test]

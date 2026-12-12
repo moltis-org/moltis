@@ -165,9 +165,11 @@ The selected gateway stores web- and desktop-managed channels in its own
 `data_dir()/moltis.db`. Enter the account ID first. Desktop masks credentials
 and Advanced JSON (paste JSON on one line). Changing the account ID or
 channel, opening **Choose server**, switching to another desktop workspace,
-cancelling, or submitting the form clears both. Refreshing the model list
-while you stay in Channels preserves your draft. If a save fails, re-enter
-the private values before retrying.
+closing Settings, cancelling, or submitting the form clears both. Closing
+Settings also closes the sender drawer. Reopen **Senders & OTP** to fetch
+current codes. Switching focus to another app, resizing Settings, or refreshing
+the model list preserves your draft. If a save fails, re-enter the private
+values before retrying.
 
 For Telegram, open **BotFather**, send `/newbot` (or use your existing bot),
 then return to the same Moltis form and paste the token. Save the channel and

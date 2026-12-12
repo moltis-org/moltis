@@ -35,14 +35,25 @@ local groups = {
 
 return mod {
 	title = "Settings",
+	subscribe = { "app/window" },
 	window = { size = { width = 1100, height = 760 }, min_size = { width = 780, height = 460 } },
 
 	init = function()
-		return { page = "settings" }
+		return { page = "settings", window_revision = 0 }
 	end,
 
 	update = function(state, msg)
 		if type(msg) ~= "table" then return end
+		if msg.topic == "app/window" then
+			state.window_revision += 1
+			return state
+		end
+		-- Focus and size changes reach the page before its props update.
+		-- Opening or closing a mod window rehomes the page after redraw,
+		-- so only a change of window context reports the new revision.
+		if msg.page_window == state.window_revision and state.page == "channels" then
+			return state, { { to = "channels", msg = "leave-workspace" } }
+		end
 		if msg.review_session then
 			return state, {
 				{ to = "provider:moltis", msg = { select_session = msg.review_session, expected_generation = msg.generation } },
@@ -84,7 +95,15 @@ return mod {
 				grow = true,
 				gap = "none",
 				settings_nav { groups = groups, selected = state.page, event = "page", scroll = true },
-				ui.column { grow = true, class = "moltis-main-pane", ui.mount(state.page) },
+				ui.column {
+					grow = true,
+					class = "moltis-main-pane",
+					ui.mount {
+						"settings-page",
+						id = "content",
+						props = { page = state.page, window_revision = state.window_revision },
+					},
+				},
 			},
 			ui.row { height = 26, shrink = false, ui.mount "status" },
 		}
