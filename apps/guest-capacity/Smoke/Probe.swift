@@ -5,6 +5,9 @@ import Virtualization
 @main
 @MainActor
 final class Probe: NSObject, @preconcurrency VZVirtualMachineDelegate {
+    // The offline inventory run grew the bundle by 4.1 MiB at peak. This is a
+    // write estimate for this probe only, separate from the image's logical size.
+    private let inventoryGrowthBytes: UInt64 = 8 << 20
     private var stopped = false
     private var failure: Error?
 
@@ -37,7 +40,7 @@ final class Probe: NSObject, @preconcurrency VZVirtualMachineDelegate {
             throw ProbeFailure("usage: probe check|admit|boot|boot-browser BUNDLE LEASE_DIRECTORY SEED_ISO")
         }
         let guest = LinuxGuest(bundle: URL(fileURLWithPath: args[2]), cpuCount: 2,
-                               memoryBytes: 2 << 30, capabilities: [])
+                               memoryBytes: 2 << 30, capabilities: [], diskGrowthBytes: inventoryGrowthBytes)
         var lease: GuestLease?
         if args[1] != "check" {
             let store = try GuestLeaseStore(directory: URL(fileURLWithPath: args[3]), headroomBytes: 16 << 30)
@@ -113,7 +116,8 @@ final class Probe: NSObject, @preconcurrency VZVirtualMachineDelegate {
 
     /// Exercise the production lease and machine handoff, stopping before VM.start.
     private func handoff(bundle: URL, leases: URL, session: String, requirements: Set<String>) throws {
-        let guest = LinuxSessionGuest(bundle: bundle, cpuCount: 2, memoryBytes: 2 << 30)
+        let guest = LinuxSessionGuest(bundle: bundle, cpuCount: 2, memoryBytes: 2 << 30,
+                                      diskGrowthBytes: inventoryGrowthBytes)
         let store = try GuestLeaseStore(directory: leases, headroomBytes: 16 << 30)
         let request = GuestRequest(sessionID: session, requiresMac: requirements.contains("--requires-mac"),
                                    requiredCapabilities: requirements.subtracting(["--requires-mac"]))

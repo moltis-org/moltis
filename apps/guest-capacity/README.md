@@ -8,11 +8,31 @@ Call `GuestLeaseStore.reserve(_:candidates:sample:)` before installation or boot
 
 The memory probe counts free and inactive pages. Admission subtracts host headroom and the full configured allocation of every live lease, including pending boots. This conservative estimate can count resident guest pages twice. When a request must wait, surface the typed `GuestWaitReason` and retry on capacity changes. The caller owns the waiting request and cancellation.
 
+## Disk readiness and admission
+
+For each allocation, estimate the additional physical bytes expected at peak. Use an existing private directory on the target volume, such as the parent of a new guest bundle. Include only remaining restore media writes. For a local IPSW already on disk, use zero. Budget temporary extraction separately, including the system temporary directory if the installer uses it.
+
+```swift
+let plan = GuestDiskPlan(destination: root, guestBytes: expectedSparseGrowth,
+                         restoreBytes: remainingMediaBytes, stagingBytes: extractionBytes,
+                         stagingDirectory: FileManager.default.temporaryDirectory)
+let diskReadiness = try store.preflight(plan)
+let candidate = GuestCandidate(guestID: root.path, os: .macOS, capabilities: [],
+                               memoryBytes: memory, disk: plan)
+let lease = try store.reserve(request, candidates: [candidate], sample: sampleHost)
+```
+
+Expose only `diskReadiness` in status. It describes the limiting filesystem. The `guestBytes`, `restoreBytes` and `stagingBytes` on that filesystem add up to `requiredBytes`. Darwin `fstatfs` supplies `freeBytes` from blocks available to an unprivileged writer. Subtract live `reservedBytes` to obtain `availableBytes`. Staging on the same filesystem shares a single budget. Separate filesystems must each have room. These are filesystem checks, so shared storage pools spanning different filesystem IDs and unrelated writers can still cause allocation failures.
+
+Readiness is advisory. Recreate the operation's plan and pass it to admission before writing files. Under the lease lock, admission samples capacity again and records the full estimate until lease release. This conservative accounting can count writes already reflected in host usage twice. A `disk` wait explains the shortfall and the components. A `diskCapacityUnknown` wait means capacity could not be verified. Missing readiness cannot authorize installation. Verify restore compatibility separately and choose a new growth estimate for an installed guest's next start.
+
+For Linux allocations, provide the expected incremental disk growth as `diskGrowthBytes` to `LinuxSessionGuest` or `LinuxGuest`. A sparse image's logical capacity is independent of its expected physical growth. Existing callers and old leases without a disk plan reserve no disk space. Upgrade every participating writer for complete accounting.
+
 ## Linux supervisor handoff
 
 Give each guest its own private writable EFI bundle containing `Disk.img`, `NVRAM` and `MachineIdentifier`. Select the bundle, resource limits and lease store on the host. Treat a client's capabilities as requirements only.
 
-1. Construct `LinuxSessionGuest(bundle:cpuCount:memoryBytes:)`. In the supervisor's session reservation step, call `reserve(_:using:)` with the session's `GuestRequest` and shared `GuestLeaseStore`.
+1. Construct `LinuxSessionGuest(bundle:cpuCount:memoryBytes:diskGrowthBytes:)`. In the supervisor's session reservation step, call `reserve(_:using:)` with the session's `GuestRequest` and shared `GuestLeaseStore`.
 2. If admission throws `GuestWaitReason`, return `reason.code` as `waitReason` and `reason.message(for: request)` as `requestError`. Retry a memory or occupancy wait when capacity changes. For `noCompatibleGuest`, select another guest or update the image and its evidence.
 3. Retain the lease in the session and pass it to `machine(for:)` on the main actor. Release on preparation failure. The supervisor attaches its delegate and owns startup and shutdown. Keep the lease through client disconnects until the VM stops. The kernel releases it on helper exit. Exclude Linux from running Mac slot markers.
 
@@ -29,7 +49,7 @@ bash apps/guest-capacity/Smoke/prepare.sh "$BUNDLE" "$LEASES" "$PROBE"
 "$PROBE/probe" admit "$BUNDLE" "$LEASES" "$PROBE/seed.iso"
 ```
 
-The separate `admit` check briefly reserves capacity and releases it on exit. A later boot must pass admission again. This test uses 2 vCPUs, 2 GiB guest RAM and 16 GiB host headroom. These values apply only to the probe.
+The separate `admit` check briefly reserves capacity and releases it on exit. A later boot must pass admission again. This test uses 2 vCPUs, 2 GiB guest RAM, 16 GiB host memory headroom and 8 MiB estimated incremental disk growth for offline inventory. These values apply only to the probe.
 
 For a stopped, exclusively available test bundle, exercise the adapter without starting a VM. The second command should exit nonzero with `noCompatibleGuest`. The third requires macOS 14 and a combined checkout containing the Mac supervisor and its version of the lease store. It signs a separate test executable and uses a private test ledger to check that each helper refuses a session held by the other.
 

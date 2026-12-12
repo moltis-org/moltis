@@ -8,11 +8,14 @@ public struct LinuxGuest {
     public let candidate: GuestCandidate
     public let cpuCount: Int
 
-    public init(bundle: URL, cpuCount: Int, memoryBytes: UInt64, capabilities: Set<String>) {
+    public init(bundle: URL, cpuCount: Int, memoryBytes: UInt64, capabilities: Set<String>,
+                diskGrowthBytes: UInt64? = nil) {
         self.bundle = bundle.standardizedFileURL.resolvingSymlinksInPath()
         self.cpuCount = cpuCount
-        candidate = GuestCandidate(guestID: self.bundle.path, os: .linux,
-                                   capabilities: capabilities, memoryBytes: memoryBytes)
+        let destination = self.bundle
+        candidate = GuestCandidate(guestID: destination.path, os: .linux,
+                                   capabilities: capabilities, memoryBytes: memoryBytes,
+                                   disk: diskGrowthBytes.map { GuestDiskPlan(destination: destination, guestBytes: $0) })
     }
 
     /// Keep the lease in the supervisor while VZ is starting, running or stopping.
@@ -40,6 +43,7 @@ public struct LinuxGuest {
             let selected = lease.reservation.guest
             guard selected.os == .linux, selected.guestID == candidate.guestID,
                   selected.memoryBytes == candidate.memoryBytes,
+                  selected.disk == candidate.disk,
                   lease.reservation.request.requiredCapabilities.isSubset(of: candidate.capabilities) else {
                 throw CocoaError(.validationMissingMandatoryProperty)
             }

@@ -6,11 +6,13 @@ public struct LinuxSessionGuest {
     private let bundle: URL
     private let cpuCount: Int
     private let memoryBytes: UInt64
+    private let diskGrowthBytes: UInt64?
 
-    public init(bundle: URL, cpuCount: Int, memoryBytes: UInt64) {
+    public init(bundle: URL, cpuCount: Int, memoryBytes: UInt64, diskGrowthBytes: UInt64? = nil) {
         self.bundle = bundle.standardizedFileURL.resolvingSymlinksInPath()
         self.cpuCount = cpuCount
         self.memoryBytes = memoryBytes
+        self.diskGrowthBytes = diskGrowthBytes
     }
 
     /// Retain the returned lease through startup and shutdown, including client disconnects.
@@ -34,6 +36,7 @@ public struct LinuxSessionGuest {
               request.requiredCapabilities.isSubset(of: tools) else {
             throw GuestWaitReason.noCompatibleGuest
         }
-        return LinuxGuest(bundle: bundle, cpuCount: cpuCount, memoryBytes: memoryBytes, capabilities: tools)
+        return LinuxGuest(bundle: bundle, cpuCount: cpuCount, memoryBytes: memoryBytes,
+                          capabilities: tools, diskGrowthBytes: diskGrowthBytes)
     }
 }
