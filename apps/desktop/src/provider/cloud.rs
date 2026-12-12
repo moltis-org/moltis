@@ -723,4 +723,165 @@ mod tests {
         assert!(!bound.contains("Discard estimate"));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn droplet_verification_only_lasts_for_the_current_review() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let saved = review::lock(dir)?.save(Uuid::nil(), owner(), price())?;
+        let review = saved.review();
+        review::reserve_submission(dir, review, owner(), &review.quote)?;
+        let mut state = ProviderState::new(AppMode::RemoteAssistant);
+        let endpoint = Endpoint::parse("https://example.invalid", TlsTrust::System)?;
+        let a = ServerProfile::direct("Remote", endpoint.clone());
+        let b = ServerProfile::direct("Remote", endpoint);
+        state.active = Some(a.clone());
+        state.phase = ConnectionPhase::Connected;
+        let mut ws = workspace(&mut state);
+        let lines = |ws: &Workspace| -> Result<String> {
+            Ok(ws
+                .view_tree("servers", &|_| true, &|_, _| None)
+                .map_err(anyhow::Error::msg)?
+                .lines())
+        };
+        let success = "Verified this Droplet in the original DigitalOcean account.";
+        for (index, event) in ["close", "reconnect", "switch", "cancel", "error"]
+            .into_iter()
+            .enumerate()
+        {
+            open(&mut ws, &mut state, dir).await?;
+            assert!(!lines(&ws)?.contains(success));
+            if index > 0 {
+                assert!(lines(&ws)?.contains("Saved ID only"));
+            }
+            token(&mut ws)?;
+            let check = send(&mut ws, "Check for existing Droplet")?;
+            assert!(admit(&mut state, &check));
+            let result = Change::Recover {
+                review: review.clone(),
+                owner: owner(),
+                id: NonZeroU64::MAX,
+            }
+            .commit(dir, || {
+                authorized(&mut state, &check.context, check.ticket, Check::Commit)
+            })?;
+            let verified = reply(
+                check.serial,
+                &check.context,
+                Ok((result, state.cloud_tickets.issue())),
+            );
+            ws.send("provider:moltis", "servers", verified.clone());
+            let view = lines(&ws)?;
+            assert!(view.contains(success));
+            assert!(!view.contains("Saved ID only"));
+            match event {
+                "close" => {
+                    let close = send(&mut ws, "Close review")?;
+                    assert!(!admit(&mut state, &close));
+                },
+                "reconnect" => {
+                    state.invalidate_data();
+                    ws.set_host("moltis", crate::data_conv::json_to_data(&state.snapshot()));
+                },
+                "switch" => {
+                    for profile in [&b, &a] {
+                        state.reset_for_server_switch();
+                        state.active = Some(profile.clone());
+                        state.phase = ConnectionPhase::Connected;
+                        ws.set_host("moltis", crate::data_conv::json_to_data(&state.snapshot()));
+                        assert!(!lines(&ws)?.contains(success));
+                    }
+                },
+                "cancel" => {
+                    token(&mut ws)?;
+                    let retry = send(&mut ws, "Check for existing Droplet")?;
+                    assert!(admit(&mut state, &retry));
+                    let cancel = send(&mut ws, "Cancel lookup")?;
+                    assert!(!admit(&mut state, &cancel));
+                    open(&mut ws, &mut state, dir).await?;
+                    ws.send(
+                        "provider:moltis",
+                        "servers",
+                        reply(
+                            retry.serial,
+                            &retry.context,
+                            Ok((review::load(dir)?, Uuid::new_v4())),
+                        ),
+                    );
+                    assert!(lines(&ws)?.contains("Saved ID only"));
+                    let close = send(&mut ws, "Close review")?;
+                    assert!(!admit(&mut state, &close));
+                },
+                _ => {
+                    token(&mut ws)?;
+                    let retry = send(&mut ws, "Check for existing Droplet")?;
+                    assert!(admit(&mut state, &retry));
+                    ws.send("provider:moltis", "servers", verified.clone());
+                    assert!(click(&ws, "Cancel lookup").is_ok());
+                    assert!(!lines(&ws)?.contains(success));
+                    ws.send(
+                        "provider:moltis",
+                        "servers",
+                        reply(
+                            retry.serial,
+                            &retry.context,
+                            Err(anyhow::anyhow!("Lookup failed")),
+                        ),
+                    );
+                    assert!(lines(&ws)?.contains("Lookup failed"));
+                },
+            }
+            ws.send("provider:moltis", "servers", verified);
+            assert!(!lines(&ws)?.contains(success));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mismatched_recovery_reply_cannot_verify_or_replace_a_bound_id() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let saved = review::lock(dir)?.save(Uuid::nil(), owner(), price())?;
+        let original = saved.review();
+        review::reserve_submission(dir, original, owner(), &original.quote)?;
+        review::lock(dir)?.bind(original, &owner(), NonZeroU64::MAX)?;
+        let mut state = ProviderState::new(AppMode::RemoteAssistant);
+        let mut ws = workspace(&mut state);
+        for wrong_id in [true, false] {
+            open(&mut ws, &mut state, dir).await?;
+            token(&mut ws)?;
+            let check = send(&mut ws, "Check for existing Droplet")?;
+            assert!(admit(&mut state, &check));
+            let mut other = review::load(dir)?;
+            let Some(review::Saved::Submitted {
+                review, droplet_id, ..
+            }) = &mut other.saved
+            else {
+                anyhow::bail!("missing submission")
+            };
+            if wrong_id {
+                *droplet_id = NonZeroU64::new(123);
+            } else {
+                other.revision = Uuid::new_v4();
+                review.deployment_id = other.revision;
+            }
+            ws.send(
+                "provider:moltis",
+                "servers",
+                reply(
+                    check.serial,
+                    &check.context,
+                    Ok((other, state.cloud_tickets.issue())),
+                ),
+            );
+            let view = ws
+                .view_tree("servers", &|_| true, &|_, _| None)
+                .map_err(anyhow::Error::msg)?
+                .lines();
+            assert!(view.contains("Deployment changed"));
+            assert!(!view.contains("Verified this Droplet"));
+            assert!(!view.contains("Droplet ID:"));
+        }
+        Ok(())
+    }
 }

@@ -18,6 +18,7 @@ type State = {
 	cloud_revision: string?,
 	cloud_open: boolean,
 	cloud_busy: boolean,
+	cloud_check: ("pending" | "verified")?,
 	cloud_token: string,
 	cloud_size: string,
 	cloud_region: string,
@@ -43,6 +44,7 @@ local function reset_cloud(state: State)
 	state.cloud_serial += 1
 	state.cloud_open = false
 	state.cloud_busy = false
+	state.cloud_check = nil
 	state.cloud_token = ""
 	state.cloud_ticket = nil
 	state.cloud_revision = nil
@@ -144,6 +146,7 @@ return mod {
 				state.cloud_token = ""
 				state.cloud_open = true
 				state.cloud_busy = true
+				state.cloud_check = if action == "recover" then "pending" else nil
 				state.cloud_error = nil
 			end
 			request.serial = state.cloud_serial
@@ -155,8 +158,20 @@ return mod {
 				or target.data_epoch ~= state.data_epoch or target.connected ~= state.connected then
 				return state
 			end
+			local previous = state.cloud_review
+			local checking = state.cloud_check == "pending"
 			reset_cloud(state)
 			if msg.ok and msg.ticket and msg.revision then
+				if checking then
+					local current = msg.data
+					if not previous or not current or not current.submitted or not current.droplet_id
+						or msg.revision ~= previous.deployment_id or current.deployment_id ~= previous.deployment_id
+						or (previous.droplet_id and previous.droplet_id ~= current.droplet_id) then
+						state.cloud_error = "Deployment changed. Open the saved review again."
+						return state
+					end
+					state.cloud_check = "verified"
+				end
 				state.cloud_open = true
 				state.cloud_ticket = msg.ticket
 				state.cloud_revision = msg.revision
@@ -479,7 +494,12 @@ return mod {
 					state.cloud_review.droplet_id and ui.text { "Droplet ID: " .. state.cloud_review.droplet_id },
 					state.cloud_review.submitted and ui.column {
 						gap = "small",
-						ui.text { if state.cloud_review.droplet_id then "Saved ID only. Check the original account to verify this Droplet again." else "The creation request may have reached DigitalOcean. Check the original account for this deployment.", wrap = true },
+						ui.text {
+							if state.cloud_check == "verified" then "Verified this Droplet in the original DigitalOcean account."
+							elseif state.cloud_review.droplet_id then "Saved ID only. Check the original account to verify this Droplet again."
+							else "The creation request may have reached DigitalOcean. Check the original account for this deployment.",
+							wrap = true,
+						},
 						ui.text { "Use a token with account:read, droplet:read and tag:read.", wrap = true },
 						ui.input { secret = true, value = if state.cloud_token == "" then "" else nil, placeholder = "DigitalOcean read token", change = { msg = "cloud-token", serial = state.cloud_serial } },
 						ui.button { "Check for existing Droplet", msg = cloud("recover"), disabled = state.cloud_busy or state.cloud_token == "" },

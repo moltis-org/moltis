@@ -244,8 +244,11 @@ Droplet** with a token for the original DigitalOcean team or account with
 `account:read`, `droplet:read` and `tag:read`. Desktop saves the Droplet ID
 only when exactly one Droplet has the tag `moltis-<deployment_id>` and matches
 the reviewed size and region. Even when a saved ID is visible, checking it
-requires a fresh owner and resource match. A conflicting result cannot replace
-the saved ID. If nothing is visible yet, check again later.
+requires a fresh owner and resource match. A successful check confirms the
+Droplet in the open review. Starting another check, closing the review,
+switching servers or reconnecting clears that confirmation. Reopening the
+review shows the saved ID only. A conflicting result cannot replace the
+saved ID. If nothing is visible yet, check again later.
 If the results conflict, inspect that tag in DigitalOcean before proceeding.
 Recovery never retries creation. Keep the saved record until the outcome is
 known.
