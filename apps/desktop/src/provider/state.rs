@@ -129,9 +129,11 @@ pub struct ProviderState {
     pub daemon_version: Option<String>,
     pub reinstall: bool,
     pub outdated: Option<(String, String)>,
+    pub guest: crate::provider::guest::Guest,
     pub sessions: Sessions,
     pub transcripts: TranscriptCache,
-    pub models: Vec<ModelEntry>,
+    /// None until the first successful model listing for this server.
+    pub models: Option<Vec<ModelEntry>>,
     pub active_model: Option<String>,
     pub contexts: HashMap<String, ContextTokenUsage>,
     pub identity: Option<AgentIdentity>,
@@ -170,9 +172,10 @@ impl ProviderState {
             daemon_version: None,
             reinstall: false,
             outdated: None,
+            guest: Default::default(),
             sessions: Sessions::default(),
             transcripts: TranscriptCache::default(),
-            models: Vec::new(),
+            models: None,
             active_model: None,
             contexts: HashMap::new(),
             identity: None,
@@ -209,9 +212,10 @@ impl ProviderState {
         self.daemon_version = None;
         self.reinstall = false;
         self.outdated = None;
+        self.guest = Default::default();
         self.sessions = Sessions::default();
         self.transcripts = TranscriptCache::default();
-        self.models.clear();
+        self.models = None;
         self.active_model = None;
         self.contexts.clear();
         self.identity = None;
@@ -246,7 +250,8 @@ impl ProviderState {
 
     /// Build the JSON snapshot published to Luau as `app.moltis`.
     #[must_use]
-    pub fn snapshot(&self) -> Value {
+    pub fn snapshot(&mut self) -> Value {
+        let guest = crate::provider::guest::snapshot(self);
         let connected = self.is_connected();
         let reconnecting = matches!(self.phase, ConnectionPhase::Reconnecting { .. });
         let today = today_start_ms();
@@ -293,7 +298,7 @@ impl ProviderState {
             connected,
             reconnecting,
             transcript: self.transcripts.get(&selected_key),
-            models: &self.models,
+            models: self.models.as_deref().unwrap_or_default(),
             active_model: self.active_model.as_deref(),
             context: self.contexts.get(&selected_key).copied(),
             identity: self.identity.as_ref(),
@@ -411,6 +416,7 @@ impl ProviderState {
             "reinstall": self.reinstall,
             "web_url": web_url,
             "identity": identity_json,
+            "guest": guest,
             "sessions": sessions,
             "selected_session": selected_key,
             "selected_session_info": selected_session_info,

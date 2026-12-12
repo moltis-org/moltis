@@ -51,7 +51,7 @@ pub fn seed_provider_state(state: &mut ProviderState) {
         emoji: Some("🐙".into()),
         user_name: Some("Alex".into()),
     });
-    state.models = vec![
+    state.models = Some(vec![
         ModelEntry {
             id: "claude-sonnet-4-5".into(),
             provider: "anthropic".into(),
@@ -87,7 +87,7 @@ pub fn seed_provider_state(state: &mut ProviderState) {
             supports_tools: true,
             ..ModelEntry::default()
         },
-    ];
+    ]);
     state.active_model = Some("claude-sonnet-4-5".into());
 
     let sessions = vec![

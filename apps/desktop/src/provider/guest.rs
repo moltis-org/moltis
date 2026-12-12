@@ -1,0 +1,323 @@
+//! Bind guest controls to the WebSocket that selected this conversation.
+//! A reconnect can replace the socket without switching server profiles.
+use std::{sync::Arc, time::Duration};
+
+use {
+    anyhow::{Result, ensure},
+    moltis_client::{Connection, protocol::HelloOk},
+    serde_json::{Value, json},
+    tokio::sync::Semaphore,
+};
+
+use crate::provider::{
+    connection::RuntimeCtx,
+    guest_media::{self, Frame},
+    state::ProviderState,
+};
+
+use crate::provider::guest_policy::{Action, Binding, Command, Phase, Status, admin_connection};
+
+struct Panel {
+    binding: Binding,
+    pending: bool,
+    status: Option<Status>,
+    frame: Option<Frame>,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+pub struct Guest {
+    connection: Option<String>,
+    panel: Option<Panel>,
+    revision: u64,
+}
+
+impl Guest {
+    pub fn connected(hello: &HelloOk) -> Self {
+        Self {
+            connection: admin_connection(hello),
+            ..Self::default()
+        }
+    }
+}
+
+fn binding(state: &ProviderState) -> Option<Binding> {
+    if state.demo || !state.is_connected() {
+        return None;
+    }
+    Some(Binding {
+        epoch: state.data_epoch,
+        server: state.generation,
+        profile: state.active.as_ref()?.id.clone(),
+        connection: state.guest.connection.clone()?,
+        session: state.sessions.selected()?.to_owned(),
+        selection: state.sessions.revision(),
+    })
+}
+
+fn local_setup(state: &ProviderState) -> bool {
+    cfg!(all(target_os = "macos", feature = "local-daemon"))
+        && state.mode.allows_local_daemon()
+        && state.active.as_ref().is_some_and(|s| s.is_local())
+}
+
+pub fn snapshot(state: &mut ProviderState) -> Option<Value> {
+    let key = binding(state);
+    if state
+        .guest
+        .panel
+        .as_ref()
+        .is_some_and(|p| Some(&p.binding) != key.as_ref())
+    {
+        // Drop the previous session's screenshot immediately, even on A → B → A.
+        state.guest.panel = None;
+        state.guest.revision += 1;
+    }
+    let key = key?;
+    let panel = state.guest.panel.as_ref();
+    Some(json!({
+        "binding": key, "local_setup": local_setup(state),
+        "open": panel.is_some(), "pending": panel.is_some_and(|p|p.pending),
+        "status": panel.and_then(|p|p.status.as_ref()),
+        "error": panel.and_then(|p|p.error.as_ref()),
+        "frame": panel.and_then(|p|p.frame.as_ref()).map(Frame::path),
+    }))
+}
+
+// Only one switch + guest request sequence may run at once. Never call
+// ManagedClient::call here: it can silently use a newly connected socket.
+pub fn receive(ctx: RuntimeCtx, value: Value, serial: Arc<Semaphore>) {
+    let Ok(cmd) = serde_json::from_value::<Command>(value) else {
+        return;
+    };
+    let Some(socket) = ctx.live_client().and_then(|c| c.connection()) else {
+        return;
+    };
+    if admin_connection(socket.hello()).as_ref() != Some(&cmd.binding.connection)
+        || socket.is_closed()
+    {
+        return;
+    }
+    let op = {
+        let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        if binding(&state).as_ref() != Some(&cmd.binding) {
+            return;
+        }
+        let local = local_setup(&state);
+        let guest = &mut state.guest;
+        let panel = guest.panel.as_ref().filter(|p| p.binding == cmd.binding);
+        let before = panel.and_then(|p| p.status.clone());
+        match cmd.action {
+            Action::Close => guest.panel = None,
+            Action::Watch if panel.is_none() || panel.is_some_and(|p| !p.pending) => {
+                guest.panel = Some(Panel {
+                    binding: cmd.binding.clone(),
+                    pending: true,
+                    status: None,
+                    frame: None,
+                    error: None,
+                });
+            },
+            action
+                if panel.is_some_and(|p| !p.pending)
+                    && before
+                        .as_ref()
+                        .is_some_and(|s| s.permits(action, cmd.generation.as_deref(), local)) =>
+            {
+                if let Some(p) = &mut guest.panel {
+                    p.pending = true;
+                    p.frame = None;
+                    p.error = None;
+                }
+            },
+            _ => return,
+        }
+        guest.revision += 1;
+        Operation {
+            cmd,
+            socket,
+            revision: guest.revision,
+            before,
+            local,
+        }
+    };
+    ctx.publish();
+    if op.cmd.action != Action::Close {
+        tokio::spawn(op.run(ctx, serial));
+    }
+}
+
+struct Operation {
+    cmd: Command,
+    socket: Connection,
+    revision: u64,
+    before: Option<Status>,
+    local: bool,
+}
+
+impl Operation {
+    fn current(&self, state: &ProviderState) -> bool {
+        !self.socket.is_closed()
+            && self.cmd.binding.current(
+                binding(state).as_ref(),
+                self.revision,
+                state.guest.revision,
+            )
+    }
+
+    fn check(&self, ctx: &RuntimeCtx) -> Result<()> {
+        let state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        ensure!(self.current(&state), "Guest selection changed");
+        Ok(())
+    }
+
+    async fn call(&self, ctx: &RuntimeCtx, method: &str, params: Value) -> Result<Value> {
+        self.check(ctx)?;
+        let params = self.cmd.binding.params(params);
+        let response = self.socket.call(method, params).await?;
+        self.check(ctx)?;
+        Ok(response)
+    }
+
+    async fn status(&self, ctx: &RuntimeCtx) -> Result<Status> {
+        Ok(serde_json::from_value(
+            self.call(ctx, "guest.status", json!({})).await?,
+        )?)
+    }
+
+    async fn start(&self, ctx: &RuntimeCtx) -> Result<()> {
+        self.check(ctx)?;
+        self.socket
+            .call("sessions.switch", self.cmd.binding.switch_params())
+            .await?;
+        if self.cmd.action == Action::Watch {
+            return Ok(());
+        }
+        let live = self.status(ctx).await?;
+        ensure!(
+            self.before.as_ref() == Some(&live)
+                && live.permits(self.cmd.action, self.cmd.generation.as_deref(), self.local),
+            "Control changed. Refresh Watch."
+        );
+        match self.cmd.action {
+            Action::Take | Action::Return => {
+                let method = if self.cmd.action == Action::Take {
+                    "guest.takeControl"
+                } else {
+                    "guest.returnControl"
+                };
+                let changed: Status = serde_json::from_value(
+                    self.call(ctx, method, json!({"generation":live.generation}))
+                        .await?,
+                )?;
+                ensure!(
+                    changed.running()
+                        && changed.boot_id == live.boot_id
+                        && changed.owner != live.owner
+                        && changed.generation != live.generation,
+                    "Control transfer refused. Refresh Watch."
+                );
+            },
+            Action::Setup => {
+                self.check(ctx)?;
+                let ctx = ctx.clone();
+                let expected = self.cmd.binding.clone();
+                let revision = self.revision;
+                let socket = self.socket.clone();
+                guest_media::setup(
+                    &self.cmd.binding.session,
+                    live.generation
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("Missing owner generation"))?,
+                    move || {
+                        let state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                        !socket.is_closed()
+                            && local_setup(&state)
+                            && expected.current(
+                                binding(&state).as_ref(),
+                                revision,
+                                state.guest.revision,
+                            )
+                    },
+                )
+                .await?;
+            },
+            _ => anyhow::bail!("Invalid guest action"),
+        }
+        Ok(())
+    }
+
+    async fn run(self, ctx: RuntimeCtx, serial: Arc<Semaphore>) {
+        let mut first = true;
+        loop {
+            let Ok(permit) = serial.acquire().await else {
+                return;
+            };
+            if self.check(&ctx).is_err() {
+                return;
+            }
+            let result = async {
+                if first {
+                    self.start(&ctx).await?;
+                }
+                let status = self.status(&ctx).await?;
+                if !status.running() {
+                    return Ok((status, None, None));
+                }
+                let image = self
+                    .call(&ctx, "guest.observe", json!({"input":{"op":"screenshot"}}))
+                    .await;
+                // A transfer, console or reboot may have intervened during capture.
+                let fresh = self.status(&ctx).await?;
+                if status != fresh {
+                    return Ok((fresh, None, None));
+                }
+                let frame = match image {
+                    Ok(data) => guest_media::frame(data).await.ok(),
+                    Err(_) => None,
+                };
+                let error = frame.is_none().then(|| {
+                    "Screen unavailable. Check the guest agent and Screen Recording permission."
+                        .to_owned()
+                });
+                Ok::<_, anyhow::Error>((fresh, frame, error))
+            }
+            .await;
+            drop(permit);
+            let again = {
+                let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !self.current(&state) {
+                    return;
+                }
+                let Some(panel) = &mut state.guest.panel else {
+                    return;
+                };
+                panel.pending = false;
+                match result {
+                    Ok((status, frame, error)) => {
+                        let again = status.phase == Phase::Running && error.is_none();
+                        panel.status = Some(status);
+                        panel.frame = frame;
+                        panel.error = error;
+                        again
+                    },
+                    Err(_) => {
+                        panel.frame = None;
+                        panel.status = None;
+                        panel.error = Some(
+                            "Guest request failed. Check the connection and refresh Watch."
+                                .to_owned(),
+                        );
+                        false
+                    },
+                }
+            };
+            ctx.publish();
+            if !again {
+                return;
+            }
+            first = false;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+}

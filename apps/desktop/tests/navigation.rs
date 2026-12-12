@@ -1,13 +1,12 @@
 use {
     moonframe::moonframe_core::{
-        AppLayer, Command, Data, Request, Roots, WindowRequest, Workspace,
+        Acting, Action, AppLayer, Command, Data, Platform, Request, Roots, StatusEntry, StatusItem,
+        ViewAct, WindowRequest, WindowState, Workspace,
     },
     std::{path::Path, process::Command as Process},
 };
 
-#[test]
-fn management_pages_share_a_window_while_chat_stays_mounted()
--> Result<(), Box<dyn std::error::Error>> {
+fn desktop() -> Result<Workspace, Box<dyn std::error::Error>> {
     // Use the same toolbox the executable resolved for this checkout.
     let check = Process::new(env!("CARGO_BIN_EXE_moltis-desktop"))
         .args(["--no-user", "--check"])
@@ -32,6 +31,140 @@ fn management_pages_share_a_window_while_chat_stays_mounted()
     let mut workspace = Workspace::open(roots, false);
     workspace.take_requests();
 
+    Ok(workspace)
+}
+
+fn click(workspace: &Workspace, label: &str) -> Result<(String, Data), String> {
+    let tree = workspace.view_tree("chat", &|_| true, &|_, _| None)?;
+    let button = tree
+        .nodes
+        .iter()
+        .find(|node| node.name == label && !node.disabled)
+        .ok_or_else(|| format!("missing {label} in {}", tree.lines()))?;
+    match workspace.view_act("chat", &|_| true, &button.reference, &ViewAct::Click)? {
+        Acting::Send {
+            action: Action::Send { to: Some(to), msg },
+            ..
+        } => Ok((to, msg)),
+        other => Err(format!("unexpected action for {label}: {other:?}")),
+    }
+}
+
+#[test]
+fn local_setup_recovers_and_links_to_model_settings() -> Result<(), Box<dyn std::error::Error>> {
+    let mut workspace = desktop()?;
+    let view = |ws: &Workspace| ws.view_tree("chat", &|_| true, &|_, _| None);
+    let local = |starting: bool, error: Data| {
+        Data::map([
+            ("allows_local", true.into()),
+            ("generation", Data::Integer(3)),
+            (
+                "active_server",
+                Data::map([("id", "local".into()), ("is_local", true.into())]),
+            ),
+            (
+                "phase",
+                Data::map([
+                    ("kind", "local_not_running".into()),
+                    ("can_install", true.into()),
+                    ("starting", starting.into()),
+                    ("error", error),
+                ]),
+            ),
+        ])
+    };
+    workspace.set_window(WindowState {
+        platform: Platform::Macos,
+        ..WindowState::default()
+    });
+    workspace.set_host("moltis", local(false, Data::Nil));
+    assert_eq!(
+        click(&workspace, "Use this Mac")?,
+        (
+            "provider:moltis".into(),
+            Data::map([
+                ("start_local_daemon", true.into()),
+                ("generation", Data::Integer(3)),
+                ("server_id", "local".into())
+            ])
+        )
+    );
+    assert_eq!(
+        click(&workspace, "Connect to Remote Server")?,
+        ("shell".into(), Data::map([("page", "servers".into())]))
+    );
+    workspace.set_host("moltis", local(true, Data::Nil));
+    let starting = view(&workspace)?;
+    assert!(starting.lines().contains("Starting Moltis"));
+    assert!(starting.nodes.iter().all(|n| n.role != "button"));
+    workspace.set_host("moltis", local(false, "Startup interrupted".into()));
+    assert!(view(&workspace)?.lines().contains("Startup interrupted"));
+    assert_eq!(
+        click(&workspace, "Retry")?,
+        (
+            "provider:moltis".into(),
+            Data::map([
+                ("retry", true.into()),
+                ("expected_generation", Data::Integer(3))
+            ])
+        )
+    );
+    workspace.set_window(WindowState {
+        platform: Platform::Linux,
+        ..WindowState::default()
+    });
+    workspace.set_host("moltis", local(false, Data::Nil));
+    assert!(click(&workspace, "Use this computer").is_ok());
+
+    let connected = |is_local: bool, models: Data| {
+        Data::map([
+            ("connected", true.into()),
+            ("phase", Data::map([("kind", "connected".into())])),
+            ("active_server", Data::map([("is_local", is_local.into())])),
+            ("models", models),
+            ("chat_instance_id", "setup".into()),
+            ("selected_session", "main".into()),
+        ])
+    };
+    workspace.set_host("moltis", connected(true, Data::Nil));
+    assert!(!view(&workspace)?.lines().contains("Set up a model"));
+    workspace.set_host("moltis", connected(true, Data::List(vec![])));
+    let (target, msg) = click(&workspace, "Set up a model")?;
+    assert_eq!(target, "shell");
+    assert_eq!(msg, Data::map([("page", "providers".into())]));
+    workspace.send("chat", &target, msg);
+    assert!(
+        workspace
+            .view_tree("settings-window", &|_| true, &|_, _| None)?
+            .owners
+            .contains("providers")
+    );
+    workspace.set_host(
+        "moltis",
+        connected(
+            true,
+            Data::List(vec![Data::map([("id", "configured".into())])]),
+        ),
+    );
+    assert!(!view(&workspace)?.lines().contains("Set up a model"));
+    workspace.set_host("moltis", connected(false, Data::List(vec![])));
+    assert!(!view(&workspace)?.lines().contains("Set up a model"));
+    workspace.set_host(
+        "moltis",
+        Data::map([
+            ("allows_local", false.into()),
+            ("phase", Data::map([("kind", "onboarding".into())])),
+        ]),
+    );
+    assert!(click(&workspace, "Add Remote Server").is_ok());
+    assert!(!view(&workspace)?.lines().contains("Use this"));
+    Ok(())
+}
+
+#[test]
+fn management_pages_share_a_window_while_chat_stays_mounted()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut workspace = desktop()?;
     let main_view = |workspace: &Workspace| workspace.view_tree("shell", &|_| true, &|_, _| None);
     let initial = main_view(&workspace)?;
     assert!(initial.owners.contains("chat") && initial.owners.contains("sidebar"));
@@ -370,5 +503,277 @@ fn management_pages_share_a_window_while_chat_stays_mounted()
         settings.get("config_toml").and_then(Data::as_str),
         Some("unsaved")
     );
+    Ok(())
+}
+
+#[test]
+fn login_never_publishes_password_or_key_in_the_view() -> Result<(), Box<dyn std::error::Error>> {
+    let mut ws = desktop()?;
+    let login = |generation, id: &str| {
+        Data::map([
+            ("generation", Data::Integer(generation)),
+            ("active_server", Data::map([("id", id.into())])),
+            ("phase", Data::map([("kind", "needs_login".into())])),
+        ])
+    };
+    ws.set_host("moltis", login(1, "first"));
+    for (tab, field, action, key) in [
+        ("password", "password", "submit-password", "login_password"),
+        ("key", "api-key", "submit-api-key", "login_api_key"),
+    ] {
+        ws.send("chat", "chat", Data::map([("auth_tab", tab.into())]));
+        let edit = Data::map([
+            ("msg", field.into()),
+            ("value", "dummy-editor-value".into()),
+        ]);
+        ws.send("chat", "chat", edit.clone());
+        let tree = ws.view_tree("chat", &|_| true, &|_, _| Some("dummy-live-value".into()))?;
+        assert!(tree.nodes.iter().any(|n| n.role == "textbox"));
+        assert!(!format!("{tree:?}").contains("dummy-"));
+        ws.take_outbox();
+        ws.send("chat", "chat", action.into());
+        assert!(
+            ws.take_outbox()
+                .iter()
+                .any(|(_, _, msg)| msg.get(key).and_then(Data::as_str)
+                    == Some("dummy-editor-value")
+                    && msg.get("server_id").and_then(Data::as_str) == Some("first")
+                    && msg.get("generation") == Some(&Data::Integer(1)))
+        );
+        ws.send("chat", "chat", action.into());
+        assert!(ws.take_outbox().is_empty());
+        ws.send("chat", "chat", edit.clone());
+        let (to, msg) = click(&ws, "Switch Server")?;
+        assert_eq!(to, "chat");
+        ws.send("chat", &to, msg);
+        ws.take_outbox();
+        ws.send("chat", "chat", action.into());
+        assert!(ws.take_outbox().is_empty());
+        ws.send("chat", "chat", edit.clone());
+        ws.set_host("moltis", login(1, "second"));
+        ws.take_outbox();
+        ws.send("chat", "chat", action.into());
+        assert!(ws.take_outbox().is_empty());
+        ws.set_host("moltis", login(1, "first"));
+        ws.send("chat", "chat", edit);
+        ws.send("chat", "chat", Data::map([("auth_tab", "password".into())]));
+        ws.send("chat", "chat", action.into());
+        assert!(ws.take_outbox().is_empty());
+    }
+    ws.send(
+        "chat",
+        "chat",
+        Data::map([
+            ("msg", "password".into()),
+            ("value", "dummy-interrupted".into()),
+        ]),
+    );
+    ws.set_host("moltis", login(2, "first"));
+    ws.take_outbox();
+    ws.send("chat", "chat", "submit-password".into());
+    assert!(ws.take_outbox().is_empty());
+    Ok(())
+}
+
+#[test]
+fn watch_controls_send_only_bound_commands_and_keep_setup_local()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut ws = desktop()?;
+    let key = Data::map([
+        ("session", "alpha".into()),
+        ("connection", "socket-1".into()),
+        ("profile", "first".into()),
+        ("selection", Data::Integer(4)),
+        ("epoch", Data::Integer(1)),
+        ("server", Data::Integer(2)),
+    ]);
+    let show =
+        |ws: &mut Workspace, open: bool, local: bool, human: bool, media: bool, private: bool| {
+            ws.set_host(
+                "moltis",
+                Data::map([
+                    ("generation", Data::Integer(2)),
+                    ("connected", true.into()),
+                    ("selected_session", "alpha".into()),
+                    ("chat_instance_id", "qa".into()),
+                    (
+                        "guest",
+                        Data::map([
+                            ("binding", key.clone()),
+                            ("open", open.into()),
+                            ("local_setup", local.into()),
+                            ("frame", "/unused.png".into()),
+                            (
+                                "status",
+                                Data::map([
+                                    ("phase", "running".into()),
+                                    ("bootID", "boot".into()),
+                                    (
+                                        "owner",
+                                        if human {
+                                            "human".into()
+                                        } else {
+                                            "agent".into()
+                                        },
+                                    ),
+                                    ("generation", "lease-generation".into()),
+                                    ("installerAttached", media.into()),
+                                    ("setupOpen", private.into()),
+                                ]),
+                            ),
+                        ]),
+                    ),
+                ]),
+            );
+        };
+    let command = |ws: &Workspace, label: &str, action: &str| -> Result<(), String> {
+        let (to, msg) = click(ws, label)?;
+        assert_eq!(to, "provider:moltis");
+        assert_eq!(
+            msg,
+            Data::map([(
+                "guest",
+                Data::map([
+                    ("binding", key.clone()),
+                    ("action", action.into()),
+                    ("generation", "lease-generation".into())
+                ])
+            )])
+        );
+        Ok(())
+    };
+    show(&mut ws, false, true, false, true, false);
+    command(&ws, "Watch", "watch")?;
+    show(&mut ws, true, true, false, true, false);
+    command(&ws, "Take control", "take")?;
+    assert!(click(&ws, "Open setup console").is_err());
+    for (local, media) in [(false, true), (true, false), (true, true)] {
+        show(&mut ws, true, local, true, media, false);
+        command(&ws, "Return control", "return")?;
+        if local && media {
+            command(&ws, "Open setup console", "setup")?;
+        } else {
+            assert!(click(&ws, "Open setup console").is_err());
+        }
+    }
+    show(&mut ws, true, true, true, true, true);
+    let tree = ws.view_tree("chat", &|_| true, &|_, _| None)?;
+    assert!(tree.lines().contains("Setup is private"));
+    assert!(!tree.nodes.iter().any(|node| node.role == "image"));
+    assert!(click(&ws, "Return control").is_err());
+    assert!(click(&ws, "Open setup console").is_err());
+    command(&ws, "Close Watch", "close")?;
+    ws.set_host(
+        "moltis",
+        Data::map([
+            ("connected", true.into()),
+            ("selected_session", "beta".into()),
+            ("chat_instance_id", "qb".into()),
+        ]),
+    );
+    let tree = ws.view_tree("chat", &|_| true, &|_, _| None)?;
+    assert!(!tree.lines().contains("Watch"));
+    Ok(())
+}
+
+#[test]
+fn tray_and_chat_bind_local_actions_to_the_displayed_server()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut ws = desktop()?;
+    let mut queued = None;
+    for (generation, local, demo, allowed) in [
+        (1, true, false, true),
+        (2, true, false, true),
+        (3, false, false, true),
+        (4, true, true, true),
+        (5, true, false, false),
+    ] {
+        ws.set_host(
+            "moltis",
+            Data::map([
+                (
+                    "active_server",
+                    Data::map([
+                        (
+                            "id",
+                            if local {
+                                "local".into()
+                            } else {
+                                "ssh".into()
+                            },
+                        ),
+                        ("is_local", local.into()),
+                        ("name", "Test".into()),
+                    ]),
+                ),
+                ("connected", true.into()),
+                ("chat_instance_id", "tray".into()),
+                ("selected_session", "main".into()),
+                ("phase", Data::map([("kind", "connected".into())])),
+                ("generation", Data::Integer(generation)),
+                ("demo", demo.into()),
+                ("allows_local", allowed.into()),
+                ("reinstall", true.into()),
+            ]),
+        );
+        let tray = ws
+            .take_requests()
+            .into_iter()
+            .find_map(|(_, request)| match request {
+                Request::StatusItem(StatusItem::Show(look)) => Some(look.items),
+                _ => None,
+            })
+            .ok_or_else(|| format!("missing tray update for {generation}: {:?}", ws.problems()))?;
+        let restart = tray.into_iter().find_map(|item| match item {
+            StatusEntry::Item {
+                label,
+                to,
+                msg,
+                enabled: true,
+                ..
+            } if label == "Restart Background Daemon" => Some((to, msg)),
+            _ => None,
+        });
+        if generation == 3 {
+            let original: Data = queued.take().ok_or("missing queued click")?;
+            ws.take_outbox();
+            ws.send("tray", "tray", original.clone());
+            assert!(
+                ws.take_outbox()
+                    .iter()
+                    .any(|(target, from, msg)| target == "moltis"
+                        && from == "tray"
+                        && msg == &original)
+            );
+        }
+        if local && allowed && !demo {
+            queued = restart.as_ref().and_then(|(_, msg)| msg.clone());
+            assert_eq!(
+                restart,
+                Some((
+                    Some("tray".into()),
+                    Some(Data::map([
+                        ("restart_local_daemon", true.into()),
+                        ("generation", Data::Integer(generation)),
+                        ("server_id", "local".into())
+                    ]))
+                ))
+            );
+            assert_eq!(
+                click(&ws, "Reinstall Service")?,
+                (
+                    "provider:moltis".into(),
+                    Data::map([
+                        ("install_local_daemon", true.into()),
+                        ("generation", Data::Integer(generation)),
+                        ("server_id", "local".into())
+                    ])
+                )
+            );
+        } else {
+            assert!(restart.is_none());
+            assert!(click(&ws, "Reinstall Service").is_err());
+        }
+    }
     Ok(())
 }

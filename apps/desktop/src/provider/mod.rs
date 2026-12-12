@@ -1,12 +1,16 @@
 //! Moonframe [`moonframe::AsyncNative`] provider bridging Luau mods (`provider:moltis`)
 //! with the local or remote Moltis daemon.
 
+mod action_target;
 mod connection;
 pub mod demo;
 mod demo_fixtures;
 mod demo_records;
 mod demo_seed;
 mod desktop;
+mod guest;
+mod guest_media;
+mod guest_policy;
 mod http;
 pub mod state;
 

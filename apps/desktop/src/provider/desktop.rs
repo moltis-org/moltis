@@ -14,12 +14,16 @@ use {
 #[cfg(feature = "ssh")]
 use moltis_client::ssh::SshTarget;
 
+#[cfg(feature = "local-daemon")]
+use crate::provider::action_target::Service;
+
 use crate::{
     chat_view::tool_output_page,
     data_conv::{data_to_json, json_to_data},
     keychain,
     mode::AppMode,
     provider::{
+        action_target::Target,
         connection::{self, ConnectionTask, RuntimeCtx},
         demo, http,
         state::{ConnectionPhase, ProviderState},
@@ -38,24 +42,22 @@ const FULL_DESKTOP_SCOPES: &[&str] = &[
 
 /// Native async Moonframe provider for Moltis (`app.moltis`, `provider:moltis`).
 pub struct MoltisProvider {
-    #[cfg(feature = "local-daemon")]
-    mode: AppMode,
     state: Arc<Mutex<ProviderState>>,
     client: Arc<Mutex<Option<moltis_client::ManagedClient>>>,
     demo: Arc<Mutex<demo::DemoBackend>>,
     task: Option<ConnectionTask>,
+    guest_serial: Arc<tokio::sync::Semaphore>,
 }
 
 impl MoltisProvider {
     #[must_use]
     pub fn new(mode: AppMode) -> Self {
         Self {
-            #[cfg(feature = "local-daemon")]
-            mode,
             state: Arc::new(Mutex::new(ProviderState::new(mode))),
             client: Arc::new(Mutex::new(None)),
             demo: Arc::new(Mutex::new(demo::DemoBackend::new())),
             task: None,
+            guest_serial: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 
@@ -98,7 +100,7 @@ impl MoltisProvider {
 
     fn publish(&self, host: &Handle) {
         let snapshot = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.snapshot()
         };
         host.publish_json(&snapshot);
@@ -197,7 +199,7 @@ impl MoltisProvider {
                         && let Ok(models) = client.models_list().await
                     {
                         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.models = models;
+                        guard.models = Some(models);
                         drop(guard);
                         self.publish(host);
                     }
@@ -555,6 +557,14 @@ impl MoltisProvider {
         }
     }
 
+    fn action_target(state: &ProviderState) -> Target<'_> {
+        Target {
+            server: state.active.as_ref().map(|profile| profile.id.as_str()),
+            generation: state.generation,
+            demo: state.demo,
+        }
+    }
+
     async fn login_password(&mut self, host: &Handle, password: &str) {
         let (profile, endpoint) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -644,10 +654,25 @@ impl MoltisProvider {
     }
 
     #[cfg(feature = "local-daemon")]
-    async fn handle_local_daemon_action(&mut self, host: &Handle, action: &str) {
-        if !self.mode.allows_local_daemon() {
+    async fn handle_local_daemon_action(
+        &mut self,
+        host: &Handle,
+        message: &serde_json::Map<String, Value>,
+    ) {
+        let current_action = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.mode.allows_local_daemon() {
+                return;
+            }
+            Self::action_target(&state).service(
+                message,
+                state.active.as_ref().is_some_and(ServerProfile::is_local),
+                matches!(state.phase, ConnectionPhase::Onboarding),
+            )
+        };
+        let Some(action) = current_action else {
             return;
-        }
+        };
         let Some(moltis) = connection::find_moltis_binary() else {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.phase = ConnectionPhase::LocalNotRunning {
@@ -672,19 +697,23 @@ impl MoltisProvider {
         }
         self.publish(host);
 
-        let action_owned = action.to_string();
-        let outcome = tokio::task::spawn_blocking(move || match action_owned.as_str() {
-            "install" => crate::local_daemon::install_service(&moltis),
-            "restart" => crate::local_daemon::restart_service(&moltis),
-            "stop" => crate::local_daemon::stop_service(&moltis),
-            _ => crate::local_daemon::start_installed_service(&moltis)
+        let outcome = tokio::task::spawn_blocking(move || match action {
+            Service::Install => crate::local_daemon::install_service(&moltis),
+            Service::Restart => crate::local_daemon::restart_service(&moltis),
+            Service::Stop => crate::local_daemon::stop_service(&moltis),
+            Service::Start => crate::local_daemon::start_installed_service(&moltis)
                 .or_else(|_| crate::local_daemon::install_service(&moltis)),
         })
         .await;
 
+        if !Self::action_target(&self.state.lock().unwrap_or_else(|e| e.into_inner()))
+            .matches(message)
+        {
+            return;
+        }
         match outcome {
             Ok(Ok(())) => {
-                if action == "stop" {
+                if action == Service::Stop {
                     self.task = None;
                     if let Some(client) =
                         self.client.lock().unwrap_or_else(|e| e.into_inner()).take()
@@ -806,6 +835,15 @@ impl MoltisProvider {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        if method.starts_with("guest.") || method == "sessions.switch" {
+            self.send_err_reply(
+                host,
+                from,
+                Some(reply_id),
+                "Use the session-bound guest controls",
+            );
+            return;
+        }
         let mut params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
         if method == "projects.upsert"
             && let Some(project) = params.as_object_mut()
@@ -1067,6 +1105,16 @@ impl AsyncNative for MoltisProvider {
             return;
         };
 
+        if let Some(command) = obj.get("guest") {
+            if from == "chat" {
+                crate::provider::guest::receive(
+                    self.ctx(host),
+                    command.clone(),
+                    Arc::clone(&self.guest_serial),
+                );
+            }
+            return;
+        }
         // 1. Agent-chat component messages
         if obj.contains_key("prompt") {
             self.handle_prompt(host, from, &msg).await;
@@ -1177,12 +1225,21 @@ impl AsyncNative for MoltisProvider {
             }
             return;
         }
-        if let Some(password) = obj.get("login_password").and_then(Value::as_str) {
-            self.login_password(host, password).await;
-            return;
-        }
-        if let Some(key) = obj.get("login_api_key").and_then(Value::as_str) {
-            self.login_api_key(host, key);
+        if obj.contains_key("login_password") || obj.contains_key("login_api_key") {
+            {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if from != "chat"
+                    || !matches!(state.phase, ConnectionPhase::NeedsLogin { busy: false, .. })
+                    || !Self::action_target(&state).login(obj)
+                {
+                    return;
+                }
+            }
+            if let Some(password) = obj.get("login_password").and_then(Value::as_str) {
+                self.login_password(host, password).await;
+            } else if let Some(key) = obj.get("login_api_key").and_then(Value::as_str) {
+                self.login_api_key(host, key);
+            }
             return;
         }
         if obj.get("sign_out").and_then(Value::as_bool) == Some(true) {
@@ -1199,23 +1256,9 @@ impl AsyncNative for MoltisProvider {
         }
 
         #[cfg(feature = "local-daemon")]
-        {
-            if obj.get("install_local_daemon").and_then(Value::as_bool) == Some(true) {
-                self.handle_local_daemon_action(host, "install").await;
-                return;
-            }
-            if obj.get("start_local_daemon").and_then(Value::as_bool) == Some(true) {
-                self.handle_local_daemon_action(host, "start").await;
-                return;
-            }
-            if obj.get("restart_local_daemon").and_then(Value::as_bool) == Some(true) {
-                self.handle_local_daemon_action(host, "restart").await;
-                return;
-            }
-            if obj.get("stop_local_daemon").and_then(Value::as_bool) == Some(true) {
-                self.handle_local_daemon_action(host, "stop").await;
-                return;
-            }
+        if obj.keys().any(|key| key.ends_with("_local_daemon")) {
+            self.handle_local_daemon_action(host, obj).await;
+            return;
         }
 
         #[cfg(feature = "mdns")]

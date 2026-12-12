@@ -6,11 +6,11 @@
 -- Local Daemon / TLS TOFU / Sign-in flows.
 
 local agent_chat = use "agent-chat"
-local secret_field = use "secret-field"
 local dropdown = use "dropdown"
 
 type State = {
 	generation: number?,
+	server_id: string?,
 	password: string,
 	api_key: string,
 	auth_tab: string,
@@ -35,8 +35,35 @@ type State = {
 	error: string?,
 }
 
-local function onboarding_view(m: any): any
-	local allows_local = m and m.allows_local == true
+local function service_action(m: any, action: string): any
+	return {
+		[action .. "_local_daemon"] = true,
+		generation = m.generation,
+		server_id = m.active_server and m.active_server.id,
+	}
+end
+
+local function onboarding_view(m: any, phase: any, is_mac: boolean): any
+	local allows_local = m.allows_local == true and not m.demo
+		and ((not m.active_server and phase.kind == "onboarding") or (m.active_server and m.active_server.is_local))
+	local starting = phase.starting == true
+	local unavailable = phase.can_install == false
+	local recovering = phase.error ~= nil or unavailable
+	local title = "Where should Moltis run?"
+	local detail = "Moltis runs in the background, even when you close this app. Once it starts, choose a model to chat."
+	if not allows_local then
+		title = "Connect to a Moltis Server"
+		detail = "Connect to a server over HTTPS, your local network, or an SSH tunnel."
+	elseif starting then
+		title = "Starting Moltis…"
+		detail = "Chat will open as soon as the local service is ready."
+	elseif recovering then
+		title = "Couldn’t connect to Moltis"
+		detail = if unavailable
+			then "Install the All-in-One app or connect to a remote server."
+			else "Retry checks for a running service first. If it’s still offline, you can start it again."
+	end
+
 	return ui.column {
 		grow = true,
 		align = "center",
@@ -49,29 +76,30 @@ local function onboarding_view(m: any): any
 			ui.row {
 				align = "center",
 				gap = "small",
-				ui.icon { name = "bot", size = "large" },
-				ui.text {
-					if allows_local then "Where should Moltis run?" else "Connect to a Moltis Server",
-					size = "large",
-					weight = "semibold",
-				},
+				ui.icon { name = if starting then "loader-circle" else "bot", size = "large", spin = starting },
+				ui.text { title, size = "large", weight = "semibold" },
 			},
-			ui.text {
-				if allows_local
-					then "Install and connect to the local Moltis background daemon (stays running after you close the app), or use this app as a Remote Assistant connected to a server."
-					else "Remote Assistant mode connects to a Moltis daemon running on another machine over HTTPS, LAN, or an SSH tunnel.",
-				tone = "muted",
-				wrap = true,
+			ui.text { detail, tone = "muted", wrap = true },
+			phase.error and ui.column {
+				class = "error-box",
+				ui.text { phase.error, size = "small", wrap = true },
 			},
-			ui.row {
-				gap = "normal",
+			not starting and ui.row {
+				gap = "small",
 				wrap = true,
-				allows_local and ui.button {
-					"Run on This Computer",
+				allows_local and not recovering and ui.button {
+					if is_mac then "Use this Mac" else "Use this computer",
 					icon = "cpu",
 					variant = "primary",
 					to = "provider:moltis",
-					msg = { install_local_daemon = true },
+					msg = service_action(m, if phase.kind == "onboarding" then "install" else "start"),
+				},
+				allows_local and recovering and ui.button {
+					"Retry",
+					icon = "rotate-cw",
+					variant = "primary",
+					to = "provider:moltis",
+					msg = { retry = true, expected_generation = m.generation },
 				},
 				ui.button {
 					if allows_local then "Connect to Remote Server" else "Add Remote Server",
@@ -83,85 +111,9 @@ local function onboarding_view(m: any): any
 				ui.button {
 					"Try Demo Mode",
 					icon = "sparkles",
-					variant = "outline",
-					to = "provider:moltis",
-					msg = { enter_demo = true },
-				},
-			},
-		},
-	}
-end
-
-local function local_not_running_view(phase: any): any
-	local starting = phase.starting == true
-	local can_install = phase.can_install == true
-	return ui.column {
-		grow = true,
-		align = "center",
-		justify = "center",
-		padding = "large",
-		ui.column {
-			class = "center-card",
-			width = 480,
-			gap = "normal",
-			ui.row {
-				align = "center",
-				gap = "small",
-				ui.icon {
-					name = if starting then "loader-circle" else "cpu",
-					size = "large",
-					spin = starting,
-				},
-				ui.text {
-					if starting then "Starting Moltis…" else "Moltis is not running on this computer",
-					size = "large",
-					weight = "semibold",
-				},
-			},
-			ui.text {
-				if starting
-					then "Installing and starting the local Moltis service. Connecting automatically as soon as it is ready."
-					else "Start the local Moltis daemon as a background service, or connect as a Remote Assistant to another server.",
-				tone = "muted",
-				wrap = true,
-			},
-			phase.error and ui.column {
-				class = "error-box",
-				ui.text { phase.error, size = "small", wrap = true },
-			},
-			ui.row {
-				gap = "small",
-				wrap = true,
-				can_install and ui.button {
-					if starting then "Starting…" else "Start Moltis on This Computer",
-					icon = "play",
-					variant = "primary",
-					disabled = starting,
-					to = "provider:moltis",
-					msg = { start_local_daemon = true },
-				},
-				ui.button {
-					"Try Demo Mode",
-					icon = "sparkles",
-					variant = "outline",
-					disabled = starting,
-					to = "provider:moltis",
-					msg = { enter_demo = true },
-				},
-				ui.button {
-					"Connect to Remote Server",
-					icon = "globe",
-					variant = "outline",
-					to = "shell",
-					msg = { page = "servers" },
-				},
-				ui.button {
-					"Retry",
-					icon = "rotate-cw",
 					variant = "ghost",
-					disabled = starting,
 					to = "provider:moltis",
-					msg = { retry = true },
+					msg = { enter_demo = true },
 				},
 			},
 		},
@@ -221,6 +173,8 @@ local function untrusted_cert_view(m: any, phase: any): any
 	}
 end
 
+-- Named inputs and bound text are both readable by the view inspector.
+-- Keep credentials in the masked editor and only send a value to reset it.
 local function needs_login_view(state: State, m: any, phase: any): any
 	local server = m and m.active_server
 	local busy = phase.busy == true
@@ -264,9 +218,9 @@ local function needs_login_view(state: State, m: any, phase: any): any
 			},
 			not show_key and ui.column {
 				gap = "small",
-				secret_field {
-					id = "login-password",
-					value = state.password,
+				ui.input {
+					secret = true,
+					value = if state.password == "" then "" else nil,
 					placeholder = "Daemon password",
 					change = "password",
 					submit = "submit-password",
@@ -284,16 +238,16 @@ local function needs_login_view(state: State, m: any, phase: any): any
 					ui.button {
 						"Switch Server",
 						variant = "outline",
-						to = "shell",
-						msg = { page = "servers" },
+						to = "chat",
+						msg = "choose-login-server",
 					},
 				},
 			},
 			show_key and ui.column {
 				gap = "small",
-				secret_field {
-					id = "login-api-key",
-					value = state.api_key,
+				ui.input {
+					secret = true,
+					value = if state.api_key == "" then "" else nil,
 					placeholder = "mk_…",
 					change = "api-key",
 					submit = "submit-api-key",
@@ -311,8 +265,8 @@ local function needs_login_view(state: State, m: any, phase: any): any
 					ui.button {
 						"Switch Server",
 						variant = "outline",
-						to = "shell",
-						msg = { page = "servers" },
+						to = "chat",
+						msg = "choose-login-server",
 					},
 				},
 			},
@@ -408,6 +362,71 @@ local function stringify_context(val: any): string
 	return table.concat(lines, "\n\n")
 end
 
+local function guest_action(guest: any, action: string): any
+	return { guest = {
+		action = action,
+		binding = guest.binding,
+		generation = guest.status and guest.status.generation,
+	} }
+end
+
+local function guest_panel(guest: any): any
+	local status = guest.status
+	local running = status and status.phase == "running"
+	local human = running and status.owner == "human"
+	local private = running and status.setupOpen
+	local control = running and not private and status.generation and status.bootID and not guest.pending
+	local label = "Watch unavailable"
+	if guest.pending then
+		label = "Checking this session’s virtual Mac…"
+	elseif private then
+		label = "Setup is private. Close the console to resume Watch."
+	elseif running then
+		label = if human then "You have control" else "Moltis has control"
+	elseif status and status.phase == "stopped" then
+		label = if status.installed then "Virtual Mac is stopped" else "No virtual Mac installed for this session"
+	elseif status then
+		label = "Virtual Mac · " .. status.phase
+
+	end
+
+	return ui.column {
+		class = "chat-hdr",
+		gap = "small",
+		shrink = false,
+		ui.row {
+			align = "center",
+			gap = "small",
+			wrap = true,
+			ui.text { label, weight = "semibold", wrap = true },
+			ui.spacer(),
+			control and status.owner == "agent" and ui.button {
+				"Take control", small = true, variant = "primary",
+				to = "provider:moltis", msg = guest_action(guest, "take"),
+			},
+			control and human and guest.local_setup and status.installerAttached and ui.button {
+				"Open setup console", small = true, variant = "outline",
+				tooltip = "Open the virtual Mac’s display on this Mac for private setup",
+				to = "provider:moltis", msg = guest_action(guest, "setup"),
+			},
+			control and human and ui.button {
+				"Return control", small = true, variant = "primary",
+				to = "provider:moltis", msg = guest_action(guest, "return"),
+			},
+			not guest.pending and ui.button {
+				"Refresh", small = true, variant = "ghost",
+				to = "provider:moltis", msg = guest_action(guest, "watch"),
+			},
+			ui.button {
+				"Close Watch", small = true, variant = "ghost",
+				to = "provider:moltis", msg = guest_action(guest, "close"),
+			},
+		},
+		guest.error and ui.text { guest.error, size = "small", wrap = true },
+		running and not private and guest.frame and ui.image { src = guest.frame, height = 260, fit = "contain" },
+	}
+end
+
 local function session_header(state: State, m: any): any
 	local info = m.selected_session_info
 	local session_key = m.selected_session or "main"
@@ -470,6 +489,11 @@ local function session_header(state: State, m: any): any
 				dismiss = "close-agent-menu",
 				event = "set_session_agent",
 				width = 220,
+			},
+			m.guest and not m.guest.open and ui.button {
+				"Watch", icon = "monitor", small = true, variant = "outline",
+				tooltip = "Watch this session’s virtual Mac",
+				to = "provider:moltis", msg = guest_action(m.guest, "watch"),
 			},
 			ui.button {
 				icon = "git-branch",
@@ -645,12 +669,18 @@ return mod {
 
 	update = function(state: State, msg: any)
 		if type(msg) == "table" and msg.topic == "provider/moltis" then
-			if msg.value and state.generation ~= msg.value.generation then
+			local server_id = msg.value and msg.value.active_server and msg.value.active_server.id
+			if msg.value and (state.generation ~= msg.value.generation or state.server_id ~= server_id) then
 				state = initial_state()
 				state.generation = msg.value.generation
+				state.server_id = server_id
 				if not msg.value.connected then return state end
 			end
 			local m = msg.value
+			if not m or not m.phase or m.phase.kind ~= "needs_login" then
+				state.password = ""
+				state.api_key = ""
+			end
 			if state.web_url ~= (m and m.web_url) or state.session_key ~= (m and m.selected_session) then
 				state.share_url = nil
 			end
@@ -671,19 +701,25 @@ return mod {
 			state.password = msg.value or ""
 		elseif type(msg) == "table" and msg.msg == "api-key" then
 			state.api_key = msg.value or ""
+		elseif msg == "choose-login-server" then
+			state.password = ""
+			state.api_key = ""
+			return state, { { to = "shell", msg = { page = "servers" } } }
 		elseif type(msg) == "table" and msg.auth_tab then
+			state.password = ""
+			state.api_key = ""
 			state.auth_tab = msg.auth_tab
 		elseif msg == "submit-password" or (type(msg) == "table" and msg.msg == "submit-password") then
 			local pw = state.password
 			if pw ~= "" then
 				state.password = ""
-				return state, { { to = "provider:moltis", msg = { login_password = pw } } }
+				return state, { { to = "provider:moltis", msg = { login_password = pw, server_id = state.server_id, generation = state.generation } } }
 			end
 		elseif msg == "submit-api-key" or (type(msg) == "table" and msg.msg == "submit-api-key") then
 			local key = state.api_key
 			if key ~= "" then
 				state.api_key = ""
-				return state, { { to = "provider:moltis", msg = { login_api_key = key } } }
+				return state, { { to = "provider:moltis", msg = { login_api_key = key, server_id = state.server_id, generation = state.generation } } }
 			end
 		elseif type(msg) == "table" and msg.start_rename then
 			state.renaming = true
@@ -866,10 +902,8 @@ return mod {
 		end
 
 		local phase = m.phase or { kind = "connecting" }
-		if phase.kind == "onboarding" then
-			return onboarding_view(m)
-		elseif phase.kind == "local_not_running" then
-			return local_not_running_view(phase)
+		if phase.kind == "onboarding" or phase.kind == "local_not_running" then
+			return onboarding_view(m, phase, app.window ~= nil and app.window.platform == "macos")
 		elseif phase.kind == "untrusted_cert" then
 			return untrusted_cert_view(m, phase)
 		elseif phase.kind == "needs_login" then
@@ -882,17 +916,19 @@ return mod {
 		end
 
 		local agent_name = (m.identity and m.identity.name) or "Moltis"
+		local needs_model = m.connected and m.active_server and m.active_server.is_local
+			and type(m.models) == "table" and #m.models == 0
 		local outdated = m.outdated
 		local session_key = m.selected_session or "main"
 
 		return ui.column {
 			grow = true,
 			gap = "none",
-			(outdated or m.reinstall) and ui.row {
+			m.allows_local and not m.demo and m.active_server and m.active_server.is_local and (outdated or m.reinstall) and ui.row {
 				class = "outdated-banner",
 				align = "center",
 				gap = "small",
-				ui.icon { name = "arrow-up-circle", size = "small" },
+				ui.icon { name = "circle-arrow-up", size = "small" },
 				ui.text {
 					if m.reinstall then "Reinstall the local service to use this app’s bundled daemon." else `Local daemon ({outdated.running}) is older than this app's bundled Moltis ({outdated.bundled}).`,
 					size = "small",
@@ -903,10 +939,25 @@ return mod {
 					small = true,
 					variant = "outline",
 					to = "provider:moltis",
-					msg = if m.reinstall then { install_local_daemon = true } else { restart_local_daemon = true },
+					msg = service_action(m, if m.reinstall then "install" else "restart"),
+				},
+			},
+			needs_model and ui.row {
+				class = "outdated-banner",
+				align = "center",
+				wrap = true,
+				gap = "small",
+				ui.text { "Choose a local model or connect a provider to start chatting.", wrap = true },
+				ui.spacer(),
+				ui.button {
+					"Set up a model",
+					variant = "primary",
+					to = "shell",
+					msg = { page = "providers" },
 				},
 			},
 			session_header(state, m),
+			m.guest and m.guest.open and guest_panel(m.guest),
 			ui.row {
 				grow = true,
 				gap = "none",
