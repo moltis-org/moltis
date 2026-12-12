@@ -8,6 +8,10 @@ if [[ ! -x "$app/Contents/MacOS/moltis" ]]; then
   echo "All-in-One DMG requires the bundled moltis daemon" >&2
   exit 1
 fi
+if [[ -n "${DESKTOP_SIGN_IDENTITY:-}" && -e "$app/Contents/Resources/MoltisGuestAgent.img" ]]; then
+  echo "Diagnostic guest media cannot be distributed" >&2
+  exit 1
+fi
 # A launcher script can be executable and signed yet depend on a Homebrew prefix.
 lipo -archs "$app/Contents/MacOS/moltis"
 codesign --verify --strict --deep "$app"

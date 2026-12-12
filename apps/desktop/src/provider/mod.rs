@@ -7,6 +7,9 @@ mod demo_fixtures;
 mod demo_records;
 mod demo_seed;
 mod desktop;
+mod guest;
+mod guest_media;
+mod guest_policy;
 mod http;
 pub mod state;
 

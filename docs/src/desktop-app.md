@@ -158,6 +158,31 @@ labelled `Moltis Desktop (<hostname>)`, saves it in your OS keychain, and
 discards the password. You can revoke keys at any time under **Settings →
 Security** or sign out from the **Servers** page.
 
+## Watching a virtual Mac
+
+With an admin connection to a gateway that supports session-bound guest
+controls, select a chat and choose **Watch**. The panel checks the selected
+session's guest and refreshes its screen every few seconds while running.
+Screen capture requires the guest agent and Screen Recording permission
+inside the virtual Mac. **Refresh** checks again after a failure. **Close
+Watch** stops observation without changing who has control.
+
+Use **Take control** to pause agent input and **Return control** to let the
+agent resume. These buttons transfer ownership. They do not send host
+keystrokes or pointer events. Changing chats or servers, or reconnecting,
+closes the panel. Open Watch again for the new connection.
+
+On the local Mac, when you have control and the guest booted with the
+diagnostic installer attached, **Open setup console** opens a separate
+private window. Complete setup and grant permissions inside the guest.
+While that window is open, Watch hides the screen and handback is blocked.
+Close the console, confirm the updated status, then return control.
+
+The desktop calls `sessions.switch` on the same admin WebSocket used for
+guest requests. Each request also carries `expectedSession`. The setup
+console is available only through the local signed helper. Older gateways
+that reject the session guard must be upgraded.
+
 ## Desktop windows
 
 The main window shows the session list on the left and the selected conversation beside it. Use **New Chat**, filter recent sessions, or press Enter in the search field to search message history.

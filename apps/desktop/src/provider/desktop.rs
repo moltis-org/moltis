@@ -44,6 +44,7 @@ pub struct MoltisProvider {
     client: Arc<Mutex<Option<moltis_client::ManagedClient>>>,
     demo: Arc<Mutex<demo::DemoBackend>>,
     task: Option<ConnectionTask>,
+    guest_serial: Arc<tokio::sync::Semaphore>,
 }
 
 impl MoltisProvider {
@@ -56,6 +57,7 @@ impl MoltisProvider {
             client: Arc::new(Mutex::new(None)),
             demo: Arc::new(Mutex::new(demo::DemoBackend::new())),
             task: None,
+            guest_serial: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 
@@ -98,7 +100,7 @@ impl MoltisProvider {
 
     fn publish(&self, host: &Handle) {
         let snapshot = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.snapshot()
         };
         host.publish_json(&snapshot);
@@ -806,6 +808,15 @@ impl MoltisProvider {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        if method.starts_with("guest.") || method == "sessions.switch" {
+            self.send_err_reply(
+                host,
+                from,
+                Some(reply_id),
+                "Use the session-bound guest controls",
+            );
+            return;
+        }
         let mut params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
         if method == "projects.upsert"
             && let Some(project) = params.as_object_mut()
@@ -1067,6 +1078,16 @@ impl AsyncNative for MoltisProvider {
             return;
         };
 
+        if let Some(command) = obj.get("guest") {
+            if from == "chat" {
+                crate::provider::guest::receive(
+                    self.ctx(host),
+                    command.clone(),
+                    Arc::clone(&self.guest_serial),
+                );
+            }
+            return;
+        }
         // 1. Agent-chat component messages
         if obj.contains_key("prompt") {
             self.handle_prompt(host, from, &msg).await;

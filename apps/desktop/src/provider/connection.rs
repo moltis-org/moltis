@@ -64,7 +64,7 @@ pub struct RuntimeCtx {
 impl RuntimeCtx {
     pub fn publish(&self) {
         let snapshot = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.snapshot()
         };
         self.host.publish_json(&snapshot);
@@ -418,6 +418,7 @@ async fn handle_update(
                 }
                 guard.phase = ConnectionPhase::Connected;
                 guard.connected_once = true;
+                guard.guest = crate::provider::guest::Guest::connected(&hello);
                 #[cfg(feature = "local-daemon")]
                 {
                     guard.local_starting_until = None;
@@ -456,6 +457,14 @@ async fn handle_update(
             kind,
             retry_in,
         } => {
+            {
+                let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.generation != generation {
+                    return LoopAction::Stop;
+                }
+                state.guest = Default::default();
+            }
+            ctx.publish();
             if kind == FailureKind::Tls {
                 // Reload local CA if the local daemon wrote one after initial discovery.
                 #[cfg(feature = "local-daemon")]

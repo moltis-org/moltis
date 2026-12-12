@@ -129,6 +129,7 @@ pub struct ProviderState {
     pub daemon_version: Option<String>,
     pub reinstall: bool,
     pub outdated: Option<(String, String)>,
+    pub guest: crate::provider::guest::Guest,
     pub sessions: Sessions,
     pub transcripts: TranscriptCache,
     /// None until the first successful model listing for this server.
@@ -171,6 +172,7 @@ impl ProviderState {
             daemon_version: None,
             reinstall: false,
             outdated: None,
+            guest: Default::default(),
             sessions: Sessions::default(),
             transcripts: TranscriptCache::default(),
             models: None,
@@ -210,6 +212,7 @@ impl ProviderState {
         self.daemon_version = None;
         self.reinstall = false;
         self.outdated = None;
+        self.guest = Default::default();
         self.sessions = Sessions::default();
         self.transcripts = TranscriptCache::default();
         self.models = None;
@@ -247,7 +250,8 @@ impl ProviderState {
 
     /// Build the JSON snapshot published to Luau as `app.moltis`.
     #[must_use]
-    pub fn snapshot(&self) -> Value {
+    pub fn snapshot(&mut self) -> Value {
+        let guest = crate::provider::guest::snapshot(self);
         let connected = self.is_connected();
         let reconnecting = matches!(self.phase, ConnectionPhase::Reconnecting { .. });
         let today = today_start_ms();
@@ -412,6 +416,7 @@ impl ProviderState {
             "reinstall": self.reinstall,
             "web_url": web_url,
             "identity": identity_json,
+            "guest": guest,
             "sessions": sessions,
             "selected_session": selected_key,
             "selected_session_info": selected_session_info,
