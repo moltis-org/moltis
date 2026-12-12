@@ -20,6 +20,7 @@
 #   DESKTOP_UNIVERSAL=1     build arm64 + x86_64 and merge them with lipo
 #   DESKTOP_TARGET          one cargo target triple (default: host); ignored
 #                           with DESKTOP_UNIVERSAL
+#   DESKTOP_APP_ONLY=1     skip DMG creation (release CI staples the app first)
 #   DESKTOP_DAEMON=0        leave the daemon out (local mode only; the app then
 #                           needs `moltis` on PATH)
 #   DESKTOP_DAEMON_BIN      ship this moltis binary instead of building one
@@ -42,13 +43,13 @@ case "$MODE" in
     BUNDLE_ID="org.moltis.desktop"
     APP_DISPLAY_NAME="Moltis"
     APP="$OUT/Moltis Desktop.app"
-    DESKTOP_CARGO_ARGS=()
+    DESKTOP_BUILD=(cargo build)
     ;;
   remote)
     BUNDLE_ID="org.moltis.remote"
     APP_DISPLAY_NAME="Moltis Remote"
     APP="$OUT/Moltis Remote.app"
-    DESKTOP_CARGO_ARGS=(--no-default-features --features remote)
+    DESKTOP_BUILD=(cargo build --no-default-features --features remote)
     ;;
   *)
     echo "error: DESKTOP_MODE must be 'local' or 'remote' (got '$MODE')" >&2
@@ -107,7 +108,7 @@ trap 'rm -rf "$work"' EXIT
 
 export MOLTIS_VERSION="$VERSION"
 build_binary "moltis-desktop ($MODE)" "$ROOT/apps/desktop" "$ROOT/apps/desktop/target" \
-  "$work/moltis-desktop" moltis-desktop cargo build "${DESKTOP_CARGO_ARGS[@]}"
+  "$work/moltis-desktop" moltis-desktop "${DESKTOP_BUILD[@]}"
 
 daemon=""
 if [[ "$MODE" == "remote" ]]; then
@@ -189,3 +190,7 @@ codesign "${sign_args[@]}" "$APP"
 codesign --verify --strict --deep "$APP"
 
 echo "==> Built $APP"
+
+if [[ "$MODE" == local && -n "$daemon" && "${DESKTOP_APP_ONLY:-0}" != 1 ]]; then
+  "$ROOT/scripts/package-desktop-dmg.sh" "$APP" "$OUT/moltis-desktop-${VERSION}-macos.dmg"
+fi
