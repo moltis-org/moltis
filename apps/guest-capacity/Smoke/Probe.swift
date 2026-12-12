@@ -66,7 +66,10 @@ final class Probe: NSObject, @preconcurrency VZVirtualMachineDelegate {
         var longestInterval = 0.0
         var minimumAvailable = UInt64.max
         vm.start { result in
-            if case let .failure(error) = result {
+            switch result {
+            case .success:
+                print("VZ started after \(ProcessInfo.processInfo.systemUptime - start) seconds")
+            case let .failure(error):
                 self.failure = error
                 self.stopped = true
             }
@@ -90,12 +93,10 @@ final class Probe: NSObject, @preconcurrency VZVirtualMachineDelegate {
         let handle = try FileHandle(forReadingFrom: log)
         defer { try? handle.close() }
         let data = try handle.read(upToCount: 1024 * 1024) ?? Data()
-        let lines = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline)
-        let inventory = lines.filter { $0.hasPrefix("MOLTIS_") }
-        guard inventory.first == "MOLTIS_BEGIN aarch64", inventory.last == "MOLTIS_END" else {
-            throw ProbeFailure("Guest stopped without a complete ARM64 tool inventory")
+        guard let inventory = LinuxInventory.records(in: data) else {
+            throw ProbeFailure("Incomplete ARM64 inventory in \(data.count) serial bytes")
         }
-        for line in inventory where line.utf8.allSatisfy({ (32...126).contains($0) }) { print(line) }
+        for line in inventory { print(line) }
     }
 }
 

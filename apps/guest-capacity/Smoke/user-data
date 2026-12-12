@@ -5,7 +5,9 @@ set -eu
 trap 'systemctl --no-block poweroff' EXIT
 exec >/dev/hvc0 2>&1
 export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/snap/bin
-printf 'MOLTIS_BEGIN %s\n' "$(uname -m)"
+printf '\nMOLTIS_BEGIN %s\n' "$(uname -m)"
+read -r uptime_seconds idle_seconds < /proc/uptime
+printf 'MOLTIS_UPTIME %s\n' "$uptime_seconds"
 for tool in cloud-init curl wget ssh sshd python3 node git firefox chromium chromium-browser google-chrome; do
     if path=$(command -v "$tool"); then
         printf 'MOLTIS_TOOL %s %s\n' "$tool" "$path"
