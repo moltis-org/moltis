@@ -1,8 +1,10 @@
 package org.moltis.android;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
 import java.io.InputStreamReader;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.*;
 import java.util.function.Predicate;
@@ -161,8 +163,22 @@ public final class SocketContract {
                 until(session.events, event -> run.equals(event.optString("runId"))
                         && "tool_call_end".equals(event.optString("state"))
                         && !event.optBoolean("success", true), 10);
+                until(session.events, event -> run.equals(event.optString("runId"))
+                        && "final".equals(event.optString("state")), 10);
                 history = until(session.transcripts, text -> text.contains(command), 10);
                 System.out.println("Paired credential resolved a scoped approval and the matching tool was denied.");
+                byte[] contents = "Android relay upload".getBytes(StandardCharsets.UTF_8);
+                JSONObject uploaded = Gateway.upload(origin, token, key, "relay.txt", "text/plain",
+                        new ByteArrayInputStream(contents));
+                if (uploaded.getLong("size_bytes") != contents.length
+                        || !uploaded.getString("stored_filename").endsWith("relay.txt"))
+                    throw new AssertionError("Incorrect paired upload metadata");
+                CompletableFuture<Boolean> idle = new CompletableFuture<>();
+                session.executor.execute(() -> session.socket.stop((value, error) -> idle.complete(
+                        error == null && !((JSONObject) value).optBoolean("aborted", true))));
+                if (!idle.get(10, TimeUnit.SECONDS) || !session.disconnects.isEmpty())
+                    throw new AssertionError("Chat interrupted by paired upload");
+                System.out.println("Uploaded the document and verified the original WebSocket still responds.");
             }
             session.bindings.clear();
             control(http, port, "restart", "", 204);

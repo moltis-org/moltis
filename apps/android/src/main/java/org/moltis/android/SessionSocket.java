@@ -226,6 +226,7 @@ final class SessionSocket {
         if (!ready || !approvalScope || !approvals.containsKey(id) || !resolving.add(id)) return;
         publishApprovals();
         rpc("exec.approval.resolve", fields("requestId", id, "decision", allow ? "approved" : "denied"), (value, error) -> {
+            if (!ready) return;
             resolving.remove(id);
             if (error != null) listener.error(error);
             refreshApprovals();
@@ -281,6 +282,10 @@ final class SessionSocket {
 
     private void resetSocket() {
         ready = false;
+        // end() still delivers failures to pending callers. Invalidate the old
+        // snapshots before those callbacks can publish an empty approval list.
+        historyRevision++;
+        approvalRevision++;
         pending.clear();
         approvals.clear();
         authenticated = false;
