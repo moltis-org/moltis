@@ -4,10 +4,12 @@
 
 type State = {
 	generation: number?,
+	epoch: number?,
 	server_id: string?,
 	editor: number,
 	sequence: number,
 	pending: { [string]: number },
+	saves: { [number]: number },
 	tab: string,
 	loading: boolean,
 	providers: { any },
@@ -38,10 +40,15 @@ type State = {
 
 local function rpc(state: State, method: string, params: any, name: string): any
 	state.sequence += 1
-	state.pending[name] = state.sequence
+	if name == "pr-saved" then
+		-- A save can finish after this editor closes or another save starts.
+		state.saves[state.sequence] = state.editor
+	else
+		state.pending[name] = state.sequence
+	end
 	return { to = "provider:moltis", msg = {
-		rpc = method, params = params, server_id = state.server_id, expected_generation = state.generation,
-		id = { name = name, sequence = state.sequence, generation = state.generation, server_id = state.server_id },
+		rpc = method, params = params, server_id = state.server_id, expected_generation = state.generation, expected_epoch = state.epoch,
+		id = { name = name, sequence = state.sequence, generation = state.generation, epoch = state.epoch, server_id = state.server_id },
 	} }
 end
 
@@ -57,7 +64,6 @@ end
 
 local function clear_form(state: State)
 	state.editor += 1
-	state.pending["pr-saved"] = nil
 	state.saving = false
 	state.config_provider = nil
 	state.show_custom = false
@@ -77,7 +83,7 @@ local function reload_catalog(state: State): { any }
 	if state.generation ~= nil then
 		table.insert(requests, {
 			to = "provider:moltis",
-			msg = { refresh_models = true, server_id = state.server_id, expected_generation = state.generation },
+			msg = { refresh_models = true, server_id = state.server_id, expected_generation = state.generation, expected_epoch = state.epoch },
 		})
 	end
 	return requests
@@ -89,6 +95,7 @@ local function initial_state(): State
 		editor = 0,
 		sequence = 0,
 		pending = {},
+		saves = {},
 		loading = false,
 		providers = {},
 		models = {},
@@ -125,18 +132,20 @@ return mod {
 			local m = msg.value
 			local server = m and m.connected and m.active_server and m.active_server.id or nil
 			local generation = m and m.generation
-			if server ~= state.server_id or generation ~= state.generation then
+			local epoch = m and m.data_epoch
+			if server ~= state.server_id or generation ~= state.generation or epoch ~= state.epoch then
 				local previous = state
 				state = initial_state()
 				state.editor = previous.editor + 1
 				state.sequence = previous.sequence
 				state.server_id = server
 				state.generation = generation
-				if server and generation ~= nil then return state, load_all(state) end
+				state.epoch = epoch
+				if server and generation ~= nil and epoch ~= nil then return state, load_all(state) end
 			end
 			return state
 		end
-		if not state.server_id or state.generation == nil then return state end
+		if not state.server_id or state.generation == nil or state.epoch == nil then return state end
 		if msg == "load" then
 			state.error = nil
 			return state, load_all(state)
@@ -144,10 +153,21 @@ return mod {
 		if type(msg) ~= "table" then return state end
 		local target = msg.reply or msg
 		if type(target) ~= "table" or target.generation ~= state.generation
-			or target.server_id ~= state.server_id then return state end
+			or target.epoch ~= state.epoch or target.server_id ~= state.server_id then return state end
 		if msg.reply then
-			if not target.name or not target.sequence or state.pending[target.name] ~= target.sequence then return state end
-			state.pending[target.name] = nil
+			if not target.name or type(target.sequence) ~= "number" then return state end
+			if target.name == "pr-saved" then
+				local editor = state.saves[target.sequence]
+				if not editor then return state end
+				state.saves[target.sequence] = nil
+				if editor ~= state.editor then
+					if msg.ok then return state, reload_catalog(state) end
+					return state
+				end
+			else
+				if state.pending[target.name] ~= target.sequence then return state end
+				state.pending[target.name] = nil
+			end
 			msg = { reply = target.name, data = msg.data, ok = msg.ok, error = msg.error }
 		elseif msg.editor ~= state.editor then
 			return state
@@ -329,6 +349,7 @@ return mod {
 			local message = if type(value) == "string" then { msg = value } else value
 			message.server_id = state.server_id
 			message.generation = state.generation
+			message.epoch = state.epoch
 			message.editor = state.editor
 			return message
 		end

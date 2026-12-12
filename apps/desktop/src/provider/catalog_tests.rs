@@ -28,10 +28,14 @@ fn requests(ws: &mut Workspace) -> Vec<Value> {
 }
 
 fn connect(ws: &mut Workspace, server: &str, generation: u64) -> Result<()> {
+    connect_epoch(ws, server, generation, 7)
+}
+
+fn connect_epoch(ws: &mut Workspace, server: &str, generation: u64, epoch: u64) -> Result<()> {
     ws.set_host(
         "moltis",
         json_to_data(&json!({
-            "generation":generation,"connected":true,
+            "generation":generation,"connected":true,"data_epoch":epoch,
             "active_server":{"id":server,"name":"Same label"}
         })),
     );
@@ -107,7 +111,7 @@ fn admitted(request: &Value, server: &str, generation: u64) -> Result<bool> {
         generation,
         demo: false,
     };
-    Ok(target.provider(request.as_object().context("expected RPC object")?))
+    Ok(target.provider(request.as_object().context("expected RPC object")?, 7))
 }
 
 #[test]
@@ -229,5 +233,97 @@ fn custom_provider_cancel_drops_secret_and_delayed_form_controls() -> Result<()>
     assert!(sent[0]["params"].get("apiKey").is_none());
     assert!(admitted(&sent[0], "a", 1)?);
     assert!(!admitted(&sent[0], "a", 3)?);
+    Ok(())
+}
+
+#[test]
+fn leaving_a_pending_save_refreshes_once_without_closing_the_new_form() -> Result<()> {
+    let mut ws = workspace();
+    connect(&mut ws, "a", 1)?;
+    let submit = |ws: &mut Workspace, key: &str| -> Result<Value> {
+        ws.send("providers", "providers", click(ws, "Configure")?);
+        ws.send("providers", "providers", edit(ws, "form-key", key)?);
+        ws.send("providers", "providers", click(ws, "Save Key")?);
+        let sent = requests(ws);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["rpc"], "providers.save_key");
+        assert_eq!(sent[0]["params"]["apiKey"], key);
+        Ok(sent[0]["id"].clone())
+    };
+    let first = submit(&mut ws, "dummy-first")?;
+    ws.send("providers", "providers", click(&ws, "Cancel")?);
+    let second = submit(&mut ws, "dummy-second")?;
+    let ack = json_to_data(&json!({"reply": first, "ok": true}));
+    ws.send("moltis", "providers", ack.clone());
+    let refreshed = requests(&mut ws);
+    assert_eq!(refreshed.len(), 5);
+    assert!(refreshed.iter().any(|r| r["refresh_models"] == true));
+    for request in refreshed {
+        assert!(admitted(&request, "a", 1)?);
+        assert!(!admitted(&request, "a", 3)?);
+    }
+    ws.send("moltis", "providers", ack);
+    assert!(requests(&mut ws).is_empty());
+    // The replacement save must still be in flight and entitled to its own reply.
+    ws.send(
+        "moltis",
+        "providers",
+        json_to_data(&json!({"reply":second,"ok":true})),
+    );
+    assert_eq!(requests(&mut ws).len(), 5);
+
+    let last = submit(&mut ws, "dummy-third")?;
+    ws.send("providers", "providers", click(&ws, "Cancel")?);
+    ws.send("providers", "providers", click(&ws, "Configure")?);
+    ws.send(
+        "providers",
+        "providers",
+        edit(&ws, "form-key", "dummy-live")?,
+    );
+    ws.send(
+        "moltis",
+        "providers",
+        json_to_data(&json!({"reply":last,"ok":true})),
+    );
+    assert_eq!(requests(&mut ws).len(), 5);
+    ws.send("providers", "providers", click(&ws, "Save Key")?);
+    let sent = requests(&mut ws);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["params"]["apiKey"], "dummy-live");
+    Ok(())
+}
+
+#[test]
+fn lagged_connection_resets_a_pending_save_without_replaying_the_key() -> Result<()> {
+    let mut ws = workspace();
+    connect_epoch(&mut ws, "a", 1, 7)?;
+    ws.send("providers", "providers", click(&ws, "Configure")?);
+    let old_edit = edit(&ws, "form-key", "dummy-before-lag")?;
+    ws.send("providers", "providers", old_edit.clone());
+    let old_save = click(&ws, "Save Key")?;
+    ws.send("providers", "providers", old_save.clone());
+    let first = requests(&mut ws);
+    assert_eq!(first.len(), 1);
+    // Lagged invalidates native data without switching profiles or reconnecting.
+    connect_epoch(&mut ws, "a", 1, 8)?;
+    ws.send("providers", "providers", click(&ws, "Configure")?);
+    ws.send(
+        "providers",
+        "providers",
+        edit(&ws, "form-key", "dummy-after-lag")?,
+    );
+    ws.send("providers", "providers", old_edit);
+    ws.send("providers", "providers", old_save);
+    ws.send(
+        "moltis",
+        "providers",
+        json_to_data(&json!({"reply":first[0]["id"],"ok":true})),
+    );
+    assert!(requests(&mut ws).is_empty());
+    ws.send("providers", "providers", click(&ws, "Save Key")?);
+    let fresh = requests(&mut ws);
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0]["params"]["apiKey"], "dummy-after-lag");
+    assert_eq!(fresh[0]["expected_epoch"], 8);
     Ok(())
 }

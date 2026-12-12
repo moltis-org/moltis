@@ -413,6 +413,7 @@ impl ProviderState {
         json!({
             "mode": self.mode.as_str(),
             "generation": self.generation,
+            "data_epoch": self.data_epoch,
             "demo": self.demo,
             "allows_local": self.mode.allows_local_daemon(),
             "supports_ssh": cfg!(feature = "ssh"),
