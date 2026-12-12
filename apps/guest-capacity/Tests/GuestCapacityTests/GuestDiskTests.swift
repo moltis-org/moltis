@@ -77,6 +77,51 @@ final class GuestDiskTests: XCTestCase {
         XCTAssertEqual(lease.reservation.guest.guestID, "linux")
     }
 
+    func testOvercommittedReservationCountsTowardCleanupAndLimitingVolume() throws {
+        let plan = GuestDiskPlan(destination: root, guestBytes: 5, stagingBytes: 7)
+        let occupied = [DiskCharge(volume: 1, bytes: 12)]
+        let scratch = DiskVolume(id: 2, free: 1)
+        let status = try plan.assess(target: DiskVolume(id: 1, free: 8), scratch: scratch,
+                                     occupied: occupied).readiness
+        // The target needs nine more bytes (12 + 5 - 8), staging only six.
+        XCTAssertEqual(status.guestBytes, 5)
+        XCTAssertEqual(status.availableBytes, 0)
+        let cleanup = ByteCountFormatter.string(fromByteCount: 9, countStyle: .file)
+        XCTAssertTrue(GuestWaitReason.disk(status).localizedDescription.hasPrefix("Free \(cleanup) more"))
+        let retry = try plan.assess(target: DiskVolume(id: 1, free: 17), scratch: DiskVolume(id: 2, free: 7),
+                                    occupied: occupied)
+        XCTAssertTrue(retry.readiness.ready)
+    }
+
+    func testUnrepresentableShortfallCannotWrapToZero() throws {
+        let target = DiskVolume(id: 1, free: 1)
+        let plan = GuestDiskPlan(destination: root, guestBytes: .max)
+        let status = try plan.assess(target: target, scratch: target,
+                                     occupied: [DiskCharge(volume: 1, bytes: 2)]).readiness
+        XCTAssertFalse(status.ready)
+        XCTAssertEqual(status.shortfallBytes, .max)
+    }
+
+    func testMixedCatalogReportsSmallestKnownDiskWaitWithoutRelaxingMacRequirement() throws {
+        let absent = GuestDiskPlan(destination: root.appendingPathComponent("absent"), guestBytes: 1)
+        let unknown = candidate("absent", absent, os: .macOS)
+        let restore = candidate("mac", GuestDiskPlan(destination: root, guestBytes: 1, restoreBytes: .max - 1),
+                                os: .macOS)
+        let linux = candidate("linux", GuestDiskPlan(destination: root, guestBytes: .max / 2))
+        let store = try store()
+        let macOnly = GuestRequest(sessionID: "macOnly", requiresMac: true, requiredCapabilities: [])
+        for catalog in [[unknown, restore, linux], [restore, linux], [linux, restore]] {
+            for (job, expected) in [(request("either"), UInt64.max / 2), (macOnly, UInt64.max)] {
+                XCTAssertThrowsError(try store.reserve(job, candidates: catalog) {
+                    try HostCapacity.read(externalMacGuests: 0)
+                }) { error in
+                    guard case let GuestWaitReason.disk(status) = error else { return XCTFail("\(error)") }
+                    XCTAssertEqual(status.requiredBytes, expected)
+                }
+            }
+        }
+    }
+
     func testSeparateStagingVolumeAndExactThreshold() throws {
         let plan = GuestDiskPlan(destination: root, guestBytes: 8, restoreBytes: 2, stagingBytes: 4)
         let target = DiskVolume(id: 1, free: 10)

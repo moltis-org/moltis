@@ -37,13 +37,12 @@ extension GuestWaitReason: LocalizedError {
         case .diskCapacityUnknown:
             return "Cannot verify host disk space. Check the guest and staging volumes and retry."
         case let .disk(status):
-            let shortfall = status.requiredBytes - min(status.requiredBytes, status.availableBytes)
             var parts: [String] = []
             if status.guestBytes > 0 { parts.append("\(diskSize(status.guestBytes)) for thin guest disk growth") }
             if status.restoreBytes > 0 { parts.append("\(diskSize(status.restoreBytes)) for restore media") }
             if status.stagingBytes > 0 { parts.append("\(diskSize(status.stagingBytes)) for temporary staging") }
             let action = status.reservedBytes == 0 ? "." : " or wait for disk reservations to end."
-            return "Free \(diskSize(shortfall)) more on the host\(action) " +
+            return "Free \(diskSize(status.shortfallBytes)) more on the host\(action) " +
                 "Need \(diskSize(status.requiredBytes)) (\(parts.joined(separator: ", "))). " +
                 "\(diskSize(status.availableBytes)) available after \(diskSize(status.reservedBytes)) reserved."
         case let .memory(requiredBytes, availableBytes):

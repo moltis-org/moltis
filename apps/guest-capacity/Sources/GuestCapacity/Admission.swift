@@ -99,12 +99,17 @@ enum Admission {
                 do {
                     let assessment = try guest.disk?.assess(active: active)
                     if let status = assessment?.readiness, !status.ready {
-                        throw GuestWaitReason.disk(status)
+                        // Prefer a measurable wait and the least cleanup among eligible guests.
+                        if case let .disk(previous) = diskWait, previous.shortfallBytes <= status.shortfallBytes {
+                            continue
+                        }
+                        diskWait = .disk(status)
+                        continue
                     }
                     return GuestReservation(leaseID: UUID(), request: request, guest: guest,
                                             diskCharges: assessment?.charges)
-                } catch let wait as GuestWaitReason {
-                    if diskWait == nil { diskWait = wait }
+                } catch GuestWaitReason.diskCapacityUnknown {
+                    if diskWait == nil { diskWait = .diskCapacityUnknown }
                     continue
                 }
             }
