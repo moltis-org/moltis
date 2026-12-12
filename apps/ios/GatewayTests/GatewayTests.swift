@@ -91,7 +91,35 @@ final class GatewayTests: XCTestCase {
         XCTAssertTrue(second.approvals.requests.isEmpty)
         let other = SavedSessionSelection(serverID: UUID())
         XCTAssertEqual(other.key, "main")
+        try await verifyManualRetry(second, key: key, restart: restart, turn: turn)
         await second.disconnect()
+    }
+
+    private func verifyManualRetry(
+        _ connection: ConnectionStore, key: String, restart: URLRequest, turn: String
+    ) async throws {
+        await connection.setAutoReconnect(false)
+        let previous = await connection.wsClient.connectedServer?.server?.connId
+        XCTAssertNotNil(previous)
+        let (_, response) = try await URLSession.shared.data(for: restart)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 204)
+        let deadline = ContinuousClock.now + .seconds(8)
+        while connection.state.isConnected, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        guard case .error = connection.state else { return XCTFail("Expected an offline saved host") }
+        let auth = AuthManager()
+        await connection.resume(authManager: auth)
+        XCTAssertFalse(connection.state.isConnected)
+        XCTAssertFalse(connection.chatStore.sessionReady)
+        XCTAssertTrue(connection.approvals.requests.isEmpty)
+        XCTAssertEqual(connection.chatStore.selection?.key, key)
+        await connection.retry(authManager: auth)
+        try await waitForSession(key, in: connection)
+        let current = await connection.wsClient.connectedServer?.server?.connId
+        XCTAssertNotNil(current)
+        XCTAssertNotEqual(current, previous)
+        XCTAssertEqual(connection.chatStore.messages.filter { $0.role == .user && $0.text == turn }.count, 1)
     }
 
     private func waitForSession(_ key: String, in connection: ConnectionStore) async throws {

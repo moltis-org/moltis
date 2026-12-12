@@ -49,12 +49,12 @@ actor MoltisWSClient {
 
     // MARK: - Connect
 
-    func connect(to server: ServerConnection) async throws -> HelloOkPayload {
+    func connect(to server: ServerConnection, autoReconnect: Bool = true) async throws -> HelloOkPayload {
         disconnect()
 
         self.server = server
         self.apiKey = server.apiKey
-        self.shouldReconnect = true
+        self.shouldReconnect = autoReconnect
         self.reconnectAttempts = 0
         updateState(.connecting)
 
@@ -133,8 +133,20 @@ actor MoltisWSClient {
 
     // MARK: - Disconnect
 
+    func setAutoReconnect(_ enabled: Bool) {
+        guard server != nil else { return }
+        shouldReconnect = enabled
+        if !enabled, case .reconnecting = state {
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            updateState(.disconnected)
+        }
+    }
+
     func disconnect() {
         shouldReconnect = false
+        server = nil
+        apiKey = nil
         reconnectTask?.cancel()
         reconnectTask = nil
         receiveTask?.cancel()
@@ -326,8 +338,8 @@ actor MoltisWSClient {
         }
     }
 
-    private func attemptReconnect() {
-        guard shouldReconnect, let server, let apiKey else { return }
+    private func attemptReconnect() async {
+        guard shouldReconnect, case .reconnecting = state, let server, let apiKey else { return }
 
         reconnectAttempts += 1
         reconnectTask = nil
@@ -336,12 +348,15 @@ actor MoltisWSClient {
         let attempt = reconnectAttempts
         logger.info("Reconnecting (attempt \(attempt)) to \(server.wsURL.absoluteString, privacy: .public)...")
 
-        Task {
-            do {
-                _ = try await performConnect(server: server, apiKey: apiKey)
-            } catch {
-                logger.warning("Reconnect failed: \(self.connectionErrorDetails(error), privacy: .public)")
-                if shouldReconnect { scheduleReconnect() }
+        do {
+            _ = try await performConnect(server: server, apiKey: apiKey)
+        } catch {
+            guard case .connecting = state else { return }
+            logger.warning("Reconnect failed: \(self.connectionErrorDetails(error), privacy: .public)")
+            if shouldReconnect {
+                scheduleReconnect()
+            } else {
+                updateState(.error(error.localizedDescription))
             }
         }
     }

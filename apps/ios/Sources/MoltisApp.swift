@@ -62,8 +62,10 @@ private struct ServerChatView: View {
     let server: ServerConnection
 
     @EnvironmentObject private var authManager: AuthManager
+    @EnvironmentObject private var settingsStore: SettingsStore
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var connectionStore = ConnectionStore()
+    @State private var wasBackgrounded = false
     @StateObject private var locationSharingStore = LocationSharingStore()
 
     var body: some View {
@@ -75,10 +77,20 @@ private struct ServerChatView: View {
             .task {
                 locationSharingStore.configure(connectionStore: connectionStore)
                 locationSharingStore.setAppIsActive(scenePhase == .active)
-                await connectionStore.connect(to: server, authManager: authManager)
+                await connectionStore.connect(
+                    to: server, authManager: authManager, autoReconnect: settingsStore.autoReconnect
+                )
+            }
+            .onChange(of: settingsStore.autoReconnect) { _, enabled in
+                Task { await connectionStore.setAutoReconnect(enabled) }
             }
             .onChange(of: scenePhase) { _, phase in
                 locationSharingStore.setAppIsActive(phase == .active)
+                if phase == .background { wasBackgrounded = true }
+                if phase == .active, wasBackgrounded {
+                    wasBackgrounded = false
+                    Task { await connectionStore.resume(authManager: authManager) }
+                }
             }
             .onChange(of: connectionStore.state) {
                 locationSharingStore.handleConnectionStateChange()

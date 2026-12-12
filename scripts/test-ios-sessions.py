@@ -1,14 +1,14 @@
 """Run the iOS gateway integration suite against a disposable loopback Moltis."""
 import argparse
-from http.server import BaseHTTPRequestHandler, HTTPServer
 import os
-from pathlib import Path
 import re
 import socket
 import subprocess
 import tempfile
-from threading import Thread
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from threading import Thread
 from urllib.error import URLError
 from urllib.request import urlopen
 
@@ -38,8 +38,7 @@ def main():
                 cwd=directory, env=daemon_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
 
-        daemon = start_gateway()
-        try:
+        def wait_until_ready():
             for _ in range(150):
                 if daemon.poll() is not None:
                     raise RuntimeError("Disposable gateway exited during startup")
@@ -50,6 +49,10 @@ def main():
                     time.sleep(0.1)
             else:
                 raise RuntimeError("Disposable gateway did not become reachable")
+
+        daemon = start_gateway()
+        try:
+            wait_until_ready()
             output = subprocess.check_output(
                 [*command, "auth", "create-api-key", "--label", "iOS test",
                  "--scopes", "operator.read,operator.write,operator.approvals"],
@@ -68,6 +71,7 @@ def main():
                     daemon.terminate()
                     daemon.wait(timeout=5)
                     daemon = start_gateway()
+                    wait_until_ready()
                     self.send_response(204)
                     self.end_headers()
 

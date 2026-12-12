@@ -63,11 +63,14 @@ final class ConnectionStore: ObservableObject {
 
     private(set) var server: ServerConnection?
     private var initialSelection: String?
+    private var autoReconnect = true
+    private var connectionAttempt = UUID()
 
     // MARK: - Connect
 
-    func connect(to server: ServerConnection, authManager: AuthManager) async {
+    func connect(to server: ServerConnection, authManager: AuthManager, autoReconnect: Bool = true) async {
         state = .connecting
+        self.autoReconnect = autoReconnect
         self.server = server
         let selection = SavedSessionSelection(serverID: server.id)
         initialSelection = selection.key
@@ -80,25 +83,57 @@ final class ConnectionStore: ObservableObject {
             Task { @MainActor in self?.handleEvent(event: event, payload: payload) }
         }
         guard !Task.isCancelled else { return }
+        await openSocket(server, authManager: authManager)
+    }
 
+    func setAutoReconnect(_ enabled: Bool) async {
+        autoReconnect = enabled
+        await wsClient.setAutoReconnect(enabled)
+    }
+
+    func retry(authManager: AuthManager) async {
+        guard let server, !state.isConnected, state != .connecting else { return }
+        state = .connecting
+        await openSocket(server, authManager: authManager)
+    }
+
+    func resume(authManager: AuthManager) async {
+        switch state {
+        case .connected:
+            await approvals.refresh()
+        case .reconnecting, .disconnected:
+            if autoReconnect { await retry(authManager: authManager) }
+        case .connecting, .error:
+            break
+        }
+    }
+
+    private func openSocket(_ server: ServerConnection, authManager: AuthManager) async {
+        let attempt = UUID()
+        connectionAttempt = attempt
         do {
-            let hello = try await wsClient.connect(to: server)
+            let hello = try await wsClient.connect(to: server, autoReconnect: autoReconnect)
+            guard connectionAttempt == attempt else { return }
             serverVersion = hello.server?.version
             serverHost = hello.server?.host
             await fetchIdentity()
+            guard connectionAttempt == attempt else { return }
             authManager.updateServerEmoji(agentEmoji, for: server.id)
-
         } catch {
+            guard connectionAttempt == attempt, !Task.isCancelled, state == .connecting else { return }
             let userMessage = await connectionFailureMessage(
                 error: error,
                 server: server
             )
+            guard connectionAttempt == attempt, state == .connecting else { return }
             logger.error("Connection failed: \(userMessage, privacy: .public)")
             state = .error(userMessage)
         }
     }
 
     func disconnect() async {
+        connectionAttempt = UUID()
+        server = nil
         chatStore.leaveServer()
         await wsClient.disconnect()
         state = .disconnected
@@ -135,7 +170,9 @@ final class ConnectionStore: ObservableObject {
     private func onReconnected() {
         let key = initialSelection ?? chatStore.currentSessionKey
         initialSelection = nil
+        let attempt = connectionAttempt
         Task {
+            guard connectionAttempt == attempt, state.isConnected else { return }
             await chatStore.switchSession(key: key)
             await sessionStore.loadSessions()
             await modelStore.loadModels()
