@@ -130,6 +130,24 @@ fn guest_dir(data: &Path, session: &str) -> PathBuf {
         .join(format!("{:x}", Sha256::digest(session.as_bytes())))
 }
 
+// A terminated helper can leave its socket behind. The supervisor owns an
+// exclusive flock for its lifetime, including during startup. A successful
+// shared probe means no supervisor currently owns this directory.
+async fn supervisor_absent(dir: &Path) -> Result<bool> {
+    let lock = match tokio::fs::File::open(dir.join("supervisor.lock")).await {
+        Ok(file) => file.into_std().await,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(!tokio::fs::try_exists(dir.join("supervisor.sock")).await?);
+        },
+        Err(err) => return Err(err.into()),
+    };
+    match lock.try_lock_shared() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(err)) => Err(err.into()),
+    }
+}
+
 async fn control(
     helper: &Path,
     data: &Path,
@@ -145,7 +163,7 @@ async fn control(
         generation: None,
         input: None,
     };
-    if matches!(action, Action::Status) && !tokio::fs::try_exists(&socket).await? {
+    if matches!(action, Action::Status) && supervisor_absent(&dir).await? {
         return Ok(
             json!({"phase":"stopped", "installed":tokio::fs::try_exists(dir.join("guest")).await?}),
         );
@@ -246,7 +264,7 @@ async fn rpc(helper: &Path, dir: &Path, request: &Request<'_>) -> Result<Value> 
 #[cfg(test)]
 mod tests {
     use {
-        crate::methods::services::guest::{Params, guest_dir},
+        crate::methods::services::guest::{Action, Params, control, guest_dir, supervisor_absent},
         std::path::Path,
     };
 
@@ -295,6 +313,40 @@ mod tests {
                 Some(expected)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn stale_socket_reports_installed_guest_without_starting_a_helper() -> anyhow::Result<()>
+    {
+        use std::{fs::File, os::unix::net::UnixListener};
+
+        // Keep the socket path within Darwin's sun_path.
+        let data = tempfile::tempdir_in("/tmp")?;
+        let dir = guest_dir(data.path(), "session");
+        std::fs::create_dir_all(dir.join("guest"))?;
+        let owner = File::create(dir.join("supervisor.lock"))?;
+        owner.try_lock()?;
+        assert!(!supervisor_absent(&dir).await?);
+        let path = data.path().join("sock");
+        let listener = UnixListener::bind(&path)?;
+        std::fs::rename(path, dir.join("supervisor.sock"))?;
+        assert!(!supervisor_absent(&dir).await?);
+        drop(listener);
+        drop(owner);
+
+        let status = control(
+            &data.path().join("missing-helper"),
+            data.path(),
+            "session",
+            Action::Status,
+            Params::default(),
+        )
+        .await?;
+        assert_eq!(
+            status,
+            serde_json::json!({"phase":"stopped","installed":true})
+        );
+        Ok(())
     }
 
     #[test]
