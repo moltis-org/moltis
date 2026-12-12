@@ -1,4 +1,5 @@
 //! Session-scoped access to the local, signed Virtualization.framework helper.
+mod preflight;
 mod tool;
 
 use std::{
@@ -176,22 +177,19 @@ fn guest_dir(data: &Path, session: &str) -> PathBuf {
 }
 
 #[tracing::instrument(name = "guest.stopped_status", skip_all)]
-async fn stopped_status(helper: &Path, data: &Path, dir: &Path, session: &str) -> Result<Value> {
+async fn stopped_status(
+    helper: &Path,
+    data: &Path,
+    dir: &Path,
+    session: &str,
+) -> Result<preflight::Preflight> {
     verify_helper(helper).await?;
     let mut command = Command::new(helper);
     configure_profile(command.arg("preflight"), data, dir, session);
     let output =
         time::timeout(Duration::from_secs(15), command.kill_on_drop(true).output()).await??;
     ensure!(output.status.success(), "Virtual Mac preflight failed");
-    let status: Value = serde_json::from_slice(&output.stdout)?;
-    ensure!(
-        status["phase"] == "stopped"
-            && status["restoreReady"].is_boolean()
-            && status["installed"].is_boolean()
-            && status["supervisorID"].is_null(),
-        "Invalid virtual Mac preflight response"
-    );
-    Ok(status)
+    preflight::Preflight::decode(&output.stdout)
 }
 
 // A terminated helper can leave its socket behind. The supervisor owns an
@@ -236,7 +234,7 @@ async fn control(
         // In that case only the running supervisor can report current state.
         if supervisor_absent(&dir).await? {
             return Ok(match probe {
-                Ok(status) => status,
+                Ok(status) => serde_json::to_value(status)?,
                 Err(_) => json!({
                     "phase":"stopped",
                     "installed":tokio::fs::try_exists(dir.join("guest")).await?,
