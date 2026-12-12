@@ -55,7 +55,19 @@ targets:
       - package: Apollo
         product: ApolloWebSocket
     scheme:
-      testTargets: []
+      testTargets:
+        - MoltisTests
+
+  MoltisTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests]
+    dependencies:
+      - target: Moltis
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.moltis.ios.tests
+        GENERATE_INFOPLIST_FILE: YES
 
   MoltisWidgetExtension:
     type: app-extension
@@ -71,3 +83,41 @@ targets:
         SWIFT_EMIT_LOC_STRINGS: NO
         CODE_SIGN_ENTITLEMENTS: Widget/MoltisWidgetExtension.entitlements
         TARGETED_DEVICE_FAMILY: "1,2"
+
+  MoltisUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: Moltis
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.moltis.ios.uitests
+        GENERATE_INFOPLIST_FILE: YES
+
+  MoltisGatewayTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [GatewayTests]
+    dependencies:
+      - target: Moltis
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.moltis.ios.gateway-tests
+        GENERATE_INFOPLIST_FILE: YES
+
+schemes:
+  MoltisUI:
+    build:
+      targets:
+        Moltis: all
+    test:
+      targets:
+        - MoltisUITests
+  MoltisGateway:
+    build:
+      targets:
+        Moltis: all
+    test:
+      targets:
+        - MoltisGatewayTests

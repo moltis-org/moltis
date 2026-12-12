@@ -6,17 +6,22 @@ final class ChatStore: ObservableObject {
     @Published var messages: [ChatMessage] = []
     @Published var isStreaming = false
     @Published var activeToolCalls: [ToolCallInfo] = []
-    @Published var currentSessionKey: String = "main"
+    @Published private(set) var currentSessionKey: String = "main"
+    @Published private(set) var sessionReady = false
+    private(set) var selectionRevision = UUID()
+    var selection: SavedSessionSelection?
     @Published var draftMessage = ""
+    @Published var attachment: ChatAttachment?
+    @Published private(set) var sending = false
     @Published var currentThinkingText: String?
     @Published var peekResult: PeekResult?
 
     private weak var connectionStore: ConnectionStore?
     private let logger = Logger(subsystem: "org.moltis.ios", category: "chat")
-    private let liveActivityManager = LiveActivityManager.shared
+    private let liveActivityManager = LiveActivityManager()
     private var currentRunId: String?
-    private var streamingMessageId: UUID?
-    private var pendingUserMessageEcho: (sessionKey: String, text: String)?
+    private(set) var streamingMessageId: UUID?
+    private var restoringEvents: [ChatEventPayload]?
 
     init(connectionStore: ConnectionStore) {
         self.connectionStore = connectionStore
@@ -25,39 +30,46 @@ final class ChatStore: ObservableObject {
     // MARK: - Send message
 
     func sendMessage() async {
-        let text = draftMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-
-        draftMessage = ""
-        pendingUserMessageEcho = (sessionKey: currentSessionKey, text: text)
-
-        // Add user message locally
-        let userMessage = ChatMessage(role: .user, text: text)
-        messages.append(userMessage)
-
-        // Start Live Activity
-        let agentName = connectionStore?.agentName ?? "Moltis"
-        liveActivityManager.startActivity(agentName: agentName, userMessage: text)
-
-        // Send via WebSocket
-        guard let wsClient = connectionStore?.wsClient else { return }
-
+        let submitted = draftMessage
+        let text = submitted.trimmingCharacters(in: .whitespacesAndNewlines)
+        let file = attachment
+        guard let connectionStore, let server = connectionStore.server, connectionStore.state.isConnected,
+              sessionReady, !sending, !text.isEmpty || file != nil else { return }
+        let revision = selectionRevision
+        let key = currentSessionKey
+        sending = true
+        defer { if revision == selectionRevision { sending = false } }
         do {
-            let params: [String: AnyCodable] = [
-                "message": AnyCodable(text),
-                "sessionKey": AnyCodable(currentSessionKey)
-            ]
-            _ = try await wsClient.send(method: "chat.send", params: params)
+            let params = try await file?.parameters(
+                text: text, session: key, server: server, httpClient: connectionStore.httpClient
+            ) ?? ["text": AnyCodable(text), "sessionKey": AnyCodable(key)]
+            guard revision == selectionRevision else { return }
+            if draftMessage == submitted { draftMessage = "" }
+            liveActivityManager.startActivity(agentName: connectionStore.agentName ?? "Moltis", userMessage: text)
+            let response = try await connectionStore.wsClient.send(method: "chat.send", params: params)
+            guard revision == selectionRevision else { return }
+            if attachment?.id == file?.id { attachment = nil }
+            if let result = response.payload?.value as? [String: Any],
+               let runID = result["runId"] as? String {
+                recordUserMessage(text, runID: runID, attachmentName: file?.name)
+            }
         } catch {
-            pendingUserMessageEcho = nil
-            logger.error("Failed to send message: \(error.localizedDescription)")
-            messages.append(ChatMessage(role: .error, text: error.localizedDescription))
-            liveActivityManager.endActivity(success: false)
+            handleSendFailure(error, submitted: submitted, revision: revision)
         }
+    }
+
+    func handleSendFailure(_ error: Error, submitted: String, revision: UUID) {
+        guard revision == selectionRevision else { return }
+        if draftMessage.isEmpty { draftMessage = submitted }
+        logger.error("Failed to send message: \(error.localizedDescription)")
+        messages.append(ChatMessage(role: .error, text: error.localizedDescription))
+        liveActivityManager.endActivity(success: false)
     }
 
     func abortGeneration() async {
         guard let wsClient = connectionStore?.wsClient else { return }
+        let revision = selectionRevision
+        let replyID = streamingMessageId
         do {
             let params: [String: AnyCodable] = [
                 "sessionKey": AnyCodable(currentSessionKey)
@@ -66,258 +78,197 @@ final class ChatStore: ObservableObject {
             if let payload = response.payload,
                let dict = payload.value as? [String: Any],
                dict["aborted"] as? Bool == true {
-                finalizeAbort()
+                acknowledgeAbort(for: revision, replyID: replyID)
             }
         } catch {
             logger.error("Failed to abort: \(error.localizedDescription)")
         }
     }
 
+    func acknowledgeAbort(for revision: UUID, replyID: UUID?) {
+        guard revision == selectionRevision, replyID == streamingMessageId else { return }
+        finalizeAbort()
+    }
+
+    func leaveServer() {
+        connectionLost()
+        liveActivityManager.dismiss()
+    }
+
+    func connectionLost() {
+        selectionRevision = UUID()
+        restoringEvents = nil
+        sending = false
+        sessionReady = false
+    }
+
     private func finalizeAbort() {
-        if let msgId = streamingMessageId,
-           let idx = messages.firstIndex(where: { $0.id == msgId }) {
+        if let idx = replyIndex {
             messages[idx].isStreaming = false
             if messages[idx].text.isEmpty {
                 messages.remove(at: idx)
             }
         }
+        finishReply(success: false)
+    }
+
+    private func finishReply(success: Bool) {
         isStreaming = false
         streamingMessageId = nil
         currentRunId = nil
         currentThinkingText = nil
         activeToolCalls.removeAll()
-        liveActivityManager.endActivity(success: false)
-    }
-
-    // MARK: - Load history
-
-    func loadHistory(for sessionKey: String) async {
-        guard let wsClient = connectionStore?.wsClient else { return }
-        do {
-            let params: [String: AnyCodable] = [
-                "sessionKey": AnyCodable(sessionKey)
-            ]
-            let response = try await wsClient.send(method: "chat.history", params: params)
-            if let payload = response.payload,
-               let historyArray = payload.value as? [[String: Any]] {
-                messages = historyArray.compactMap { parseHistoryMessage($0) }
-            }
-        } catch {
-            logger.error("Failed to load history: \(error.localizedDescription)")
-        }
+        liveActivityManager.endActivity(success: success)
     }
 
     // MARK: - Event handling
 
     func handleChatEvent(_ payload: ChatEventPayload) {
-        guard let state = payload.state else { return }
+        guard payload.sessionKey == currentSessionKey, let state = payload.state else { return }
+
+        if restoringEvents != nil {
+            restoringEvents?.append(payload)
+            return
+        }
+        if let runID = payload.runId, let activeID = currentRunId, runID != activeID,
+           state == .final_ || state == .aborted || state == .error { return }
 
         switch state {
         case .userMessage:
-            guard let text = payload.text, !text.isEmpty else { return }
-            let sessionKey = payload.sessionKey ?? currentSessionKey
-            let shouldSuppressEcho =
-                pendingUserMessageEcho?.sessionKey == sessionKey &&
-                pendingUserMessageEcho?.text == text &&
-                messages.last?.role == .user &&
-                messages.last?.text == text
-            if shouldSuppressEcho {
-                pendingUserMessageEcho = nil
-            } else if sessionKey == currentSessionKey {
-                messages.append(ChatMessage(role: .user, text: text))
-            }
-            connectionStore?.sessionStore.updatePreview(
-                for: sessionKey,
-                preview: text,
-                model: nil
-            )
+            receiveUserMessage(payload)
+        case .delta:
+            appendDelta(payload)
+        case .final_:
+            receiveFinal(payload)
+        case .error:
+            receiveError(payload.error?.message ?? payload.message ?? "Unknown error")
+        case .aborted:
+            finalizeAbort()
+        case .sessionCleared:
+            messages.removeAll()
+            finalizeAbort()
+        default:
+            handleProgress(state, payload)
+        }
+    }
 
+    private func receiveUserMessage(_ payload: ChatEventPayload) {
+        guard let text = payload.text, !text.isEmpty else { return }
+        recordUserMessage(text, runID: payload.runId)
+        connectionStore?.sessionStore.updatePreview(for: currentSessionKey, preview: text, model: nil)
+    }
+
+    private func handleProgress(_ state: ChatEventState, _ payload: ChatEventPayload) {
+        switch state {
         case .thinking:
-            currentRunId = payload.runId
-            isStreaming = true
-            // Create placeholder assistant message
-            let msg = ChatMessage(
-                role: .assistant, text: "", isStreaming: true,
-                provider: payload.provider, model: payload.model
-            )
-            streamingMessageId = msg.id
-            messages.append(msg)
-            liveActivityManager.updateStep(
-                label: "Thinking...", icon: "brain.head.profile", stepNumber: 1
-            )
-
+            beginReply(payload)
+            liveActivityManager.updateStep(label: "Thinking...", icon: "brain.head.profile", stepNumber: 1)
         case .thinkingText:
             currentThinkingText = payload.text
-            liveActivityManager.updateStep(
-                label: "Reasoning...", icon: "brain", stepNumber: 1
-            )
-
-        case .thinkingDone:
-            break
-
+            liveActivityManager.updateStep(label: "Reasoning...", icon: "brain", stepNumber: 1)
         case .toolCallStart:
-            guard let toolCallId = payload.toolCallId,
-                  let name = payload.name else { return }
-            let toolCall = ToolCallInfo.from(
-                toolCallId: toolCallId,
-                name: name,
-                input: payload.input?.value
-            )
-            activeToolCalls.append(toolCall)
-            let stepNum = (activeToolCalls.count) + 1
+            guard let id = payload.toolCallId, let name = payload.name else { return }
+            let tool = ToolCallInfo.from(toolCallId: id, name: name, input: payload.input?.value)
+            activeToolCalls.append(tool)
             liveActivityManager.updateStep(
-                label: toolCall.displayLabel, icon: toolCall.icon, stepNumber: stepNum
+                label: tool.displayLabel, icon: tool.icon, stepNumber: activeToolCalls.count + 1
             )
-
         case .toolCallEnd:
-            if let toolCallId = payload.toolCallId,
-               let idx = activeToolCalls.firstIndex(where: { $0.id == toolCallId }) {
-                activeToolCalls[idx].endedAt = Date()
-            }
-            // Remove completed tool calls
-            activeToolCalls.removeAll { $0.endedAt != nil }
-
-        case .delta:
-            if let text = payload.text, let msgId = streamingMessageId,
-               let idx = messages.firstIndex(where: { $0.id == msgId }) {
-                messages[idx].text += text
-                syncSessionPreview(sessionKey: payload.sessionKey, message: messages[idx])
-                if messages[idx].text.count == text.count {
-                    // First delta — update Live Activity
-                    let stepNum = max(activeToolCalls.count + 2, 2)
-                    liveActivityManager.updateStep(
-                        label: "Writing response...", icon: "text.cursor",
-                        stepNumber: stepNum
-                    )
-                }
-            }
-
-        case .final_:
-            if let msgId = streamingMessageId,
-               let idx = messages.firstIndex(where: { $0.id == msgId }) {
-                messages[idx].isStreaming = false
-                messages[idx].inputTokens = payload.inputTokens
-                messages[idx].outputTokens = payload.outputTokens
-                messages[idx].durationMs = payload.durationMs
-                messages[idx].model = payload.model ?? messages[idx].model
-                messages[idx].provider = payload.provider ?? messages[idx].provider
-                syncSessionPreview(sessionKey: payload.sessionKey, message: messages[idx])
-            }
-            isStreaming = false
-            streamingMessageId = nil
-            currentRunId = nil
-            currentThinkingText = nil
-            activeToolCalls.removeAll()
-            liveActivityManager.endActivity(success: true)
-
-        case .error:
-            let errorMsg = payload.error?.message ?? payload.message ?? "Unknown error"
-            if let msgId = streamingMessageId,
-               let idx = messages.firstIndex(where: { $0.id == msgId }) {
-                messages[idx].isStreaming = false
-                messages[idx].text = errorMsg
-                messages[idx].role = .error
-            } else {
-                messages.append(ChatMessage(role: .error, text: errorMsg))
-            }
-            isStreaming = false
-            streamingMessageId = nil
-            currentRunId = nil
-            currentThinkingText = nil
-            activeToolCalls.removeAll()
-            liveActivityManager.endActivity(success: false)
-
+            activeToolCalls.removeAll { $0.id == payload.toolCallId }
         case .notice:
             if let title = payload.title, let message = payload.message {
                 messages.append(ChatMessage(role: .system, text: "\(title): \(message)"))
             }
-
         case .retrying:
-            liveActivityManager.updateStep(
-                label: "Retrying...", icon: "arrow.clockwise", stepNumber: 1
-            )
-
-        case .sessionCleared:
-            messages.removeAll()
-
-        case .aborted:
-            finalizeAbort()
-
-        case .autoCompact, .queueCleared, .voicePending, .channelUser:
+            liveActivityManager.updateStep(label: "Retrying...", icon: "arrow.clockwise", stepNumber: 1)
+        default:
             break
         }
     }
 
-    // MARK: - Switch session
-
-    func switchSession(key: String) async {
-        currentSessionKey = key
-        messages.removeAll()
-        isStreaming = false
-        activeToolCalls.removeAll()
-        streamingMessageId = nil
-        currentRunId = nil
-
-        guard let wsClient = connectionStore?.wsClient else { return }
-        do {
-            let params: [String: AnyCodable] = ["key": AnyCodable(key)]
-            _ = try await wsClient.send(method: "sessions.switch", params: params)
-            await loadHistory(for: key)
-        } catch {
-            logger.error("Failed to switch session: \(error.localizedDescription)")
-        }
+    private var replyIndex: Int? {
+        guard let id = streamingMessageId else { return nil }
+        return messages.lastIndex { $0.id == id }
     }
 
-    // MARK: - Peek
+    private func appendDelta(_ payload: ChatEventPayload) {
+        guard let text = payload.text, !text.isEmpty else { return }
+        beginReply(payload)
+        guard let index = replyIndex else { return }
+        if messages[index].text.isEmpty {
+            liveActivityManager.updateStep(
+                label: "Writing response...", icon: "text.cursor", stepNumber: activeToolCalls.count + 2
+            )
+        }
+        messages[index].text += text
+        syncSessionPreview(sessionKey: payload.sessionKey, message: messages[index])
+    }
 
-    func peekSession() async {
-        guard let wsClient = connectionStore?.wsClient else { return }
-        do {
-            let params: [String: AnyCodable] = [
-                "sessionKey": AnyCodable(currentSessionKey)
-            ]
-            let response = try await wsClient.send(method: "chat.peek", params: params)
-            if let payload = response.payload,
-               let dict = payload.value as? [String: Any] {
-                let active = dict["active"] as? Bool ?? false
-                if active {
-                    let thinking = dict["thinkingText"] as? String
-                    var toolNames: [String] = []
-                    if let tools = dict["toolCalls"] as? [[String: Any]] {
-                        toolNames = tools.compactMap { $0["name"] as? String }
-                    }
-                    peekResult = PeekResult(
-                        active: true,
-                        thinkingText: thinking,
-                        toolCallNames: toolNames
-                    )
-                } else {
-                    peekResult = PeekResult(active: false)
-                }
+    private func receiveFinal(_ payload: ChatEventPayload) {
+        if let text = payload.text, !text.isEmpty { beginReply(payload) }
+        if let index = replyIndex {
+            messages[index].isStreaming = false
+            if let text = payload.text, !text.isEmpty { messages[index].text = text }
+            messages[index].inputTokens = payload.inputTokens
+            messages[index].outputTokens = payload.outputTokens
+            messages[index].durationMs = payload.durationMs
+            messages[index].model = payload.model ?? messages[index].model
+            messages[index].provider = payload.provider ?? messages[index].provider
+            syncSessionPreview(sessionKey: payload.sessionKey, message: messages[index])
+        }
+        finishReply(success: true)
+    }
+
+    private func receiveError(_ message: String) {
+        if let index = replyIndex {
+            messages[index].isStreaming = false
+            messages[index].text = message
+            messages[index].role = .error
+        } else {
+            messages.append(ChatMessage(role: .error, text: message))
+        }
+        finishReply(success: false)
+    }
+
+    private func beginReply(_ payload: ChatEventPayload) {
+        if let messageID = streamingMessageId,
+           currentRunId == nil || payload.runId == nil || currentRunId == payload.runId {
+            if currentRunId == nil, let index = messages.firstIndex(where: { $0.id == messageID }) {
+                messages[index].runID = payload.runId
             }
-        } catch {
-            logger.error("Failed to peek: \(error.localizedDescription)")
-            peekResult = nil
+            currentRunId = payload.runId ?? currentRunId
+            return
+        }
+        currentRunId = payload.runId
+        isStreaming = true
+        if let runID = payload.runId,
+           let index = messages.lastIndex(where: { $0.role == .assistant && $0.runID == runID }) {
+            streamingMessageId = messages[index].id
+            messages[index].isStreaming = true
+        } else {
+            let message = ChatMessage(
+                runID: payload.runId, role: .assistant, text: "", isStreaming: true,
+                provider: payload.provider, model: payload.model
+            )
+            streamingMessageId = message.id
+            messages.append(message)
         }
     }
 
     // MARK: - Private
 
-    private func parseHistoryMessage(_ dict: [String: Any]) -> ChatMessage? {
-        guard let roleStr = dict["role"] as? String,
-              let role = ChatMessageRole(rawValue: roleStr),
-              let text = dict["content"] as? String else {
-            return nil
+    private func recordUserMessage(_ text: String, runID: String?, attachmentName: String? = nil) {
+        if let runID, let index = messages.lastIndex(where: { $0.role == .user && $0.runID == runID }) {
+            if let attachmentName { messages[index].attachments = [attachmentName] }
+            return
         }
-        return ChatMessage(
-            role: role,
-            text: text,
-            provider: dict["provider"] as? String,
-            model: dict["model"] as? String,
-            inputTokens: dict["inputTokens"] as? Int,
-            outputTokens: dict["outputTokens"] as? Int,
-            durationMs: dict["durationMs"] as? Int
-        )
+        var message = ChatMessage(runID: runID, role: .user, text: text)
+        if let attachmentName { message.attachments = [attachmentName] }
+        if let runID, let index = messages.firstIndex(where: { $0.runID == runID }) {
+            messages.insert(message, at: index)
+        } else {
+            messages.append(message)
+        }
     }
 
     private func syncSessionPreview(sessionKey: String?, message: ChatMessage) {
@@ -331,8 +282,100 @@ final class ChatStore: ObservableObject {
     }
 }
 
-struct PeekResult {
-    let active: Bool
-    var thinkingText: String?
-    var toolCallNames: [String] = []
+// MARK: - Session restoration
+
+extension ChatStore {
+    func beginSessionRestore(key: String) {
+        selectionRevision = UUID()
+        restoringEvents = []
+        sending = false
+        sessionReady = false
+        if currentSessionKey != key {
+            liveActivityManager.dismiss()
+            draftMessage = ""
+            attachment = nil
+            messages.removeAll()
+        }
+        connectionStore?.approvals.select(key, serverID: selection?.serverID)
+        connectionStore?.modelStore.restoreSession(key: key, model: nil)
+        currentSessionKey = key
+        currentThinkingText = nil
+        peekResult = nil
+        isStreaming = false
+        activeToolCalls.removeAll()
+        streamingMessageId = nil
+        currentRunId = nil
+    }
+
+    func switchSession(key: String) async {
+        guard let wsClient = connectionStore?.wsClient else { return }
+        beginSessionRestore(key: key)
+        let revision = selectionRevision
+        do {
+            let params: [String: AnyCodable] = ["key": AnyCodable(key)]
+            let response = try await wsClient.send(method: "sessions.switch", params: params)
+            guard revision == selectionRevision else { return }
+            guard let result = response.payload?.value as? [String: Any],
+                  let history = result["history"] as? [[String: Any]] else {
+                throw AuthError.serverError(0, "Missing session history")
+            }
+            installHistory(history, replying: result["replying"] as? Bool == true,
+                           thinkingText: result["thinkingText"] as? String)
+            let entry = result["entry"] as? [String: Any]
+            connectionStore?.modelStore.restoreSession(key: key, model: entry?["model"] as? String)
+            selection?.save(key)
+            sessionReady = true
+            await connectionStore?.approvals.refresh()
+        } catch {
+            guard revision == selectionRevision else { return }
+            replayRestoreEvents()
+            messages.append(ChatMessage(role: .error, text: error.localizedDescription))
+            logger.error("Failed to switch session: \(error.localizedDescription)")
+        }
+    }
+
+    func installHistory(_ history: [[String: Any]], replying: Bool, thinkingText: String?) {
+        messages = history.compactMap(ChatMessage.init(history:))
+        let ended = restoringEvents?.contains {
+            $0.state == .final_ || $0.state == .error || $0.state == .aborted || $0.state == .sessionCleared
+        } == true
+        replayRestoreEvents()
+        guard replying, !ended, streamingMessageId == nil else { return }
+        let reply = ChatMessage(role: .assistant, text: "", isStreaming: true)
+        messages.append(reply)
+        streamingMessageId = reply.id
+        isStreaming = true
+        currentThinkingText = currentThinkingText ?? thinkingText
+    }
+
+    // The gateway reads history before sampling replying. A completed run can appear
+    // in both the snapshot and the live stream, or only in the stream.
+    private func replayRestoreEvents() {
+        let events = restoringEvents ?? []
+        restoringEvents = nil
+        guard !events.isEmpty else { return }
+        let persisted = Set(messages.compactMap { $0.role == .assistant ? $0.runID : nil })
+        for event in events {
+            if let id = event.runId, persisted.contains(id),
+               event.state == .thinking || event.state == .delta { continue }
+            handleChatEvent(event)
+        }
+    }
+
+    // MARK: - Peek
+
+    func peekSession() async {
+        guard let wsClient = connectionStore?.wsClient else { return }
+        let revision = selectionRevision
+        do {
+            let params = ["sessionKey": AnyCodable(currentSessionKey)]
+            let response = try await wsClient.send(method: "chat.peek", params: params)
+            guard selectionRevision == revision else { return }
+            peekResult = (response.payload?.value as? [String: Any]).map(PeekResult.init)
+        } catch {
+            guard selectionRevision == revision else { return }
+            logger.error("Failed to peek: \(error.localizedDescription)")
+            peekResult = nil
+        }
+    }
 }

@@ -19,7 +19,7 @@ final class SettingsStore: ObservableObject {
         defaults.register(defaults: [
             "showToolCalls": true,
             "enableLiveActivities": true,
-            "autoReconnect": true,
+            "autoReconnect": true
         ])
         self.showToolCalls = defaults.bool(forKey: "showToolCalls")
         self.enableLiveActivities = defaults.bool(forKey: "enableLiveActivities")
@@ -111,7 +111,7 @@ final class LocationSharingStore: NSObject, ObservableObject {
     private var canTrack: Bool {
         guard isEnabled, appIsActive, hasPermission else { return false }
         guard let connectionStore else { return false }
-        return connectionStore.state.isConnected
+        return connectionStore.relayAccess == nil && connectionStore.state.isConnected
     }
 
     private func reevaluateTracking() {

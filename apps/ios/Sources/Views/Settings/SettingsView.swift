@@ -1,11 +1,15 @@
 import SwiftUI
 import UIKit
+import UserNotifications
 
 struct SettingsView: View {
     @EnvironmentObject var connectionStore: ConnectionStore
     @EnvironmentObject var settingsStore: SettingsStore
     @EnvironmentObject var locationSharingStore: LocationSharingStore
     @EnvironmentObject var authManager: AuthManager
+
+    @AppStorage("sessionNotifications") private var sessionNotifications = false
+    @State private var notificationError: String?
 
     var body: some View {
         NavigationStack {
@@ -21,7 +25,6 @@ struct SettingsView: View {
                     if !connectionStore.state.isDisconnected {
                         Button("Disconnect", role: .destructive) {
                             authManager.disconnect()
-                            Task { await connectionStore.disconnect() }
                         }
                     }
                 }
@@ -46,6 +49,28 @@ struct SettingsView: View {
                 }
 
                 Section("Connection") {
+                    Toggle("Reply and approval notifications", isOn: $sessionNotifications)
+                        .onChange(of: sessionNotifications) { _, enabled in
+                            guard enabled else {
+                                SessionNotifications.clear()
+                                return
+                            }
+                            notificationError = nil
+                            Task {
+                                do {
+                                    let allowed = try await UNUserNotificationCenter.current()
+                                        .requestAuthorization(options: [.alert, .sound])
+                                    if !allowed {
+                                        sessionNotifications = false
+                                        notificationError = "Allow notifications for Moltis in iOS Settings."
+                                    }
+                                } catch {
+                                    sessionNotifications = false
+                                    notificationError = error.localizedDescription
+                                }
+                            }
+                        }
+                    if let notificationError { Text(notificationError).font(.footnote) }
                     Toggle("Auto-Reconnect", isOn: $settingsStore.autoReconnect)
                 }
 

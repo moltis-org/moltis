@@ -1,38 +1,6 @@
 import Foundation
 import os
 
-// MARK: - Connection state
-
-enum ConnectionState: Equatable {
-    case disconnected
-    case connecting
-    case reconnecting(attempt: Int, nextRetryIn: TimeInterval)
-    case connected
-    case error(String)
-
-    var isConnected: Bool {
-        if case .connected = self { return true }
-        return false
-    }
-
-    var isDisconnected: Bool {
-        if case .disconnected = self { return true }
-        return false
-    }
-
-    var statusText: String {
-        switch self {
-        case .disconnected: return "Disconnected"
-        case .connecting: return "Connecting..."
-        case .reconnecting(let attempt, let nextRetryIn):
-            let seconds = max(1, Int(nextRetryIn.rounded(.up)))
-            return "Server unavailable. Retrying in \(seconds)s (attempt \(attempt))..."
-        case .connected: return "Connected"
-        case .error(let msg): return "Error: \(msg)"
-        }
-    }
-}
-
 // MARK: - Connection store
 
 @MainActor
@@ -46,61 +14,104 @@ final class ConnectionStore: ObservableObject {
     let wsClient = MoltisWSClient()
     let graphqlClient = MoltisGraphQLClient()
 
+    // Each TCP connection can consume a relay tunnel. Reuse one HTTP pool for
+    // Apollo and uploads so concurrent refreshes leave room for live sockets.
+    let httpClient: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpMaximumConnectionsPerHost = 1
+        return URLSession(configuration: configuration)
+    }()
+
     private let logger = Logger(subsystem: "org.moltis.ios", category: "connection")
 
+    lazy var approvals = ApprovalStore(client: wsClient)
     lazy var chatStore: ChatStore = ChatStore(connectionStore: self)
     lazy var sessionStore: SessionStore = SessionStore(connectionStore: self)
     lazy var modelStore: ModelStore = ModelStore(connectionStore: self)
 
-    init() {
-        Task { [weak self] in
-            await self?.wsClient.onStateChange { [weak self] wsState in
-                Task { @MainActor in
-                    self?.applyWSState(wsState)
-                }
-            }
-        }
-    }
+    private(set) var server: ServerConnection?
+    private var initialSelection: String?
+    private var autoReconnect = true
+    private(set) var relayAccess: RelayAccess?
+    private var connectionAttempt = UUID()
 
     // MARK: - Connect
 
-    func connect(to server: ServerConnection, authManager: AuthManager) async {
+    func connect(
+        to server: ServerConnection, authManager: AuthManager,
+        autoReconnect: Bool = true, relayAccess: RelayAccess? = nil
+    ) async {
+        guard state != .revoked else { return }
         state = .connecting
-        await graphqlClient.configure(server: server)
+        self.autoReconnect = autoReconnect
+        self.relayAccess = relayAccess
+        self.server = server
+        let selection = SavedSessionSelection(serverID: server.id)
+        initialSelection = selection.key
+        chatStore.selection = selection
+        await graphqlClient.configure(server: server, httpClient: httpClient)
+        await wsClient.onStateChange { [weak self] state in
+            Task { @MainActor in self?.applyWSState(state) }
+        }
+        await wsClient.onEvent { [weak self] event, payload in
+            Task { @MainActor in self?.handleEvent(event: event, payload: payload) }
+        }
+        guard !Task.isCancelled else { return }
+        await openSocket(server, authManager: authManager)
+    }
 
+    func setAutoReconnect(_ enabled: Bool) async {
+        autoReconnect = enabled
+        await wsClient.setAutoReconnect(enabled)
+    }
+
+    func retry(authManager: AuthManager) async {
+        guard let server, state.canRetry else { return }
+        state = .connecting
+        await openSocket(server, authManager: authManager)
+    }
+
+    func resume(authManager: AuthManager) async {
+        switch state {
+        case .connected:
+            await approvals.refresh()
+        case .reconnecting, .disconnected:
+            if autoReconnect { await retry(authManager: authManager) }
+        case .connecting, .error, .revoked:
+            break
+        }
+    }
+
+    private func openSocket(_ server: ServerConnection, authManager: AuthManager) async {
+        let attempt = UUID()
+        connectionAttempt = attempt
         do {
-            let hello = try await wsClient.connect(to: server)
+            let hello = try await wsClient.connect(
+                to: server, autoReconnect: autoReconnect, relayAccess: relayAccess
+            )
+            guard connectionAttempt == attempt else { return }
             serverVersion = hello.server?.version
             serverHost = hello.server?.host
-            state = .connected
-
-            // Register event handlers
-            await wsClient.clearEventHandlers()
-            await wsClient.onEvent { [weak self] event, payload in
-                Task { @MainActor in
-                    self?.handleEvent(event: event, payload: payload)
-                }
-            }
-
-            // Fetch identity
+            guard relayAccess == nil else { return }
             await fetchIdentity()
+            guard connectionAttempt == attempt else { return }
             authManager.updateServerEmoji(agentEmoji, for: server.id)
-
-            // Load initial data
-            await sessionStore.loadSessions()
-            await modelStore.loadModels()
-
         } catch {
+            guard connectionAttempt == attempt, !Task.isCancelled, state == .connecting else { return }
             let userMessage = await connectionFailureMessage(
                 error: error,
                 server: server
             )
-            logger.error("Connection failed: \(userMessage, privacy: .public)")
+            guard connectionAttempt == attempt, state == .connecting else { return }
+            logger.error("Connection failed: \(userMessage, privacy: .private)")
             state = .error(userMessage)
         }
     }
 
     func disconnect() async {
+        connectionAttempt = UUID()
+        server = nil
+        chatStore.leaveServer()
         await wsClient.disconnect()
         state = .disconnected
         serverVersion = nil
@@ -109,29 +120,34 @@ final class ConnectionStore: ObservableObject {
         agentEmoji = nil
     }
 
-    private func applyWSState(_ wsState: MoltisWSClient.State) {
+    private func applyWSState(_ wsState: ConnectionState) {
+        guard state != .revoked, server != nil else { return }
         let wasConnected = state.isConnected
-        switch wsState {
-        case .disconnected:
-            state = .disconnected
-        case .connecting:
-            state = .connecting
-        case .reconnecting(let attempt, let nextRetryIn):
-            state = .reconnecting(attempt: attempt, nextRetryIn: nextRetryIn)
-        case .connected:
-            state = .connected
-            if !wasConnected {
-                onReconnected()
-            }
-        case .error(let message):
-            state = .error(message)
+        state = wsState
+        if wsState == .revoked {
+            connectionAttempt = UUID()
+            if let server { SessionNotifications.clear(serverID: server.id) }
+            server = nil
+            approvals.select(nil)
+            chatStore.leaveServer()
+            httpClient.invalidateAndCancel()
+            Task { await graphqlClient.clear() }
+        } else if !wsState.isConnected {
+            chatStore.connectionLost()
+            approvals.select(nil)
+        } else if !wasConnected {
+            onReconnected()
         }
     }
 
     /// Reload data after a successful reconnection.
     private func onReconnected() {
+        let key = initialSelection ?? chatStore.currentSessionKey
+        initialSelection = nil
+        let attempt = connectionAttempt
         Task {
-            await fetchIdentity()
+            guard connectionAttempt == attempt, state.isConnected else { return }
+            await chatStore.switchSession(key: key)
             await sessionStore.loadSessions()
             await modelStore.loadModels()
             // Location sharing reconnection is handled by MoltisApp via
@@ -142,9 +158,19 @@ final class ConnectionStore: ObservableObject {
     // MARK: - Event dispatch
 
     private func handleEvent(event: String, payload: ChatEventPayload) {
+        guard state != .revoked else { return }
         switch event {
         case "chat":
+            if payload.state == .final_, let runID = payload.runId, let key = payload.sessionKey, let server {
+                SessionNotifications.post(.reply, server: server, key: key, eventID: runID)
+            }
             chatStore.handleChatEvent(payload)
+        case "exec.approval.requested", "exec.approval.resolved":
+            if event == "exec.approval.requested", let id = payload.requestId,
+               let key = payload.sessionKey, let server {
+                SessionNotifications.post(.approval, server: server, key: key, eventID: id)
+            }
+            Task { await approvals.refresh() }
         case "models.updated":
             Task { await modelStore.loadModels() }
         default:
@@ -171,9 +197,7 @@ final class ConnectionStore: ObservableObject {
         let nsError = error as NSError
         let domain = nsError.domain
         let code = nsError.code
-        logger.error(
-            "Connection failure detail domain=\(domain, privacy: .public) code=\(code) description=\(error.localizedDescription, privacy: .public)"
-        )
+        logger.error("Connection failure domain=\(domain, privacy: .public) code=\(code)")
 
         if let authError = error as? AuthError {
             switch authError {
@@ -194,11 +218,11 @@ final class ConnectionStore: ObservableObject {
             return "TLS certificate is not trusted yet. Download and trust the Moltis Local CA for this server."
         }
 
-        if isSocketNotConnectedError(nsError) {
+        if relayAccess == nil, isSocketNotConnectedError(nsError) {
             if let diagnostic = await websocketPreflightDiagnostic(server: server) {
                 return diagnostic
             }
-            return "WebSocket disconnected before handshake. Verify this iPhone can reach \(server.url.host ?? "the server") on the same network."
+            return "WebSocket disconnected before handshake. Check that this iPhone can reach the server."
         }
 
         return error.localizedDescription
@@ -215,7 +239,7 @@ final class ConnectionStore: ObservableObject {
             NSURLErrorServerCertificateUntrusted,
             NSURLErrorServerCertificateHasUnknownRoot,
             NSURLErrorServerCertificateNotYetValid,
-            NSURLErrorSecureConnectionFailed,
+            NSURLErrorSecureConnectionFailed
         ].contains(error.code)
     }
 
@@ -230,13 +254,13 @@ final class ConnectionStore: ObservableObject {
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
 
         do {
-            let (_, response) = try await URLSession.shared.data(for: request)
+            let (_, response) = try await httpClient.data(for: request)
             guard let http = response as? HTTPURLResponse else {
                 return "Server did not return a valid HTTP response while validating WebSocket credentials."
             }
             switch http.statusCode {
             case 200:
-                return "HTTP auth succeeded, but WebSocket handshake failed. Check local DNS/network path for \(server.url.host ?? "this host")."
+                return "HTTP responded, but WebSocket setup failed. Check the network path to the server."
             case 401, 403:
                 return "Server rejected the saved credentials. Re-run Check Connection and sign in again."
             default:

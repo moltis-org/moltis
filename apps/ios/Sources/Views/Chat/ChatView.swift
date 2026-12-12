@@ -1,11 +1,15 @@
 import SwiftUI
 
 struct ChatView: View {
+    @EnvironmentObject var modelStore: ModelStore
+    @EnvironmentObject var sessionStore: SessionStore
     @EnvironmentObject var chatStore: ChatStore
     @EnvironmentObject var connectionStore: ConnectionStore
     @EnvironmentObject var settingsStore: SettingsStore
     @EnvironmentObject var locationSharingStore: LocationSharingStore
     @EnvironmentObject var authManager: AuthManager
+
+    @EnvironmentObject private var notifications: SessionNotifications
 
     @FocusState private var isInputFocused: Bool
     @State private var isSessionDrawerOpen = false
@@ -42,7 +46,9 @@ struct ChatView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
 
-                        // Input bar
+                        SessionApprovalView(store: connectionStore.approvals)
+
+                        AttachmentPreview()
                         inputBar
                     }
 
@@ -59,12 +65,14 @@ struct ChatView: View {
                     }
                 }
             }
+            .onChange(of: notifications.opened, initial: true) { openNotificationSession() }
+            .onChange(of: chatStore.sessionReady) { openNotificationSession() }
             .toolbar(.hidden, for: .navigationBar)
             .animation(.easeInOut(duration: 0.22), value: isSessionDrawerOpen)
             .sheet(isPresented: $showModelPicker) {
                 NavigationStack {
                     ModelPickerView()
-                        .environmentObject(connectionStore.modelStore)
+                        .environmentObject(modelStore)
                 }
             }
             .sheet(isPresented: $showSettings) {
@@ -77,12 +85,24 @@ struct ChatView: View {
         }
     }
 
+    private func openNotificationSession() {
+        guard let route = notifications.takeRoute(
+            for: chatStore.selection?.serverID, ready: chatStore.sessionReady
+        ) else { return }
+        closeSessionDrawer()
+        showSettings = false
+        showModelPicker = false
+        if chatStore.currentSessionKey != route.key {
+            Task { await chatStore.switchSession(key: route.key) }
+        }
+    }
+
     private var topBar: some View {
         HStack(spacing: 10) {
             circleTopButton(systemImage: "line.3.horizontal") {
                 isInputFocused = false
-                if connectionStore.sessionStore.sessions.isEmpty {
-                    Task { await connectionStore.sessionStore.loadSessions() }
+                if sessionStore.sessions.isEmpty {
+                    Task { await sessionStore.loadSessions() }
                 }
                 withAnimation {
                     isSessionDrawerOpen = true
@@ -91,7 +111,6 @@ struct ChatView: View {
 
             Button {
                 isInputFocused = false
-                connectionStore.modelStore.currentSessionKey = chatStore.currentSessionKey
                 showModelPicker = true
             } label: {
                 HStack(spacing: 8) {
@@ -101,7 +120,7 @@ struct ChatView: View {
                             .lineLimit(1)
                             .foregroundStyle(.primary)
 
-                        Text(modelSelection.provider)
+                        Text([authManager.activeServer?.name, modelSelection.provider].compactMap { $0 }.joined(separator: " · "))
                             .font(.caption)
                             .lineLimit(1)
                             .foregroundStyle(.secondary)
@@ -147,7 +166,7 @@ struct ChatView: View {
         if let selected = selectedModel {
             return (selected.name, selected.provider)
         }
-        if let selectedId = connectionStore.modelStore.selectedModelId {
+        if let selectedId = modelStore.selectedModelId {
             let parts = selectedId.components(separatedBy: "::")
             if parts.count >= 2 {
                 let provider = parts[0]
@@ -160,12 +179,12 @@ struct ChatView: View {
     }
 
     private var selectedModel: ModelInfo? {
-        guard let id = connectionStore.modelStore.selectedModelId else { return nil }
-        return connectionStore.modelStore.models.first { $0.id == id }
+        guard let id = modelStore.selectedModelId else { return nil }
+        return modelStore.models.first { $0.id == id }
     }
 
     private var visibleSessions: [ChatSession] {
-        connectionStore.sessionStore.sessions.filter { !$0.archived }
+        sessionStore.sessions.filter { !$0.archived }
     }
 
     private func closeSessionDrawer() {
@@ -184,23 +203,35 @@ struct ChatView: View {
 
     private func createSession() {
         Task {
-            if let key = await connectionStore.sessionStore.createSession() {
+            if let key = await sessionStore.createSession() {
                 await chatStore.switchSession(key: key)
-                await connectionStore.sessionStore.loadSessions()
+                await sessionStore.loadSessions()
             }
             closeSessionDrawer()
         }
     }
 
     private func deleteSession(_ session: ChatSession) {
-        Task { await connectionStore.sessionStore.deleteSession(key: session.key) }
+        Task { await sessionStore.deleteSession(key: session.key) }
     }
 
     private func sessionsDrawer(width: CGFloat) -> some View {
         VStack(spacing: 0) {
             HStack {
-                Text("Sessions")
-                    .font(.headline)
+                Menu {
+                    ForEach(authManager.servers) { server in
+                        Button {
+                            authManager.switchServer(server)
+                        } label: {
+                            Label(server.name, systemImage: server.id == authManager.activeServer?.id ? "checkmark" : "server.rack")
+                        }
+                        .disabled(server.apiKey == nil)
+                    }
+                } label: {
+                    Label(authManager.activeServer?.name ?? "Sessions", systemImage: "server.rack")
+                        .font(.headline)
+                }
+                .accessibilityLabel("Choose session server")
                 Spacer()
                 Button {
                     createSession()
@@ -251,7 +282,7 @@ struct ChatView: View {
                         try? await Task.sleep(for: .milliseconds(300))
                         guard !Task.isCancelled else { return }
                     }
-                    await connectionStore.sessionStore.searchSessions(query: trimmed)
+                    await sessionStore.searchSessions(query: trimmed)
                 }
             }
 
@@ -287,7 +318,7 @@ struct ChatView: View {
         .background(.regularMaterial)
         .shadow(color: .black.opacity(0.2), radius: 20, x: 0, y: 8)
         .onAppear {
-            Task { await connectionStore.sessionStore.loadSessions() }
+            Task { await sessionStore.loadSessions() }
         }
     }
 
@@ -339,9 +370,11 @@ struct ChatView: View {
         let trimmedDraft = chatStore.draftMessage.trimmingCharacters(
             in: .whitespacesAndNewlines
         )
-        let canSend = !trimmedDraft.isEmpty
+        let canSend = connectionStore.state.isConnected && chatStore.sessionReady && !chatStore.sending
+            && (!trimmedDraft.isEmpty || chatStore.attachment != nil)
 
         return HStack(spacing: 8) {
+            AttachmentPicker()
             TextField("Message...", text: $chatStore.draftMessage, axis: .vertical)
                 .textFieldStyle(.plain)
                 .lineLimit(1...5)

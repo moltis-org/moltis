@@ -4,8 +4,6 @@ import os
 
 @MainActor
 final class LiveActivityManager {
-    static let shared = LiveActivityManager()
-
     private let logger = Logger(subsystem: "org.moltis.ios", category: "live-activity")
     private var currentActivity: Activity<MoltisActivityAttributes>?
     private var lastUpdateDate = Date.distantPast
@@ -18,8 +16,6 @@ final class LiveActivityManager {
     private var stepHistory: [String] = []
     private var currentStepNumber = 0
 
-    private init() {}
-
     // MARK: - Start
 
     func startActivity(agentName: String, userMessage: String) {
@@ -29,7 +25,7 @@ final class LiveActivityManager {
         }
 
         // End any existing activity
-        endExistingActivity()
+        dismiss()
 
         let attributes = MoltisActivityAttributes(
             agentName: agentName,
@@ -155,7 +151,10 @@ final class LiveActivityManager {
         }
     }
 
-    private func endExistingActivity() {
+    func dismiss() {
+        debounceTask?.cancel()
+        debounceTask = nil
+        pendingUpdate = nil
         guard let activity = currentActivity else { return }
         Task {
             await activity.end(nil, dismissalPolicy: .immediate)

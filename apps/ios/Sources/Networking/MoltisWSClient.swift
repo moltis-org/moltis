@@ -1,20 +1,12 @@
 import Foundation
-import UIKit
 import os
+import UIKit
 
 // MARK: - WebSocket client
 
 actor MoltisWSClient {
     typealias EventHandler = @Sendable (String, ChatEventPayload) -> Void
-    typealias StateHandler = @Sendable (State) -> Void
-
-    enum State: Sendable, Equatable {
-        case disconnected
-        case connecting
-        case reconnecting(attempt: Int, nextRetryIn: TimeInterval)
-        case connected
-        case error(String)
-    }
+    typealias StateHandler = @Sendable (ConnectionState) -> Void
 
     private let logger = Logger(subsystem: "org.moltis.ios", category: "ws")
 
@@ -22,8 +14,9 @@ actor MoltisWSClient {
     private var session: URLSession?
     private var server: ServerConnection?
     private var apiKey: String?
+    private var relayAccess: RelayAccess?
 
-    private(set) var state: State = .disconnected
+    private(set) var state: ConnectionState = .disconnected
     private var pendingRequests: [String: CheckedContinuation<RPCResponse, Error>] = [:]
     private var pendingRequestMethods: [String: String] = [:]
     private var eventHandlers: [EventHandler] = []
@@ -47,18 +40,17 @@ actor MoltisWSClient {
         handler(state)
     }
 
-    func clearEventHandlers() {
-        eventHandlers.removeAll()
-    }
-
     // MARK: - Connect
 
-    func connect(to server: ServerConnection) async throws -> HelloOkPayload {
+    func connect(
+        to server: ServerConnection, autoReconnect: Bool = true, relayAccess: RelayAccess? = nil
+    ) async throws -> HelloOkPayload {
+        guard state != .revoked else { throw AuthError.invalidCredentials }
         disconnect()
 
         self.server = server
-        self.apiKey = server.apiKey
-        self.shouldReconnect = true
+        self.relayAccess = relayAccess
+        self.shouldReconnect = autoReconnect
         self.reconnectAttempts = 0
         updateState(.connecting)
 
@@ -67,6 +59,7 @@ actor MoltisWSClient {
             throw AuthError.noApiKey
         }
 
+        self.apiKey = apiKey
         return try await performConnect(server: server, apiKey: apiKey)
     }
 
@@ -74,7 +67,7 @@ actor MoltisWSClient {
         server: ServerConnection,
         apiKey: String
     ) async throws -> HelloOkPayload {
-        logger.info("Opening WebSocket \(server.wsURL.absoluteString, privacy: .public)")
+        logger.info("Opening WebSocket")
         let session = URLSession(configuration: .default)
         self.session = session
 
@@ -88,17 +81,45 @@ actor MoltisWSClient {
 
         // Start receive loop
         receiveTask = Task { [weak self] in
-            await self?.receiveLoop()
+            await self?.receiveLoop(on: task)
         }
 
-        // Capture device info (MainActor-isolated)
-        let deviceName = await UIDevice.current.name
-        let vendorId = await UIDevice.current.identifierForVendor?.uuidString ?? UUID().uuidString
+        let connectParams = await Self.connectParams(apiKey: apiKey)
+        guard task === webSocketTask else { throw CancellationError() }
+        let response = try await sendRequest(method: "connect", params: connectParams)
+        guard task === webSocketTask else { throw CancellationError() }
+
+        guard response.ok == true, let payload = response.payload else {
+            let errorMsg = response.error?.message ?? "Connection rejected"
+            updateState(.error(errorMsg))
+            throw AuthError.serverError(0, errorMsg)
+        }
+
+        // Decode hello-ok payload
+        let jsonData = try JSONEncoder().encode(payload)
+        let hello = try JSONDecoder().decode(HelloOkPayload.self, from: jsonData)
+        guard hello.type == "hello-ok", hello.auth?.role == "operator",
+              relayAccess?.matches(hello.auth) != false else {
+            disconnect()
+            updateState(.error("Unexpected operator role or access scopes"))
+            throw AuthError.invalidCredentials
+        }
+        self.helloPayload = hello
+        updateState(.connected)
+        reconnectAttempts = 0
+
+        logger.info("Connected to \(server.url.absoluteString) (v\(hello.server?.version ?? "?"))")
+        return hello
+    }
+
+    @MainActor
+    private static func connectParams(apiKey: String) -> ConnectParams {
+        let deviceName = UIDevice.current.name
+        let vendorId = UIDevice.current.identifierForVendor?.uuidString ?? UUID().uuidString
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
             ?? "1.0.0"
 
-        // Send connect handshake
-        let connectParams = ConnectParams(
+        return ConnectParams(
             minProtocol: MoltisProtocol.version,
             maxProtocol: MoltisProtocol.version,
             client: .init(
@@ -113,30 +134,24 @@ actor MoltisWSClient {
             locale: Locale.current.identifier,
             role: "operator"
         )
-
-        let response = try await sendRequest(method: "connect", params: connectParams)
-
-        guard response.ok == true, let payload = response.payload else {
-            let errorMsg = response.error?.message ?? "Connection rejected"
-            updateState(.error(errorMsg))
-            throw AuthError.serverError(0, errorMsg)
-        }
-
-        // Decode hello-ok payload
-        let jsonData = try JSONEncoder().encode(payload)
-        let hello = try JSONDecoder().decode(HelloOkPayload.self, from: jsonData)
-        self.helloPayload = hello
-        updateState(.connected)
-        reconnectAttempts = 0
-
-        logger.info("Connected to \(server.url.absoluteString) (v\(hello.server?.version ?? "?"))")
-        return hello
     }
 
     // MARK: - Disconnect
 
+    func setAutoReconnect(_ enabled: Bool) {
+        guard server != nil else { return }
+        shouldReconnect = enabled
+        if !enabled, case .reconnecting = state {
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            updateState(.disconnected)
+        }
+    }
+
     func disconnect() {
         shouldReconnect = false
+        server = nil
+        apiKey = nil
         reconnectTask?.cancel()
         reconnectTask = nil
         receiveTask?.cancel()
@@ -148,16 +163,21 @@ actor MoltisWSClient {
         helloPayload = nil
         updateState(.disconnected)
 
-        // Fail all pending requests
+        failPendingRequests()
+    }
+
+    private func failPendingRequests() {
         for (_, continuation) in pendingRequests {
             continuation.resume(throwing: CancellationError())
         }
         pendingRequests.removeAll()
         pendingRequestMethods.removeAll()
     }
+}
 
-    // MARK: - Send RPC
+// MARK: - Send RPC
 
+extension MoltisWSClient {
     func send(method: String, params: [String: AnyCodable]? = nil) async throws -> RPCResponse {
         try await sendRequest(method: method, params: params)
     }
@@ -189,11 +209,17 @@ actor MoltisWSClient {
         let data = try JSONEncoder().encode(payload)
         let message = URLSessionWebSocketTask.Message.string(String(data: data, encoding: .utf8) ?? "")
 
-        try await webSocketTask.send(message)
-
         let response = try await withCheckedThrowingContinuation { continuation in
             pendingRequests[requestId] = continuation
             pendingRequestMethods[requestId] = method
+            Task {
+                do {
+                    try await webSocketTask.send(message)
+                } catch {
+                    pendingRequestMethods.removeValue(forKey: requestId)
+                    pendingRequests.removeValue(forKey: requestId)?.resume(throwing: error)
+                }
+            }
         }
 
         if response.ok == false || response.error != nil {
@@ -207,12 +233,11 @@ actor MoltisWSClient {
 
     // MARK: - Receive loop
 
-    private func receiveLoop() async {
-        guard let webSocketTask else { return }
-
+    private func receiveLoop(on webSocketTask: URLSessionWebSocketTask) async {
         while !Task.isCancelled {
             do {
                 let message = try await webSocketTask.receive()
+                guard webSocketTask === self.webSocketTask else { return }
                 switch message {
                 case .string(let text):
                     handleMessage(text)
@@ -224,14 +249,13 @@ actor MoltisWSClient {
                     break
                 }
             } catch {
-                if !Task.isCancelled {
-                    logger.warning("WebSocket receive error: \(self.connectionErrorDetails(error), privacy: .public)")
-                    if shouldReconnect {
-                        scheduleReconnect()
-                    } else {
-                        updateState(.error(error.localizedDescription))
-                    }
-                }
+                guard !Task.isCancelled, webSocketTask === self.webSocketTask else { return }
+                let code = webSocketTask.closeCode.rawValue
+                session?.invalidateAndCancel()
+                self.webSocketTask = nil
+                helloPayload = nil
+                failPendingRequests()
+                await handleLoss(closeCode: code, error: error)
                 return
             }
         }
@@ -245,72 +269,65 @@ actor MoltisWSClient {
 
             switch frame.type {
             case .res:
-                // Match response to pending request
-                if let id = frame.id {
-                    let method = pendingRequestMethods.removeValue(forKey: id) ?? "unknown"
-                    guard let continuation = pendingRequests.removeValue(forKey: id) else {
-                        return
-                    }
-                    if frame.ok == false || frame.error != nil {
-                        let code = frame.error?.code ?? "unknown"
-                        let message = frame.error?.message ?? "Unknown RPC error"
-                        logger.error(
-                            "RPC <- error method=\(method, privacy: .public) code=\(code, privacy: .public) message=\(message, privacy: .public)"
-                        )
-                    } else {
-                        logger.debug("RPC <- ok \(method, privacy: .public)")
-                    }
-                    continuation.resume(returning: frame)
+                guard let id = frame.id, let continuation = pendingRequests.removeValue(forKey: id) else { return }
+                let method = pendingRequestMethods.removeValue(forKey: id) ?? "unknown"
+                if frame.ok == false || frame.error != nil {
+                    let code = frame.error?.code ?? "unknown"
+                    logger.error("RPC failed method=\(method, privacy: .public) code=\(code)")
                 }
-
+                continuation.resume(returning: frame)
             case .event:
-                guard let eventName = frame.event else { return }
-
-                // Handle tick (heartbeat)
-                if eventName == "tick" { return }
-
-                if eventName == "chat" {
-                    guard let payloadValue = frame.payload else { return }
-                    let payloadData = try JSONEncoder().encode(payloadValue)
-                    let chatPayload = try JSONDecoder().decode(
-                        ChatEventPayload.self, from: payloadData
-                    )
-                    for handler in eventHandlers {
-                        handler(eventName, chatPayload)
-                    }
-                    return
-                }
-
-                // Non-chat events observed by iOS (e.g. models.updated) do not
-                // necessarily match ChatEventPayload. Forward them with an empty
-                // payload so subscribers can still react on event name.
-                for handler in eventHandlers {
-                    handler(eventName, .empty)
-                }
-
+                try deliverEvent(frame)
             case nil:
                 // Unknown or unrecognized frame type — ignore silently.
                 break
             }
         } catch {
-            let preview = text.prefix(300)
-            if let decodingError = error as? DecodingError {
-                logger.warning("Failed to decode message: \(decodingError) raw=\(preview, privacy: .public)")
-            } else {
-                logger.warning("Failed to decode message: \(error.localizedDescription) raw=\(preview, privacy: .public)")
-            }
+            logger.warning("Could not decode WebSocket frame: \(error.localizedDescription)")
         }
+    }
+
+    private func deliverEvent(_ frame: RPCResponse) throws {
+        guard let name = frame.event, name != "tick" else { return }
+        if name == "exec.approval.requested" || name == "exec.approval.resolved" {
+            guard helloPayload?.auth?.permitsApprovals == true else { return }
+        }
+        let payload: ChatEventPayload
+        if name == "chat" || name == "exec.approval.requested" {
+            guard let value = frame.payload else { return }
+            payload = try JSONDecoder().decode(ChatEventPayload.self, from: JSONEncoder().encode(value))
+        } else {
+            payload = .empty
+        }
+        for handler in eventHandlers { handler(name, payload) }
     }
 
     // MARK: - Reconnect
 
-    private func scheduleReconnect() {
-        guard shouldReconnect, reconnectTask == nil else { return }
-
-        let nextAttempt = reconnectAttempts + 1
-        let delay = min(1.0 * pow(1.5, Double(reconnectAttempts)), 5.0)
-        updateState(.reconnecting(attempt: nextAttempt, nextRetryIn: delay))
-
+    private func handleLoss(closeCode: Int, error: Error) async {
+        let next = state.afterLoss(
+            closeCode: closeCode, autoReconnect: shouldReconnect,
+            attempts: reconnectAttempts, message: error.localizedDescription
+        )
+        if next == .revoked {
+            let revokedServer = server
+            let revokedKey = apiKey
+            server = nil
+            apiKey = nil
+            shouldReconnect = false
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            updateState(.revoked)
+            await MainActor.run {
+                // A delayed close must not delete a replacement sign-in.
+                if let revokedServer, let revokedKey, revokedServer.apiKey == revokedKey {
+                    revokedServer.deleteApiKey()
+                }
+            }
+            return
+        }
+        updateState(next)
+        guard case .reconnecting(_, let delay) = next, reconnectTask == nil else { return }
         reconnectTask = Task { [weak self] in
             guard let self else { return }
 
@@ -321,46 +338,26 @@ actor MoltisWSClient {
         }
     }
 
-    private func attemptReconnect() {
-        guard shouldReconnect, let server, let apiKey else { return }
+    private func attemptReconnect() async {
+        guard shouldReconnect, case .reconnecting = state, let server, let apiKey else { return }
 
         reconnectAttempts += 1
         reconnectTask = nil
         updateState(.connecting)
 
         let attempt = reconnectAttempts
-        logger.info("Reconnecting (attempt \(attempt)) to \(server.wsURL.absoluteString, privacy: .public)...")
+        logger.info("Reconnecting (attempt \(attempt))")
 
-        Task {
-            do {
-                _ = try await performConnect(server: server, apiKey: apiKey)
-            } catch {
-                logger.warning("Reconnect failed: \(self.connectionErrorDetails(error), privacy: .public)")
-                scheduleReconnect()
-            }
+        do {
+            _ = try await performConnect(server: server, apiKey: apiKey)
+        } catch {
+            guard case .connecting = state else { return }
+            logger.warning("Reconnect failed with code \((error as NSError).code)")
+            await handleLoss(closeCode: 0, error: error)
         }
     }
 
-    private func connectionErrorDetails(_ error: Error) -> String {
-        let nsError = error as NSError
-        let failingURLString = nsError.userInfo[NSURLErrorFailingURLStringErrorKey] as? String
-        let relatedTask = nsError.userInfo["_NSURLErrorFailingURLSessionTaskErrorKey"] as? String
-
-        var parts = [
-            "description=\(error.localizedDescription)",
-            "domain=\(nsError.domain)",
-            "code=\(nsError.code)",
-        ]
-        if let failingURLString {
-            parts.append("url=\(failingURLString)")
-        }
-        if let relatedTask {
-            parts.append("task=\(relatedTask)")
-        }
-        return parts.joined(separator: " ")
-    }
-
-    private func updateState(_ newState: State) {
+    private func updateState(_ newState: ConnectionState) {
         state = newState
         for handler in stateHandlers {
             handler(newState)
