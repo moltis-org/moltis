@@ -6,7 +6,9 @@ final class AttachmentTests: XCTestCase {
     func testInlineImageUsesMultimodalBlocksAndSurvivesHistory() async throws {
         let server = ServerConnection(name: "Images", url: try XCTUnwrap(URL(string: "https://example.invalid")))
         let image = try ChatAttachment(name: "diagram.png", data: Data([137, 80, 78, 71]))
-        let params = try await image.parameters(text: "Describe", session: "chat:1", server: server)
+        let params = try await image.parameters(
+            text: "Describe", session: "chat:1", server: server, httpClient: .shared
+        )
         let blocks = try XCTUnwrap(params["content"]?.value as? [[String: Any]])
         XCTAssertEqual(blocks.count, 2)
         let url = try XCTUnwrap(blocks.last?["image_url"] as? [String: String])
@@ -16,6 +18,13 @@ final class AttachmentTests: XCTestCase {
         let row = try XCTUnwrap(ChatMessage(history: ["role": "user", "content": blocks]))
         XCTAssertEqual(row.text, "Describe")
         XCTAssertEqual(row.attachments, ["Image"])
+    }
+
+    func testHTTPPoolIsBoundedAndIsolatedByHost() {
+        let first = ConnectionStore()
+        let second = ConnectionStore()
+        XCTAssertFalse(first.httpClient === second.httpClient)
+        XCTAssertEqual(first.httpClient.configuration.httpMaximumConnectionsPerHost, 1)
     }
 
     func testDocumentReadAndSelectionIsolation() async throws {

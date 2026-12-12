@@ -40,8 +40,9 @@ final class ChatStore: ObservableObject {
         sending = true
         defer { if revision == selectionRevision { sending = false } }
         do {
-            let params = try await file?.parameters(text: text, session: key, server: server)
-                ?? ["text": AnyCodable(text), "sessionKey": AnyCodable(key)]
+            let params = try await file?.parameters(
+                text: text, session: key, server: server, httpClient: connectionStore.httpClient
+            ) ?? ["text": AnyCodable(text), "sessionKey": AnyCodable(key)]
             guard revision == selectionRevision else { return }
             if draftMessage == submitted { draftMessage = "" }
             liveActivityManager.startActivity(agentName: connectionStore.agentName ?? "Moltis", userMessage: text)

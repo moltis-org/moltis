@@ -10,7 +10,7 @@ actor MoltisGraphQLClient {
     private var server: ServerConnection?
     private var apolloClient: ApolloClient?
 
-    func configure(server: ServerConnection) {
+    func configure(server: ServerConnection, httpClient: URLSession) {
         self.server = server
 
         guard let apiKey = server.apiKey else {
@@ -20,7 +20,7 @@ actor MoltisGraphQLClient {
 
         let store = ApolloStore(cache: InMemoryNormalizedCache())
         let transport = RequestChainNetworkTransport(
-            urlSession: URLSession(configuration: .default),
+            urlSession: httpClient,
             interceptorProvider: DefaultInterceptorProvider.shared,
             store: store,
             endpointURL: server.graphqlURL,

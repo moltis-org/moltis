@@ -46,6 +46,14 @@ final class ConnectionStore: ObservableObject {
     let wsClient = MoltisWSClient()
     let graphqlClient = MoltisGraphQLClient()
 
+    // Each TCP connection can consume a relay tunnel. Reuse one HTTP pool for
+    // Apollo and uploads so concurrent refreshes leave room for live sockets.
+    let httpClient: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpMaximumConnectionsPerHost = 1
+        return URLSession(configuration: configuration)
+    }()
+
     private let logger = Logger(subsystem: "org.moltis.ios", category: "connection")
 
     lazy var approvals = ApprovalStore(client: wsClient)
@@ -64,7 +72,7 @@ final class ConnectionStore: ObservableObject {
         let selection = SavedSessionSelection(serverID: server.id)
         initialSelection = selection.key
         chatStore.selection = selection
-        await graphqlClient.configure(server: server)
+        await graphqlClient.configure(server: server, httpClient: httpClient)
         await wsClient.onStateChange { [weak self] state in
             Task { @MainActor in self?.applyWSState(state) }
         }
@@ -235,7 +243,7 @@ final class ConnectionStore: ObservableObject {
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
 
         do {
-            let (_, response) = try await URLSession.shared.data(for: request)
+            let (_, response) = try await httpClient.data(for: request)
             guard let http = response as? HTTPURLResponse else {
                 return "Server did not return a valid HTTP response while validating WebSocket credentials."
             }

@@ -46,7 +46,9 @@ struct ChatAttachment: Identifiable, Sendable {
         return try Self(name: url.lastPathComponent, data: data)
     }
 
-    func parameters(text: String, session: String, server: ServerConnection) async throws -> [String: AnyCodable] {
+    func parameters(
+        text: String, session: String, server: ServerConnection, httpClient: URLSession
+    ) async throws -> [String: AnyCodable] {
         var blocks: [[String: Any]] = [["type": "text", "text": text]]
         var params = ["sessionKey": AnyCodable(session)]
         // Leave room for JSON escaping and the prompt inside the WebSocket frame.
@@ -54,14 +56,14 @@ struct ChatAttachment: Identifiable, Sendable {
             let url = "data:\(mimeType);base64," + data.base64EncodedString()
             blocks.append(["type": "image_url", "image_url": ["url": url]])
         } else {
-            let document = try await upload(session: session, server: server)
+            let document = try await upload(session: session, server: server, client: httpClient)
             params["_document_files"] = AnyCodable([document])
         }
         params["content"] = AnyCodable(blocks)
         return params
     }
 
-    private func upload(session: String, server: ServerConnection) async throws -> [String: Any] {
+    private func upload(session: String, server: ServerConnection, client: URLSession) async throws -> [String: Any] {
         guard !session.isEmpty, session != ".", session != ".." else { throw Failure.invalid }
         guard let key = server.apiKey else { throw AuthError.noApiKey }
         let url = server.baseURL.appending(path: "api/sessions").appending(component: session).appending(path: "upload")
@@ -72,8 +74,6 @@ struct ChatAttachment: Identifiable, Sendable {
         request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
         request.setValue(mimeType, forHTTPHeaderField: "Content-Type")
         request.setValue(storageName, forHTTPHeaderField: "X-Filename")
-        let client = URLSession(configuration: .ephemeral)
-        defer { client.invalidateAndCancel() }
         let (body, response) = try await client.upload(for: request, from: data, delegate: RejectRedirect())
         struct Receipt: Decodable {
             let ok: Bool
