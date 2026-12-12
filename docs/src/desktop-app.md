@@ -32,14 +32,11 @@ You can also preview Remote Assistant mode at runtime with
 
 ### macOS
 
-Each release attaches a signed, notarized universal app bundle:
-
-- `Moltis Desktop.app` (All-in-One) — includes the `moltis` daemon binary.
-  Unzip it, move it to **Applications**, and open it. On first launch, the app
-  offers to install the bundled daemon as a `launchd` background service and
-  connects automatically.
-- `Moltis Remote.app` (Remote Assistant) — lightweight remote-only client with
-  no local daemon.
+Open the signed, notarized `moltis-desktop-<version>-macos.dmg`. Drag
+**Moltis Desktop** onto **Applications**, eject the image, and open the app
+from Applications. The universal app includes the daemon and offers to install
+it as a per-user background service on first launch. The same app is also
+available as a ZIP.
 
 ### Linux
 
@@ -74,7 +71,7 @@ just desktop-lint
 just desktop-test
 
 # Package bundles
-just desktop-package-macos        # All-in-One: apps/desktop/target/bundle/Moltis Desktop.app
+just desktop-package-macos        # All-in-One app and DMG in apps/desktop/target/bundle/
 just desktop-package-remote-macos # Remote:     apps/desktop/target/bundle/Moltis Remote.app
 just desktop-package-linux        # All-in-One: apps/desktop/target/bundle/moltis-desktop-*.AppImage
 just desktop-package-remote-linux # Remote:     apps/desktop/target/bundle/moltis-remote-*.AppImage
