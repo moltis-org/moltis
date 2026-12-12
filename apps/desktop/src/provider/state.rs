@@ -134,6 +134,7 @@ pub struct ProviderState {
     pub transcripts: TranscriptCache,
     /// None until the first successful model listing for this server.
     pub models: Option<Vec<ModelEntry>>,
+    pub model_revision: u64,
     pub active_model: Option<String>,
     pub contexts: HashMap<String, ContextTokenUsage>,
     pub identity: Option<AgentIdentity>,
@@ -176,6 +177,7 @@ impl ProviderState {
             sessions: Sessions::default(),
             transcripts: TranscriptCache::default(),
             models: None,
+            model_revision: 0,
             active_model: None,
             contexts: HashMap::new(),
             identity: None,
@@ -188,6 +190,16 @@ impl ProviderState {
             data_epoch: 0,
             toast: None,
         }
+    }
+
+    pub fn apply_models(&mut self, revision: u64, models: Vec<ModelEntry>) {
+        if self.model_revision != revision {
+            return;
+        }
+        if self.active_model.is_none() {
+            self.active_model = crate::models::default_model_id(&models);
+        }
+        self.models = Some(models);
     }
 
     pub fn invalidate_data(&mut self) {
