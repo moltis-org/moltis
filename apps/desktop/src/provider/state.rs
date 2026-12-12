@@ -131,7 +131,8 @@ pub struct ProviderState {
     pub outdated: Option<(String, String)>,
     pub sessions: Sessions,
     pub transcripts: TranscriptCache,
-    pub models: Vec<ModelEntry>,
+    /// None until the first successful model listing for this server.
+    pub models: Option<Vec<ModelEntry>>,
     pub active_model: Option<String>,
     pub contexts: HashMap<String, ContextTokenUsage>,
     pub identity: Option<AgentIdentity>,
@@ -172,7 +173,7 @@ impl ProviderState {
             outdated: None,
             sessions: Sessions::default(),
             transcripts: TranscriptCache::default(),
-            models: Vec::new(),
+            models: None,
             active_model: None,
             contexts: HashMap::new(),
             identity: None,
@@ -211,7 +212,7 @@ impl ProviderState {
         self.outdated = None;
         self.sessions = Sessions::default();
         self.transcripts = TranscriptCache::default();
-        self.models.clear();
+        self.models = None;
         self.active_model = None;
         self.contexts.clear();
         self.identity = None;
@@ -293,7 +294,7 @@ impl ProviderState {
             connected,
             reconnecting,
             transcript: self.transcripts.get(&selected_key),
-            models: &self.models,
+            models: self.models.as_deref().unwrap_or_default(),
             active_model: self.active_model.as_deref(),
             context: self.contexts.get(&selected_key).copied(),
             identity: self.identity.as_ref(),

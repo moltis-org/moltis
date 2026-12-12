@@ -35,8 +35,26 @@ type State = {
 	error: string?,
 }
 
-local function onboarding_view(m: any): any
-	local allows_local = m and m.allows_local == true
+local function onboarding_view(m: any, phase: any, is_mac: boolean): any
+	local allows_local = m.allows_local == true
+	local starting = phase.starting == true
+	local unavailable = phase.can_install == false
+	local recovering = phase.error ~= nil or unavailable
+	local title = "Where should Moltis run?"
+	local detail = "Moltis runs in the background, even when you close this app. Once it starts, choose a model to chat."
+	if not allows_local then
+		title = "Connect to a Moltis Server"
+		detail = "Connect to a server over HTTPS, your local network, or an SSH tunnel."
+	elseif starting then
+		title = "Starting Moltis…"
+		detail = "Chat will open as soon as the local service is ready."
+	elseif recovering then
+		title = "Couldn’t connect to Moltis"
+		detail = if unavailable
+			then "Install the All-in-One app or connect to a remote server."
+			else "Retry checks for a running service first. If it’s still offline, you can start it again."
+	end
+
 	return ui.column {
 		grow = true,
 		align = "center",
@@ -49,29 +67,30 @@ local function onboarding_view(m: any): any
 			ui.row {
 				align = "center",
 				gap = "small",
-				ui.icon { name = "bot", size = "large" },
-				ui.text {
-					if allows_local then "Where should Moltis run?" else "Connect to a Moltis Server",
-					size = "large",
-					weight = "semibold",
-				},
+				ui.icon { name = if starting then "loader-circle" else "bot", size = "large", spin = starting },
+				ui.text { title, size = "large", weight = "semibold" },
 			},
-			ui.text {
-				if allows_local
-					then "Install and connect to the local Moltis background daemon (stays running after you close the app), or use this app as a Remote Assistant connected to a server."
-					else "Remote Assistant mode connects to a Moltis daemon running on another machine over HTTPS, LAN, or an SSH tunnel.",
-				tone = "muted",
-				wrap = true,
+			ui.text { detail, tone = "muted", wrap = true },
+			phase.error and ui.column {
+				class = "error-box",
+				ui.text { phase.error, size = "small", wrap = true },
 			},
-			ui.row {
-				gap = "normal",
+			not starting and ui.row {
+				gap = "small",
 				wrap = true,
-				allows_local and ui.button {
-					"Run on This Computer",
+				allows_local and not recovering and ui.button {
+					if is_mac then "Use this Mac" else "Use this computer",
 					icon = "cpu",
 					variant = "primary",
 					to = "provider:moltis",
-					msg = { install_local_daemon = true },
+					msg = if phase.kind == "onboarding" then { install_local_daemon = true } else { start_local_daemon = true },
+				},
+				allows_local and recovering and ui.button {
+					"Retry",
+					icon = "rotate-cw",
+					variant = "primary",
+					to = "provider:moltis",
+					msg = { retry = true },
 				},
 				ui.button {
 					if allows_local then "Connect to Remote Server" else "Add Remote Server",
@@ -83,85 +102,9 @@ local function onboarding_view(m: any): any
 				ui.button {
 					"Try Demo Mode",
 					icon = "sparkles",
-					variant = "outline",
-					to = "provider:moltis",
-					msg = { enter_demo = true },
-				},
-			},
-		},
-	}
-end
-
-local function local_not_running_view(phase: any): any
-	local starting = phase.starting == true
-	local can_install = phase.can_install == true
-	return ui.column {
-		grow = true,
-		align = "center",
-		justify = "center",
-		padding = "large",
-		ui.column {
-			class = "center-card",
-			width = 480,
-			gap = "normal",
-			ui.row {
-				align = "center",
-				gap = "small",
-				ui.icon {
-					name = if starting then "loader-circle" else "cpu",
-					size = "large",
-					spin = starting,
-				},
-				ui.text {
-					if starting then "Starting Moltis…" else "Moltis is not running on this computer",
-					size = "large",
-					weight = "semibold",
-				},
-			},
-			ui.text {
-				if starting
-					then "Installing and starting the local Moltis service. Connecting automatically as soon as it is ready."
-					else "Start the local Moltis daemon as a background service, or connect as a Remote Assistant to another server.",
-				tone = "muted",
-				wrap = true,
-			},
-			phase.error and ui.column {
-				class = "error-box",
-				ui.text { phase.error, size = "small", wrap = true },
-			},
-			ui.row {
-				gap = "small",
-				wrap = true,
-				can_install and ui.button {
-					if starting then "Starting…" else "Start Moltis on This Computer",
-					icon = "play",
-					variant = "primary",
-					disabled = starting,
-					to = "provider:moltis",
-					msg = { start_local_daemon = true },
-				},
-				ui.button {
-					"Try Demo Mode",
-					icon = "sparkles",
-					variant = "outline",
-					disabled = starting,
-					to = "provider:moltis",
-					msg = { enter_demo = true },
-				},
-				ui.button {
-					"Connect to Remote Server",
-					icon = "globe",
-					variant = "outline",
-					to = "shell",
-					msg = { page = "servers" },
-				},
-				ui.button {
-					"Retry",
-					icon = "rotate-cw",
 					variant = "ghost",
-					disabled = starting,
 					to = "provider:moltis",
-					msg = { retry = true },
+					msg = { enter_demo = true },
 				},
 			},
 		},
@@ -866,10 +809,8 @@ return mod {
 		end
 
 		local phase = m.phase or { kind = "connecting" }
-		if phase.kind == "onboarding" then
-			return onboarding_view(m)
-		elseif phase.kind == "local_not_running" then
-			return local_not_running_view(phase)
+		if phase.kind == "onboarding" or phase.kind == "local_not_running" then
+			return onboarding_view(m, phase, app.window ~= nil and app.window.platform == "macos")
 		elseif phase.kind == "untrusted_cert" then
 			return untrusted_cert_view(m, phase)
 		elseif phase.kind == "needs_login" then
@@ -882,6 +823,8 @@ return mod {
 		end
 
 		local agent_name = (m.identity and m.identity.name) or "Moltis"
+		local needs_model = m.connected and m.active_server and m.active_server.is_local
+			and type(m.models) == "table" and #m.models == 0
 		local outdated = m.outdated
 		local session_key = m.selected_session or "main"
 
@@ -904,6 +847,20 @@ return mod {
 					variant = "outline",
 					to = "provider:moltis",
 					msg = if m.reinstall then { install_local_daemon = true } else { restart_local_daemon = true },
+				},
+			},
+			needs_model and ui.row {
+				class = "outdated-banner",
+				align = "center",
+				wrap = true,
+				gap = "small",
+				ui.text { "Choose a local model or connect a provider to start chatting.", wrap = true },
+				ui.spacer(),
+				ui.button {
+					"Set up a model",
+					variant = "primary",
+					to = "shell",
+					msg = { page = "providers" },
 				},
 			},
 			session_header(state, m),
