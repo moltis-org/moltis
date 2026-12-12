@@ -106,9 +106,18 @@ scripts/check-ssh-handoff.sh "" "$PWD/apps/desktop/target/bundle/Moltis Desktop.
 
 The probe creates a loopback SSH server, a temporary gateway and a private
 profile registry. It interrupts profile creation, then restarts the daemon
-and reads the original labeled session through a fresh connection. The
-credential stays in memory. This checks the key handed to the credential
-store and the saved profile, without exercising macOS Keychain.
+and reads the original labeled session through a fresh connection.
+
+To simulate a sleeping laptop, the probe then kills only the SSH forward
+while a chat task is running. Two temporary scripts are allowlisted for
+local execution in the disposable gateway configuration. The first waits
+for the connection to close. A one-shot schedule starts the second. Both
+must finish before the client reconnects. Two fresh connections check the
+original session, both command results, and a single completed scheduled
+run without resubmitting work. No model provider or guest is needed.
+
+The credential stays in memory. This checks the key handed to the
+credential store and the saved profile, without exercising macOS Keychain.
 
 The packaged app uses the default user keychain even with a temporary
 `HOME` or `MOLTIS_CONFIG_DIR`. To test that final step, use a separately

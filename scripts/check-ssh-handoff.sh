@@ -66,6 +66,39 @@ printf '[127.0.0.1]:%s %s\n' "$ssh_port" "$(cat "$dir/host.pub")" > "$dir/known_
 server=$!
 
 mkdir "$dir/home" "$dir/state"
+# Only these two fixed, provider-free chat commands run on the disposable host.
+# The first must be running before SSH drops and cannot finish until it is gone.
+cat > "$dir/inflight" <<'EOF'
+#!/bin/sh
+set -eu
+cd "${0%/*}"
+echo started >> started
+for _ in $(seq 1 200); do
+    if [ -f disconnected ]; then
+        echo continued >> completed
+        echo continued
+        exit 0
+    fi
+    sleep 0.1
+done
+exit 1
+EOF
+cat > "$dir/scheduled" <<'EOF'
+#!/bin/sh
+set -eu
+cd "${0%/*}"
+test -f disconnected
+echo scheduled >> fired
+echo scheduled
+EOF
+chmod 700 "$dir/inflight" "$dir/scheduled"
+cat > "$dir/state/moltis.toml" <<EOF
+[tools.exec]
+strict_allowlist = true
+allowlist = ["$dir/inflight", "$dir/scheduled"]
+[tools.exec.sandbox]
+mode = "off"
+EOF
 base="http://127.0.0.1:$remote_port"
 isolated=(env -i PATH=/usr/bin:/bin HOME="$dir/home" MOLTIS_CONFIG_DIR="$dir/state" MOLTIS_DATA_DIR="$dir/state")
 options=(--bind 127.0.0.1 --port "$remote_port" --no-tls)
@@ -141,7 +174,41 @@ printf '[127.0.0.1]:%s %s\n' "$ssh_port" "$(cat "$dir/client.pub")" > "$dir/know
 printf '%s' "$key" | probe changed-host "$service" "$conn_id"
 cp "$dir/trusted" "$dir/known_hosts"
 printf 'invalid' | probe wrong-key "$service" "$conn_id"
-printf '%s' "$key" | probe saved "$service" "$conn_id"
+interrupted=$(printf '%s' "$key" | probe suspend "$service" "$conn_id")
+read -r lost run job <<< "$interrupted"
+[[ -n "$lost" && -n "$run" && -n "$job" ]]
+[[ $(cat "$dir/started") == started && ! -e "$dir/completed" && ! -e "$dir/fired" ]]
+touch "$dir/disconnected"
+for _ in {1..150}; do
+    kill -0 "$gateway"
+    if [[ -s "$dir/completed" && -s "$dir/fired" ]]; then break; fi
+    sleep 0.1
+done
+[[ $(cat "$dir/completed") == continued && $(cat "$dir/fired") == scheduled ]]
+echo "SSH offline. The gateway finished the running chat task and executed the scheduled command."
+for attempt in 1 2; do
+    printf '%s' "$key" | probe recover "$service" "$conn_id" "$job" > "$dir/report"
+    jq -e --arg lost "$lost" --arg run "$run" --arg job "$job" --arg name "ssh-proof-$first" '
+        def one_turn($id; $output):
+            ($id | type == "string" and length > 0) and
+            (map(select(.role == "user").run_id) == [$id]) and
+            (map(select(.role == "tool_result")) |
+                length == 1 and .[0].run_id == $id and .[0].success and
+                .[0].result.stdout == $output);
+        .connection != $lost and
+        (.history | one_turn($run; "continued\n")) and
+        (.scheduled | one_turn(.[0].run_id; "scheduled\n")) and
+        ([.jobs[] | select(.name == $name)] |
+            length == 1 and .[0].id == $job and .[0].enabled == false and
+            .[0].state.lastStatus == "ok" and .[0].state.nextRunAtMs == null) and
+        (.runs | length == 1 and .[0].jobId == $job and .[0].status == "ok")
+    ' "$dir/report" >/dev/null
+    jq '{scheduled: .scheduled[0].run_id, runs}' "$dir/report" > "$dir/result-$attempt"
+    lost=$(jq -er '.connection' "$dir/report")
+    echo "Reconnect $attempt recovered one original chat run, one disabled job and one successful scheduled run."
+done
+cmp "$dir/result-1" "$dir/result-2"
+[[ $(cat "$dir/started") == started && $(cat "$dir/completed") == continued && $(cat "$dir/fired") == scheduled ]]
 cmp "$dir/expected.json" "$dir/servers.json"
 du -sk "$dir" | awk '{print "Disposable state (KiB):", $1}'
 echo "Verified SSH trust, interrupted handoff, daemon restart, unchanged profile and original labeled session on a new WebSocket."

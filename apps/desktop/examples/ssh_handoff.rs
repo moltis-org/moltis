@@ -30,7 +30,10 @@ async fn main() -> anyhow::Result<()> {
     let mut value = String::new();
     std::io::stdin().read_line(&mut value)?;
     let key = SecretString::new(value);
-    if matches!(phase.as_str(), "saved" | "changed-host" | "wrong-key") {
+    if matches!(
+        phase.as_str(),
+        "suspend" | "recover" | "changed-host" | "wrong-key"
+    ) {
         // A cold reconnect has no bootstrap request, destination or port.
         let saved = fs::read(&path)?;
         let store = ServerStore::load(Some(path.clone()));
@@ -39,11 +42,9 @@ async fn main() -> anyhow::Result<()> {
         let expected = args.next().context("missing credential service")?;
         ensure!(profile.keychain_url() == expected && store.servers().len() == 1);
         let previous = args.next().context("missing previous connection ID")?;
-        let result = check_session(profile, key, Some(&previous)).await;
+        let result = open_session(profile, key, Some(&previous)).await;
         ensure!(fs::read(&path)? == saved, "reconnect rewrote the registry");
-        if phase == "saved" {
-            result?;
-        } else {
+        if matches!(phase.as_str(), "changed-host" | "wrong-key") {
             let error = result.err().context("unexpected saved-profile access")?;
             let client = error
                 .downcast_ref::<moltis_client::Error>()
@@ -57,6 +58,33 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 ensure!(client.is_auth(), "{client}");
             }
+            return Ok(());
+        }
+        let (connection, tunnel, session) = result?;
+        if phase == "suspend" {
+            suspend(
+                connection,
+                tunnel,
+                &session,
+                path.parent().context("missing fixture")?,
+            )
+            .await?;
+        } else {
+            use serde_json::json;
+            let job = args.next().context("missing scheduled job")?;
+            let (history, scheduled, jobs, runs) = tokio::try_join!(
+                completed_history(&connection, &session),
+                completed_history(&connection, "main"),
+                async { Ok(connection.call("cron.list", json!({})).await?) },
+                async { Ok(connection.call("cron.runs", json!({"id":job})).await?) },
+            )?;
+            let report = json!({
+                "connection": connection.hello().server.conn_id,
+                "history": history, "scheduled": scheduled, "jobs": jobs, "runs": runs,
+            });
+            println!("{report}");
+            connection.close();
+            tunnel.close().await;
         }
         return Ok(());
     }
@@ -112,17 +140,49 @@ async fn main() -> anyhow::Result<()> {
     ensure!(stored.servers() == std::slice::from_ref(&profile));
     ensure!(stored.last_used() == Some(profile.id.as_str()));
     ensure!(!fs::read_to_string(path)?.contains(key.expose_secret()));
-    let conn_id = check_session(&profile, delivered, None).await?;
-    println!("{service} {conn_id}");
+    let (connection, tunnel, _) = open_session(&profile, delivered, None).await?;
+    println!("{service} {}", connection.hello().server.conn_id);
+    connection.close();
+    tunnel.close().await;
     Ok(())
 }
 
+// The shell's marker precedes the gateway's asynchronous history write.
 #[cfg(feature = "ssh")]
-async fn check_session(
+async fn completed_history(
+    connection: &moltis_client::Connection,
+    session: &str,
+) -> anyhow::Result<Vec<moltis_client::protocol::message::PersistedMessage>> {
+    use {
+        moltis_client::{api::Rpc, protocol::message::PersistedMessage},
+        std::time::Duration,
+        tokio::time::{sleep, timeout},
+    };
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let history = connection.chat_history(session).await?;
+            if history
+                .iter()
+                .any(|entry| matches!(entry, PersistedMessage::ToolResult { .. }))
+            {
+                return Ok(history);
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?
+}
+
+#[cfg(feature = "ssh")]
+async fn open_session(
     profile: &servers::ServerProfile,
     key: moltis_client::SecretString,
     previous: Option<&str>,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<(
+    moltis_client::Connection,
+    moltis_client::ssh::SshTunnel,
+    String,
+)> {
     use {
         anyhow::ensure,
         moltis_client::{ClientIdentity, ConnectOptions, Connection, api::Rpc, ssh::SshTunnel},
@@ -158,13 +218,69 @@ async fn check_session(
         },
     };
     let sessions = connection.sessions_list().await?;
+    let mut matching = sessions.iter().filter(|s| s.key == session);
     ensure!(
-        sessions
-            .iter()
-            .any(|s| s.key == session && s.label.as_deref() == Some(label)),
-        "the original labeled session was not found"
+        matching.next().and_then(|s| s.label.as_deref()) == Some(label)
+            && matching.next().is_none(),
+        "expected one original labeled session"
     );
-    connection.close();
+    Ok((connection, tunnel, session))
+}
+
+#[cfg(feature = "ssh")]
+async fn suspend(
+    connection: moltis_client::Connection,
+    tunnel: moltis_client::ssh::SshTunnel,
+    session: &str,
+    dir: &std::path::Path,
+) -> anyhow::Result<()> {
+    use {
+        anyhow::{Context, ensure},
+        moltis_client::{api::Rpc, protocol::client_api::ChatSendParams},
+        serde_json::json,
+        std::time::Duration,
+        time::OffsetDateTime,
+        tokio::time::{sleep, timeout},
+    };
+    let root = dir.to_str().context("invalid fixture directory")?;
+    ensure!(root.strip_prefix("/tmp/moltis-ssh.").is_some_and(
+        |suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+    ));
+    let turn = connection
+        .chat_send(&ChatSendParams {
+            text: format!("/sh {root}/inflight"),
+            session_key: Some(session.to_owned()),
+            model: None,
+            seq: None,
+        })
+        .await?;
+    let run = turn["runId"]
+        .as_str()
+        .context("chat task was not started")?;
+    timeout(Duration::from_secs(10), async {
+        while !dir.join("started").is_file() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("gateway task did not reach the disconnect barrier")?;
+    let due = OffsetDateTime::now_utc() + time::Duration::seconds(3);
+    let job = connection
+        .call(
+            "cron.add",
+            json!({
+                "name":session, "sessionTarget":"main",
+                "schedule":{"kind":"at","at_ms":due.unix_timestamp_nanos() / 1_000_000},
+                "payload":{"kind":"systemEvent","text":format!("/sh {root}/scheduled")},
+            }),
+        )
+        .await?;
+    let id = job["id"].as_str().context("missing cron ID")?;
+    // Kill OpenSSH while the WebSocket and the chat turn are both active.
+    ensure!(!connection.is_closed());
     tunnel.close().await;
-    Ok(conn_id)
+    timeout(Duration::from_secs(5), connection.closed()).await?;
+    ensure!(OffsetDateTime::now_utc() < due, "SSH closed too late");
+    println!("{} {run} {id}", connection.hello().server.conn_id);
+    Ok(())
 }
