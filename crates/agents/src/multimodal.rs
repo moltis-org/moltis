@@ -12,6 +12,34 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Encoded data URIs are copied by hooks and providers independently of
+/// vision token costs. Bound both the individual attachment and the prompt.
+pub const MAX_IMAGE_URL_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PROMPT_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PROMPT_IMAGES: usize = 16;
+
+#[derive(Default)]
+pub struct ImageBudget {
+    bytes: usize,
+    count: usize,
+}
+
+impl ImageBudget {
+    /// A refused attachment consumes no space in the remaining budget.
+    #[must_use]
+    pub fn reserve(&mut self, url_bytes: usize) -> bool {
+        if url_bytes > MAX_IMAGE_URL_BYTES
+            || url_bytes > MAX_PROMPT_IMAGE_BYTES - self.bytes
+            || self.count >= MAX_PROMPT_IMAGES
+        {
+            return false;
+        }
+        self.bytes += url_bytes;
+        self.count += 1;
+        true
+    }
+}
+
 // ============================================================================
 // OpenAI Multimodal Types (Chat Completions API)
 // ============================================================================

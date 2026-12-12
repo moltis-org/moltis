@@ -295,6 +295,22 @@ command approvals into Moonframe's reactive state tree. UI pages live as hot-
 reloadable Luau mods in `apps/desktop/app/mods/` and reusable components in
 `apps/desktop/app/components/`.
 
+### Virtual Mac session control (developer preview)
+
+Before installation, stage a compatible Apple restore image as `<data_dir>/virtual-mac/restore.ipsw` on the guest host. The signed helper checks this local file with Virtualization.framework and reports `restoreReady` in `guest.status`. Status works before the first boot. Missing or unsupported media keeps Install disabled. No download occurs.
+
+For a new Mac, plan for 32 GiB of additional guest storage and 10 GiB of temporary extraction space. An installed Mac needs an estimated 4 GiB of additional space to start. These are estimates for sparse disk growth. Existing restore media is already included in used space. Check `diskReadiness.ready` before either action. The supervisor checks available space again while reserving the guest.
+
+If `guest.status` reports `waitReason=helperUnavailable`, check that the running gateway and its signed helper belong to the same current desktop bundle. For `diskCapacityUnknown`, check storage access on the host. If `inputUncertain=true`, a previous input may have reached the guest. Keep watching, stop the guest and restart it before attempting another turn or control transfer. Never replay the input automatically.
+
+On Apple silicon, the gateway can start a separately signed virtual Mac helper for the current session. Every gateway `guest.*` request requires `expectedSession` matching the selected key. A reconnecting client selects the same session and calls `guest.status` to recover its boot ID, lease and input owner. Taking control rotates the input generation. Returning control keeps the guest running with the same apps and tabs. Browser and native-app input require an available agent inside the guest. [Helper build and RPC reference](https://github.com/moltis-org/moltis/tree/main/apps/virtual-mac)
+
+After guest setup, an administrator can authorize one native chat turn on the active WebSocket with `guest.send`. Send `{"expectedSession":"work","generation":"<current UUID>","message":"Open Preview inside this Mac"}` using the generation from `guest.status`. The agent needs both guest permissions and control of the running Mac. Keep the private session selected. This turn exposes only the policy-filtered `virtual_mac` tool. Choose a vision-capable model to receive guest screenshots and keep sensitive content out of the guest. Text-only models receive a notice to stop.
+
+A busy session rejects the request. Take control to interrupt the agent. An input already in progress finishes before the transfer. Returning control invalidates the previous grant. Refresh status and explicitly start a new turn to continue. Never replay a failed input automatically.
+
+For first login, use the [local setup console and guest installer](https://github.com/moltis-org/moltis/tree/main/apps/virtual-mac#first-login-and-guest-only-permissions) in a developer bundle with the agent disk. Take control before opening the console. Inside the guest, complete Setup Assistant, install Moltis Guest Agent from the read-only disk and grant it Accessibility and Screen Recording there. Keep the host's permissions unchanged. Closing the console leaves human control in place until you explicitly return it. This preview provides the local setup command and session RPCs. Desktop Watch controls are still pending.
+
 ## Troubleshooting
 
 - Verbose logs: run with `MOLTIS_DESKTOP_LOG=debug`.

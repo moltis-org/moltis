@@ -37,7 +37,8 @@ use super::{
         resolve_agent_max_iterations,
     },
     sanitize_tool_name,
-    tool_result::{sanitize_tool_result, tool_result_failure},
+    tool_messages::ToolMessages,
+    tool_result::tool_result_failure,
 };
 
 use crate::tool_loop_detector::ToolLoopDetector;
@@ -144,6 +145,8 @@ pub async fn run_agent_loop_with_context_and_limits(
         messages.extend(hist);
     }
 
+    crate::runner::helpers::bound_history_images(&mut messages, user_content)?;
+    let mut history_len = messages.len();
     messages.push(ChatMessage::User {
         content: user_content.clone(),
         name: sender_name,
@@ -187,6 +190,7 @@ pub async fn run_agent_loop_with_context_and_limits(
     )
     .await?;
 
+    let mut batch = ToolMessages::new(provider.supports_vision(), max_tool_result_bytes);
     let mut iterations = 0;
     let mut total_tool_calls = 0;
     let mut usage_accumulator = UsageAccumulator::default();
@@ -302,7 +306,8 @@ pub async fn run_agent_loop_with_context_and_limits(
                     )));
                 },
                 Ok(HookAction::ModifyPayload(modified_payload)) => {
-                    apply_before_llm_call_modify_payload(&mut messages, modified_payload);
+                    history_len = history_len.min(apply_before_llm_call_modify_payload(&mut messages, modified_payload));
+                    crate::runner::helpers::enforce_image_budget(&messages)?;
                 },
                 Ok(HookAction::Continue) => {},
                 Err(e) => {
@@ -952,10 +957,8 @@ pub async fn run_agent_loop_with_context_and_limits(
                 }
             }
 
-            // Always sanitize tool results as strings - most LLM APIs don't support
-            // multimodal content in tool results. Images are stripped but the UI
-            // still receives them via ToolCallEnd event.
-            let tool_result_str = sanitize_tool_result(&result.to_string(), max_tool_result_bytes);
+            // Only the post-hook value may enter the provider request.
+            let tool_result_str = batch.push(tc, tools.get_source(&tc.name), success, &mut result);
             instrumentation::finish_tool_step(
                 tool_step.take(),
                 &tool_result_str,
@@ -970,9 +973,8 @@ pub async fn run_agent_loop_with_context_and_limits(
                 "appending tool result to messages"
             );
             trace!(tool = %tc.name, content_bytes = tool_result_str.len(), "tool result message prepared");
-
-            messages.push(ChatMessage::tool(&tc.id, &tool_result_str));
         }
+        batch.append_to(&mut messages, history_len)?;
 
         // Apply loop-detector intervention if one fired during this batch.
         apply_loop_detector_intervention(

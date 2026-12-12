@@ -90,6 +90,18 @@ fn parse_message_content(params: &Value) -> Result<(String, MessageContent), Ser
         return Ok((text.clone(), MessageContent::Text(text)));
     };
 
+    // Check borrowed URLs before copying attachments into a persistent turn.
+    let mut budget = moltis_agents::multimodal::ImageBudget::default();
+    for block in content.as_array().into_iter().flatten() {
+        if block.get("type").and_then(Value::as_str) == Some("image_url")
+            && let Some(url) = block.pointer("/image_url/url").and_then(Value::as_str)
+            && !budget.reserve(url.len())
+        {
+            return Err(ServiceError::message(
+                "Image budget exceeded. Send fewer or smaller images.",
+            ));
+        }
+    }
     let text = content
         .as_array()
         .and_then(|blocks| {
@@ -133,4 +145,30 @@ pub(super) fn turn_result(output: &AssistantTurnOutput) -> Value {
         "requestCacheReadTokens": output.request_cache_read_tokens,
         "requestCacheWriteTokens": output.request_cache_write_tokens,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        crate::service::chat_impl::send_params::parse_message_content,
+        moltis_agents::multimodal::MAX_IMAGE_URL_BYTES, serde_json::json,
+    };
+
+    #[test]
+    fn image_limits_apply_before_session_storage() {
+        let image =
+            |bytes: usize| json!({"type":"image_url","image_url":{"url":"A".repeat(bytes)}});
+        let mut input = json!({"content":[image(MAX_IMAGE_URL_BYTES + 1)]});
+        assert!(parse_message_content(&input).is_err());
+        input["content"] = json!([
+            image(MAX_IMAGE_URL_BYTES),
+            image(MAX_IMAGE_URL_BYTES),
+            image(1)
+        ]);
+        assert!(parse_message_content(&input).is_err());
+        input["content"] = json!(vec![image(32); 17]);
+        assert!(parse_message_content(&input).is_err());
+        input["content"] = json!([{"type":"text","text":"inspect"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]);
+        assert!(matches!(parse_message_content(&input), Ok((text, _)) if text == "inspect"));
+    }
 }

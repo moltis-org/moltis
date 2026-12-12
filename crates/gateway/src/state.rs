@@ -510,6 +510,10 @@ pub struct GatewayState {
     pub skill_usage_store: std::sync::OnceLock<moltis_skills::usage::SkillUsageStore>,
 
     // ── Chat override (set once, read frequently) ─��───────────────────────
+    /// The native runner accepts non-serializable turn grants. External agent
+    /// backends cannot enforce this registry boundary.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) guest_chat: std::sync::OnceLock<std::sync::Weak<moltis_chat::LiveChatService>>,
     /// Late-bound chat service override. Uses `std::sync::RwLock` (non-async)
     /// so `chat()` never awaits the `inner` tokio lock.
     pub chat_override: std::sync::RwLock<Option<Arc<dyn crate::services::ChatService>>>,
@@ -649,6 +653,8 @@ impl GatewayState {
             webhook_rate_limiter: moltis_webhooks::rate_limit::WebhookRateLimiter::default(),
             webhook_worker_tx: std::sync::OnceLock::new(),
             skill_usage_store: std::sync::OnceLock::new(),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            guest_chat: std::sync::OnceLock::new(),
             chat_override: std::sync::RwLock::new(None),
             tts_phrase_counter: AtomicUsize::new(0),
             node_count: Arc::new(AtomicUsize::new(0)),
@@ -1116,7 +1122,7 @@ impl GatewayState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use {
@@ -1138,7 +1144,7 @@ mod tests {
         )
     }
 
-    fn mock_client(conn_id: &str) -> (ConnectedClient, mpsc::Receiver<String>) {
+    pub(crate) fn mock_client(conn_id: &str) -> (ConnectedClient, mpsc::Receiver<String>) {
         let (tx, rx) = mpsc::channel(512);
         let client = ConnectedClient {
             conn_id: conn_id.to_string(),
