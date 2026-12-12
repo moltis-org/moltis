@@ -1,0 +1,23 @@
+[package]
+edition = "2024"
+name    = "moltis-desktop-cloud"
+publish = false
+version = "0.1.0"
+
+[dependencies]
+moltis-metrics = { optional = true, workspace = true }
+reqwest        = { workspace = true }
+secrecy        = { workspace = true }
+serde          = { workspace = true }
+serde_json     = { workspace = true }
+tempfile       = { workspace = true }
+thiserror      = { workspace = true }
+tracing        = { optional = true, workspace = true }
+uuid           = { features = ["serde"], workspace = true }
+
+[features]
+metrics = ["dep:moltis-metrics"]
+tracing = ["dep:tracing"]
+
+[lints]
+workspace = true

@@ -1160,6 +1160,10 @@ impl AsyncNative for MoltisProvider {
             }
             return;
         }
+        if let Some(request) = obj.get("cloud_review") {
+            crate::provider::cloud::dispatch(host, from, request.clone());
+            return;
+        }
         if obj.contains_key("add_server") {
             self.add_server(host, from, &msg);
             return;

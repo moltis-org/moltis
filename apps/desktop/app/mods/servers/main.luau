@@ -1,7 +1,21 @@
 -- Servers & Connection Manager: switch between Local ("This computer") and
 -- Remote Moltis servers (Direct HTTPS, SSH Tunnel, or Nearby LAN mDNS).
 
+type Review = {
+	submitted: boolean,
+	droplet_id: string?,
+	deployment_id: string,
+	quote: { region: string, size: string, hourly_usd: number, monthly_usd: number },
+}
+
 type State = {
+	cloud_open: boolean,
+	cloud_busy: boolean,
+	cloud_token: string,
+	cloud_size: string,
+	cloud_region: string,
+	cloud_review: Review?,
+	cloud_error: string?,
 	kind: string,
 	name: string,
 	url: string,
@@ -38,6 +52,11 @@ return mod {
 
 	init = function(): State
 		return {
+			cloud_open = false,
+			cloud_busy = false,
+			cloud_token = "",
+			cloud_size = "s-1vcpu-1gb",
+			cloud_region = "nyc3",
 			kind = "direct",
 			name = "",
 			url = "https://",
@@ -49,7 +68,35 @@ return mod {
 	end,
 
 	update = function(state: State, msg: any)
-		if type(msg) == "table" and msg.kind then
+		if msg == "cloud-open" or msg == "cloud-quote" or msg == "cloud-discard" or msg == "cloud-recover" then
+			if state.cloud_busy then return state end
+			local request: any = { action = "open" }
+			if msg == "cloud-quote" then
+				request = { action = "quote", token = state.cloud_token, size = state.cloud_size, region = state.cloud_region }
+			elseif msg == "cloud-recover" and state.cloud_review then
+				request = { action = "recover", deployment_id = state.cloud_review.deployment_id, token = state.cloud_token }
+			elseif msg == "cloud-discard" and state.cloud_review then
+				request = { action = "discard", deployment_id = state.cloud_review.deployment_id }
+			end
+			state.cloud_token = ""
+			state.cloud_open = true
+			state.cloud_busy = true
+			state.cloud_error = nil
+			return state, { { to = "provider:moltis", msg = { cloud_review = request } } }
+		elseif type(msg) == "table" and msg.reply == "cloud-review" then
+			state.cloud_busy = false
+			if msg.ok then
+				state.cloud_review = msg.data
+			else
+				state.cloud_error = msg.error or "Could not open deployment review"
+			end
+		elseif type(msg) == "table" and msg.msg == "cloud-token" then
+			state.cloud_token = msg.value or ""
+		elseif type(msg) == "table" and msg.msg == "cloud-size" then
+			state.cloud_size = msg.value or ""
+		elseif type(msg) == "table" and msg.msg == "cloud-region" then
+			state.cloud_region = msg.value or ""
+		elseif type(msg) == "table" and msg.kind then
 			state.kind = msg.kind
 			state.error = nil
 		elseif type(msg) == "table" and msg.msg == "name" then
@@ -283,6 +330,41 @@ return mod {
 							msg = { enter_demo = true },
 						},
 				},
+			},
+			ui.column {
+				class = "srv-form",
+				ui.text { "DigitalOcean deployment review", weight = "semibold" },
+				(not state.cloud_open or state.cloud_error) and ui.button { "Open saved review", msg = "cloud-open", disabled = state.cloud_busy },
+				state.cloud_busy and ui.text { "Loading deployment review…" },
+				state.cloud_open and not state.cloud_busy and not state.cloud_review and ui.column {
+					gap = "small",
+					ui.text { "Look up current prices with a token scoped to sizes:read and regions:read. Reviewing a size is free.", wrap = true },
+					-- Let the masked editor own live text. An id or a bound secret
+					-- value also exposes that text through Moonframe's view tree.
+					ui.input { secret = true, value = if state.cloud_token == "" then "" else nil, placeholder = "DigitalOcean read token", change = "cloud-token" },
+					ui.text { "Region" },
+					ui.input { id = "cloud-region", value = state.cloud_region, change = "cloud-region" },
+					ui.text { "Droplet size" },
+					ui.input { id = "cloud-size", value = state.cloud_size, change = "cloud-size" },
+					ui.button { "Look up and save price", msg = "cloud-quote", disabled = state.cloud_token == "" or state.cloud_region == "" or state.cloud_size == "" },
+				},
+				state.cloud_review and ui.column {
+					gap = "small",
+					ui.text { state.cloud_review.quote.size .. " in " .. state.cloud_review.quote.region },
+					ui.text { string.format("Base compute estimate: $%g/hour, $%g/month (USD)", state.cloud_review.quote.hourly_usd, state.cloud_review.quote.monthly_usd), wrap = true },
+					not state.cloud_review.submitted and ui.text { "Saved estimate. Additional usage and taxes may apply. No Droplet has been ordered.", wrap = true },
+					ui.text { "Deployment ID: " .. state.cloud_review.deployment_id, size = "small" },
+					not state.cloud_review.submitted and ui.button { "Discard estimate", msg = "cloud-discard", disabled = state.cloud_busy },
+					state.cloud_review.droplet_id and ui.text { "Droplet ID: " .. state.cloud_review.droplet_id },
+					state.cloud_review.submitted and not state.cloud_review.droplet_id and ui.column {
+						gap = "small",
+						ui.text { "The creation request may have reached DigitalOcean. Check the original account for this deployment before ordering another server.", wrap = true },
+						ui.text { "Use a token with account:read, droplet:read and tag:read.", wrap = true },
+						ui.input { secret = true, value = if state.cloud_token == "" then "" else nil, placeholder = "DigitalOcean read token", change = "cloud-token" },
+						ui.button { "Check for existing Droplet", msg = "cloud-recover", disabled = state.cloud_busy or state.cloud_token == "" },
+					},
+				},
+				state.cloud_error and ui.text { state.cloud_error, wrap = true },
 			},
 			supports_mdns and ui.column {
 				class = "srv-section",
