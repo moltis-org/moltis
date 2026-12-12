@@ -97,6 +97,25 @@ final class AdmissionTests: XCTestCase {
         }
     }
 
+    func testOnlyConfirmedRunningMacIsDeductedFromProcessSurvey() throws {
+        let store = try GuestLeaseStore(directory: root, headroomBytes: 1)
+        let available = HostCapacity(externalMacGuests: 0, availableBytes: 64)
+        let mac = candidate("mac", os: .macOS)
+        var lease: GuestLease? = try store.reserve(request("one"), candidates: [mac]) { available }
+        func countRunning(_ expected: Int) throws {
+            let transient = try store.reserve(request("linux"), candidates: [candidate("linux")]) { count in
+                XCTAssertEqual(count, expected)
+                return available
+            }
+            XCTAssertEqual(transient.reservation.request.sessionID, "linux")
+        }
+        try countRunning(0)
+        try XCTUnwrap(lease).markRunning()
+        try countRunning(1)
+        lease = nil
+        try countRunning(0)
+    }
+
     func testPeerExitReclaimsKernelLockedReservation() throws {
         let store = try GuestLeaseStore(directory: root, headroomBytes: 4)
         let guests = [candidate("linux")]
