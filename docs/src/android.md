@@ -38,3 +38,14 @@ python3 "$RELAY_CHECKOUT/scripts/relay-smoke/run.py" --sheprd "$SHEPRD" --model 
 ```
 
 The JVM runs the app's HTTP and WebSocket clients to list the session, stream another turn and verify its persisted answer on a fresh connection. The fixture owns the pre-enrolled keys and tunnel. Only the test runner accepts its loopback origin. The Android app continues to require HTTPS.
+
+To exercise a fresh grant without a model, use the fixture's confirmation mode. Set `MOLTIS_BIN` to the gateway executable under test.
+
+```sh
+python3 "$RELAY_CHECKOUT/scripts/relay-smoke/run.py" --sheprd "$SHEPRD" \
+  --pairing-only --confirm-on-client --moltis "$MOLTIS_BIN" \
+  --client gradle -p "$PWD/apps/android" --offline --max-workers=2 --no-daemon \
+  -Dorg.gradle.jvmargs=-Xmx768m -PandroidRuntimeJar="$ANDROID_FRAMEWORK_JAR" -PrelayFixture gatewayContract
+```
+
+The client begins without a gateway address, session or credential. It confirms the six-digit code, checks the host fingerprint, verifies replay rejection and denies a real approval. The fixture then restarts the gateway and revokes the device while the client checks transcript recovery, connection loss and failed redial. The fixture supplies the encrypted transport and host controls.

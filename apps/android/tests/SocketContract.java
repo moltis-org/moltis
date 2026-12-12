@@ -9,6 +9,9 @@ import java.util.function.Predicate;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import okhttp3.Response;
 
 /** Exercises the app's WebSocket client with independent, real gateway connections. */
 public final class SocketContract {
@@ -18,7 +21,7 @@ public final class SocketContract {
         final BlockingQueue<String> transcripts = new LinkedBlockingQueue<>();
         final BlockingQueue<JSONObject> events = new LinkedBlockingQueue<>();
         final CompletableFuture<Void> ready = new CompletableFuture<>();
-        final CompletableFuture<String> lost = new CompletableFuture<>();
+        final BlockingQueue<Boolean> disconnects = new LinkedBlockingQueue<>();
         final SessionSocket socket;
         final BlockingQueue<Boolean> bindings = new LinkedBlockingQueue<>();
         volatile String history;
@@ -41,7 +44,7 @@ public final class SocketContract {
         public void error(String message) { failure = new AssertionError(message); }
         public void disconnected(String message, boolean unauthorized, boolean retry) {
             if (unauthorized && !retry) revoked.complete(true);
-            lost.complete(message);
+            disconnects.add(retry);
             ready.completeExceptionally(new AssertionError(message));
         }
 
@@ -106,13 +109,73 @@ public final class SocketContract {
     }
 
     private static void relay(OkHttpClient http) throws Exception {
-        int port = Integer.parseInt(System.getenv("TEST_RUNNER_MOLTIS_TEST_PORT"));
-        URI origin = URI.create("http://127.0.0.1:" + port);
+        String port = System.getenv("TEST_RUNNER_MOLTIS_TEST_PORT");
         String token = System.getenv("TEST_RUNNER_MOLTIS_TEST_TOKEN");
         String key = System.getenv("TEST_RUNNER_MOLTIS_TEST_SESSION");
+        String control = System.getenv("TEST_RUNNER_MOLTIS_TEST_CONTROL_PORT");
+        String code = System.getenv("TEST_RUNNER_MOLTIS_TEST_PAIRING_CODE");
+        if (code != null) {
+            if (token != null || port != null || key != null || !code.matches("[0-9]{6}"))
+                throw new AssertionError("Expected a six-digit code and no grant before confirmation");
+            int controlPort = Integer.parseInt(control);
+            JSONObject grant = control(http, controlPort, "confirm", code, 200);
+            String pin = System.getenv("TEST_RUNNER_MOLTIS_TEST_HOST_FINGERPRINT");
+            if (pin == null || !pin.matches("[A-Za-z0-9_-]{43}") || !pin.equals(grant.getString("hostFingerprint")))
+                throw new AssertionError("Confirmed grant did not match the expected host");
+            control(http, controlPort, "confirm", code, 409);
+            token = grant.getString("token");
+            key = grant.getString("session");
+            port = grant.getString("port");
+            System.out.println("Received pinned grant only after confirmation. Replay rejected.");
+        }
         if (key == null || key.isBlank() || token == null || token.isBlank())
             throw new IllegalArgumentException("Missing relay fixture session or credential");
-        checkConversation(http, origin, token, key);
+        URI origin = URI.create("http://127.0.0.1:" + Integer.parseInt(port));
+        if (control == null) checkConversation(http, origin, token, key);
+        else checkEnrollment(http, origin, token, key, Integer.parseInt(control), code != null);
+    }
+
+    private static JSONObject control(OkHttpClient http, int port, String operation, String body, int expected)
+            throws Exception {
+        String bearer = System.getenv("TEST_RUNNER_MOLTIS_TEST_CONTROL_TOKEN");
+        if (bearer == null || bearer.isBlank()) throw new IllegalArgumentException("Missing control credential");
+        Request request = new Request.Builder().url("http://127.0.0.1:" + port + "/" + operation)
+                .header("Authorization", "Bearer " + bearer).post(RequestBody.create(body, null)).build();
+        try (Response response = http.newCall(request).execute()) {
+            if (response.code() != expected) throw new AssertionError(operation + " failed: " + response.code());
+            return expected == 200 ? new JSONObject(response.body().string()) : null;
+        }
+    }
+
+    private static void checkEnrollment(OkHttpClient http, URI origin, String token, String key, int port, boolean scoped)
+            throws Exception {
+        try (Probe session = new Probe(http, origin, token, key)) {
+            String history = session.history;
+            if (history.isBlank()) throw new AssertionError("Missing paired transcript");
+            if (scoped) {
+                String command = "printf android-paired";
+                String run = session.send("/sh " + command);
+                Map<String, String> pending = until(session.pending, rows -> rows.containsValue(command), 10);
+                if (pending.size() != 1) throw new AssertionError("Unexpected paired approval");
+                session.decide(pending.keySet().iterator().next(), false);
+                until(session.events, event -> run.equals(event.optString("runId"))
+                        && "tool_call_end".equals(event.optString("state"))
+                        && !event.optBoolean("success", true), 10);
+                history = until(session.transcripts, text -> text.contains(command), 10);
+                System.out.println("Paired credential resolved a scoped approval and the matching tool was denied.");
+            }
+            session.bindings.clear();
+            control(http, port, "restart", "", 204);
+            until(session.disconnects, retry -> retry, 10);
+            until(session.bindings, ready -> ready, 30);
+            if (!history.equals(session.history)) throw new AssertionError("Paired session changed across restart");
+            session.disconnects.clear();
+            control(http, port, "revoke", "", 204);
+            // A removed dial key looks offline. Verify an actual failed redial in that case.
+            if (until(session.disconnects, retry -> true, 10)) until(session.disconnects, retry -> true, 20);
+            if (!session.bindings.isEmpty()) throw new AssertionError("Revoked device reconnected");
+            System.out.println("Paired socket restored identical history after restart and lost access on revocation.");
+        }
     }
 
     private static void checkConversation(OkHttpClient http, URI origin, String token, String key) throws Exception {
@@ -188,7 +251,7 @@ public final class SocketContract {
                 second.bindings.clear();
                 reader.bindings.clear();
                 java.nio.file.Files.createFile(java.nio.file.Path.of(args[1]));
-                second.lost.get(10, TimeUnit.SECONDS);
+                until(second.disconnects, retry -> retry, 10);
                 until(second.bindings, value -> value, 25);
                 until(reader.bindings, value -> value, 25);
                 if (!second.history.contains("/sh " + command)) throw new AssertionError("Failed to rebind the saved session");
