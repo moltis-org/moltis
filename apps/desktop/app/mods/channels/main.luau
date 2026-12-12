@@ -131,14 +131,30 @@ type State = {
 	saving: boolean,
 	-- Senders / OTP allowlist drawer
 	senders_channel: { type: string, account_id: string }?,
+	sender_request: number,
 	senders: { any },
 	senders_loading: boolean,
 	notice: string?,
 	error: string?,
 }
 
-local function rpc(state: State, method: string, params: any, id: string): any
+type SenderRequest = { generation: number?, sender_request: number, method: string }
+
+local function rpc(state: State, method: string, params: any, id: string | SenderRequest): any
 	return { to = "provider:moltis", msg = { rpc = method, params = params, id = id, expected_generation = state.generation } }
+end
+
+-- Two drawers on the same connection can have outstanding requests. Only
+-- the latest request may populate the drawer or act on its displayed rows.
+local function sender_rpc(state: State, method: string, params: any): any
+	state.sender_request += 1
+	state.senders_loading = true
+	state.error = nil
+	return rpc(state, method, params, {
+		generation = state.generation,
+		sender_request = state.sender_request,
+		method = method,
+	})
 end
 
 local function initial_state(): State
@@ -153,6 +169,7 @@ local function initial_state(): State
 		advanced_json = "",
 		saving = false,
 		senders_channel = nil,
+		sender_request = 0,
 		senders = {},
 		senders_loading = false,
 		notice = nil,
@@ -259,33 +276,21 @@ return mod {
 		elseif type(msg) == "table" and msg.open_senders then
 			state.senders_channel = msg.open_senders
 			state.senders = {}
-			state.senders_loading = true
-			return state, {
-				rpc(state, "channels.senders.list", {
-					type = msg.open_senders.type,
-					account_id = msg.open_senders.account_id,
-				}, "ch-senders"),
-			}
+			state.notice = nil
+			return state, { sender_rpc(state, "channels.senders.list", msg.open_senders) }
 		elseif msg == "close-senders" then
 			state.senders_channel = nil
 			state.senders = {}
-		elseif type(msg) == "table" and msg.approve_sender and state.senders_channel then
-			return state, {
-				rpc(state, "channels.senders.approve", {
-					type = state.senders_channel.type,
-					account_id = state.senders_channel.account_id,
-					identifier = msg.approve_sender,
-					peer_id = msg.peer_id,
-				}, "ch-sender-mutated"),
-			}
-		elseif type(msg) == "table" and msg.deny_sender and state.senders_channel then
-			return state, {
-				rpc(state, "channels.senders.deny", {
-					type = state.senders_channel.type,
-					account_id = state.senders_channel.account_id,
-					identifier = msg.deny_sender,
-				}, "ch-sender-mutated"),
-			}
+			state.senders_loading = false
+		elseif type(msg) == "table" and (msg.approve_sender or msg.deny_sender) and state.senders_channel then
+			if msg.sender_request ~= state.sender_request or state.senders_loading then return state end
+			local method = if msg.approve_sender then "channels.senders.approve" else "channels.senders.deny"
+			return state, { sender_rpc(state, method, {
+				type = state.senders_channel.type,
+				account_id = state.senders_channel.account_id,
+				identifier = msg.approve_sender or msg.deny_sender,
+				peer_id = msg.peer_id,
+			}) }
 		elseif type(msg) == "table" and msg.reply == "ch-status" then
 			state.loading = false
 			if msg.ok and type(msg.data) == "table" then
@@ -313,24 +318,23 @@ return mod {
 			else
 				state.error = msg.error or "Channel action failed"
 			end
-		elseif type(msg) == "table" and msg.reply == "ch-senders" then
-			state.senders_loading = false
-			if msg.ok and type(msg.data) == "table" then
-				state.senders = msg.data.senders or msg.data
-			else
-				state.error = msg.error or "Failed to load senders"
+		elseif type(msg) == "table" and type(msg.reply) == "table" and msg.reply.sender_request then
+			if not state.senders_channel or msg.reply.generation ~= state.generation or msg.reply.sender_request ~= state.sender_request then
+				return state
 			end
-		elseif type(msg) == "table" and msg.reply == "ch-sender-mutated" then
-			if msg.ok and state.senders_channel then
+			state.senders_loading = false
+			if not msg.ok then
+				state.error = msg.error or "Sender request failed"
+			elseif msg.reply.method == "channels.senders.list" then
+				if type(msg.data) == "table" then
+					state.senders = msg.data.senders or msg.data
+				else
+					state.error = "Failed to load senders"
+				end
+			else
 				state.notice = "Sender allowlist updated"
-				return state, {
-					rpc(state, "channels.senders.list", {
-						type = state.senders_channel.type,
-						account_id = state.senders_channel.account_id,
-					}, "ch-senders"),
-				}
-			elseif not msg.ok then
-				state.error = msg.error or "Sender action failed"
+				state.senders = {}
+				return state, { sender_rpc(state, "channels.senders.list", state.senders_channel) }
 			end
 		end
 	end,
@@ -481,8 +485,8 @@ return mod {
 						},
 						s.otp_pending and s.otp_pending.code and ui.text { `Pending OTP: {s.otp_pending.code}`, size = "small", tone = "muted" },
 					},
-					not allowed and ui.button { "Approve", icon = "check", small = true, variant = "primary", msg = { generation = app.moltis.generation, approve_sender = allowlist_id, peer_id = s.peer_id } },
-					ui.button { "Deny / Revoke", icon = "x", small = true, variant = "outline", msg = { generation = app.moltis.generation, deny_sender = allowlist_id } },
+					not allowed and ui.button { "Approve", icon = "check", small = true, variant = "primary", msg = { generation = app.moltis.generation, sender_request = state.sender_request, approve_sender = allowlist_id, peer_id = s.peer_id } },
+					ui.button { "Deny / Revoke", icon = "x", small = true, variant = "outline", msg = { generation = app.moltis.generation, sender_request = state.sender_request, deny_sender = allowlist_id } },
 				}
 			)
 		end

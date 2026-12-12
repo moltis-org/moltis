@@ -378,40 +378,179 @@ fn management_pages_share_a_window_while_chat_stays_mounted()
     Ok(())
 }
 
+fn connect(workspace: &mut Workspace, name: &str, url: &str, generation: i64) {
+    workspace.set_host(
+        "moltis",
+        Data::map([
+            ("connected", true.into()),
+            ("generation", Data::Integer(generation)),
+            (
+                "active_server",
+                Data::map([("name", name.into()), ("address", url.into())]),
+            ),
+            ("web_url", url.into()),
+        ]),
+    );
+}
+
+fn channel_action(
+    workspace: &Workspace,
+    label: &str,
+) -> Result<Acting, Box<dyn std::error::Error>> {
+    let tree = workspace.view_tree("channels", &|_| true, &|_, _| None)?;
+    let button = tree
+        .nodes
+        .iter()
+        .find(|node| node.role == "button" && node.name == label)
+        .ok_or_else(|| format!("missing channel button {label}"))?;
+    Ok(workspace.view_act("channels", &|_| true, &button.reference, &ViewAct::Click)?)
+}
+
+fn click(workspace: &mut Workspace, label: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let Acting::Send { owner, action } = channel_action(workspace, label)? else {
+        return Err(format!("button {label} has no action").into());
+    };
+    workspace.dispatch(&owner, &action);
+    Ok(())
+}
+
 #[test]
-fn channel_setup_uses_the_selected_server() -> Result<(), Box<dyn std::error::Error>> {
+fn sender_approval_stays_with_the_open_account() -> Result<(), Box<dyn std::error::Error>> {
     let mut workspace = desktop_workspace()?;
-    let connect = |workspace: &mut Workspace, name: &str, url: &str, generation| {
-        workspace.set_host(
-            "moltis",
+    connect(&mut workspace, "Laptop", "http://localhost:13131", 4);
+    let open = |workspace: &mut Workspace, account: &str, generation| {
+        workspace.send(
+            "channels",
+            "channels",
             Data::map([
-                ("connected", true.into()),
                 ("generation", Data::Integer(generation)),
                 (
-                    "active_server",
-                    Data::map([("name", name.into()), ("address", url.into())]),
+                    "open_senders",
+                    Data::map([("type", "telegram".into()), ("account_id", account.into())]),
                 ),
-                ("web_url", url.into()),
+            ]),
+        );
+        workspace
+            .take_outbox()
+            .into_iter()
+            .find(|(_, _, req)| {
+                req.get("rpc").and_then(Data::as_str) == Some("channels.senders.list")
+            })
+            .and_then(|(_, _, req)| req.get("id").cloned())
+            .ok_or("missing sender request")
+    };
+    let deliver = |workspace: &mut Workspace, reply: Data, peer: &str| {
+        workspace.send(
+            "provider:moltis",
+            "channels",
+            Data::map([
+                ("reply", reply),
+                ("ok", true.into()),
+                (
+                    "data",
+                    Data::map([(
+                        "senders",
+                        Data::List(vec![Data::map([
+                            ("peer_id", peer.into()),
+                            ("allowed", false.into()),
+                            ("otp_pending", Data::map([("code", "123456".into())])),
+                        ])]),
+                    )]),
+                ),
             ]),
         );
     };
-    let click =
-        |workspace: &mut Workspace, label: &str| -> Result<(), Box<dyn std::error::Error>> {
-            let tree = workspace.view_tree("channels", &|_| true, &|_, _| None)?;
-            let button = tree
-                .nodes
+    let first = open(&mut workspace, "first", 4)?;
+    let second = open(&mut workspace, "second", 4)?;
+    deliver(&mut workspace, first.clone(), "101");
+    let assert_loading = |workspace: &Workspace| -> Result<(), Box<dyn std::error::Error>> {
+        let tree = workspace.view_tree("channels", &|_| true, &|_, _| None)?;
+        assert!(
+            tree.nodes
                 .iter()
-                .find(|node| node.role == "button" && node.name == label)
-                .ok_or_else(|| format!("missing channel button {label}"))?;
-            let Acting::Send { owner, action } =
-                workspace.view_act("channels", &|_| true, &button.reference, &ViewAct::Click)?
-            else {
-                return Err(format!("button {label} has no action").into());
-            };
-            workspace.dispatch(&owner, &action);
-            Ok(())
-        };
+                .any(|node| node.name == "Loading senders…")
+        );
+        assert!(!tree.nodes.iter().any(|node| node.name == "Approve"));
+        Ok(())
+    };
+    assert_loading(&workspace)?;
+    deliver(&mut workspace, second, "202");
+    assert!(
+        workspace
+            .view_tree("channels", &|_| true, &|_, _| None)?
+            .nodes
+            .iter()
+            .any(|node| node.name == "Pending OTP: 123456")
+    );
+    let Acting::Send { owner, action } = channel_action(&workspace, "Approve")? else {
+        return Err("missing approval action".into());
+    };
+    let third = open(&mut workspace, "third", 4)?;
+    deliver(&mut workspace, third, "303");
+    workspace.dispatch(&owner, &action);
+    assert!(
+        workspace.take_outbox().is_empty(),
+        "stale approval crossed accounts"
+    );
+    click(&mut workspace, "Approve")?;
+    let outbox = workspace.take_outbox();
+    let request = outbox
+        .iter()
+        .map(|(_, _, req)| req)
+        .find(|req| req.get("rpc").and_then(Data::as_str) == Some("channels.senders.approve"))
+        .ok_or("missing approval")?;
+    assert_eq!(request.get("expected_generation"), Some(&Data::Integer(4)));
+    let params = request.get("params").ok_or("missing approval params")?;
+    assert_ne!(params.get("role").and_then(Data::as_str), Some("operator"));
+    for (key, expected) in [
+        ("account_id", "third"),
+        ("type", "telegram"),
+        ("identifier", "303"),
+        ("peer_id", "303"),
+    ] {
+        assert_eq!(params.get(key).and_then(Data::as_str), Some(expected));
+    }
+    workspace.send(
+        "provider:moltis",
+        "channels",
+        Data::map([
+            (
+                "reply",
+                request.get("id").ok_or("missing approval id")?.clone(),
+            ),
+            ("ok", true.into()),
+        ]),
+    );
+    assert!(workspace.take_outbox().iter().any(|(_, _, req)| {
+        req.get("rpc").and_then(Data::as_str) == Some("channels.senders.list")
+            && req
+                .get("params")
+                .and_then(|p| p.get("account_id"))
+                .and_then(Data::as_str)
+                == Some("third")
+    }));
+    // A new connection can reuse the same account name and request number.
+    connect(&mut workspace, "Remote", "https://remote.test", 5);
+    let remote = open(&mut workspace, "first", 5)?;
+    deliver(&mut workspace, first, "101");
+    assert_loading(&workspace)?;
+    deliver(&mut workspace, remote, "404");
+    click(&mut workspace, "Deny / Revoke")?;
+    assert!(workspace.take_outbox().iter().any(|(_, _, req)| {
+        req.get("rpc").and_then(Data::as_str) == Some("channels.senders.deny")
+            && req.get("expected_generation") == Some(&Data::Integer(5))
+            && req
+                .get("params")
+                .and_then(|p| p.get("identifier"))
+                .and_then(Data::as_str)
+                == Some("404")
+    }));
+    Ok(())
+}
 
+#[test]
+fn channel_setup_uses_the_selected_server() -> Result<(), Box<dyn std::error::Error>> {
+    let mut workspace = desktop_workspace()?;
     connect(&mut workspace, "Laptop", "http://localhost:13131", 4);
     click(&mut workspace, "Add to Laptop")?;
     click(&mut workspace, "Open BotFather")?;

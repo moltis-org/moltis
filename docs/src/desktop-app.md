@@ -171,6 +171,10 @@ send a direct message. With the default allowlist, open **Senders & OTP** for
 that account and reply to the bot with the pending code. Send another message
 and check that the configured model replies in Telegram.
 
+Use **Refresh senders** to check for a new code. If you switch accounts or
+servers, the drawer ignores late replies and clicks from the previous list.
+**Approve** adds the sender to the selected account’s allowlist as a guest.
+
 If you operate a Telegram manager bot, **Use my manager bot** opens Telegram’s
 managed-bot creation screen with that username. The manager can retrieve the
 child bot’s token. Return to Moltis manually and enter the **child** token.
