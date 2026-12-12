@@ -37,7 +37,7 @@ final class ModelStore: ObservableObject {
                 )
             } else {
                 logger.info(
-                    "Loaded \(resolvedModels.count) models from \(providerCount) providers (raw=\(gqlModels.count), dropped=\(droppedCount))"
+                    "Loaded \(resolvedModels.count) models from \(providerCount) providers (dropped=\(droppedCount))"
                 )
             }
         } catch {
@@ -54,13 +54,13 @@ final class ModelStore: ObservableObject {
 
     func selectModel(id: String) async {
         let key = currentSessionKey
-        guard let wsClient = connectionStore?.wsClient else { return }
+        guard let connectionStore, connectionStore.canChangeModel else { return }
         do {
             let params: [String: AnyCodable] = [
                 "key": AnyCodable(key),
-                "model": AnyCodable(id),
+                "model": AnyCodable(id)
             ]
-            _ = try await wsClient.send(method: "sessions.patch", params: params)
+            _ = try await connectionStore.wsClient.send(method: "sessions.patch", params: params)
             if currentSessionKey == key { selectedModelId = id }
         } catch {
             logger.error("Failed to set model: \(error.localizedDescription)")

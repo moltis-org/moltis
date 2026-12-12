@@ -19,6 +19,9 @@ final class ChatStore: ObservableObject {
     private weak var connectionStore: ConnectionStore?
     private let logger = Logger(subsystem: "org.moltis.ios", category: "chat")
     private let liveActivityManager = LiveActivityManager()
+    var liveActivitiesEnabled = true {
+        didSet { if !liveActivitiesEnabled { liveActivityManager.dismiss() } }
+    }
     private var currentRunId: String?
     private(set) var streamingMessageId: UUID?
     private var restoringEvents: [ChatEventPayload]?
@@ -41,10 +44,13 @@ final class ChatStore: ObservableObject {
         defer { if revision == selectionRevision { sending = false } }
         do {
             let params = try await file?.parameters(
-                text: text, session: key, server: server, httpClient: connectionStore.httpClient
+                text: text, session: key, server: server, httpClient: connectionStore.httpClient,
+                relayAccess: connectionStore.relayAccess
             ) ?? ["text": AnyCodable(text), "sessionKey": AnyCodable(key)]
             guard revision == selectionRevision else { return }
-            liveActivityManager.startActivity(agentName: connectionStore.agentName ?? "Moltis", userMessage: text)
+            if liveActivitiesEnabled {
+                liveActivityManager.startActivity(agentName: connectionStore.agentName ?? "Moltis", userMessage: text)
+            }
             let response = try await connectionStore.wsClient.send(method: "chat.send", params: params)
             acknowledgeSend(response, submitted: submitted, file: file, revision: revision)
         } catch {
@@ -55,13 +61,19 @@ final class ChatStore: ObservableObject {
     func acknowledgeSend(_ response: RPCResponse, submitted: String, file: ChatAttachment?, revision: UUID) {
         // A disconnect can invalidate this revision before the RPC throws.
         // Keep the draft until acceptance, without clearing edits made in flight.
-        guard revision == selectionRevision, response.ok == true else { return }
-        if draftMessage == submitted { draftMessage = "" }
-        if attachment?.id == file?.id { attachment = nil }
-        if let result = response.payload?.value as? [String: Any], let runID = result["runId"] as? String {
+        guard revision == selectionRevision else { return }
+        switch ChatSendReceipt(response) {
+        case .rejected:
+            handleSendFailure(AuthError.serverError(0, "The gateway declined this message."), revision: revision)
+            return
+        case .queued:
+            liveActivityManager.dismiss()
+        case .started(let runID):
             let text = submitted.trimmingCharacters(in: .whitespacesAndNewlines)
             recordUserMessage(text, runID: runID, attachmentName: file?.name)
         }
+        if draftMessage == submitted { draftMessage = "" }
+        if attachment?.id == file?.id { attachment = nil }
     }
 
     func handleSendFailure(_ error: Error, revision: UUID) {

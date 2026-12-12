@@ -57,10 +57,10 @@ final class SessionStore: ObservableObject {
     // MARK: - Delete session
 
     func deleteSession(key: String) async {
-        guard let wsClient = connectionStore?.wsClient else { return }
+        guard let connectionStore, connectionStore.canDeleteSession else { return }
         do {
             let params: [String: AnyCodable] = ["key": AnyCodable(key)]
-            _ = try await wsClient.send(method: "sessions.delete", params: params)
+            _ = try await connectionStore.wsClient.send(method: "sessions.delete", params: params)
             sessions.removeAll { $0.key == key }
         } catch {
             logger.error("Failed to delete session: \(error.localizedDescription)")
@@ -85,8 +85,8 @@ final class SessionStore: ObservableObject {
     }
 
     private func sortSessionsInPlace() {
-        let (mainSessions, otherSessions) = sessions.reduce(into: ([ChatSession](), [ChatSession]())) {
-            partial, session in
+        let initial = ([ChatSession](), [ChatSession]())
+        let (mainSessions, otherSessions) = sessions.reduce(into: initial) { partial, session in
             if session.key == "main" {
                 partial.0.append(session)
             } else {

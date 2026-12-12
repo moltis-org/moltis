@@ -56,7 +56,7 @@ final class ApprovalStore: ObservableObject {
             let current = pending.requests.filter { $0.sessionKey == key }
             if let serverID {
                 for old in requests where !current.contains(old) {
-                    SessionNotifications.clearApproval(serverID: serverID, request: old)
+                    SessionNotifications.clearApproval(serverID: serverID, key: old.sessionKey, requestID: old.id)
                 }
             }
             requests = current

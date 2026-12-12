@@ -153,6 +153,28 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(chat.messages.first?.attachments, ["note.txt"])
     }
 
+    func testBlockedTurnKeepsDraftAndFileWhileQueuedTurnConsumesThem() throws {
+        let connection = ConnectionStore()
+        let chat = connection.chatStore
+        let file = try ChatAttachment(name: "note.txt", data: Data([1]))
+        chat.draftMessage = "caption"
+        chat.attachment = file
+        func receive(_ payload: String) throws {
+            let wire = #"{"type":"res","ok":true,"payload":\#(payload)}"#
+            let ack = try JSONDecoder().decode(RPCResponse.self, from: Data(wire.utf8))
+            chat.acknowledgeSend(ack, submitted: "caption", file: file, revision: chat.selectionRevision)
+        }
+        try receive(#"{"ok":false,"rejected":true,"reason":"private hook detail"}"#)
+        XCTAssertEqual(chat.draftMessage, "caption")
+        XCTAssertEqual(chat.attachment?.id, file.id)
+        XCTAssertEqual(chat.messages.map(\.role), [.error])
+        XCTAssertFalse(try XCTUnwrap(chat.messages.first).text.contains("private hook detail"))
+        try receive(#"{"ok":true,"queued":true,"mode":"collect"}"#)
+        XCTAssertTrue(chat.draftMessage.isEmpty)
+        XCTAssertNil(chat.attachment)
+        XCTAssertEqual(chat.messages.map(\.role), [.error])
+    }
+
     func testLossDuringReplyStopsLiveStateAndPreservesUnacknowledgedDraft() throws {
         let connection = ConnectionStore()
         let chat = connection.chatStore

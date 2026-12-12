@@ -40,6 +40,7 @@ struct SettingsView: View {
                             value: connectionStore.modelStore.selectedModelId ?? "Default"
                         )
                     }
+                    .disabled(!connectionStore.canChangeModel)
                 }
 
                 // Preferences

@@ -60,7 +60,8 @@ struct ChatView: View {
                                 closeSessionDrawer()
                             }
 
-                        sessionsDrawer(width: min(geometry.size.width * 0.84, 340))
+                        sessionsDrawer
+                            .frame(width: min(geometry.size.width * 0.84, 340))
                             .transition(.move(edge: .leading).combined(with: .opacity))
                     }
                 }
@@ -113,32 +114,10 @@ struct ChatView: View {
                 isInputFocused = false
                 showModelPicker = true
             } label: {
-                HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(modelSelection.model)
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                            .foregroundStyle(.primary)
-
-                        Text([authManager.activeServer?.name, modelSelection.provider].compactMap { $0 }.joined(separator: " · "))
-                            .font(.caption)
-                            .lineLimit(1)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Spacer(minLength: 8)
-
-                    Image(systemName: "chevron.down")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .frame(maxWidth: .infinity)
-                .background(.ultraThinMaterial)
-                .clipShape(Capsule())
+                ModelPickerLabel(server: authManager.activeServer?.name, editable: connectionStore.canChangeModel)
             }
             .buttonStyle(.plain)
+            .disabled(!connectionStore.canChangeModel)
 
             circleTopButton(systemImage: "gearshape") {
                 isInputFocused = false
@@ -161,28 +140,11 @@ struct ChatView: View {
         }
         .buttonStyle(.plain)
     }
+}
 
-    private var modelSelection: (model: String, provider: String) {
-        if let selected = selectedModel {
-            return (selected.name, selected.provider)
-        }
-        if let selectedId = modelStore.selectedModelId {
-            let parts = selectedId.components(separatedBy: "::")
-            if parts.count >= 2 {
-                let provider = parts[0]
-                let model = parts.dropFirst().joined(separator: "::")
-                return (model, provider)
-            }
-            return (selectedId, "Current model")
-        }
-        return ("Choose model", "Provider and model")
-    }
+// MARK: - Session drawer
 
-    private var selectedModel: ModelInfo? {
-        guard let id = modelStore.selectedModelId else { return nil }
-        return modelStore.models.first { $0.id == id }
-    }
-
+extension ChatView {
     private var visibleSessions: [ChatSession] {
         sessionStore.sessions.filter { !$0.archived }
     }
@@ -211,11 +173,18 @@ struct ChatView: View {
         }
     }
 
-    private func deleteSession(_ session: ChatSession) {
-        Task { await sessionStore.deleteSession(key: session.key) }
+    @ViewBuilder
+    private func sessionActions(_ session: ChatSession) -> some View {
+        if connectionStore.canDeleteSession {
+            Button(role: .destructive) {
+                Task { await sessionStore.deleteSession(key: session.key) }
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+        }
     }
 
-    private func sessionsDrawer(width: CGFloat) -> some View {
+    private var sessionsDrawer: some View {
         VStack(spacing: 0) {
             HStack {
                 Menu {
@@ -223,7 +192,8 @@ struct ChatView: View {
                         Button {
                             authManager.switchServer(server)
                         } label: {
-                            Label(server.name, systemImage: server.id == authManager.activeServer?.id ? "checkmark" : "server.rack")
+                            let selected = server.id == authManager.activeServer?.id
+                            Label(server.name, systemImage: selected ? "checkmark" : "server.rack")
                         }
                         .disabled(server.apiKey == nil)
                     }
@@ -299,13 +269,7 @@ struct ChatView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .contextMenu {
-                            Button(role: .destructive) {
-                                deleteSession(session)
-                            } label: {
-                                Label("Delete", systemImage: "trash")
-                            }
-                        }
+                        .contextMenu { sessionActions(session) }
                     }
                 }
                 .padding(.horizontal, 8)
@@ -313,17 +277,18 @@ struct ChatView: View {
 
             Spacer(minLength: 0)
         }
-        .frame(width: width)
-        .frame(maxHeight: .infinity, alignment: .top)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(.regularMaterial)
         .shadow(color: .black.opacity(0.2), radius: 20, x: 0, y: 8)
         .onAppear {
             Task { await sessionStore.loadSessions() }
         }
     }
+}
 
-    // MARK: - Message list
+// MARK: - Message list
 
+extension ChatView {
     private var messageList: some View {
         ScrollViewReader { proxy in
             ScrollView {

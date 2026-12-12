@@ -31,6 +31,16 @@ cat apps/ios/Sources/Networking/RPCTypes.swift scripts/check-ios-socket.swift | 
 
 An authenticated operator WebSocket closed with code `4003` loses access. The client cancels retries and retires only the matching saved credential. A close before authentication, another code or TCP loss leaves the server eligible for retry. The close reason text alone never revokes a credential.
 
+## Restricted relay sessions
+
+After each authenticated hello, iOS selects the saved private conversation with `sessions.switch`. The relay supplies the selected chat stream automatically. Model changes and session deletion are available only when the hello advertises the corresponding methods.
+
+The composer keeps text and the selected file until the gateway acknowledges a run or queues the turn. A successful RPC can still contain a rejected turn. A lost acknowledgment leaves the draft available for manual recovery. Check the restored transcript before sending it again.
+
+Each document upload gets a fresh storage name. Small PNG, JPEG, GIF, WebP, HEIC and HEIF images can travel inline. Other relay attachments use the document upload path. The client checks the encoded request against the negotiated byte limit before writing to the socket.
+
+For approval testing, have the host create a pending command in the selected session. A scoped request or resolution signal contains only the session key and request ID. The app refreshes the pending list to obtain the command. The older proof-v5 test uses an ordinary key and a slash command. Restricted grants disallow that command, so the older test cannot establish restricted approval delivery.
+
 ## Physical enrollment boundary
 
 The production invitation view currently validates a preview. A physical run requires an authenticated mobile transport and desktop listener. The test controller and its loopback endpoint are confined to simulator acceptance. Both hosted and local reports record physical cellular coverage as untested.

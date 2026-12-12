@@ -81,6 +81,9 @@ private struct ServerChatView: View {
                     to: server, authManager: authManager, autoReconnect: settingsStore.autoReconnect
                 )
             }
+            .onChange(of: settingsStore.enableLiveActivities, initial: true) { _, enabled in
+                connectionStore.chatStore.liveActivitiesEnabled = enabled
+            }
             .onChange(of: settingsStore.autoReconnect) { _, enabled in
                 Task { await connectionStore.setAutoReconnect(enabled) }
             }

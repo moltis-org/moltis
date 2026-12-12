@@ -10,6 +10,10 @@ final class ConnectionStore: ObservableObject {
     @Published var serverHost: String?
     @Published var agentName: String?
     @Published var agentEmoji: String?
+    @Published private var features: HelloOkPayload.Features?
+
+    var canChangeModel: Bool { state.isConnected && features?.canChangeModel == true }
+    var canDeleteSession: Bool { state.isConnected && features?.canDeleteSession == true }
 
     let wsClient = MoltisWSClient()
     let graphqlClient = MoltisGraphQLClient()
@@ -19,6 +23,7 @@ final class ConnectionStore: ObservableObject {
     let httpClient: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpMaximumConnectionsPerHost = 1
+        configuration.httpShouldSetCookies = false
         return URLSession(configuration: configuration)
     }()
 
@@ -92,7 +97,7 @@ final class ConnectionStore: ObservableObject {
             guard connectionAttempt == attempt else { return }
             serverVersion = hello.server?.version
             serverHost = hello.server?.host
-            guard relayAccess == nil else { return }
+            guard relayAccess == nil, hello.features?.methods?.contains("agent.identity.get") != false else { return }
             await fetchIdentity()
             guard connectionAttempt == attempt else { return }
             authManager.updateServerEmoji(agentEmoji, for: server.id)
@@ -124,6 +129,7 @@ final class ConnectionStore: ObservableObject {
         guard state != .revoked, server != nil else { return }
         let wasConnected = state.isConnected
         state = wsState
+        if !wsState.isConnected { features = nil }
         if wsState == .revoked {
             connectionAttempt = UUID()
             if let server { SessionNotifications.clear(serverID: server.id) }
@@ -143,10 +149,12 @@ final class ConnectionStore: ObservableObject {
     /// Reload data after a successful reconnection.
     private func onReconnected() {
         let key = initialSelection ?? chatStore.currentSessionKey
-        initialSelection = nil
         let attempt = connectionAttempt
         Task {
+            let hello = await wsClient.connectedServer
             guard connectionAttempt == attempt, state.isConnected else { return }
+            features = hello?.features
+            initialSelection = nil
             await chatStore.switchSession(key: key)
             await sessionStore.loadSessions()
             await modelStore.loadModels()
@@ -166,9 +174,12 @@ final class ConnectionStore: ObservableObject {
             }
             chatStore.handleChatEvent(payload)
         case "exec.approval.requested", "exec.approval.resolved":
-            if event == "exec.approval.requested", let id = payload.requestId,
-               let key = payload.sessionKey, let server {
-                SessionNotifications.post(.approval, server: server, key: key, eventID: id)
+            if let id = payload.requestId, let key = payload.sessionKey, let server {
+                if event == "exec.approval.requested" {
+                    SessionNotifications.post(.approval, server: server, key: key, eventID: id)
+                } else {
+                    SessionNotifications.clearApproval(serverID: server.id, key: key, requestID: id)
+                }
             }
             Task { await approvals.refresh() }
         case "models.updated":

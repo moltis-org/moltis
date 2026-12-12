@@ -65,6 +65,44 @@ enum RPCFrameType: String {
     case event
 }
 
+// Encode params directly. An intermediate JSONSerialization object bridges
+// numeric 0 and 1 to NSNumber, where a Bool cast can change their wire type.
+struct RPCRequest<Params: Encodable>: Encodable {
+    let type = "req"
+    let id = UUID().uuidString
+    let method: String
+    let params: Params?
+
+    func encoded(maxPayload: Int?) throws -> String {
+        let data = try JSONEncoder().encode(self)
+        guard data.count <= (maxPayload ?? MoltisProtocol.maxPayloadBytes) else {
+            throw URLError(.dataLengthExceedsMaximum)
+        }
+        guard let text = String(data: data, encoding: .utf8) else { throw URLError(.cannotDecodeContentData) }
+        return text
+    }
+}
+
+enum ChatSendReceipt: Equatable {
+    case started(String)
+    case queued
+    case rejected
+
+    init(_ response: RPCResponse) {
+        // The RPC itself can succeed even when a MessageReceived hook blocks the turn.
+        guard response.ok == true, let payload = response.payload?.value as? [String: Any],
+              payload["ok"] as? Bool != false, payload["rejected"] as? Bool != true else {
+            self = .rejected
+            return
+        }
+        if let runID = payload["runId"] as? String, !runID.isEmpty {
+            self = .started(runID)
+        } else {
+            self = payload["queued"] as? Bool == true ? .queued : .rejected
+        }
+    }
+}
+
 struct RPCResponse: Decodable {
     let type: RPCFrameType?
     let id: String?
@@ -133,6 +171,9 @@ struct HelloOkPayload: Decodable {
     struct Features: Decodable {
         let methods: [String]?
         let events: [String]?
+
+        var canChangeModel: Bool { methods?.contains("sessions.patch") == true }
+        var canDeleteSession: Bool { methods?.contains("sessions.delete") == true }
     }
 
     struct AuthInfo: Decodable {

@@ -68,7 +68,9 @@ actor MoltisWSClient {
         apiKey: String
     ) async throws -> HelloOkPayload {
         logger.info("Opening WebSocket")
-        let session = URLSession(configuration: .default)
+        let configuration = URLSessionConfiguration.default
+        if relayAccess != nil { configuration.httpShouldSetCookies = false }
+        let session = URLSession(configuration: configuration)
         self.session = session
 
         var request = URLRequest(url: server.wsURL)
@@ -192,22 +194,10 @@ extension MoltisWSClient {
 
         logger.debug("RPC -> \(method, privacy: .public)")
 
-        let requestId = UUID().uuidString
-        var payload: [String: AnyCodable] = [
-            "type": AnyCodable("req"),
-            "id": AnyCodable(requestId),
-            "method": AnyCodable(method)
-        ]
-
-        if let params {
-            let encoded = try JSONEncoder().encode(params)
-            if let dict = try JSONSerialization.jsonObject(with: encoded) as? [String: Any] {
-                payload["params"] = AnyCodable(dict)
-            }
-        }
-
-        let data = try JSONEncoder().encode(payload)
-        let message = URLSessionWebSocketTask.Message.string(String(data: data, encoding: .utf8) ?? "")
+        let request = RPCRequest(method: method, params: params)
+        let requestId = request.id
+        let text = try request.encoded(maxPayload: helloPayload?.policy?.maxPayload)
+        let message = URLSessionWebSocketTask.Message.string(text)
 
         let response = try await withCheckedThrowingContinuation { continuation in
             pendingRequests[requestId] = continuation
@@ -289,11 +279,10 @@ extension MoltisWSClient {
 
     private func deliverEvent(_ frame: RPCResponse) throws {
         guard let name = frame.event, name != "tick" else { return }
-        if name == "exec.approval.requested" || name == "exec.approval.resolved" {
-            guard helloPayload?.auth?.permitsApprovals == true else { return }
-        }
+        let approval = name == "exec.approval.requested" || name == "exec.approval.resolved"
+        if approval, helloPayload?.auth?.permitsApprovals != true { return }
         let payload: ChatEventPayload
-        if name == "chat" || name == "exec.approval.requested" {
+        if name == "chat" || approval {
             guard let value = frame.payload else { return }
             payload = try JSONDecoder().decode(ChatEventPayload.self, from: JSONEncoder().encode(value))
         } else {

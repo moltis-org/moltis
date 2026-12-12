@@ -84,10 +84,8 @@ final class SessionNotifications: NSObject, UIApplicationDelegate, UNUserNotific
         UNUserNotificationCenter.current().add(request)
     }
 
-    static func clearApproval(serverID: UUID, request: SessionApproval) {
-        let identifier = SessionAlert.identifier(
-            serverID: serverID, key: request.sessionKey, kind: .approval, eventID: request.id
-        )
+    static func clearApproval(serverID: UUID, key: String, requestID: String) {
+        let identifier = SessionAlert.identifier(serverID: serverID, key: key, kind: .approval, eventID: requestID)
         remove([identifier])
     }
 

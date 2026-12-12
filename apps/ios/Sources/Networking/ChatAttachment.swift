@@ -45,13 +45,20 @@ struct ChatAttachment: Identifiable, Sendable {
         return try Self(name: url.lastPathComponent, data: data)
     }
 
+    func canInlineImage(relayAccess: RelayAccess?) -> Bool {
+        guard mimeType.hasPrefix("image/"), data.count <= MoltisProtocol.maxPayloadBytes / 3 else { return false }
+        guard relayAccess != nil else { return true }
+        return ["image/png", "image/jpeg", "image/gif", "image/webp", "image/heic", "image/heif"].contains(mimeType)
+    }
+
     func parameters(
-        text: String, session: String, server: ServerConnection, httpClient: URLSession
+        text: String, session: String, server: ServerConnection, httpClient: URLSession,
+        relayAccess: RelayAccess? = nil
     ) async throws -> [String: AnyCodable] {
         var blocks: [[String: Any]] = [["type": "text", "text": text]]
         var params = ["sessionKey": AnyCodable(session)]
         // Leave room for JSON escaping and the prompt inside the WebSocket frame.
-        if mimeType.hasPrefix("image/"), data.count <= MoltisProtocol.maxPayloadBytes / 3 {
+        if canInlineImage(relayAccess: relayAccess) {
             let url = "data:\(mimeType);base64," + data.base64EncodedString()
             blocks.append(["type": "image_url", "image_url": ["url": url]])
         } else {
