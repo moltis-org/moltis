@@ -91,6 +91,8 @@ pub(super) struct Status {
     pub(super) boot_id: Option<String>,
     #[serde(default)]
     pub(super) installer_attached: bool,
+    #[serde(default, skip_serializing)]
+    input_uncertain: bool,
     #[serde(default)]
     pub(super) setup_open: bool,
     #[serde(skip_serializing)]
@@ -118,8 +120,12 @@ impl Status {
             && !self.setup_open
     }
 
+    pub(super) fn controllable(&self) -> bool {
+        self.running() && !self.input_uncertain
+    }
+
     pub(super) fn permits(&self, action: Action, generation: Option<&str>, local: bool) -> bool {
-        self.running()
+        self.controllable()
             && self.generation.as_deref() == generation
             && match action {
                 Action::Take => self.owner == Some(Owner::Agent),
@@ -180,6 +186,7 @@ struct DiskReadiness {
 enum WaitReason {
     Disk,
     DiskCapacityUnknown,
+    HelperUnavailable,
     Memory,
     MacSlotsFull,
     MacCapacityUnknown,
@@ -194,6 +201,9 @@ impl WaitReason {
     fn guidance(self) -> &'static str {
         match self {
             Self::Disk => "Free disk space on the guest host, then refresh.",
+            Self::HelperUnavailable => {
+                "Install or update the virtual Mac helper on the guest host, then refresh."
+            },
             Self::DiskCapacityUnknown => {
                 "The host could not check disk space. Check storage access, then refresh."
             },
@@ -239,6 +249,7 @@ impl Status {
             && self.boot_id == other.boot_id
             && self.owner == other.owner
             && self.generation == other.generation
+            && self.input_uncertain == other.input_uncertain
             && self.setup_open == other.setup_open
             && self.installer_attached == other.installer_attached
     }
@@ -336,6 +347,9 @@ impl Status {
             );
         }
         let hint = match self.phase {
+            Phase::Running if self.input_uncertain => Some(
+                "The guest did not confirm the last input. Stop and start the virtual Mac before resuming control.",
+            ),
             Phase::Failed if self.installed => {
                 Some("Choose Start to try again with the existing installation.")
             },
@@ -647,6 +661,48 @@ mod tests {
         assert!(!status.running());
         assert!(!status.permits(Action::Return, Some("g"), true));
         assert!(!status.permits(Action::Setup, Some("g"), true));
+        Ok(())
+    }
+
+    #[test]
+    fn helper_unavailable_is_distinct_from_unknown_disk_space() -> anyhow::Result<()> {
+        for (reason, guidance) in [
+            ("helperUnavailable", "helper"),
+            ("diskCapacityUnknown", "storage access"),
+        ] {
+            let status: Status = serde_json::from_value(json!({
+                "phase":"stopped","installed":true,"waitReason":reason,"requestError":"private detail"
+            }))?;
+            let view = status.lifecycle(&all_actions());
+            assert_eq!(view.action, None);
+            assert!(view.hint.is_some_and(|hint| hint.contains(guidance)));
+            assert!(!serde_json::to_string(&view)?.contains("private detail"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lost_input_ack_keeps_passive_watch_and_stop_only() -> anyhow::Result<()> {
+        for (owner, action) in [
+            ("agent", Action::Take),
+            ("human", Action::Return),
+            ("human", Action::Setup),
+        ] {
+            let mut wire = json!({"phase":"running","installed":true,"owner":owner,"bootID":"b",
+                "generation":"g","installerAttached":true,"setupOpen":false});
+            let legacy: Status = serde_json::from_value(wire.clone())?;
+            assert!(legacy.permits(action, Some("g"), true));
+            wire["inputUncertain"] = json!(true);
+            let blocked: Status = serde_json::from_value(wire)?;
+            assert!(blocked.running() && blocked.polling());
+            assert!(!blocked.same_control(&legacy));
+            assert!(!blocked.controllable());
+            assert!(!blocked.permits(action, Some("g"), true));
+            let view = blocked.lifecycle(&all_actions());
+            assert_eq!(view.action, Some(Action::Stop));
+            assert!(view.hint.is_some_and(|s| s.contains("Stop and start")));
+            assert!(blocked.lifecycle(&Capabilities::default()).action.is_none());
+        }
         Ok(())
     }
 }
