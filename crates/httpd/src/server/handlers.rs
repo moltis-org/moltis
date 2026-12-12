@@ -34,6 +34,7 @@ pub(super) async fn rpc_handler(
     headers: axum::http::HeaderMap,
     connect_info: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
     identity: Option<axum::Extension<auth::AuthIdentity>>,
+    relay: Option<axum::Extension<crate::relay::Operator>>,
     Json(request): Json<RpcHttpRequest>,
 ) -> impl IntoResponse {
     let remote_addr = connect_info.map(|axum::Extension(ConnectInfo(addr))| addr);
@@ -54,6 +55,12 @@ pub(super) async fn rpc_handler(
                 .into_response();
         },
     };
+
+    if relay.is_some() {
+        let id = request.id.as_deref().unwrap_or("http-rpc");
+        return Json(crate::relay::rpc(&state.gateway, &request.method, id, &request.params).await)
+            .into_response();
+    }
 
     let scopes = resolved_identity
         .as_ref()
@@ -836,6 +843,7 @@ mod tests {
             axum::http::HeaderMap::new(),
             remote,
             None,
+            None,
             Json(RpcHttpRequest {
                 method: "config.set".to_string(),
                 params: serde_json::json!({}),
@@ -856,6 +864,7 @@ mod tests {
             State(app_state.clone()),
             read_headers,
             remote,
+            None,
             None,
             Json(RpcHttpRequest {
                 method: "config.set".to_string(),
@@ -889,6 +898,7 @@ mod tests {
             admin_headers,
             remote,
             None,
+            None,
             Json(RpcHttpRequest {
                 method: "config.set".to_string(),
                 params: serde_json::json!({}),
@@ -914,6 +924,7 @@ mod tests {
             State(app_state),
             legacy_headers,
             remote,
+            None,
             None,
             Json(RpcHttpRequest {
                 method: "config.set".to_string(),

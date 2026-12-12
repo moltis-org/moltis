@@ -21,6 +21,25 @@ This mode needs no model. The default runs the upstream WebSocket relay on loopb
 
 The launcher above owns the listener, peer mapping and host identity across restarts. It exercises the existing node and API key endpoints. To test the daemon's grant authority, use the separate mode below.
 
+### Daemon grant permissions
+
+Product enrollment remains blocked pending independent permission verification and the transport integration decision. The daemon tests activate temporary grants directly through the internal authority. The earlier launcher flows use ordinary API keys and do not demonstrate the daemon permission boundary.
+
+The router classifies an operator by its verified API key row and a node by its verified device token. An unrelated operator with identical scope names keeps the ordinary gateway policy. A relay node authenticates only for lifecycle checks. It cannot register commands, invoke methods or receive broadcasts.
+
+| Transport | Granted access |
+| --- | --- |
+| HTTP RPC | `health` and a private `sessions.list`, with empty parameters |
+| GraphQL POST | Session list, search of key, label or preview, and model list. The restricted schema has no mutations, subscriptions or administrative resolvers. |
+| WebSocket | `sessions.switch` then `chat.history`, `chat.peek`, `chat.abort` and `chat.send` on the selected eligible session. No custom subscriptions or client replies to server RPC. |
+| Events | Selected chat text and status only. The approvals mode also receives scoped request IDs and refreshes its pending list. |
+| Documents | POST to the selected session's upload path with a new storage filename. A turn may reference one of the latest 32 uploads for that grant and current selection. Switching sessions or reconnecting requires a new upload. |
+| Approvals | Only ChatAndApprovals may request the selected session's pending commands and resolve one of its live IDs. No global approvals or client-supplied commands. |
+
+Eligible sessions are private `main`, UUID or `session:` chats without channel, project, node, external agent or parent bindings. New sessions use `main`, a UUID, or `session:` followed by a UUID. Turns allow text, supported base64 image blocks and one document. They reject slash commands and use public context with all tools denied. The transcript omits tool messages and raw attachment contents.
+
+The permissions test runs the real router, session service, approval manager and chat service with an empty provider registry. Valid sends reach the service and return `UNAVAILABLE`. Invalid sends fail with `FORBIDDEN`. The provider-free test does not exercise inference. The confirmed-peer test below additionally checks HTTP liveness and denied channel and node operations through encrypted streams.
+
 ### Confirmed peer against the daemon grant authority
 
 Build the probe from this revision. The earlier Watch proof-v5 binary lacks the encrypted receipt exchange. The grant test uses only a local Sheprd relay, private subprocess pipes and the gateway's existing WebSocket routes. Use an absolute path to a trusted executable.

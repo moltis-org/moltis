@@ -15,6 +15,7 @@ pub mod env_routes;
 pub mod error;
 pub mod files_routes;
 pub mod login_guard;
+pub mod relay;
 pub mod request_throttle;
 pub mod server;
 pub mod ssh_routes;

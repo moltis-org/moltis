@@ -289,6 +289,12 @@ pub fn finalize_gateway_app(
         app_state.clone(),
         crate::auth_middleware::auth_gate,
     ));
+    // The relay ceiling applies to the final merged router, including public
+    // paths, auth management, and builds without the web UI.
+    let router = router.layer(axum::middleware::from_fn_with_state(
+        app_state.clone(),
+        crate::relay::guard,
+    ));
     // Vault guard blocks API requests when the vault is sealed (not
     // uninitialized). Applied after auth_gate so sealed state is checked
     // only for authenticated requests.

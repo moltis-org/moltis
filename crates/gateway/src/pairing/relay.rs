@@ -64,6 +64,12 @@ pub enum RelayAccess {
 }
 
 impl RelayAccess {
+    pub fn from_scopes(scopes: &[String]) -> Option<Self> {
+        [Self::Chat, Self::ChatAndApprovals]
+            .into_iter()
+            .find(|access| access.scopes() == scopes)
+    }
+
     fn scopes(self) -> Vec<String> {
         let mut scopes = vec![scopes::READ.into(), scopes::WRITE.into()];
         if self == Self::ChatAndApprovals {
@@ -250,10 +256,7 @@ impl PairingStore {
                 }
                 let scopes: Vec<String> =
                     serde_json::from_str(&scopes).map_err(|_| Error::InvalidGrant)?;
-                let access = [RelayAccess::Chat, RelayAccess::ChatAndApprovals]
-                    .into_iter()
-                    .find(|access| access.scopes() == scopes)
-                    .ok_or(Error::InvalidGrant)?;
+                let access = RelayAccess::from_scopes(&scopes).ok_or(Error::InvalidGrant)?;
                 Ok(RelayGrant {
                     grant_id: grant_id(&hash),
                     peer,
@@ -327,6 +330,41 @@ pub struct RelayLease {
 }
 
 impl RelayLease {
+    /// An embedded router can have only a credential store. A migrated
+    /// database still requires grant enforcement even without a watcher.
+    pub async fn classify(
+        pairing: Option<&PairingStore>,
+        auth: Option<&moltis_auth::CredentialStore>,
+        credential: RelayCredential<'_>,
+    ) -> Result<Option<Self>> {
+        if let Some(store) = pairing {
+            return store.relay_lease(credential).await;
+        }
+        let Some(auth) = auth else {
+            return Err(Error::InvalidGrant);
+        };
+        let pool = auth.db_pool();
+        let migrated: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='relay_grants')",
+        )
+        .fetch_one(pool)
+        .await?;
+        if migrated
+            && PairingStore::new(pool.clone())
+                .relay_lease(credential)
+                .await?
+                .is_some()
+        {
+            return Err(Error::InvalidGrant);
+        }
+        Ok(None)
+    }
+
+    /// Stable, server-verified grant identity shared by the operator and node.
+    pub fn api_key_id(&self) -> i64 {
+        self.id
+    }
+
     /// A new enrollment for the same peer cannot revive an old connection.
     /// Also cover out-of-process changes and API key resets without a wakeup.
     pub async fn revoked(mut self) -> Result<()> {

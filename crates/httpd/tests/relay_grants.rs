@@ -3,6 +3,8 @@
 
 #[path = "relay_grants/confirmed.rs"]
 mod confirmed;
+#[path = "relay_grants/permissions.rs"]
+mod permissions;
 #[path = "relay_grants/upgrade.rs"]
 mod upgrade;
 
@@ -237,6 +239,13 @@ async fn connect_as(
             "client": {"id": peer().device_id(), "version": "1", "platform": "ios", "mode": role},
             "auth": auth}
     });
+    if bearer.is_none() && role == "operator" {
+        let params = frame["params"].as_object_mut().unwrap();
+        params.remove("minProtocol");
+        params.remove("maxProtocol");
+        params.insert("protocol".to_string(), json!({"min":4,"max":4}));
+        params.insert("scopes".to_string(), json!(["operator.admin"]));
+    }
     if let Some((platform, _)) = mobile {
         frame["params"]["client"]["id"] = json!(platform);
         frame["params"]["client"]["platform"] = json!(platform);

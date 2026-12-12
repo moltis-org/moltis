@@ -593,7 +593,7 @@ fn cookie_header(headers: &HeaderMap) -> Option<&str> {
 }
 
 /// Extract a Bearer token from the Authorization header.
-fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())

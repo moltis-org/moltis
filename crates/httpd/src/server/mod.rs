@@ -35,7 +35,6 @@ use moltis_gateway::{
     update_check::{UPDATE_CHECK_INTERVAL, fetch_update_availability, resolve_releases_url},
 };
 
-#[cfg(feature = "ngrok")]
 #[cfg(test)]
 use moltis_gateway::methods::MethodRegistry;
 

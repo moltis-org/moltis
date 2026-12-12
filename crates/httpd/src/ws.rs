@@ -25,7 +25,8 @@ use moltis_gateway::{
     nodes::NodeSession,
     pairing::{
         PinPublicKeyResult, generate_challenge_nonce, public_key_fingerprint,
-        relay::RelayCredential, verify_ed25519_challenge,
+        relay::{RelayAccess, RelayCredential, RelayLease},
+        verify_ed25519_challenge,
     },
     state::{ConnectedClient, GatewayState},
 };
@@ -92,7 +93,7 @@ pub async fn handle_connection(
     let (ws_tx, mut ws_rx) = socket.split();
     let (client_tx, client_rx) = mpsc::channel::<String>(512);
     let (revoke_tx, revoke_rx) = tokio::sync::oneshot::channel();
-    let mut write_handle = tokio::spawn(grants::write_frames(ws_tx, client_rx, revoke_rx));
+    let write_handle = tokio::spawn(grants::write_frames(ws_tx, client_rx, revoke_rx));
     let (header_identity, key_id) = header_identity.unzip();
     let mut credential = key_id.flatten().map(RelayCredential::Operator);
 
@@ -177,6 +178,10 @@ pub async fn handle_connection(
     //   - TCP source IP loopback check
     //
     // See CVE-2026-25253 for the analogous OpenClaw vulnerability.
+    if grants::relay_on_loopback(&state, header_identity.as_ref(), &params).await {
+        graceful_writer_shutdown(client_tx, write_handle).await;
+        return;
+    }
     let mut authenticated = header_identity.is_some();
     // Scopes from API key verification (if any).
     // When authenticated via HTTP header (cookie/bearer), scopes come from
@@ -767,36 +772,31 @@ pub async fn handle_connection(
         }
     }
 
-    let lease = match (&state.pairing_store, credential) {
-        (Some(store), Some(credential)) => match store.relay_lease(credential).await {
+    let lease = match credential {
+        Some(credential) => match RelayLease::classify(
+            state.pairing_store.as_deref(),
+            state.credential_store.as_deref(),
+            credential,
+        )
+        .await
+        {
             Ok(lease) => lease,
             Err(_) => {
                 authenticated = false;
                 None
             },
         },
-        _ => None,
+        None => None,
     };
     if !authenticated {
         let setup_complete = state
             .credential_store
             .as_ref()
             .is_some_and(|store| store.is_setup_complete());
-        let has_api_key = params
-            .auth
-            .as_ref()
-            .and_then(|auth| auth.api_key.as_ref())
-            .is_some();
-        let has_password = params
-            .auth
-            .as_ref()
-            .and_then(|auth| auth.password.as_ref())
-            .is_some();
-        let has_token = params
-            .auth
-            .as_ref()
-            .and_then(|auth| auth.token.as_ref())
-            .is_some();
+        let auth = params.auth.as_ref();
+        let has_api_key = auth.is_some_and(|a| a.api_key.is_some());
+        let has_password = auth.is_some_and(|a| a.password.is_some());
+        let has_token = auth.is_some_and(|a| a.token.is_some());
         warn!(
             conn_id = %conn_id,
             is_local,
@@ -837,6 +837,20 @@ pub async fn handle_connection(
             graceful_writer_shutdown(client_tx, write_handle).await;
             return;
         },
+    };
+
+    let relay = if let Some(lease) = lease {
+        let Some(access) = api_key_scopes
+            .as_deref()
+            .and_then(RelayAccess::from_scopes)
+            .filter(|_| device_authenticated || role == roles::OPERATOR)
+        else {
+            graceful_writer_shutdown(client_tx, write_handle).await;
+            return;
+        };
+        Some((lease, access))
+    } else {
+        None
     };
 
     // Determine scopes based on auth method.
@@ -897,9 +911,13 @@ pub async fn handle_connection(
             host: Some(state.hostname.clone()),
             conn_id: conn_id.clone(),
         },
-        features: Features {
-            methods: methods.method_names(),
-            events: KNOWN_EVENTS.iter().map(|s| (*s).into()).collect(),
+        features: if let Some((_, access)) = &relay {
+            crate::relay::socket::features(*access, device_authenticated)
+        } else {
+            Features {
+                methods: methods.method_names(),
+                events: KNOWN_EVENTS.iter().map(|s| (*s).into()).collect(),
+            }
         },
         snapshot: serde_json::json!({}),
         canvas_host_url: None,
@@ -931,7 +949,8 @@ pub async fn handle_connection(
     // Auto-persist browser timezone to USER.md on first connect (one-time).
     // Runs in spawn_blocking because discover_and_load / resolve_user_profile
     // do synchronous file I/O that must not block the async WS task.
-    if let Some(ref tz_str) = browser_timezone
+    if relay.is_none()
+        && let Some(ref tz_str) = browser_timezone
         && let Ok(tz) = tz_str.parse::<chrono_tz::Tz>()
     {
         let tz_conn_id = conn_id.clone();
@@ -978,6 +997,21 @@ pub async fn handle_connection(
         joined_channels: std::collections::HashSet::new(),
         negotiated_protocol: PROTOCOL_VERSION,
     };
+    if let Some((lease, access)) = relay {
+        grants::run(
+            &state,
+            client,
+            &mut ws_rx,
+            lease,
+            access,
+            device_authenticated,
+            revoke_tx,
+            write_handle,
+        )
+        .await;
+        state.remove_client(&conn_id).await;
+        return;
+    }
     state.register_client(client).await;
 
     #[cfg(feature = "metrics")]
@@ -1071,24 +1105,7 @@ pub async fn handle_connection(
 
     // ── Message loop ─────────────────────────────────────────────────────
 
-    let revoked = grants::wait_for_revoke(lease);
-    tokio::pin!(revoked);
-    loop {
-        let msg = tokio::select! {
-            biased;
-            confirmed = &mut revoked => {
-                if confirmed {
-                    let _ = revoke_tx.send(());
-                    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), &mut write_handle).await;
-                }
-                write_handle.abort();
-                break;
-            }
-            frame = ws_rx.next() => match frame {
-                Some(msg) => msg,
-                None => break,
-            },
-        };
+    while let Some(msg) = ws_rx.next().await {
         let text = match msg {
             Ok(Message::Text(t)) => t.to_string(),
             Ok(Message::Close(_)) => break,

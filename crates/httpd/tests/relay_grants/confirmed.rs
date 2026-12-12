@@ -221,7 +221,7 @@ pub(crate) async fn exercise(binary: &Path) {
         assert!(operator == bearer.expose_secret());
         let proxy = ([127, 0, 0, 1], port).into();
         let auth = json!({"api_key": operator});
-        let (ios, android) = tokio::join!(
+        let (mut ios, mut android) = tokio::join!(
             connect_as(
                 proxy,
                 Some(operator),
@@ -236,6 +236,12 @@ pub(crate) async fn exercise(binary: &Path) {
                 true,
                 Some(("android", &scopes))
             ),
+        );
+        crate::permissions::deny(&mut ios, "channels.senders.list", json!({})).await;
+        crate::permissions::deny(&mut android, "nodes.set_session", json!({"key":session})).await;
+        assert_eq!(
+            crate::permissions::rpc(proxy, operator, "health").await["ok"],
+            true
         );
         db.pairing.revoke_token(&peer.device_id()).await.unwrap();
         tokio::join!(expect_revoked(ios), expect_revoked(android));
