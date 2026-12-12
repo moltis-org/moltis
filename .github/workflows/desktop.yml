@@ -6,6 +6,8 @@ on:
     branches: [main]
     paths:
       - "apps/desktop/**"
+      - "apps/virtual-mac/**"
+      - "apps/guest-capacity/**"
       - "scripts/package-desktop-*.sh"
       - "scripts/*-desktop-dmg.sh"
       - "crates/client/**"
@@ -15,6 +17,8 @@ on:
   pull_request:
     paths:
       - "apps/desktop/**"
+      - "apps/virtual-mac/**"
+      - "apps/guest-capacity/**"
       - "scripts/package-desktop-*.sh"
       - "scripts/*-desktop-dmg.sh"
       - "crates/client/**"

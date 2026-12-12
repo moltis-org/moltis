@@ -21,6 +21,8 @@
 #   DESKTOP_TARGET          one cargo target triple (default: host); ignored
 #                           with DESKTOP_UNIVERSAL
 #   DESKTOP_APP_ONLY=1     skip DMG creation (release CI staples the app first)
+#   DESKTOP_GUEST_MEDIA=1  diagnostic arm64 All-in-One builds only. Requires
+#                           the guest agent scripts and ad hoc signing.
 #   DESKTOP_DAEMON=0        leave the daemon out (local mode only; the app then
 #                           needs `moltis` on PATH)
 #   DESKTOP_DAEMON_BIN      ship this moltis binary instead of building one
@@ -37,6 +39,12 @@ VERSION="${MOLTIS_VERSION:-0.1.0}"
 MODE="${DESKTOP_MODE:-local}"
 ICONS="$ROOT/apps/macos/Assets.xcassets/AppIcon.appiconset"
 DAEMON_ENTITLEMENTS="$ROOT/apps/desktop/daemon.entitlements"
+
+if [[ "${DESKTOP_GUEST_MEDIA:-0}" == 1 ]] &&
+   [[ "$MODE" != local || "${DESKTOP_DAEMON:-1}" == 0 || -n "${DESKTOP_SIGN_IDENTITY:-}" ]]; then
+  echo "Guest setup media requires an ad hoc All-in-One build with its daemon" >&2
+  exit 1
+fi
 
 case "$MODE" in
   local)
@@ -185,6 +193,9 @@ fi
 if [[ -f "$APP/Contents/MacOS/moltis" ]]; then
   codesign "${sign_args[@]}" --entitlements "$DAEMON_ENTITLEMENTS" \
     "$APP/Contents/MacOS/moltis"
+fi
+if [[ -n "$daemon" ]]; then
+  "$ROOT/scripts/package-desktop-vm-helper.sh" "$APP"
 fi
 codesign "${sign_args[@]}" "$APP"
 codesign --verify --strict --deep "$APP"
