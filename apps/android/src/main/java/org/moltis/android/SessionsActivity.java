@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -166,6 +167,7 @@ public final class SessionsActivity extends Activity {
                 if (token.isEmpty()) throw new IllegalArgumentException("Enter the server API key");
                 String id = byAddress.getOrDefault(origin, UUID.randomUUID().toString());
                 secrets.save(id, token);
+                if (servers.contains(id)) alerts.forget(id);
                 servers.edit().putString(id, origin).apply();
                 key.setText("");
                 select(id);
@@ -330,7 +332,8 @@ public final class SessionsActivity extends Activity {
                 public void history(String text) { history.setText(text); }
                 public void approvals(Map<String, String> commands) {
                     approvals.removeAllViews();
-                    if (!commands.isEmpty()) alerts.post(serverId, session, commands.keySet().iterator().next(), true);
+                    if (commands.isEmpty()) alerts.clearApproval(serverId, session);
+                    else alerts.post(serverId, session, commands.keySet().iterator().next(), true);
                     SessionSocket owner = socket;
                     commands.forEach((id, command) -> {
                         label(approvals, command);
@@ -368,7 +371,10 @@ public final class SessionsActivity extends Activity {
 
     private void showChat(JSONObject event) {
         String run = event.optString("runId");
-        if ("final".equals(event.optString("state"))) alerts.post(serverId, session, run, false);
+        // Direct tool turns can finish with an empty final event after a denial.
+        if ("final".equals(event.optString("state")) && !event.optString("text", "").trim().isEmpty()) {
+            alerts.post(serverId, session, run, false);
+        }
         switch (event.optString("state")) {
             case "thinking":
                 liveRun = run;
@@ -392,6 +398,9 @@ public final class SessionsActivity extends Activity {
     @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(code, permissions, results);
         if (code == 2 && serverId != null && notifications != null) {
+            if (results.length == 1 && results[0] == PackageManager.PERMISSION_GRANTED) {
+                alerts.enable(serverId);
+            } else alerts.forget(serverId);
             notifications.setChecked(alerts.enabled(serverId));
             if (!notifications.isChecked()) status.setText("Notifications are disabled in Android settings");
         }

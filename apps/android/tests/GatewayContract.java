@@ -13,6 +13,11 @@ public final class GatewayContract {
         AlertRoute first = new AlertRoute(java.util.UUID.randomUUID().toString(), key);
         AlertRoute other = new AlertRoute(java.util.UUID.randomUUID().toString(), key);
         AlertRoute newer = new AlertRoute(first.serverId, "main");
+        if (!AlertRoute.targets(first.saved(), first.serverId, key)
+                || AlertRoute.targets(first.saved(), other.serverId, key)
+                || AlertRoute.targets(first.saved(), first.serverId, "main")
+                || AlertRoute.targets(null, first.serverId, key))
+            throw new AssertionError("Approval cancellation crossed the active route");
         if (!key.equals(AlertRoute.resolve(first.saved(), first.serverId, first.ticket).session)
                 || AlertRoute.resolve(first.saved(), other.serverId, first.ticket) != null
                 || AlertRoute.resolve(first.saved(), first.serverId, other.ticket) != null

@@ -28,4 +28,10 @@ final class AlertRoute {
         if (!saved.startsWith(prefix) || saved.length() == prefix.length()) return null;
         return new AlertRoute(serverId, saved.substring(prefix.length()), ticket);
     }
+
+    static boolean targets(String saved, String serverId, String session) {
+        if (saved == null || saved.length() <= 36) return false;
+        AlertRoute route = resolve(saved, serverId, saved.substring(0, 36));
+        return route != null && route.session.equals(session);
+    }
 }

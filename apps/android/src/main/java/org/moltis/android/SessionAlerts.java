@@ -32,16 +32,29 @@ final class SessionAlerts {
     }
 
     void enable(String id) {
-        preferences.edit().putBoolean("enabled." + id, true).apply();
         if (Build.VERSION.SDK_INT >= 33 && activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED) {
             activity.requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 2);
+            return;
         }
+        preferences.edit().putBoolean("enabled." + id, true).apply();
     }
 
     void forget(String id) {
-        preferences.edit().remove("enabled." + id).remove("route." + id).remove("event." + id).apply();
+        preferences.edit().remove("enabled." + id).apply();
+        clear(id);
+    }
+
+    private void clear(String id) {
+        preferences.edit().remove("route." + id).remove("event." + id).apply();
         manager.cancel(id, 1);
+    }
+
+    void clearApproval(String id, String session) {
+        if (preferences.getString("event." + id, "").startsWith("approval/")
+                && AlertRoute.targets(preferences.getString("route." + id, null), id, session)) {
+            clear(id);
+        }
     }
 
     void post(String id, String session, String eventId, boolean approval) {

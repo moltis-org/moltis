@@ -13,7 +13,7 @@ Select a session or tap **New conversation**. The conversation shows the owning 
 
 The open conversation receives token deltas over the authenticated `/ws/chat` socket. **Stop** targets that session. When a command requires a decision, the app shows its command text with **Allow once** and **Deny**. Only pending requests for the open session appear.
 
-On the **Sessions** screen, enable **Notify about replies and approvals while connected** for each server you want alerts from. Allow notifications when Android asks. Each server keeps one alert, with no command or message text. Tap it to reopen that server and conversation. Android asks before discarding a draft from another conversation. Alerts rely on the open conversation's live connection, which closes when the app stops. Background push delivery is pending.
+On the **Sessions** screen, enable **Notify about replies and approvals while connected** for each server you want alerts from. Allow notifications when Android asks. Each server keeps one alert, with no command or message text. Tap it to reopen that server and conversation. Android asks before discarding a draft from another conversation. While connected, the app dismisses an approval alert when another client resolves the request. Replacing a key resets that server's opt-in. The connection closes when the app stops. Previously delivered notifications can still reopen the app. Background push delivery is pending.
 
 After a network interruption or gateway restart, Android reconnects, reopens the saved session and reloads its transcript and pending approvals. If the connection drops during a send, check the recovered history before sending the message again. While connected, Android rechecks the key every 15 seconds on a separate authenticated request. A rejected key clears the saved credential and alerts for that server. Enter a replacement key in **Servers**. Direct access requires a reachable HTTPS gateway. In-app relay enrollment is pending.
 
@@ -48,4 +48,16 @@ python3 "$RELAY_CHECKOUT/scripts/relay-smoke/run.py" --sheprd "$SHEPRD" \
   -Dorg.gradle.jvmargs=-Xmx768m -PandroidRuntimeJar="$ANDROID_FRAMEWORK_JAR" -PrelayFixture gatewayContract
 ```
 
-The client begins without a gateway address, session or credential. It confirms the six-digit code, checks the host fingerprint, verifies replay rejection and denies a real approval. The fixture then restarts the gateway and revokes the device while the client checks transcript recovery, connection loss and failed redial. The fixture supplies the encrypted transport and host controls.
+The client begins without a gateway address, session or credential. It confirms the six-digit code, checks the host fingerprint, verifies replay rejection and denies a real approval. It uploads a text file and verifies that the original chat socket still responds. The fixture then restarts the gateway and revokes the device while the client checks transcript recovery, connection loss and failed redial. The fixture supplies the encrypted transport and host controls.
+
+## Android device smoke test
+
+Use a disposable Android 15 emulator named `moltis-qa-*` with the English system UI, hardware keyboard enabled, soft keyboard hidden and no existing Moltis installation. Set `ANDROID_SERIAL` to its `emulator-<port>` serial. The test requires `adb`, OpenSSL, a cached Android build toolchain and `moltis` on PATH. Run from the repository root.
+
+```sh
+fixture=$(mktemp -d)
+python3 apps/android/tests/device_smoke.py "$fixture/test" --prepare gradle
+python3 apps/android/tests/device_smoke.py "$fixture/test" --serial "$ANDROID_SERIAL"
+```
+
+Preparation builds a temporary copy of the debug app that trusts only the test gateway's short-lived TLS certificate. The regular APK and emulator trust store stay unchanged. The test uses two isolated gateways with the same session key. It drives the actual permission dialog, saves both servers, restarts the app and gateway, then taps a notification after the app process exits. It checks that the correct transcript opens, that remote denial withdraws the alert and that revoking one credential preserves the other server. The runner uninstalls its app and stops both gateways. Discard the temporary directory, including its test key, and the emulator after testing.
