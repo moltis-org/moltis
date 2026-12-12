@@ -82,6 +82,7 @@ final class PairedRelayTests: XCTestCase {
         XCTAssertEqual(chat.messages.map(\.role), before.map(\.role))
         XCTAssertEqual(chat.messages.map(\.text), before.map(\.text))
         XCTAssertEqual(chat.messages.map(\.runID), before.map(\.runID))
+        XCTAssertEqual(chat.messages.map(\.attachments), before.map(\.attachments))
         XCTAssertEqual(chat.messages.filter { $0.attachments == ["proof.txt"] }.count, 1)
         let outputSurvived = try await hasOutput(connection, key: key)
         XCTAssertTrue(outputSurvived)
@@ -92,6 +93,10 @@ final class PairedRelayTests: XCTestCase {
     ) async throws {
         let chat = connection.chatStore
         let key = chat.currentSessionKey
+        // The last chat.history RPC just succeeded. Require that socket to still be live.
+        guard connection.state.isConnected, chat.sessionReady, await connection.wsClient.connectedServer != nil else {
+            return XCTFail("Lost the operator socket before revocation")
+        }
         try await control("revoke")
         try await waitUntil("active socket closure", seconds: 5) {
             !connection.state.isConnected && !chat.sessionReady
