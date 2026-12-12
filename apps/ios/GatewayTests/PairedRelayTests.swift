@@ -9,24 +9,6 @@ final class PairedRelayTests: XCTestCase {
     private let env = ProcessInfo.processInfo.environment
     private let controller = URLSession(configuration: .ephemeral, delegate: RejectRedirect(), delegateQueue: nil)
 
-    fileprivate enum Fixture {
-        case restricted, packagedOperator
-
-        func accepts(_ mode: String?) -> Bool {
-            switch self {
-            case .restricted: return mode == "scoped"
-            case .packagedOperator: return mode == "local" || mode == "hosted"
-            }
-        }
-    }
-
-    func testEnrollmentRequiresExplicitFixtureMode() {
-        for mode in [nil, "", "unknown", "local", "hosted", "scoped"] {
-            XCTAssertEqual(Fixture.restricted.accepts(mode), mode == "scoped")
-            XCTAssertEqual(Fixture.packagedOperator.accepts(mode), mode == "local" || mode == "hosted")
-        }
-    }
-
     func testConfirmedGrantApprovalReconnectAndRevocation() async throws {
         try await exercise(.restricted)
     }
@@ -35,7 +17,7 @@ final class PairedRelayTests: XCTestCase {
         try await exercise(.packagedOperator)
     }
 
-    private func exercise(_ fixture: Fixture) async throws {
+    private func exercise(_ fixture: RelayFixture) async throws {
         #if !targetEnvironment(simulator)
         throw URLError(.unsupportedURL)
         #endif
@@ -155,7 +137,7 @@ private extension PairedRelayTests {
 
     func revoke(
         _ connection: ConnectionStore, server: ServerConnection, selection: SavedSessionSelection,
-        grant: Grant, fixture: Fixture
+        grant: Grant, fixture: RelayFixture
     ) async throws {
         let chat = connection.chatStore
         let key = chat.currentSessionKey
@@ -291,6 +273,16 @@ private extension PairedRelayTests {
         try await checkNotification(.approval, route: route, eventID: approval.id, delivered: false)
         XCTAssertNil(connection.approvals.errorMessage)
         XCTAssertTrue(connection.approvals.requests.isEmpty)
+
+        // Recreate a delivered alert left behind when resolution happened on another client.
+        let server = try XCTUnwrap(connection.server)
+        connection.approvals.select(nil)
+        SessionNotifications.post(.approval, server: server, key: key, eventID: approval.id)
+        try await checkNotification(.approval, route: route, eventID: approval.id)
+        connection.approvals.select(key, serverID: server.id)
+        await connection.approvals.refresh()
+        XCTAssertNil(connection.approvals.errorMessage)
+        try await checkNotification(.approval, route: route, eventID: approval.id, delivered: false)
     }
 
     func checkNotification(

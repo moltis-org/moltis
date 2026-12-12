@@ -54,6 +54,25 @@ final class SessionTests: XCTestCase {
         XCTAssertNotEqual(approval.identifier, other.identifier)
     }
 
+    func testApprovalCleanupAfterReconnectNeedsNoPriorRequestsAndStaysInSession() {
+        let host = UUID()
+        let key = "session:one/two"
+        let resolved = SessionAlert.identifier(serverID: host, key: key, kind: .approval, eventID: "done:1")
+        let pending = SessionAlert.identifier(serverID: host, key: key, kind: .approval, eventID: "open")
+        let alerts: Set<String> = [
+            resolved, pending,
+            SessionAlert.identifier(serverID: host, key: key, kind: .reply, eventID: "done:1"),
+            SessionAlert.identifier(serverID: UUID(), key: key, kind: .approval, eventID: "done:1"),
+            SessionAlert.identifier(serverID: host, key: "session:one", kind: .approval, eventID: "done:1")
+        ]
+        XCTAssertEqual(SessionAlert.resolvedApprovals(
+            in: alerts, serverID: host, key: key, pendingIDs: ["open"]
+        ), [resolved])
+        XCTAssertEqual(SessionAlert.resolvedApprovals(
+            in: alerts, serverID: host, key: key, pendingIDs: []
+        ), [resolved, pending])
+    }
+
     func testDuplicateRunEchoIsSuppressedButIdenticalTurnsSurvive() throws {
         let connection = ConnectionStore()
         let chat = connection.chatStore

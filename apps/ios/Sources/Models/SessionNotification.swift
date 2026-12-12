@@ -41,6 +41,14 @@ enum SessionAlert: String {
         let session = Data(key.utf8).base64EncodedString()
         return [serverID.uuidString, kind.rawValue, session, eventID].joined(separator: ":")
     }
+
+    static func resolvedApprovals(
+        in alerts: Set<String>, serverID: UUID, key: String, pendingIDs: [String]
+    ) -> Set<String> {
+        let prefix = identifier(serverID: serverID, key: key, kind: .approval, eventID: "")
+        let pending = Set(pendingIDs.map { prefix + $0 })
+        return alerts.filter { $0.hasPrefix(prefix) && !pending.contains($0) }
+    }
 }
 
 @MainActor
@@ -89,12 +97,20 @@ final class SessionNotifications: NSObject, UIApplicationDelegate, UNUserNotific
         remove([identifier])
     }
 
+    private static func requests() async -> [UNNotificationRequest] {
+        let center = UNUserNotificationCenter.current()
+        let pending = await center.pendingNotificationRequests()
+        let delivered = await center.deliveredNotifications().map(\.request)
+        return pending + delivered
+    }
+
+    static func identifiers() async -> Set<String> {
+        await Set(requests().map(\.identifier))
+    }
+
     static func clear(serverID: UUID? = nil) {
         Task {
-            let center = UNUserNotificationCenter.current()
-            let delivered = await center.deliveredNotifications().map(\.request)
-            let pending = await center.pendingNotificationRequests()
-            let identifiers = (delivered + pending).compactMap { request -> String? in
+            let identifiers = await requests().compactMap { request -> String? in
                 guard let route = SessionRoute(userInfo: request.content.userInfo),
                       serverID == nil || route.serverID == serverID else { return nil }
                 return request.identifier
@@ -103,7 +119,8 @@ final class SessionNotifications: NSObject, UIApplicationDelegate, UNUserNotific
         }
     }
 
-    private static func remove(_ identifiers: [String]) {
+    static func remove(_ identifiers: [String]) {
+        guard !identifiers.isEmpty else { return }
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: identifiers)
         center.removeDeliveredNotifications(withIdentifiers: identifiers)

@@ -46,6 +46,10 @@ final class ApprovalStore: ObservableObject {
         do {
             let hello = await client.connectedServer
             guard refreshID == revision, hello?.auth?.permitsApprovals == true else { return }
+            // Capture before the RPC so a new alert cannot be erased by an older pending list.
+            // The system keeps delivered alerts across reconnects even when select resets requests.
+            let alerts = await SessionNotifications.identifiers()
+            guard refreshID == revision else { return }
             let response = try await client.send(
                 method: "exec.approval.request", params: ["sessionKey": AnyCodable(key)]
             )
@@ -55,9 +59,10 @@ final class ApprovalStore: ObservableObject {
             guard refreshID == revision else { return }
             let current = pending.requests.filter { $0.sessionKey == key }
             if let serverID {
-                for old in requests where !current.contains(old) {
-                    SessionNotifications.clearApproval(serverID: serverID, key: old.sessionKey, requestID: old.id)
-                }
+                let resolved = SessionAlert.resolvedApprovals(
+                    in: alerts, serverID: serverID, key: key, pendingIDs: current.map(\.id)
+                )
+                SessionNotifications.remove(Array(resolved))
             }
             requests = current
             errorMessage = nil

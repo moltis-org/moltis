@@ -57,6 +57,8 @@ Each document upload gets a fresh storage name. Small PNG, JPEG, GIF, WebP, HEIC
 
 For approval testing, have the host create a pending command in the selected session. A scoped request or resolution signal contains only the session key and request ID. The app refreshes the pending list to obtain the command. The older proof-v5 test uses an ordinary key and a slash command. Restricted grants disallow that command, so the older test cannot establish restricted approval delivery.
 
+When reconnecting or reopening a conversation, iOS checks its delivered and pending approval alerts against the current host list. It removes resolved approvals for that conversation and leaves replies and other conversations alone.
+
 ## Lock Screen privacy
 
 Live Activities display fixed progress labels and timing. Prompt text, agent names, tool arguments and file names stay out of the ActivityKit payload. Switching sessions, disconnecting from a server or disabling Live Activities dismisses the active turn.
