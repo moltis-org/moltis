@@ -7,7 +7,10 @@ private enum Phase: String, Encodable {
 }
 
 private struct Status: Encodable {
-    let supervisorID: UUID
+    let supervisorID: UUID?
+    let restoreReady: Bool?
+    let restoreError: String?
+    let diskReadiness: GuestDiskReadiness?
     let bootID: UUID?
     let phase: Phase
     let installed: Bool
@@ -24,7 +27,7 @@ private struct Status: Encodable {
 
 // All lifecycle requests and VZ callbacks are serialized on the main queue.
 final class Supervisor: NSObject, VZVirtualMachineDelegate {
-    private let id = UUID()
+    private let id: UUID?
     let session: GuestSession
     private let guest: GuestBundle
     private let staging: GuestBundle
@@ -39,7 +42,8 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
     private var console: SetupConsole?
     private var installerAttached = false
 
-    init(root: URL, resources: Resources, restoreImage: URL?) throws {
+    init(root: URL, resources: Resources, restoreImage: URL?, id: UUID?) throws {
+        self.id = id
         session = try GuestSession(root: root, memory: resources.memory)
         guest = GuestBundle(folder: root.appendingPathComponent("guest"))
         staging = GuestBundle(folder: root.appendingPathComponent("guest.installing"))
@@ -52,9 +56,18 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
     private var inputUncertain = false
 
     func dispatch(_ command: String, reply: @escaping (Data) -> Void) {
-        guard let request = try? JSONDecoder().decode(SessionCommand.self, from: Data(command.utf8)),
-              ["agentInput", "humanInput", "observe", "agentTool"].contains(request.action) else {
-            reply(handle(command))
+        let decoded = try? JSONDecoder().decode(SessionCommand.self, from: Data(command.utf8))
+        let action = decoded?.action ?? command
+        if (action == "status" || action == "install"), idle, !installed,
+           (decoded?.session == session.id || (!session.managed && decoded == nil)) {
+            ValidatedRestore.inspect(restoreImage, resources: resources) { result in
+                reply(self.handle(action, request: decoded, restore: result))
+            }
+            return
+        }
+        guard let request = decoded,
+              ["agentInput", "humanInput", "observe", "agentTool"].contains(action) else {
+            reply(handle(action, request: decoded))
             return
         }
         do {
@@ -71,7 +84,7 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
             }
             let mutating = ![.screenshot, .hello].contains(input.op)
             if request.action == "agentTool" {
-                guard let bootID, let leaseID = session.lease?.reservation.leaseID,
+                guard let id, let bootID, let leaseID = session.lease?.reservation.leaseID,
                       ToolBinding(supervisorID: id, bootID: bootID, leaseID: leaseID, generation: session.generation)
                         .permits(request, owner: session.owner, uncertain: inputUncertain)
                 else { throw HelperError("Guest tool authorization expired") }
@@ -97,38 +110,47 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
         (try? JSONEncoder().encode(["requestError": error.localizedDescription])) ?? Data()
     }
 
-    private func handle(_ command: String) -> Data {
+    private func handle(_ action: String, request: SessionCommand?,
+                        restore: Result<ValidatedRestore, HelperError>? = nil) -> Data {
+        var disk: GuestDiskReadiness?
+        var restoreError: String?
+        if case let .failure(error) = restore { restoreError = error.message }
         var requestError: String?
         var waitReason: String?
-        let request = try? JSONDecoder().decode(SessionCommand.self, from: Data(command.utf8))
         do {
             if session.managed || request != nil {
                 guard request?.session == session.id else {
                     return Data(#"{"requestError":"Guest belongs to a different session"}"#.utf8)
                 }
             }
-            switch request?.action ?? command {
-            case "status": break
+            if let expected = request?.generation, ["shutdown", "poweroff", "cancelInstall"].contains(action) {
+                guard session.lease != nil, session.generation == expected else {
+                    throw HelperError("Stale guest control generation")
+                }
+            }
+            switch action {
+            case "status":
+                if idle {
+                    do { disk = try session.readiness(for: installed ? .boot : .install) }
+                    catch { throw GuestWaitReason.diskCapacityUnknown }
+                    if let disk, !disk.ready { waitReason = GuestWaitReason.disk(disk).code }
+                }
             case "install":
                 guard !installed else { throw HelperError("Guest already installed") }
-                guard let restoreImage else { throw HelperError("Supply a local IPSW when starting the helper") }
                 try requireIdle()
-                try session.reserve()
+                guard let restore else { throw HelperError("Missing restore validation") }
+                let media = try restore.get()
+                try session.reserve(.install)
                 phase = .installing
                 failure = nil
-                VZMacOSRestoreImage.load(from: restoreImage) { result in
-                    DispatchQueue.main.async {
-                        do { try self.install(try result.get(), from: restoreImage) }
-                        catch { self.fail(error) }
-                    }
-                }
+                do { try install(media) } catch { fail(error) }
             case "cancelInstall":
                 guard phase == .installing, let installer else { throw HelperError("No active restore to cancel") }
                 installer.progress.cancel()
             case "boot":
                 try requireIdle()
                 guard installed else { throw HelperError("Install the guest before booting") }
-                try session.reserve()
+                try session.reserve(.boot)
                 let machine: VZVirtualMachine
                 do {
                     let media = try InstallerMedia.device()
@@ -195,19 +217,14 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
             default: throw HelperError("Unknown supervisor command")
             }
         } catch let reason as GuestWaitReason {
-            switch reason {
-            case .sessionBusy: waitReason = "sessionBusy"
-            case .guestBusy: waitReason = "guestBusy"
-            case .macSlotsFull: waitReason = "macSlotsFull"
-            case .macCapacityUnknown: waitReason = "macCapacityUnknown"
-            case .noCompatibleGuest: waitReason = "noCompatibleGuest"
-            case let .memory(required, available):
-                waitReason = "memory"
-                requestError = "Guest requires \(required) bytes; \(available) available"
-            }
-            requestError = requestError ?? waitReason
+            waitReason = reason.code
+            requestError = reason.message(for: session.request)
+            if case let .disk(status) = reason { disk = status }
         } catch { requestError = error.localizedDescription }
-        let status = Status(supervisorID: id, bootID: bootID, phase: phase, installed: installed,
+        let ready = idle && action == "status" ? (restore != nil && restoreError == nil) : nil
+        let status = Status(supervisorID: id, restoreReady: ready,
+                            restoreError: restoreError, diskReadiness: disk,
+                            bootID: bootID, phase: phase, installed: installed,
                             installerAttached: installerAttached, setupOpen: console != nil,
                             installationProgress: installer?.progress.fractionCompleted,
                             lastError: failure, requestError: requestError,
@@ -217,24 +234,24 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
         catch { return Data(#"{"requestError":"Unable to encode supervisor state"}"#.utf8) }
     }
 
+    private var idle: Bool { [.stopped, .failed, .waitingForMacSlot].contains(phase) }
+
     private func requireIdle() throws {
-        guard [.stopped, .failed, .waitingForMacSlot].contains(phase) else {
+        guard idle else {
             throw HelperError("Guest is \(phase.rawValue)")
         }
     }
 
-    private func install(_ image: VZMacOSRestoreImage, from url: URL) throws {
-        guard let requirements = image.mostFeaturefulSupportedConfiguration else {
-            throw HelperError("Restore image is incompatible with this host")
-        }
+    private func install(_ media: ValidatedRestore) throws {
+        guard media.unchanged else { throw HelperError("Restore image changed during admission") }
         let fm = FileManager.default
         // The final directory only appears after a successful install. A retry
         // can discard the previous incomplete installation without touching it.
         if fm.fileExists(atPath: staging.folder.path) { try fm.removeItem(at: staging.folder) }
-        try staging.prepare(for: requirements, resources: resources)
+        try staging.prepare(for: media.requirements, resources: resources)
         let machine = try staging.machine(resources: resources)
         vm = machine
-        let installer = VZMacOSInstaller(virtualMachine: machine, restoringFromImageAt: url)
+        let installer = VZMacOSInstaller(virtualMachine: machine, restoringFromImageAt: media.url)
         self.installer = installer
         installer.install { result in
             self.installer = nil

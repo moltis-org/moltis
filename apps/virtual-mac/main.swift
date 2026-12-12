@@ -5,7 +5,7 @@ import Virtualization
 
 let usage = """
 Usage: moltis-virtual-mac setup ABSOLUTE_PRIVATE_DIR SESSION
-       moltis-virtual-mac serve ABSOLUTE_PRIVATE_DIR CPUS RAM_MIB DISK_GIB [ABSOLUTE_IPSW]
+       moltis-virtual-mac serve|preflight ABSOLUTE_PRIVATE_DIR CPUS RAM_MIB DISK_GIB [ABSOLUTE_IPSW]
        moltis-virtual-mac status|boot|install|cancelInstall|shutdown|poweroff|rpc ABSOLUTE_PRIVATE_DIR
 """
 
@@ -26,8 +26,10 @@ func run() throws {
     guard args.count >= 3 else { throw HelperError(usage) }
     umask(0o077)
     signal(SIGPIPE, SIG_IGN)
-    try enterPrivateDirectory(args[2])
-    if args[1] != "serve" {
+    let probe = args[1] == "preflight"
+    guard args[2].hasPrefix("/") else { throw HelperError(usage) }
+    if !probe || FileManager.default.fileExists(atPath: args[2]) { try enterPrivateDirectory(args[2]) }
+    if !probe && args[1] != "serve" {
         guard args.count == (args[1] == "setup" ? 4 : 3) else { throw HelperError(usage) }
         let command: String
         if args[1] == "setup" {
@@ -56,10 +58,20 @@ func run() throws {
           diskGiB > 0, diskGiB <= UInt64(Int64.max) >> 30 else { throw HelperError(usage) }
     let imagePath = args.count == 7 ? args[6] : nil
     guard imagePath?.hasPrefix("/") != false else { throw HelperError(usage) }
+    let root = URL(fileURLWithPath: probe ? args[2] : FileManager.default.currentDirectoryPath)
+    let supervisor = try Supervisor(root: root,
+                                    resources: Resources(cpus: cpus, memory: ramMiB << 20, disk: diskGiB << 30),
+                                    restoreImage: imagePath.map { URL(fileURLWithPath: $0) },
+                                    id: probe ? nil : UUID())
+    if probe {
+        let query = SessionCommand(session: supervisor.session.id, action: "status", generation: nil, input: nil)
+        supervisor.dispatch(String(decoding: try JSONEncoder().encode(query), as: UTF8.self)) { data in
+            FileHandle.standardOutput.write(data + Data([10]))
+            exit(EXIT_SUCCESS)
+        }
+        dispatchMain()
+    }
     let server = try ControlSocket()
-    let supervisor = try Supervisor(root: URL(fileURLWithPath: FileManager.default.currentDirectoryPath),
-                                resources: Resources(cpus: cpus, memory: ramMiB << 20, disk: diskGiB << 30),
-                                restoreImage: imagePath.map { URL(fileURLWithPath: $0) })
     server.listenForCommands(supervisor.dispatch)
     // The background service needs no AppKit event handling until the
     // explicit local setup command requests its first guest view.

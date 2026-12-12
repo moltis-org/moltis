@@ -11,12 +11,15 @@ public struct GuestCandidate: Codable {
     public let os: GuestOS
     public let capabilities: Set<String>
     public let memoryBytes: UInt64
+    public let disk: GuestDiskPlan?
 
-    public init(guestID: String, os: GuestOS, capabilities: Set<String>, memoryBytes: UInt64) {
+    public init(guestID: String, os: GuestOS, capabilities: Set<String>, memoryBytes: UInt64,
+                disk: GuestDiskPlan? = nil) {
         self.guestID = guestID
         self.os = os
         self.capabilities = capabilities
         self.memoryBytes = memoryBytes
+        self.disk = disk
     }
 }
 
@@ -50,18 +53,21 @@ public enum GuestWaitReason: Equatable, Error {
     case macSlotsFull
     case macCapacityUnknown
     case memory(requiredBytes: UInt64, availableBytes: UInt64)
+    case disk(GuestDiskReadiness)
+    case diskCapacityUnknown
 }
 
 public struct GuestReservation: Codable {
     public let leaseID: UUID
     public let request: GuestRequest
     public let guest: GuestCandidate
+    let diskCharges: [DiskCharge]?
 }
 
 enum Admission {
     static func select(_ request: GuestRequest, candidates: [GuestCandidate],
                        active: [GuestReservation], host: HostCapacity,
-                       headroom: UInt64) throws -> GuestCandidate {
+                       headroom: UInt64) throws -> GuestReservation {
         guard !active.contains(where: { $0.request.sessionID == request.sessionID }) else {
             throw GuestWaitReason.sessionBusy
         }
@@ -75,6 +81,7 @@ enum Admission {
 
         let macCount = active.filter { $0.guest.os == .macOS }.count
         var firstReason: GuestWaitReason?
+        var diskWait: GuestWaitReason?
         var smallestMemoryRequest: UInt64?
         for guest in candidates where (!request.requiresMac || guest.os == .macOS)
             && request.requiredCapabilities.isSubset(of: guest.capabilities) {
@@ -89,7 +96,17 @@ enum Admission {
             } else if guest.memoryBytes > remaining {
                 reason = .memory(requiredBytes: guest.memoryBytes, availableBytes: remaining)
             } else {
-                return guest
+                do {
+                    let assessment = try guest.disk?.assess(active: active)
+                    if let status = assessment?.readiness, !status.ready {
+                        throw GuestWaitReason.disk(status)
+                    }
+                    return GuestReservation(leaseID: UUID(), request: request, guest: guest,
+                                            diskCharges: assessment?.charges)
+                } catch let wait as GuestWaitReason {
+                    if diskWait == nil { diskWait = wait }
+                    continue
+                }
             }
             // RAM is actionable when a compatible, idle guest could otherwise start.
             if case let .memory(required, _) = reason {
@@ -98,6 +115,7 @@ enum Admission {
                 firstReason = reason
             }
         }
+        if let diskWait { throw diskWait }
         if let smallestMemoryRequest {
             throw GuestWaitReason.memory(requiredBytes: smallestMemoryRequest, availableBytes: remaining)
         }

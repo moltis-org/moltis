@@ -65,29 +65,76 @@ class SupervisorTests(unittest.TestCase):
         )
         self.assertNotEqual(duplicate.returncode, 0)
         self.assertIn("already supervised", duplicate.stderr)
-        self.assertEqual(json.loads(self.client("status").stdout), first)
+        self.assertEqual(json.loads(self.client("status").stdout)["supervisorID"], first["supervisorID"])
         for command in ["boot", "install", "shutdown", "poweroff", "unknown"]:
             result = self.client(command, check=False)
             self.assertNotEqual(result.returncode, 0)
             self.assertTrue(json.loads(result.stdout)["requestError"])
-        self.assertEqual(json.loads(self.client("status").stdout), first)
+        final = json.loads(self.client("status").stdout)
+        for key in ("phase", "installed", "setupOpen", "installerAttached", "supervisorID", "restoreReady"):
+            self.assertEqual(final[key], first[key])
+
+    def probe(self, directory, image):
+        result = subprocess.run(
+            [HELPER, "preflight", directory, "4", "8192", "64", image],
+            capture_output=True, text=True, check=True, timeout=14,
+            env=dict(self.env, MOLTIS_GUEST_SESSION="test-session"),
+        )
+        status = json.loads(result.stdout)
+        self.assertNotIn(str(self.root), result.stdout)
+        self.assertEqual(status["phase"], "stopped")
+        self.assertFalse(status["setupOpen"])
+        self.assertFalse(status["restoreReady"])
+        for key in ("leaseID", "bootID", "supervisorID"):
+            self.assertNotIn(key, status)
+        self.assertFalse((directory / "supervisor.sock").exists())
+        self.assertFalse((directory / "supervisor.lock").exists())
+        self.assertFalse(list((self.root / "guest-capacity").glob("*.lease")))
+        return status
+
+    def test_preflight_before_first_start_and_after_install(self):
+        directory = self.root / "virtual-mac" / "session"
+        image = directory.parent / "restore.ipsw"
+        status = self.probe(directory, image)
+        self.assertFalse(status["installed"])
+        self.assertFalse(directory.parent.exists())
+        self.assertIn("Stage", status["restoreError"])
+        disk = status["diskReadiness"]
+        self.assertEqual(disk["guestBytes"], 32 << 30)
+        self.assertEqual(disk["stagingBytes"], 10 << 30)
+        self.assertEqual(disk["restoreBytes"], 0)
+        self.assertEqual(disk["requiredBytes"], 42 << 30)
+        self.assertEqual(disk["ready"], disk["availableBytes"] >= disk["requiredBytes"])
+
+        directory.mkdir(mode=0o700, parents=True)
+        image.write_bytes(b"invalid")
+        self.assertIn("compatible", self.probe(directory, image)["restoreError"])
+        link = directory.parent / "link.ipsw"
+        link.symlink_to(image)
+        self.assertIn("Stage", self.probe(directory, link)["restoreError"])
+        (directory / "guest").mkdir()
+        status = self.probe(directory, image)
+        self.assertTrue(status["installed"])
+        self.assertNotIn("restoreError", status)
+        self.assertEqual(status["diskReadiness"]["requiredBytes"], 4 << 30)
 
     def test_invalid_restore_image_allows_retry(self):
         image = self.root / "invalid.ipsw"
         image.write_bytes(b"invalid")
-        self.launch(image)
+        status = self.launch(image)
+        self.assertFalse(status["restoreReady"])
+        self.assertIn("compatible", status["restoreError"])
         for _ in range(2):
-            response = self.client("install")
-            self.assertEqual(json.loads(response.stdout)["phase"], "installing")
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline:
-                state = json.loads(self.client("status").stdout)
-                if state["phase"] == "failed":
-                    break
-                time.sleep(0.02)
-            self.assertEqual(state["phase"], "failed")
-            self.assertTrue(state["lastError"])
+            response = self.client("install", check=False)
+            self.assertNotEqual(response.returncode, 0)
+            state = json.loads(response.stdout)
+            self.assertEqual(state["phase"], "stopped")
+            self.assertIn("compatible", state["requestError"])
             self.assertFalse(state["installed"])
+            self.assertFalse((self.root / "guest.installing").exists())
+            self.assertFalse(list((self.root / "guest-capacity").glob("*.lease")))
+        image.unlink()
+        self.assertIn("Stage", json.loads(self.client("status").stdout)["restoreError"])
 
     def test_managed_session_is_exclusive(self):
         self.env["MOLTIS_GUEST_SESSION"] = "first"
@@ -105,6 +152,10 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(json.loads(rpc("first", "status").stdout)["phase"], "stopped")
         for session, action in [("other", "status"), ("other", "install"), ("first", "takeControl")]:
             self.assertNotEqual(rpc(session, action).returncode, 0)
+        for action in ("cancelInstall", "shutdown", "poweroff"):
+            stale = rpc("first", action, generation="00000000-0000-0000-0000-000000000001")
+            self.assertNotEqual(stale.returncode, 0)
+            self.assertEqual(json.loads(stale.stdout)["requestError"], "Stale guest control generation")
         for op in ("hello", "screenshot", "click", "type", "key"):
             result = rpc("first", "agentTool", input={"op": op})
             self.assertNotEqual(result.returncode, 0)
