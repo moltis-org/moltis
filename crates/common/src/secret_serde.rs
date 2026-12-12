@@ -13,6 +13,20 @@ use secrecy::{ExposeSecret, Secret};
 /// Sentinel value used for redacted secret fields in API responses.
 pub const REDACTED: &str = "[REDACTED]";
 
+/// Keep an opaque provider configuration in zeroizing storage. There is no
+/// Debug or Serialize implementation that could reveal it in status or logs.
+pub struct SecretJson(Secret<String>);
+
+impl SecretJson {
+    pub fn new(value: &serde_json::Value) -> serde_json::Result<Self> {
+        Ok(Self(Secret::new(serde_json::to_string(value)?)))
+    }
+
+    pub fn expose(&self) -> serde_json::Result<serde_json::Value> {
+        serde_json::from_str(self.0.expose_secret())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Storage path (exposes raw value)
 // ---------------------------------------------------------------------------

@@ -38,7 +38,7 @@ pub(crate) async fn init_channels(
     let _ = data_dir;
 
     use moltis_channels::{
-        registry::{ChannelRegistry, RegistryOutboundRouter},
+        registry::{ChannelRegistry, RegistryOutboundRouter, StartupConfig},
         store::ChannelStore,
     };
 
@@ -191,7 +191,7 @@ pub(crate) async fn init_channels(
     // Collect all channel accounts to start (config + stored), then
     // spawn them concurrently so slow network calls (e.g. Telegram)
     // don't block startup sequentially.
-    let mut pending_starts: Vec<(String, String, serde_json::Value)> = Vec::new();
+    let mut pending_starts: Vec<(String, String, StartupConfig)> = Vec::new();
     let mut queued: HashSet<(String, String)> = HashSet::new();
 
     if start_accounts {
@@ -201,7 +201,11 @@ pub(crate) async fn init_channels(
         {
             let key = ("telephony".to_string(), account_id.clone());
             if registry.get("telephony").is_some() && queued.insert(key) {
-                pending_starts.push(("telephony".to_string(), account_id, account_config));
+                pending_starts.push((
+                    "telephony".to_string(),
+                    account_id,
+                    StartupConfig::File(account_config),
+                ));
             }
         }
 
@@ -221,7 +225,7 @@ pub(crate) async fn init_channels(
                     pending_starts.push((
                         channel_type.to_string(),
                         account_id.clone(),
-                        account_config.clone(),
+                        StartupConfig::File(account_config.clone()),
                     ));
                 }
             }
@@ -255,7 +259,11 @@ pub(crate) async fn init_channels(
                         "starting stored channel"
                     );
                     if queued.insert(key) {
-                        pending_starts.push((ch.channel_type, ch.account_id, ch.config));
+                        pending_starts.push((
+                            ch.channel_type,
+                            ch.account_id,
+                            StartupConfig::Stored(ch.config),
+                        ));
                     }
                 }
             },
@@ -273,7 +281,7 @@ pub(crate) async fn init_channels(
             let reg = Arc::clone(&registry);
             tokio::spawn(async move {
                 if let Err(e) = reg
-                    .start_account(&channel_type, &account_id, account_config)
+                    .start_account_from(&channel_type, &account_id, account_config)
                     .await
                 {
                     tracing::warn!(

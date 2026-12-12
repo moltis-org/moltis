@@ -1,3 +1,5 @@
+mod binding;
+
 use std::{
     collections::HashMap,
     sync::{Arc, RwLock as StdRwLock},
@@ -19,10 +21,16 @@ use crate::{
     store::{ChannelStore, StoredChannel},
 };
 
-use moltis_common::types::ReplyPayload;
+use moltis_common::{secret_serde::SecretJson, types::ReplyPayload};
 
 #[cfg(feature = "metrics")]
 use moltis_metrics::{channels as ch_metrics, gauge};
+
+/// File settings take precedence over a matching store row at startup.
+pub enum StartupConfig {
+    File(serde_json::Value),
+    Stored(serde_json::Value),
+}
 
 /// Production channel registry with O(1) account→plugin routing.
 ///
@@ -38,7 +46,7 @@ pub struct ChannelRegistry {
     /// channel_type -> plugin instance (behind async RwLock for start/stop)
     plugins: HashMap<String, Arc<RwLock<dyn ChannelPlugin>>>,
     /// account_id -> channel_type for O(1) outbound routing
-    account_index: StdRwLock<HashMap<String, String>>,
+    account_index: StdRwLock<HashMap<String, binding::AccountBinding>>,
 }
 
 impl Default for ChannelRegistry {
@@ -78,12 +86,22 @@ impl ChannelRegistry {
     }
 
     /// Start an account on the appropriate plugin and update the index.
-    #[instrument(skip(self, config), fields(channel_type, account_id))]
     pub async fn start_account(
         &self,
         channel_type: &str,
         account_id: &str,
         config: serde_json::Value,
+    ) -> Result<()> {
+        self.start_account_from(channel_type, account_id, StartupConfig::Stored(config))
+            .await
+    }
+
+    #[instrument(skip(self, config), fields(channel_type, account_id))]
+    pub async fn start_account_from(
+        &self,
+        channel_type: &str,
+        account_id: &str,
+        config: StartupConfig,
     ) -> Result<()> {
         let plugin = self
             .plugins
@@ -92,8 +110,15 @@ impl ChannelRegistry {
 
         let mut p = plugin.write().await;
         self.check_binding(channel_type, account_id)?;
+        let (config, recovery) = match config {
+            StartupConfig::File(value) => {
+                let recovery = SecretJson::new(&value)?;
+                (value, Some(recovery))
+            },
+            StartupConfig::Stored(value) => (value, None),
+        };
         p.start_account(account_id, config).await?;
-        self.index_account(account_id, channel_type);
+        self.bind_account(account_id, channel_type, recovery);
         Ok(())
     }
 
@@ -110,7 +135,7 @@ impl ChannelRegistry {
 
     /// Serialize the read, replacement and persistence under the plugin's lifecycle lock.
     /// Only a previously live account may be restarted on failure. Status snapshots
-    /// contain redacted secrets, so recovery must use the original stored config.
+    /// contain redacted secrets, so recovery must use the original input.
     #[instrument(skip_all, fields(channel_type = channel_type.as_str(), account_id))]
     pub async fn replace_account(
         &self,
@@ -126,18 +151,21 @@ impl ChannelRegistry {
         let mut plugin = plugin.write().await;
         self.check_binding(ct, account_id)?;
         let stored = store.get(ct, account_id).await?;
-        let config = edit(stored.as_ref().map(|row| row.config.clone()))?;
-        plugin.validate_account_config(&config)?;
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let created_at = stored.as_ref().map_or(now, |row| row.created_at);
+        let base = self
+            .file_config(ct, account_id)?
+            .or_else(|| stored.map(|row| row.config));
+        let config = edit(base.clone())?;
+        plugin.validate_account_config(&config)?;
         let previous = if plugin.has_account(account_id) {
-            let row = stored.ok_or_else(|| {
+            let original = base.ok_or_else(|| {
                 Error::unavailable(
                     "cannot safely replace a running account without its saved configuration",
                 )
             })?;
             Self::stop_for_edit(&mut *plugin, account_id).await?;
-            Some(row.config)
+            Some(original)
         } else {
             None
         };
@@ -166,16 +194,15 @@ impl ChannelRegistry {
                     "channel edit failed ({error}); rollback could not stop replacement: {stop}"
                 )));
             }
-            if let Some(previous) = previous {
-                if let Err(restore) =
+            // Keep the original binding and its recovery input on successful rollback.
+            if let Some(previous) = previous
+                && let Err(restore) =
                     Self::restore_account(&mut *plugin, account_id, previous).await
-                {
-                    self.remove_binding(ct, account_id);
-                    return Err(Error::unavailable(format!(
-                        "channel edit failed ({error}); rollback failed: {restore}"
-                    )));
-                }
-                self.index_account(account_id, ct);
+            {
+                self.remove_binding(ct, account_id);
+                return Err(Error::unavailable(format!(
+                    "channel edit failed ({error}); rollback failed: {restore}"
+                )));
             }
             return Err(error);
         }
@@ -250,34 +277,6 @@ impl ChannelRegistry {
         Ok(())
     }
 
-    fn remove_binding(&self, channel_type: &str, account_id: &str) {
-        let mut index = self
-            .account_index
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        if index.get(account_id).is_some_and(|ct| ct == channel_type) {
-            index.remove(account_id);
-        }
-    }
-
-    /// Register an account in the index without starting it.
-    ///
-    /// Used by flows that create accounts outside of `start_account`
-    /// (e.g. OIDC two-phase login).
-    pub fn index_account(&self, account_id: &str, channel_type: &str) {
-        let mut index = self
-            .account_index
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        index.insert(account_id.to_string(), channel_type.to_string());
-    }
-
-    /// Resolve account_id → channel_type via the index.
-    pub fn resolve_channel_type(&self, account_id: &str) -> Option<String> {
-        let index = self.account_index.read().unwrap_or_else(|e| e.into_inner());
-        index.get(account_id).cloned()
-    }
-
     /// Resolve an account to one of the built-in channel types.
     ///
     /// The registry keeps string identifiers internally so it can route
@@ -310,7 +309,7 @@ impl ChannelRegistry {
         let index = self.account_index.read().unwrap_or_else(|e| e.into_inner());
         index
             .iter()
-            .map(|(aid, ct)| (ct.clone(), aid.clone()))
+            .map(|(aid, binding)| (binding.channel_type.clone(), aid.clone()))
             .collect()
     }
 
@@ -445,7 +444,10 @@ impl ChannelRegistry {
             ));
         }
         let previous = store.get(ct, account_id).await?;
-        let config = edit(previous.as_ref().map(|row| row.config.clone()))?;
+        let base = self
+            .file_config(ct, account_id)?
+            .or_else(|| previous.as_ref().map(|row| row.config.clone()));
+        let config = edit(base)?;
         let live = plugin.as_deref().filter(|p| p.has_account(account_id));
         if let Some(p) = live {
             p.validate_account_config(&config)?;
@@ -475,6 +477,7 @@ impl ChannelRegistry {
             }
             return Err(error);
         }
+        self.index_account(account_id, ct);
         Ok(true)
     }
 

@@ -99,6 +99,11 @@ setup, ownership, verification, and troubleshooting flow.
 
 `moltis.toml` and the web UI are both loaded at startup. If the same `(channel_type, account_id)` exists in both, the `moltis.toml` entry wins.
 
+Editing a running file-configured account or changing its sender access saves
+the full updated account, including credentials, to the channel database.
+The gateway leaves the file untouched. To keep those changes after a restart,
+update the matching file entry or remove it to use the saved database account.
+
 Manual file configuration looks like this:
 
 ```toml

@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use {
-    moltis_channels::{ChannelRegistry, RegistryOutboundRouter, store::ChannelStore},
+    moltis_channels::{
+        ChannelRegistry, RegistryOutboundRouter, registry::StartupConfig, store::ChannelStore,
+    },
     moltis_msteams::MsTeamsPlugin,
     moltis_sessions::metadata::SqliteSessionMetadata,
     serde_json::{Value, json},
@@ -25,6 +27,30 @@ struct Fixture {
 }
 
 impl Fixture {
+    async fn start_from_file(&self) -> anyhow::Result<()> {
+        self.registry.stop_account("msteams", "target").await?;
+        self.store.delete("msteams", "target").await?;
+        let config: moltis_config::MoltisConfig = toml::from_str(&format!(
+            r#"[channels.msteams.target]
+app_id = "file"
+app_password = "{}"
+otp_self_approval = false
+allowlist = ["peer"]
+"#,
+            self.password
+        ))
+        .map_err(|_| anyhow::anyhow!("invalid Teams fixture"))?;
+        for (kind, accounts) in config.channels.all_channel_configs() {
+            for (id, value) in accounts {
+                self.registry
+                    .start_account_from(kind, id, StartupConfig::File(value.clone()))
+                    .await?;
+            }
+        }
+        assert!(self.store.get("msteams", "target").await?.is_none());
+        Ok(())
+    }
+
     async fn new() -> anyhow::Result<Self> {
         let pool = SqlitePool::connect("sqlite::memory:").await?;
         SqliteChannelStore::init(&pool).await?;
@@ -125,6 +151,161 @@ fn edit(app_id: &str, secret: &str) -> Value {
         "type": "msteams", "account_id": "target",
         "config": {"app_id": app_id, "app_password": secret, "otp_self_approval": true}
     })
+}
+
+#[tokio::test]
+async fn file_account_rejects_invalid_credentials_and_recovers_from_failed_save()
+-> anyhow::Result<()> {
+    let f = Fixture::new().await?;
+    f.start_from_file().await?;
+    let original = f.teams.read().await.jwt_validator("target").expect("live");
+    let other = f.teams.read().await.jwt_validator("other").expect("live");
+    let err = f
+        .service
+        .update(edit("bad", ""))
+        .await
+        .expect_err("empty password");
+    assert!(err.to_string().contains("Teams app_password is required"));
+    assert!(!err.to_string().contains(&f.password));
+    assert!(Arc::ptr_eq(
+        &original,
+        &f.teams.read().await.jwt_validator("target").expect("live")
+    ));
+
+    f.reject_writes().await?;
+    let replacement = uuid::Uuid::new_v4().to_string();
+    let err = f
+        .service
+        .update(edit("new", &replacement))
+        .await
+        .expect_err("write rejected");
+    assert!(err.to_string().contains("edit rejected by SQLite"));
+    assert!(!err.to_string().contains(&replacement));
+    assert!(!err.to_string().contains(&f.password));
+    assert!(f.store.get("msteams", "target").await?.is_none());
+    let status = f.service.status().await?;
+    assert!(!status.to_string().contains(&f.password));
+    let live = status["channels"]
+        .as_array()
+        .expect("channels")
+        .iter()
+        .find(|entry| entry["account_id"] == "target")
+        .expect("restored Teams account");
+    assert_eq!(live["config"]["app_id"], "file");
+    assert_eq!(live["config"]["app_password"], "[REDACTED]");
+    assert_eq!(live["config"]["otp_self_approval"], false);
+    let senders = f
+        .service
+        .senders_list(json!({"account_id":"target"}))
+        .await?;
+    assert_eq!(senders["senders"][0]["allowed"], true);
+
+    sqlx::query("DROP TRIGGER reject_edit")
+        .execute(&f.pool)
+        .await?;
+    f.service.update(edit("updated", "[REDACTED]")).await?;
+    f.check("updated", &f.password, true).await?;
+    f.service.update(edit("rotated", &replacement)).await?;
+    f.service.update(edit("final", "[REDACTED]")).await?;
+    f.check("final", &replacement, true).await?;
+    assert!(Arc::ptr_eq(
+        &other,
+        &f.teams.read().await.jwt_validator("other").expect("live")
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn file_account_can_rotate_credentials_on_first_edit() -> anyhow::Result<()> {
+    let f = Fixture::new().await?;
+    f.start_from_file().await?;
+    let replacement = uuid::Uuid::new_v4().to_string();
+    f.service.update(edit("rotated", &replacement)).await?;
+    f.check("rotated", &replacement, true).await
+}
+
+#[tokio::test]
+async fn removing_file_account_drops_its_credentials_and_sender_access() -> anyhow::Result<()> {
+    let f = Fixture::new().await?;
+    f.start_from_file().await?;
+    let replacement = uuid::Uuid::new_v4().to_string();
+    assert!(
+        f.service
+            .add(edit("duplicate", &replacement))
+            .await
+            .is_err()
+    );
+    assert!(f.store.get("msteams", "target").await?.is_none());
+    f.service
+        .remove(json!({"type":"msteams", "account_id":"target"}))
+        .await?;
+    assert!(f.registry.resolve_channel_type("target").is_none());
+    assert!(
+        f.service
+            .sender_approve(json!({
+                "type":"msteams", "account_id":"target", "identifier":"peer"
+            }))
+            .await
+            .is_err()
+    );
+    assert!(f.store.get("msteams", "target").await?.is_none());
+    f.service.add(edit("fresh", &replacement)).await?;
+    let saved = f
+        .store
+        .get("msteams", "target")
+        .await?
+        .expect("new account");
+    assert!(saved.config["app_password"] == replacement);
+    let senders = f
+        .service
+        .senders_list(json!({"account_id":"target"}))
+        .await?;
+    assert_eq!(senders["senders"][0]["allowed"], false);
+    Ok(())
+}
+
+#[tokio::test]
+async fn file_account_wins_over_stale_storage_until_first_successful_sender_edit()
+-> anyhow::Result<()> {
+    let f = Fixture::new().await?;
+    let mut stale = f
+        .store
+        .get("msteams", "target")
+        .await?
+        .expect("original row");
+    let old_password = uuid::Uuid::new_v4().to_string();
+    stale.config["app_password"] = json!(old_password);
+    stale.config["otp_self_approval"] = json!(true);
+    f.start_from_file().await?;
+    f.store.upsert(stale).await?;
+    f.reject_writes().await?;
+    let deny = || {
+        f.service
+            .sender_deny(json!({"type":"msteams", "account_id":"target", "identifier":"peer"}))
+    };
+    assert!(deny().await.is_err());
+    let saved = f.store.get("msteams", "target").await?.expect("unchanged");
+    assert!(saved.config["app_password"] == old_password);
+    let senders = f
+        .service
+        .senders_list(json!({"account_id":"target"}))
+        .await?;
+    assert_eq!(senders["senders"][0]["allowed"], true);
+    sqlx::query("DROP TRIGGER reject_edit")
+        .execute(&f.pool)
+        .await?;
+    deny().await?;
+    let saved = f.store.get("msteams", "target").await?.expect("edited");
+    assert!(saved.config["app_password"] == f.password);
+    assert_eq!(saved.config["app_id"], "file");
+    assert_eq!(saved.config["otp_self_approval"], false);
+    f.service.update(edit("updated", "[REDACTED]")).await?;
+    let senders = f
+        .service
+        .senders_list(json!({"account_id":"target"}))
+        .await?;
+    assert_eq!(senders["senders"][0]["allowed"], false);
+    Ok(())
 }
 
 #[tokio::test]
