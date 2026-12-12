@@ -161,16 +161,46 @@ mod tests {
                 .is_none()
         );
         workspace.send("provider:moltis", "servers", response);
-        Ok(workspace
+        let view = workspace
             .view_tree("servers", &|_| true, &|_, _| None)
-            .map_err(anyhow::Error::msg)?
-            .lines())
+            .map_err(anyhow::Error::msg)?;
+        if view
+            .nodes
+            .iter()
+            .any(|n| n.name == "DigitalOcean read token")
+        {
+            let dummy = uuid::Uuid::new_v4().to_string();
+            workspace.send(
+                "servers",
+                "servers",
+                Data::map([
+                    ("msg", "cloud-token".into()),
+                    ("value", dummy.clone().into()),
+                ]),
+            );
+            for inspect_live in [false, true] {
+                let inspected = workspace
+                    .view_tree("servers", &|_| true, &|_, id| {
+                        (inspect_live && matches!(id, "cloud-token" | "cloud-recovery-token"))
+                            .then(|| dummy.clone())
+                    })
+                    .map_err(anyhow::Error::msg)?;
+                assert!(!inspected.lines().contains(&dummy));
+                assert!(inspected.nodes.iter().any(|n| !n.disabled
+                    && matches!(
+                        n.name.as_str(),
+                        "Look up and save price" | "Check for existing Droplet"
+                    )));
+            }
+        }
+        Ok(view.lines())
     }
 
     #[tokio::test]
     async fn servers_only_offers_recovery_for_an_uncertain_submission() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let dir = temp.path();
+        assert!(reopen(dir).await?.contains("DigitalOcean read token"));
         let saved = review::save(dir, Quote {
             size: "s-1vcpu-1gb".into(),
             region: "nyc3".into(),
@@ -186,6 +216,7 @@ mod tests {
         let pending = reopen(dir).await?;
         assert!(pending.contains(&review.deployment_id.to_string()));
         assert!(pending.contains("Check for existing Droplet"));
+        assert!(pending.contains("DigitalOcean read token"));
         assert!(!pending.contains("Discard estimate"));
         assert!(!pending.contains("No Droplet has been ordered"));
         review::bind(dir, review, &owner, NonZeroU64::MAX)?;

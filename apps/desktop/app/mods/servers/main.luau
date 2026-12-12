@@ -339,7 +339,9 @@ return mod {
 				state.cloud_open and not state.cloud_busy and not state.cloud_review and ui.column {
 					gap = "small",
 					ui.text { "Look up current prices with a token scoped to sizes:read and regions:read. Reviewing a size is free.", wrap = true },
-					ui.input { id = "cloud-token", secret = true, value = state.cloud_token, placeholder = "DigitalOcean read token", change = "cloud-token" },
+					-- Let the masked editor own live text. An id or a bound secret
+					-- value also exposes that text through Moonframe's view tree.
+					ui.input { secret = true, value = if state.cloud_token == "" then "" else nil, placeholder = "DigitalOcean read token", change = "cloud-token" },
 					ui.text { "Region" },
 					ui.input { id = "cloud-region", value = state.cloud_region, change = "cloud-region" },
 					ui.text { "Droplet size" },
@@ -358,7 +360,7 @@ return mod {
 						gap = "small",
 						ui.text { "The creation request may have reached DigitalOcean. Check the original account for this deployment before ordering another server.", wrap = true },
 						ui.text { "Use a token with account:read, droplet:read and tag:read.", wrap = true },
-						ui.input { id = "cloud-recovery-token", secret = true, value = state.cloud_token, placeholder = "DigitalOcean read token", change = "cloud-token" },
+						ui.input { secret = true, value = if state.cloud_token == "" then "" else nil, placeholder = "DigitalOcean read token", change = "cloud-token" },
 						ui.button { "Check for existing Droplet", msg = "cloud-recover", disabled = state.cloud_busy or state.cloud_token == "" },
 					},
 				},
