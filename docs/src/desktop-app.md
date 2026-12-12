@@ -200,6 +200,22 @@ guest requests. Each request also carries `expectedSession`. The setup
 console is available only through the local signed helper. Older gateways
 that reject the session guard must be upgraded.
 
+### Give the model one guest turn
+
+In a private, idle Moltis chat, open **Watch** and wait for the running
+virtual Mac's screen. When the agent has control and the gateway supports
+`guest.send`, choose **Use guest for this turn**. Review the screen first.
+The model can receive screenshots and use the virtual Mac's keyboard and
+pointer during this turn. Keep secrets out of the prompt and off the screen.
+
+Write the task in the separate field and choose **Send guest turn** or
+**Cancel**. The ordinary chat composer stays available and never grants
+guest access. Changing the chat, server, connection or guest control clears
+the guest draft. The desktop rechecks the private chat, agent permissions
+and control generation before sending. It never retries or redirects the
+task to the host. If delivery is uncertain, check the conversation first.
+Refresh Watch to authorize another turn.
+
 ## Desktop windows
 
 The main window shows the session list on the left and the selected conversation beside it. Use **New Chat**, filter recent sessions, or press Enter in the search field to search message history.

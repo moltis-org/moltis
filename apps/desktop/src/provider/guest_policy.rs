@@ -50,12 +50,14 @@ pub(super) enum Action {
     Start,
     Stop,
     CancelInstall,
+    Send,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Command {
     pub(super) action: Action,
+    pub(super) turn: Option<crate::provider::guest_turn::Turn>,
     pub(super) revision: u64,
     pub(super) binding: Binding,
     pub(super) generation: Option<String>,
@@ -91,8 +93,7 @@ pub(super) struct Status {
     pub(super) boot_id: Option<String>,
     #[serde(default)]
     pub(super) installer_attached: bool,
-    #[serde(default)]
-    pub(super) setup_open: bool,
+    pub(super) setup_open: Option<bool>,
     #[serde(skip_serializing)]
     request_error: Option<String>,
     #[serde(skip_serializing)]
@@ -115,13 +116,33 @@ impl Status {
             && self.owner.is_some()
             && self.boot_id.as_deref().is_some_and(|id| !id.is_empty())
             && self.generation.as_deref().is_some_and(|id| !id.is_empty())
-            && !self.setup_open
+            && self.setup_open != Some(true)
+    }
+
+    pub(super) fn agent_turn(&self) -> bool {
+        self.running()
+            && self.installed
+            && self.owner == Some(Owner::Agent)
+            && self.setup_open == Some(false)
+            && [
+                &self.supervisor_id,
+                &self.lease_id,
+                &self.boot_id,
+                &self.generation,
+            ]
+            .into_iter()
+            .all(|field| {
+                field
+                    .as_deref()
+                    .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok_and(|uuid| !uuid.is_nil()))
+            })
     }
 
     pub(super) fn permits(&self, action: Action, generation: Option<&str>, local: bool) -> bool {
         self.running()
             && self.generation.as_deref() == generation
             && match action {
+                Action::Send => self.agent_turn(),
                 Action::Take => self.owner == Some(Owner::Agent),
                 Action::Return => self.owner == Some(Owner::Human),
                 Action::Setup => {
@@ -266,7 +287,7 @@ impl Status {
         }
         let action = match self.phase {
             Phase::Stopped | Phase::Failed | Phase::WaitingForMacSlot => {
-                if self.setup_open
+                if self.setup_open == Some(true)
                     || self.owner.is_some()
                     || self.generation.is_some()
                     || self.lease_id.is_some()
@@ -565,7 +586,7 @@ mod tests {
             json!({"phase":"running","installed":true,"generation":"g","owner":"human","bootID":"one"}),
         )?;
         assert_eq!(running.lifecycle(&caps).action, Some(Action::Stop));
-        running.setup_open = true;
+        running.setup_open = Some(true);
         assert!(running.lifecycle(&caps).action.is_none());
         for phase in ["starting", "stopping"] {
             let transient: Status =
@@ -643,7 +664,7 @@ mod tests {
         assert!(!status.permits(Action::Setup, Some("old"), true));
         assert!(status.permits(Action::Setup, Some("g"), true));
         assert!(status.permits(Action::Return, Some("g"), false));
-        status.setup_open = true;
+        status.setup_open = Some(true);
         assert!(!status.running());
         assert!(!status.permits(Action::Return, Some("g"), true));
         assert!(!status.permits(Action::Setup, Some("g"), true));

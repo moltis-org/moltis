@@ -13,6 +13,7 @@ use crate::provider::{
     connection::RuntimeCtx,
     guest_media::{self, Frame},
     guest_policy::{Action, Binding, Capabilities, Command, Phase, Status, admin_connection},
+    guest_turn::{self, Target},
     state::ProviderState,
 };
 
@@ -20,6 +21,8 @@ struct Panel {
     binding: Binding,
     pending: bool,
     cancelling: bool,
+    target: Option<Target>,
+    turn_sent: bool,
     status: Option<Status>,
     frame: Option<Frame>,
     error: Option<String>,
@@ -86,6 +89,8 @@ pub fn snapshot(state: &mut ProviderState) -> Option<Value> {
         "lifecycle": status.map(|s|s.lifecycle(&state.guest.capabilities)),
         "cancelling": panel.is_some_and(|p|p.cancelling),
         "control": status.is_some_and(Status::running),
+        "turn_token": panel.and_then(|p|p.target.as_ref()).map(|target| &target.token),
+        "turn_sent": panel.is_some_and(|p|p.turn_sent),
         "error": panel.and_then(|p|p.error.as_ref()),
         "frame": panel.and_then(|p|p.frame.as_ref()).map(Frame::path),
     }))
@@ -114,6 +119,18 @@ pub fn receive(ctx: RuntimeCtx, value: Value, serial: Arc<Semaphore>) {
         let guest = &mut state.guest;
         let panel = guest.panel.as_ref().filter(|p| p.binding == cmd.binding);
         let before = panel.and_then(|p| p.status.clone());
+        if cmd.action == Action::Send {
+            let Some(target) = panel.and_then(|p| p.target.as_ref()) else {
+                return;
+            };
+            if !guest_turn::supported(socket.hello())
+                || !cmd.turn.as_ref().is_some_and(|turn| target.accepts(turn))
+            {
+                return;
+            }
+        } else if cmd.turn.is_some() {
+            return;
+        }
         match cmd.action {
             Action::Close => guest.panel = None,
             Action::Watch if panel.is_none() || panel.is_some_and(|p| !p.pending) => {
@@ -121,6 +138,8 @@ pub fn receive(ctx: RuntimeCtx, value: Value, serial: Arc<Semaphore>) {
                     binding: cmd.binding.clone(),
                     pending: true,
                     cancelling: false,
+                    target: None,
+                    turn_sent: false,
                     status: None,
                     frame: None,
                     error: None,
@@ -144,6 +163,7 @@ pub fn receive(ctx: RuntimeCtx, value: Value, serial: Arc<Semaphore>) {
             cmd,
             socket,
             revision: guest.revision,
+            target: guest.panel.as_mut().and_then(|p| p.target.take()),
             before,
             local,
         }
@@ -159,6 +179,7 @@ struct Operation {
     socket: Connection,
     revision: u64,
     before: Option<Status>,
+    target: Option<Target>,
     local: bool,
 }
 
@@ -192,12 +213,56 @@ impl Operation {
         )?)
     }
 
-    async fn start(&self, ctx: &RuntimeCtx) -> Result<Option<Status>> {
+    async fn sessions(&self, ctx: &RuntimeCtx) -> Result<Value> {
         self.check(ctx)?;
-        self.socket
+        let sessions = self.socket.call("sessions.list", json!({})).await?;
+        self.check(ctx)?;
+        Ok(sessions)
+    }
+
+    async fn send_turn(&mut self, ctx: &RuntimeCtx, switched: &Value) -> Result<()> {
+        let target = self
+            .target
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Missing guest target"))?;
+        let turn = self
+            .cmd
+            .turn
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Missing guest turn"))?;
+        let sessions = self.sessions(ctx).await?;
+        target.validate_session(&sessions, switched, &self.cmd.binding.session)?;
+        let agent = self
+            .call(ctx, "guest.observe", json!({"input":{"op":"hello"}}))
+            .await?;
+        ensure!(guest_turn::ready(&agent), "Guest agent permissions missing");
+        let live = self.status(ctx).await?;
+        ensure!(
+            self.before
+                .as_ref()
+                .is_some_and(|old| old.same_control(&live))
+                && live.permits(Action::Send, self.cmd.generation.as_deref(), self.local),
+            "Guest changed"
+        );
+        let params = turn.params(&live, &self.cmd.binding)?;
+        self.check(ctx)?;
+        let result = self.socket.call("guest.send", params).await?;
+        self.check(ctx)?;
+        ensure!(guest_turn::accepted(&result), "Guest turn was not accepted");
+        Ok(())
+    }
+
+    async fn start(&mut self, ctx: &RuntimeCtx) -> Result<Option<Status>> {
+        self.check(ctx)?;
+        let switched = self
+            .socket
             .call("sessions.switch", self.cmd.binding.switch_params())
             .await?;
         if self.cmd.action == Action::Watch {
+            return Ok(None);
+        }
+        if self.cmd.action == Action::Send {
+            self.send_turn(ctx, &switched).await?;
             return Ok(None);
         }
         let live = self.status(ctx).await?;
@@ -268,8 +333,9 @@ impl Operation {
         Ok(None)
     }
 
-    async fn run(self, ctx: RuntimeCtx, serial: Arc<Semaphore>) {
+    async fn run(mut self, ctx: RuntimeCtx, serial: Arc<Semaphore>) {
         let mut first = true;
+        let mut checked_session = false;
         loop {
             let Ok(permit) = serial.acquire().await else {
                 return;
@@ -309,6 +375,23 @@ impl Operation {
                 Ok::<_, anyhow::Error>((fresh, frame, error))
             }
             .await;
+            // A boot may take several polls. Check privacy once when a frame
+            // becomes available, then always check it again at submission.
+            let eligible = self.cmd.action != Action::Send
+                && result
+                    .as_ref()
+                    .is_ok_and(|(s, frame, _)| s.agent_turn() && frame.is_some())
+                && guest_turn::supported(self.socket.hello());
+            let offer = eligible && !checked_session;
+            checked_session = eligible;
+            let target = if offer {
+                self.sessions(&ctx)
+                    .await
+                    .ok()
+                    .and_then(|sessions| Target::new(&sessions, &self.cmd.binding.session))
+            } else {
+                None
+            };
             drop(permit);
             let again = {
                 let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -331,6 +414,19 @@ impl Operation {
                                 .is_some_and(|old| old.same_control(&status))
                             && status.lifecycle(&guest.capabilities).action
                                 == Some(Action::CancelInstall);
+                        if first || offer {
+                            panel.target = target;
+                            panel.turn_sent = self.cmd.action == Action::Send;
+                        } else if frame.is_none()
+                            || !status.agent_turn()
+                            || !panel
+                                .status
+                                .as_ref()
+                                .is_some_and(|old| old.same_control(&status))
+                        {
+                            panel.target = None;
+                            panel.turn_sent = false;
+                        }
                         panel.status = Some(status);
                         panel.frame = frame;
                         panel.error = error;
@@ -338,12 +434,16 @@ impl Operation {
                     },
                     Err(_) => {
                         panel.cancelling = false;
+                        panel.target = None;
+                        panel.turn_sent = false;
                         panel.frame = None;
                         panel.status = None;
-                        panel.error = Some(
+                        let error = if self.cmd.action == Action::Send && first {
+                            "Guest turn unconfirmed. Check this chat before sending again. Nothing was retried."
+                        } else {
                             "Guest request failed. Check the connection and refresh Watch."
-                                .to_owned(),
-                        );
+                        };
+                        panel.error = Some(error.to_owned());
                         false
                     },
                 }
