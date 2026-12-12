@@ -61,6 +61,7 @@
 - [Scheduling (Cron Jobs)](scheduling.md)
 - [Webhooks](webhooks.md)
 - [Skill Self-Extension](skill-tools.md)
+- [Android sessions](android.md)
 - [Mobile PWA](mobile-pwa.md)
 - [Native Swift Embedding (POC)](native-swift-embedding.md)
 - [macOS App FFI Bridge (WIP)](macos-app-ffi-bridge.md)
