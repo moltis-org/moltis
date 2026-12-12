@@ -23,7 +23,8 @@ class SupervisorTests(unittest.TestCase):
     def client(self, command, *, check=True):
         return subprocess.run(
             [HELPER, command, self.root], capture_output=True, text=True,
-            check=check, timeout=5,
+            # Allow the helper's own 15-second IPC deadline to report the error.
+            check=check, timeout=18,
         )
 
     def launch(self, *options):
@@ -56,6 +57,8 @@ class SupervisorTests(unittest.TestCase):
         first = self.launch()
         self.assertEqual(first["phase"], "stopped")
         self.assertFalse(first["installed"])
+        self.assertFalse(first["setupOpen"])
+        self.assertFalse(first["installerAttached"])
         duplicate = subprocess.run(
             [HELPER, "serve", self.root, "4", "8192", "64"],
             capture_output=True, text=True, timeout=3,
@@ -102,6 +105,12 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(json.loads(rpc("first", "status").stdout)["phase"], "stopped")
         for session, action in [("other", "status"), ("other", "install"), ("first", "takeControl")]:
             self.assertNotEqual(rpc(session, action).returncode, 0)
+        for session in ("first", "other"):
+            setup = subprocess.run([HELPER, "setup", self.root, session],
+                                   capture_output=True, text=True, timeout=5)
+            self.assertNotEqual(setup.returncode, 0)
+            self.assertIn("requestError", json.loads(setup.stdout))
+        self.assertFalse(json.loads(rpc("first", "status").stdout)["setupOpen"])
         self.assertNotEqual(self.client("status", check=False).returncode, 0)
         self.assertEqual(list((self.root / "guest-capacity").glob("*.lease")), [])
 

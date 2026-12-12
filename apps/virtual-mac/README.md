@@ -36,12 +36,44 @@ Standalone CLI clients can send a command name. Daemon-managed helpers accept a 
 
 ## Gateway session RPC
 
-An authenticated operator with admin scope selects a session with `sessions.switch`. Each `guest.*` request derives its session from that connection. The daemon resolves its sibling `moltis-virtual-mac`, checks its signature and virtualization entitlement, and stores this session's bundle under `<data_dir>/virtual-mac/<SHA256(session key)>/guest`. A local compatible restore image may be pre-staged at `<data_dir>/virtual-mac/restore.ipsw`. Installation is a separate explicit request. The alpha launch profile reserves four CPUs and 8 GiB RAM, with a 64 GiB logical disk.
+An authenticated operator with admin scope selects a session with `sessions.switch`. Each `guest.*` request derives its session from that connection and **requires** `expectedSession` with the exact key displayed when the action was initiated. For example, select `{"key":"work"}` and send `guest.status` with `{"expectedSession":"work"}`. A mismatch or missing key fails before helper access. Refresh on selection changes. Do not replay an input on the new session. Local helper RPCs use their own `session` field. The daemon resolves its sibling `moltis-virtual-mac`, checks its signature and virtualization entitlement, and stores this session's bundle under `<data_dir>/virtual-mac/<SHA256(session key)>/guest`. A local compatible restore image may be pre-staged at `<data_dir>/virtual-mac/restore.ipsw`. Installation is a separate explicit request. The alpha launch profile reserves four CPUs and 8 GiB RAM, with a 64 GiB logical disk.
 
 - `guest.status`, `guest.install`, `guest.cancelInstall`, `guest.boot`, `guest.shutdown`, and `guest.poweroff` return lifecycle state. A refusal can include `requestError` and `waitReason`.
-- `guest.takeControl` and `guest.returnControl` take the current `generation` UUID and return the new owner and generation.
-- `guest.observe` takes `{"input":{"op":"hello"}}` or `{"input":{"op":"screenshot"}}`. The guest-side v1 agent listens on virtio port 7470. It needs guest Accessibility permission for input and Screen Recording permission for screenshots.
-- `guest.humanInput` and `guest.agentInput` accept the owner's current generation and an `input` object with a `click`, `key`, or `type` operation. Send text in batches of up to 512 characters. Example payload: `{"generation":"<uuid>","input":{"op":"type","text":"hello"}}`. The host sends only to the selected VM's virtio socket. An unreachable guest agent returns an error.
+- `guest.takeControl` and `guest.returnControl` also take the current `generation` UUID and return the new owner and generation.
+- `guest.observe` takes `{"expectedSession":"work","input":{"op":"hello"}}` or `{"expectedSession":"work","input":{"op":"screenshot"}}`. The guest-side v1 agent listens on virtio port 7470. It needs guest Accessibility permission for input and Screen Recording permission for screenshots.
+- `guest.humanInput` and `guest.agentInput` accept the owner's current generation and an `input` object with a `click`, `key`, or `type` operation. Send text in batches of up to 512 characters. Example payload: `{"expectedSession":"work","generation":"<uuid>","input":{"op":"type","text":"hello"}}`. The host sends only to the selected VM's virtio socket. An unreachable guest agent returns an error.
+
+## First login and guest-only permissions
+
+An Apple restore stops at Setup Assistant. The local setup view works before the guest has an account, a browser, or an agent. It uses the VM's virtual display and input devices. The supervisor does not open a window on install, boot, reconnect or a remote control transfer.
+
+For an Apple silicon development bundle, stage the disk **before signing the outer desktop app**. The helper executable lives at `Contents/MacOS/moltis-virtual-mac`.
+
+```sh
+media="$app/Contents/Resources/MoltisGuestAgent.img"
+scripts/build-virtual-mac-agent.sh "$media"
+scripts/test-virtual-mac-agent.sh "$media"
+```
+
+The disk is raw HFS+ containing a diagnostic package with an ad hoc signed guest app. The test mounts it read-only without Finder, expands the package, checks the app signature and LaunchAgent, then constructs the actual read-only USB device and exercises the framed protocol. It does not install software. A development build without the disk can still boot. Check `installerAttached` after boot. If false, rebuild the bundle with the disk and boot again with the updated helper. A running supervisor keeps its current machine.
+
+### What the person does
+
+1. Select the intended session in the authenticated local gateway. Boot the guest, wait for `running`, and explicitly choose human ownership with `guest.takeControl` using the current `generation`. Confirm `owner` is `human`.
+2. On the Mac running the helper, open the local console explicitly. Use the same data directory and exact session key as the gateway. This is a developer command. A remote WebSocket request cannot open this window.
+
+   ```sh
+   key_hash=$(printf %s "$session" | shasum -a 256 | cut -d ' ' -f 1)
+   "$app/Contents/MacOS/moltis-virtual-mac" setup "$data_dir/virtual-mac/$key_hash" "$session"
+   ```
+
+3. Click inside **Virtual Mac setup**. Complete Setup Assistant inside the VM. For a disposable test create a new local guest user, skip Apple Account, migration and syncing, and keep credentials out of chat and the host clipboard. Do not change any host settings.
+4. Inside guest Finder, select **Moltis Guest Agent** under Locations and run **Install Moltis Guest Agent.pkg**. Approve the installation with the guest administrator. If policy blocks the diagnostic package, stop and obtain an approved build. The package starts an Aqua LaunchAgent in the guest and loads it again at guest login.
+5. In the **guest's** System Settings → Privacy & Security, allow **Moltis Guest Agent** in **Accessibility** for input and **Screen & System Audio Recording** for screenshots. Follow any relaunch prompt, or log out and back in inside the guest. Leave both permissions unchanged on the host.
+6. Request `guest.observe` with `{"expectedSession":"work","input":{"op":"hello"}}` using your session key. Require version 1, `accessibility: true` and `screen_recording: true`. A reset connection means the guest service is unavailable. Check guest login and the installer. A denied operation returns `ok: false` with the permission name. There is no fallback to host input.
+7. Close the console when ready. While open, it blocks remote screenshots, remote input and handback. Closing it leaves human control in place. Fetch `guest.status` again and explicitly call `guest.returnControl` with the **new** generation. Confirm the same boot and lease, and an agent owner. Closing and reopening the console invalidates previous generations.
+
+The v1 agent only accepts the hypervisor peer on virtio port 7470. It has no TCP listener, command execution or clipboard operation. Coordinates are guest screenshot pixels. For interactive QA, open a disposable browser tab, take control, return it with the same tab visible, then open a downloaded PDF in guest Preview. A continuous Watch stream, desktop controls and automatic browser-tool routing are separate work.
 
 ## Hardware test
 
