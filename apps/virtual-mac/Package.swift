@@ -8,5 +8,6 @@ let package = Package(
     dependencies: [.package(path: "../guest-capacity")],
     targets: [.executableTarget(name: "VirtualMac",
         dependencies: [.product(name: "GuestCapacity", package: "guest-capacity")],
-        path: ".", exclude: ["README.md", "helper.entitlements", "test_boot.py", "test_supervisor.py"])]
+        path: ".", exclude: ["Tests", "README.md", "helper.entitlements", "test_boot.py", "test_supervisor.py"]),
+        .testTarget(name: "ToolTests", dependencies: ["VirtualMac"], path: "Tests")]
 )

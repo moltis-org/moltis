@@ -104,6 +104,7 @@ pub(crate) fn register(reg: &mut MethodRegistry) {
     }
 }
 
+#[tracing::instrument(name = "guest.dispatch", skip_all)]
 async fn dispatch(ctx: MethodContext, action: Action) -> MethodResult {
     let session = {
         // HTTP RPC uses a shared synthetic connection. Only a live WebSocket
@@ -131,10 +132,17 @@ async fn dispatch(ctx: MethodContext, action: Action) -> MethodResult {
     let helper = std::env::current_exe()
         .map(|path| path.with_file_name("moltis-virtual-mac"))
         .map_err(|err| ErrorShape::new(error_codes::UNAVAILABLE, err.to_string()))?;
-    let data = moltis_config::data_dir();
+    let data = absolute_data(&moltis_config::data_dir())?;
     control(&helper, &data, &session, action, params)
         .await
         .map_err(|err| ErrorShape::new(error_codes::UNAVAILABLE, format!("{err:#}")))
+}
+
+// The helper changes directory to address its Unix socket. Resolve relative
+// CLI paths in the daemon first, including roots that do not exist yet.
+fn absolute_data(data: &Path) -> Result<PathBuf, ErrorShape> {
+    std::path::absolute(data)
+        .map_err(|err| ErrorShape::new(error_codes::UNAVAILABLE, err.to_string()))
 }
 
 fn guest_dir(data: &Path, session: &str) -> PathBuf {
@@ -145,6 +153,7 @@ fn guest_dir(data: &Path, session: &str) -> PathBuf {
 // A terminated helper can leave its socket behind. The supervisor owns an
 // exclusive flock for its lifetime, including during startup. A successful
 // shared probe means no supervisor currently owns this directory.
+#[tracing::instrument(name = "guest.supervisor_absent", skip_all)]
 async fn supervisor_absent(dir: &Path) -> Result<bool> {
     let lock = match tokio::fs::File::open(dir.join("supervisor.lock")).await {
         Ok(file) => file.into_std().await,
@@ -160,6 +169,7 @@ async fn supervisor_absent(dir: &Path) -> Result<bool> {
     }
 }
 
+#[tracing::instrument(name = "guest.control", skip_all)]
 async fn control(
     helper: &Path,
     data: &Path,
@@ -195,6 +205,7 @@ async fn control(
     .await
 }
 
+#[tracing::instrument(name = "guest.verify_helper", skip_all)]
 async fn verify_helper(helper: &Path) -> Result<()> {
     let verified = Command::new("/usr/bin/codesign")
         .args([
@@ -212,21 +223,28 @@ async fn verify_helper(helper: &Path) -> Result<()> {
     Ok(())
 }
 
+fn profile_command(helper: &Path, data: &Path, dir: &Path, session: &str) -> Command {
+    let mut command = Command::new(helper);
+    command
+        .arg("serve")
+        .arg(dir)
+        .args(["4", "8192", "64"])
+        .arg(data.join("virtual-mac").join("restore.ipsw"))
+        .env_clear()
+        .env("MOLTIS_GUEST_SESSION", session)
+        .env("MOLTIS_GUEST_DATA_DIR", data)
+        .stdin(Stdio::null());
+    command
+}
+
+#[tracing::instrument(name = "guest.start", skip_all)]
 async fn start(helper: &Path, data: &Path, dir: &Path, status: &Request<'_>) -> Result<()> {
     tokio::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(dir)
         .await?;
-    let mut child = Command::new(helper)
-        .arg("serve")
-        .arg(dir)
-        .args(["4", "8192", "64"])
-        .arg(data.join("virtual-mac").join("restore.ipsw"))
-        .env_clear()
-        .env("MOLTIS_GUEST_SESSION", status.session)
-        .env("MOLTIS_GUEST_DATA_DIR", data)
-        .stdin(Stdio::null())
+    let mut child = profile_command(helper, data, dir, status.session)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -247,6 +265,7 @@ async fn start(helper: &Path, data: &Path, dir: &Path, status: &Request<'_>) -> 
     bail!("Virtual Mac supervisor did not become ready")
 }
 
+#[tracing::instrument(name = "guest.rpc", skip_all)]
 async fn rpc(helper: &Path, dir: &Path, request: &Request<'_>) -> Result<Value> {
     let bytes = serde_json::to_vec(request)?;
     ensure!(bytes.len() <= 65536, "Guest request exceeds 64 KiB");
@@ -279,6 +298,23 @@ mod tests {
         crate::methods::services::guest::{Action, Params, control, guest_dir, supervisor_absent},
         std::path::Path,
     };
+
+    #[test]
+    fn relative_data_dir_is_resolved_before_the_helper_changes_directory() {
+        use crate::methods::services::guest::{absolute_data, profile_command};
+
+        let data = absolute_data(Path::new("./missing guest root")).unwrap();
+        assert!(data.is_absolute());
+        let dir = guest_dir(&data, "selected");
+        let cmd = profile_command(Path::new("/helper"), &data, &dir, "selected");
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        assert_eq!(Path::new(args[1]), dir);
+        assert!(dir.is_absolute());
+        assert_eq!(Path::new(args[5]), data.join("virtual-mac/restore.ipsw"));
+        assert!(cmd.as_std().get_envs().any(|(name, value)| {
+            name == "MOLTIS_GUEST_DATA_DIR" && value == Some(data.as_os_str())
+        }));
+    }
 
     #[tokio::test]
     async fn guest_rpc_rejects_shared_http_session_and_non_admin() {
