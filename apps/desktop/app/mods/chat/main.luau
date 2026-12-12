@@ -228,8 +228,8 @@ local function needs_login_view(state: State, m: any, phase: any): any
 					ui.button {
 						"Switch Server",
 						variant = "outline",
-						to = "shell",
-						msg = { page = "servers" },
+						to = "chat",
+						msg = "choose-login-server",
 					},
 				},
 			},
@@ -255,8 +255,8 @@ local function needs_login_view(state: State, m: any, phase: any): any
 					ui.button {
 						"Switch Server",
 						variant = "outline",
-						to = "shell",
-						msg = { page = "servers" },
+						to = "chat",
+						msg = "choose-login-server",
 					},
 				},
 			},
@@ -352,6 +352,71 @@ local function stringify_context(val: any): string
 	return table.concat(lines, "\n\n")
 end
 
+local function guest_action(guest: any, action: string): any
+	return { guest = {
+		action = action,
+		binding = guest.binding,
+		generation = guest.status and guest.status.generation,
+	} }
+end
+
+local function guest_panel(guest: any): any
+	local status = guest.status
+	local running = status and status.phase == "running"
+	local human = running and status.owner == "human"
+	local private = running and status.setupOpen
+	local control = running and not private and status.generation and status.bootID and not guest.pending
+	local label = "Watch unavailable"
+	if guest.pending then
+		label = "Checking this session’s virtual Mac…"
+	elseif private then
+		label = "Setup is private. Close the console to resume Watch."
+	elseif running then
+		label = if human then "You have control" else "Moltis has control"
+	elseif status and status.phase == "stopped" then
+		label = if status.installed then "Virtual Mac is stopped" else "No virtual Mac installed for this session"
+	elseif status then
+		label = "Virtual Mac · " .. status.phase
+
+	end
+
+	return ui.column {
+		class = "chat-hdr",
+		gap = "small",
+		shrink = false,
+		ui.row {
+			align = "center",
+			gap = "small",
+			wrap = true,
+			ui.text { label, weight = "semibold", wrap = true },
+			ui.spacer(),
+			control and status.owner == "agent" and ui.button {
+				"Take control", small = true, variant = "primary",
+				to = "provider:moltis", msg = guest_action(guest, "take"),
+			},
+			control and human and guest.local_setup and status.installerAttached and ui.button {
+				"Open setup console", small = true, variant = "outline",
+				tooltip = "Open the virtual Mac’s display on this Mac for private setup",
+				to = "provider:moltis", msg = guest_action(guest, "setup"),
+			},
+			control and human and ui.button {
+				"Return control", small = true, variant = "primary",
+				to = "provider:moltis", msg = guest_action(guest, "return"),
+			},
+			not guest.pending and ui.button {
+				"Refresh", small = true, variant = "ghost",
+				to = "provider:moltis", msg = guest_action(guest, "watch"),
+			},
+			ui.button {
+				"Close Watch", small = true, variant = "ghost",
+				to = "provider:moltis", msg = guest_action(guest, "close"),
+			},
+		},
+		guest.error and ui.text { guest.error, size = "small", wrap = true },
+		running and not private and guest.frame and ui.image { src = guest.frame, height = 260, fit = "contain" },
+	}
+end
+
 local function session_header(state: State, m: any): any
 	local info = m.selected_session_info
 	local session_key = m.selected_session or "main"
@@ -414,6 +479,11 @@ local function session_header(state: State, m: any): any
 				dismiss = "close-agent-menu",
 				event = "set_session_agent",
 				width = 220,
+			},
+			m.guest and not m.guest.open and ui.button {
+				"Watch", icon = "monitor", small = true, variant = "outline",
+				tooltip = "Watch this session’s virtual Mac",
+				to = "provider:moltis", msg = guest_action(m.guest, "watch"),
 			},
 			ui.button {
 				icon = "git-branch",
@@ -619,6 +689,10 @@ return mod {
 			state.password = msg.value or ""
 		elseif type(msg) == "table" and msg.msg == "api-key" then
 			state.api_key = msg.value or ""
+		elseif msg == "choose-login-server" then
+			state.password = ""
+			state.api_key = ""
+			return state, { { to = "shell", msg = { page = "servers" } } }
 		elseif type(msg) == "table" and msg.auth_tab then
 			state.password = ""
 			state.api_key = ""
@@ -871,6 +945,7 @@ return mod {
 				},
 			},
 			session_header(state, m),
+			m.guest and m.guest.open and guest_panel(m.guest),
 			ui.row {
 				grow = true,
 				gap = "none",

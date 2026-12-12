@@ -526,6 +526,13 @@ fn login_never_publishes_password_or_key_in_the_view() -> Result<(), Box<dyn std
         );
         ws.send("chat", "chat", action.into());
         assert!(ws.take_outbox().is_empty());
+        ws.send("chat", "chat", edit.clone());
+        let (to, msg) = click(&ws, "Switch Server")?;
+        assert_eq!(to, "chat");
+        ws.send("chat", &to, msg);
+        ws.take_outbox();
+        ws.send("chat", "chat", action.into());
+        assert!(ws.take_outbox().is_empty());
         ws.send("chat", "chat", edit);
         ws.send("chat", "chat", Data::map([("auth_tab", "password".into())]));
         ws.send("chat", "chat", action.into());
@@ -543,5 +550,105 @@ fn login_never_publishes_password_or_key_in_the_view() -> Result<(), Box<dyn std
     ws.take_outbox();
     ws.send("chat", "chat", "submit-password".into());
     assert!(ws.take_outbox().is_empty());
+    Ok(())
+}
+
+#[test]
+fn watch_controls_send_only_bound_commands_and_keep_setup_local()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut ws = desktop()?;
+    let key = Data::map([
+        ("session", "alpha".into()),
+        ("connection", "socket-1".into()),
+        ("selection", Data::Integer(4)),
+        ("epoch", Data::Integer(1)),
+        ("server", Data::Integer(2)),
+    ]);
+    let show =
+        |ws: &mut Workspace, open: bool, local: bool, human: bool, media: bool, private: bool| {
+            ws.set_host(
+                "moltis",
+                Data::map([
+                    ("generation", Data::Integer(2)),
+                    ("connected", true.into()),
+                    ("selected_session", "alpha".into()),
+                    ("chat_instance_id", "qa".into()),
+                    (
+                        "guest",
+                        Data::map([
+                            ("binding", key.clone()),
+                            ("open", open.into()),
+                            ("local_setup", local.into()),
+                            ("frame", "/unused.png".into()),
+                            (
+                                "status",
+                                Data::map([
+                                    ("phase", "running".into()),
+                                    ("bootID", "boot".into()),
+                                    (
+                                        "owner",
+                                        if human {
+                                            "human".into()
+                                        } else {
+                                            "agent".into()
+                                        },
+                                    ),
+                                    ("generation", "lease-generation".into()),
+                                    ("installerAttached", media.into()),
+                                    ("setupOpen", private.into()),
+                                ]),
+                            ),
+                        ]),
+                    ),
+                ]),
+            );
+        };
+    let command = |ws: &Workspace, label: &str, action: &str| -> Result<(), String> {
+        let (to, msg) = click(ws, label)?;
+        assert_eq!(to, "provider:moltis");
+        assert_eq!(
+            msg,
+            Data::map([(
+                "guest",
+                Data::map([
+                    ("binding", key.clone()),
+                    ("action", action.into()),
+                    ("generation", "lease-generation".into())
+                ])
+            )])
+        );
+        Ok(())
+    };
+    show(&mut ws, false, true, false, true, false);
+    command(&ws, "Watch", "watch")?;
+    show(&mut ws, true, true, false, true, false);
+    command(&ws, "Take control", "take")?;
+    assert!(click(&ws, "Open setup console").is_err());
+    for (local, media) in [(false, true), (true, false), (true, true)] {
+        show(&mut ws, true, local, true, media, false);
+        command(&ws, "Return control", "return")?;
+        if local && media {
+            command(&ws, "Open setup console", "setup")?;
+        } else {
+            assert!(click(&ws, "Open setup console").is_err());
+        }
+    }
+    show(&mut ws, true, true, true, true, true);
+    let tree = ws.view_tree("chat", &|_| true, &|_, _| None)?;
+    assert!(tree.lines().contains("Setup is private"));
+    assert!(!tree.nodes.iter().any(|node| node.role == "image"));
+    assert!(click(&ws, "Return control").is_err());
+    assert!(click(&ws, "Open setup console").is_err());
+    command(&ws, "Close Watch", "close")?;
+    ws.set_host(
+        "moltis",
+        Data::map([
+            ("connected", true.into()),
+            ("selected_session", "beta".into()),
+            ("chat_instance_id", "qb".into()),
+        ]),
+    );
+    let tree = ws.view_tree("chat", &|_| true, &|_, _| None)?;
+    assert!(!tree.lines().contains("Watch"));
     Ok(())
 }
