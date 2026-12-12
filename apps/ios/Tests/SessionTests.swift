@@ -98,8 +98,19 @@ final class SessionTests: XCTestCase {
         XCTAssertFalse(chat.isStreaming)
     }
 
-    func testOnlyOmittedHistoryRequiresASecondRead() {
-        XCTAssertFalse(ChatStore.needsFullHistory([:]))
+    func testScopedRelaySnapshotWithoutTruncationMetadataRequiresFullHistory() {
+        let snapshot: [String: Any] = [
+            "entry": ["key": "session:a"],
+            "history": [["role": "user", "content": "recent"]],
+            "replying": false
+        ]
+        XCTAssertTrue(ChatStore.needsFullHistory(snapshot))
+    }
+
+    func testExplicitHistoryMetadataControlsSecondRead() {
+        XCTAssertFalse(ChatStore.needsFullHistory(["historyTruncated": false]))
+        XCTAssertFalse(ChatStore.needsFullHistory(["historyDroppedCount": 0]))
+        XCTAssertTrue(ChatStore.needsFullHistory(["historyTruncated": false, "historyDroppedCount": 1]))
         XCTAssertFalse(ChatStore.needsFullHistory(["historyTruncated": false, "historyDroppedCount": 0]))
         XCTAssertTrue(ChatStore.needsFullHistory(["historyTruncated": true]))
         XCTAssertTrue(ChatStore.needsFullHistory(["historyDroppedCount": 10]))

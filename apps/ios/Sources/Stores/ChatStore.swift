@@ -317,7 +317,11 @@ extension ChatStore {
     }
 
     static func needsFullHistory(_ result: [String: Any]) -> Bool {
-        result["historyTruncated"] as? Bool == true || (result["historyDroppedCount"] as? Int ?? 0) > 0
+        // Scoped relays send entry, history and replying without truncation metadata.
+        // Only trust a snapshot that explicitly reports a complete transcript.
+        let truncated = result["historyTruncated"] as? Bool
+        let dropped = result["historyDroppedCount"] as? Int
+        return (truncated == nil && dropped == nil) || truncated == true || (dropped ?? 0) > 0
     }
 
     func switchSession(key: String) async {
