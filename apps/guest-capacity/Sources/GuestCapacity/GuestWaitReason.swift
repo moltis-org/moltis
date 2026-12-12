@@ -1,6 +1,6 @@
 import Foundation
 
-extension GuestWaitReason: LocalizedError {
+extension GuestWaitReason: LocalizedError, CustomStringConvertible {
     /// Stable values for the supervisor's waitReason field.
     public var code: String {
         switch self {
@@ -15,9 +15,9 @@ extension GuestWaitReason: LocalizedError {
         }
     }
 
-    /// Explain an admission refusal without exposing host paths or other sessions.
+    /// Safe for callers without permission to inspect host capacity.
     public func message(for request: GuestRequest) -> String {
-        guard self == .noCompatibleGuest else { return localizedDescription }
+        guard self == .noCompatibleGuest else { return description }
         if request.requiresMac || request.requiredCapabilities.contains("macOS") {
             return "This task requires macOS. Wait for a Mac guest slot."
         }
@@ -27,7 +27,10 @@ extension GuestWaitReason: LocalizedError {
         return "Prepare a Linux EFI bundle and run its inventory probe to verify the requested tools."
     }
 
-    public var errorDescription: String? {
+    public var errorDescription: String? { description }
+
+    // Keep interpolation and localized errors independent of the associated byte counts.
+    public var description: String {
         switch self {
         case .sessionBusy: return "Reconnect to this session's guest or stop it before starting another."
         case .noCompatibleGuest: return "Waiting for a guest with the required operating system and tools."
@@ -36,6 +39,17 @@ extension GuestWaitReason: LocalizedError {
         case .macCapacityUnknown: return "Waiting for the host's macOS guest count."
         case .diskCapacityUnknown:
             return "Cannot verify host disk space. Check the guest and staging volumes and retry."
+        case .disk:
+            return "Waiting for disk space. Retry later or ask an administrator to free space."
+        case .memory:
+            return "Waiting for memory. Retry later or select a smaller guest."
+        }
+    }
+
+    /// Includes host capacity and other guests' aggregate reservations.
+    /// The caller must verify administrator access before returning this diagnostic.
+    public func adminMessage(for request: GuestRequest) -> String {
+        switch self {
         case let .disk(status):
             var parts: [String] = []
             if status.guestBytes > 0 { parts.append("\(diskSize(status.guestBytes)) for thin guest disk growth") }
@@ -47,6 +61,8 @@ extension GuestWaitReason: LocalizedError {
                 "\(diskSize(status.availableBytes)) available after \(diskSize(status.reservedBytes)) reserved."
         case let .memory(requiredBytes, availableBytes):
             return "Waiting for host memory. The guest needs \(requiredBytes) bytes and \(availableBytes) bytes are available after reservations and headroom."
+        default:
+            return message(for: request)
         }
     }
 }
