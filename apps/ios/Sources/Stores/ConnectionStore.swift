@@ -91,6 +91,7 @@ final class ConnectionStore: ObservableObject {
     }
 
     func disconnect() async {
+        chatStore.leaveServer()
         await wsClient.disconnect()
         state = .disconnected
         serverVersion = nil

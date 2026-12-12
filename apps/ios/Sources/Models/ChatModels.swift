@@ -22,7 +22,7 @@ enum ChatMessageRole: String, Codable {
 
 struct ChatMessage: Identifiable, Equatable {
     let id: UUID
-    let runID: String?
+    var runID: String?
     var role: ChatMessageRole
     var text: String
     let createdAt: Date
@@ -32,6 +32,24 @@ struct ChatMessage: Identifiable, Equatable {
     var inputTokens: Int?
     var outputTokens: Int?
     var durationMs: Int?
+
+    init?(history dict: [String: Any]) {
+        guard let roleStr = dict["role"] as? String,
+              let role = ChatMessageRole(rawValue: roleStr),
+              let text = dict["content"] as? String else {
+            return nil
+        }
+        self.init(
+            runID: dict["run_id"] as? String,
+            role: role,
+            text: text,
+            provider: dict["provider"] as? String,
+            model: dict["model"] as? String,
+            inputTokens: dict["inputTokens"] as? Int,
+            outputTokens: dict["outputTokens"] as? Int,
+            durationMs: dict["durationMs"] as? Int
+        )
+    }
 
     init(
         id: UUID = UUID(),
@@ -135,5 +153,18 @@ struct ModelInfo: Identifiable, Equatable {
             provider: gql.provider ?? "unknown",
             tier: gql.tier
         )
+    }
+}
+
+struct PeekResult {
+    let active: Bool
+    let thinkingText: String?
+    let toolCallNames: [String]
+
+    init(_ payload: [String: Any]) {
+        active = payload["active"] as? Bool ?? false
+        thinkingText = active ? payload["thinkingText"] as? String : nil
+        let tools = payload["toolCalls"] as? [[String: Any]] ?? []
+        toolCallNames = active ? tools.compactMap { $0["name"] as? String } : []
     }
 }

@@ -25,7 +25,7 @@ final class LiveActivityManager {
         }
 
         // End any existing activity
-        endExistingActivity()
+        dismiss()
 
         let attributes = MoltisActivityAttributes(
             agentName: agentName,
@@ -151,7 +151,10 @@ final class LiveActivityManager {
         }
     }
 
-    private func endExistingActivity() {
+    func dismiss() {
+        debounceTask?.cancel()
+        debounceTask = nil
+        pendingUpdate = nil
         guard let activity = currentActivity else { return }
         Task {
             await activity.end(nil, dismissalPolicy: .immediate)
