@@ -1,0 +1,10 @@
+# Apply alongside compose.ssh.yml after setting the first gateway password.
+services:
+  moltis:
+    environment:
+      MOLTIS_VAULT_AUTO_UNSEAL_KEY_FILE: /run/secrets/moltis_vault_recovery_key
+    secrets:
+      - moltis_vault_recovery_key
+secrets:
+  moltis_vault_recovery_key:
+    file: ${MOLTIS_RECOVERY_KEY_FILE:?set the absolute path to the gateway recovery key file}

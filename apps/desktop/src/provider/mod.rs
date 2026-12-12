@@ -4,6 +4,7 @@
 mod action_target;
 #[cfg(test)]
 mod catalog_tests;
+mod cloud;
 mod connection;
 pub mod demo;
 mod demo_fixtures;

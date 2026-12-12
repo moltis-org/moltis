@@ -1201,3 +1201,60 @@ fn guest_turn_permission_refusal_keeps_only_the_bound_draft()
     assert!(click(&ws, "Send guest turn").is_err());
     Ok(())
 }
+
+#[test]
+fn leaving_servers_dismisses_the_review_but_resize_keeps_it()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut ws = desktop()?;
+    let settings = "settings-window";
+    let page = |ws: &mut Workspace, name: &str| {
+        ws.send("sidebar", "shell", Data::map([("page", name.into())]));
+    };
+    let busy = |ws: &Workspace| -> Result<bool, Box<dyn std::error::Error>> {
+        let view = ws.view_tree("servers", &|_| true, &|_, _| None)?;
+        Ok(view.nodes.iter().any(|node| node.name == "Cancel lookup"))
+    };
+    for target in [
+        "close",
+        "providers",
+        "channels",
+        "chat",
+        "new-chat",
+        "focus-search",
+        "terminal",
+    ] {
+        page(&mut ws, "servers");
+        ws.set_mod_window(settings, Some(WindowState::default()));
+        let view = ws.view_tree("servers", &|_| true, &|_, _| None)?;
+        let button = view
+            .nodes
+            .iter()
+            .find(|node| node.name == "Open saved review")
+            .ok_or("missing open button")?;
+        let Acting::Send { owner, action } =
+            ws.view_act("servers", &|_| true, &button.reference, &ViewAct::Click)?
+        else {
+            return Err("missing open action".into());
+        };
+        ws.dispatch(&owner, &action);
+        assert!(busy(&ws)?);
+        ws.set_mod_window(
+            settings,
+            Some(WindowState {
+                active: false,
+                size: Some((900, 700)),
+                ..WindowState::default()
+            }),
+        );
+        assert!(busy(&ws)?);
+        match target {
+            "close" => ws.set_mod_window(settings, None),
+            "new-chat" | "focus-search" => ws.send("shell", "shell", target.into()),
+            _ => page(&mut ws, target),
+        }
+        assert!(!busy(&ws)?, "still open after {target}");
+        ws.dispatch(&owner, &action);
+        assert!(!busy(&ws)?, "stale button reopened review after {target}");
+    }
+    Ok(())
+}

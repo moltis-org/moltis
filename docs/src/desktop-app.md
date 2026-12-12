@@ -92,6 +92,38 @@ sudo apt-get install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
   libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan-dev
 ```
 
+### Verifying SSH reconnect on macOS
+
+To test a staged app's daemon without launching its UI, run the following
+from the repository root with OpenSSH, `jq`, Python 3 and OpenSSL available.
+
+```bash
+scripts/check-ssh-handoff.sh "" "$PWD/apps/desktop/target/bundle/Moltis Desktop.app/Contents/MacOS/moltis"
+```
+
+The probe creates a loopback SSH server, a temporary gateway and a private
+profile registry. It interrupts profile creation, then restarts the daemon
+and reads the original labeled session through a fresh connection.
+
+To simulate a sleeping laptop, the probe then kills only the SSH forward
+while a chat task is running. Two temporary scripts are allowlisted for
+local execution in the disposable gateway configuration. The first waits
+for the connection to close. A one-shot schedule starts the second. Both
+must finish before the client reconnects. Two fresh connections check the
+original session, both command results, and a single completed scheduled
+run without resubmitting work. No model provider or guest is needed.
+
+The credential stays in memory. This checks the key handed to the
+credential store and the saved profile, without exercising macOS Keychain.
+
+The packaged app uses the default user keychain even with a temporary
+`HOME` or `MOLTIS_CONFIG_DIR`. To test that final step, use a separately
+approved disposable macOS login. Add a private gateway, label a session,
+quit Desktop, restart the gateway and reopen Desktop. Confirm the same
+profile and session reconnect without entering the key again. Remove the
+test profile and revoke its disposable key. Leave the keychain search list
+and default keychain unchanged.
+
 ## Connecting & Daemon Management
 
 On startup the app reconnects to the last server you used (or **This computer**
@@ -128,6 +160,12 @@ The **Servers** screen (`⌘⇧S`) manages:
 - **Saved servers**: Direct HTTPS or SSH-tunneled remote servers.
 - **Nearby**: LAN daemons advertising `_moltis._tcp` via Bonjour/mDNS.
 
+**Restart** and **Stop** appear in Servers only while All-in-One is connected
+to **This computer**. A saved SSH tunnel or direct connection to a forwarded
+`127.0.0.1` port stays remote across reconnects, even if you name it
+“This computer.” Select the built-in local profile to manage the service
+on this Mac.
+
 ### Direct (HTTPS)
 
 Enter `https://host:port`. Moltis daemons serve certificates from their own CA,
@@ -140,16 +178,85 @@ unencrypted over the network.
 
 ### SSH Tunnel
 
-Enter an SSH destination (`user@host` or an alias from `~/.ssh/config`) and the
-daemon's remote port. The app spawns your system `ssh` client (honouring your
-SSH config, agent, and hardware keys) with a local port forward to remote
-loopback and automatically reconnects with backoff if the tunnel drops.
+First verify the SSH host key fingerprint against a trusted source such as
+the host's console. Connect once in your terminal with the exact destination
+(`user@host` or a `~/.ssh/config` alias) to save the verified key. Desktop
+requires a trusted host key on every connection. If the key changes, confirm
+the new fingerprint with the host operator before updating your SSH trust.
+
+For a general gateway, choose **SSH Tunnel**, enter the destination and the
+daemon's remote port, and set **Remote TLS** to match the daemon. Desktop uses
+the system SSH client with your SSH config, agent and hardware keys. It
+forwards a local port to remote loopback and reconnects with backoff if the
+tunnel drops.
 
 ```admonish note
 Before a daemon's first-run setup is complete, loopback connections are trusted
 without credentials. Because an SSH tunnel terminates on remote loopback, finish
 setup (set a password) on any daemon reachable over SSH.
 ```
+
+### Private gateway
+
+For the [private Docker service](deploy-vps.md#private-service-for-moltis-desktop-over-ssh),
+finish setup on the host first. Configure the host's vault recovery-key file
+for unattended restarts. In **Servers → Private gateway**, enter the verified
+SSH destination and a Moltis API key from that gateway. The default endpoint
+is HTTP at `127.0.0.1:13131` on the remote host, reached over SSH.
+
+Choose **Verify & Connect**. Desktop checks that anonymous access is denied
+and the key is accepted before saving it to the OS keychain. It never mints a
+new key during this step. If interrupted, repeat with the same destination,
+port and key. Desktop reuses the saved profile ID and display name. Different
+SSH aliases are separate destinations. If several old profiles already match,
+select the intended one in Servers instead.
+
+If another window is saving a server, wait for it to finish and try again.
+If the selection changed in another window, review the refreshed list before
+retrying. An interrupted key save keeps the reserved profile and leaves the
+previous selection in place.
+
+After an upgrade, reconnect with the existing saved profile. Its ID identifies the local keychain
+entry (`moltis-desktop://<profile-id>`). The remote gateway keeps its credential
+records, sessions and channel configuration in the `moltis-remote_state`
+volume. A conversation is identified by its session key on that server.
+
+### Review DigitalOcean compute costs
+
+Open **Servers → DigitalOcean deployment review**. Enter a DigitalOcean
+read token with `account:read`, `sizes:read` and `regions:read`, then choose a
+region and size slug. Desktop checks the owner, regional availability and
+hourly and monthly USD base rates. Additional usage and taxes can change the
+bill. This screen cannot order a Droplet.
+
+The saved estimate is shared across windows on this computer. Desktop writes
+the account or team identifier, estimate and deployment UUID to
+`<config_dir>/desktop/digitalocean/review.json`. The existing-host connection
+has its own server profile ID. Desktop never saves the read token in the
+review or sends it to a Moltis server.
+
+Reopen a review to see the historical price. Discard the estimate and look it
+up again for a current price or a different owner. Older estimates without an
+owner remain viewable. Discard leaves a revision marker so a late lookup in
+another window cannot restore the discarded estimate. Cancelling a lookup,
+leaving Servers, closing Settings, switching servers or reconnecting clears
+the token and closes the review.
+Reopen it to see what was saved before the change.
+
+If the saved record indicates a creation request may already have been sent,
+Desktop keeps its original ID and disables discard. Choose **Check for existing
+Droplet** with a token for the original DigitalOcean team or account with
+`account:read`, `droplet:read` and `tag:read`. Desktop saves the Droplet ID
+only when exactly one Droplet has the tag `moltis-<deployment_id>` and matches
+the reviewed size and region. Even when a saved ID is visible, checking it
+requires a fresh owner and resource match. A successful check confirms the
+Droplet in the open review. Starting another check, closing the review,
+switching servers or reconnecting clears that confirmation. Reopening the
+review shows the saved ID only. A conflicting result cannot replace the
+saved ID. If nothing is visible yet, check again later.
+If the results conflict, inspect that tag in DigitalOcean before proceeding.
+Recovery never retries creation. Keep the saved record until the outcome is
+known.
 
 ## Signing In
 

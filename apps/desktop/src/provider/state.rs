@@ -145,6 +145,7 @@ pub struct ProviderState {
     pub seq: u64,
     pub generation: u64,
     pub data_epoch: u64,
+    pub(crate) cloud_tickets: crate::provider::cloud::Tickets,
     pub toast: Option<String>,
 }
 
@@ -188,6 +189,7 @@ impl ProviderState {
             seq: 0,
             generation: 0,
             data_epoch: 0,
+            cloud_tickets: Default::default(),
             toast: None,
         }
     }
@@ -204,6 +206,7 @@ impl ProviderState {
 
     pub fn invalidate_data(&mut self) {
         self.data_epoch += 1;
+        self.cloud_tickets = Default::default();
         self.transcripts.invalidate();
     }
 

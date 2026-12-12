@@ -1,5 +1,8 @@
 -- Main chat window and native menu routing.
 
+-- Chat and Terminal bypass the settings window's page switch.
+local LEAVE_SERVERS = { to = "servers", msg = "leave-workspace" }
+
 local MENUS: { { title: string, items: { any } } } = {
 	{
 		title = "Session",
@@ -91,20 +94,22 @@ return mod {
 			state.sidebar = not state.sidebar
 		elseif msg == "new-chat" then
 			return state, {
+				LEAVE_SERVERS,
 				{ to = "app:command", msg = "activate" },
 				{ to = "provider:moltis", msg = { new_session = true } },
 			}
 		elseif msg == "focus-search" then
 			state.sidebar = true
 			return state, {
+				LEAVE_SERVERS,
 				{ to = "app:command", msg = "activate" },
 				{ to = "sidebar", msg = "focus-search" },
 			}
 		elseif type(msg) == "table" and type(msg.page) == "string" then
 			if msg.page == "chat" then
-				return state, { { to = "app:command", msg = "activate" } }
+				return state, { LEAVE_SERVERS, { to = "app:command", msg = "activate" } }
 			elseif msg.page == "terminal" then
-				return state, { { to = "app:window", msg = { open = "terminal" } } }
+				return state, { LEAVE_SERVERS, { to = "app:window", msg = { open = "terminal" } } }
 			end
 			return state, { { to = "app:window", msg = { open = "settings-window", send = { page = msg.page } } } }
 		end

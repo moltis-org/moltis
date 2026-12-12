@@ -60,6 +60,10 @@ pub mod client {
     pub const CONNECT_ATTEMPTS_TOTAL: &str = "moltis_client_connect_attempts_total";
     /// Total failed connection attempts
     pub const CONNECT_ERRORS_TOTAL: &str = "moltis_client_connect_errors_total";
+    /// Total private gateway verification attempts over SSH
+    pub const SSH_VERIFY_ATTEMPTS_TOTAL: &str = "moltis_client_ssh_verify_attempts_total";
+    /// Total failed private gateway verifications, including tunnel errors
+    pub const SSH_VERIFY_ERRORS_TOTAL: &str = "moltis_client_ssh_verify_errors_total";
     /// Total RPC calls sent
     pub const RPC_CALLS_TOTAL: &str = "moltis_client_rpc_calls_total";
     /// Total RPC calls that failed (error response, timeout, disconnect)
