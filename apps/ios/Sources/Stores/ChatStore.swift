@@ -11,6 +11,8 @@ final class ChatStore: ObservableObject {
     private(set) var selectionRevision = UUID()
     var selection: SavedSessionSelection?
     @Published var draftMessage = ""
+    @Published var attachment: ChatAttachment?
+    @Published private(set) var sending = false
     @Published var currentThinkingText: String?
     @Published var peekResult: PeekResult?
 
@@ -30,25 +32,25 @@ final class ChatStore: ObservableObject {
     func sendMessage() async {
         let submitted = draftMessage
         let text = submitted.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let wsClient = connectionStore?.wsClient,
-              connectionStore?.state.isConnected == true, sessionReady, !text.isEmpty else { return }
-
+        let file = attachment
+        guard let connectionStore, let server = connectionStore.server, connectionStore.state.isConnected,
+              sessionReady, !sending, !text.isEmpty || file != nil else { return }
         let revision = selectionRevision
-        draftMessage = ""
-        // Start Live Activity
-        let agentName = connectionStore?.agentName ?? "Moltis"
-        liveActivityManager.startActivity(agentName: agentName, userMessage: text)
-
+        let key = currentSessionKey
+        sending = true
+        defer { if revision == selectionRevision { sending = false } }
         do {
-            let params: [String: AnyCodable] = [
-                "text": AnyCodable(text),
-                "sessionKey": AnyCodable(currentSessionKey)
-            ]
-            let response = try await wsClient.send(method: "chat.send", params: params)
-            if revision == selectionRevision,
-               let result = response.payload?.value as? [String: Any],
+            let params = try await file?.parameters(text: text, session: key, server: server)
+                ?? ["text": AnyCodable(text), "sessionKey": AnyCodable(key)]
+            guard revision == selectionRevision else { return }
+            if draftMessage == submitted { draftMessage = "" }
+            liveActivityManager.startActivity(agentName: connectionStore.agentName ?? "Moltis", userMessage: text)
+            let response = try await connectionStore.wsClient.send(method: "chat.send", params: params)
+            guard revision == selectionRevision else { return }
+            if attachment?.id == file?.id { attachment = nil }
+            if let result = response.payload?.value as? [String: Any],
                let runID = result["runId"] as? String {
-                recordUserMessage(text, runID: runID)
+                recordUserMessage(text, runID: runID, attachmentName: file?.name)
             }
         } catch {
             handleSendFailure(error, submitted: submitted, revision: revision)
@@ -95,6 +97,7 @@ final class ChatStore: ObservableObject {
     func connectionLost() {
         selectionRevision = UUID()
         restoringEvents = nil
+        sending = false
         sessionReady = false
     }
 
@@ -253,9 +256,13 @@ final class ChatStore: ObservableObject {
 
     // MARK: - Private
 
-    private func recordUserMessage(_ text: String, runID: String?) {
-        if let runID, messages.contains(where: { $0.role == .user && $0.runID == runID }) { return }
-        let message = ChatMessage(runID: runID, role: .user, text: text)
+    private func recordUserMessage(_ text: String, runID: String?, attachmentName: String? = nil) {
+        if let runID, let index = messages.lastIndex(where: { $0.role == .user && $0.runID == runID }) {
+            if let attachmentName { messages[index].attachments = [attachmentName] }
+            return
+        }
+        var message = ChatMessage(runID: runID, role: .user, text: text)
+        if let attachmentName { message.attachments = [attachmentName] }
         if let runID, let index = messages.firstIndex(where: { $0.runID == runID }) {
             messages.insert(message, at: index)
         } else {
@@ -280,13 +287,15 @@ extension ChatStore {
     func beginSessionRestore(key: String) {
         selectionRevision = UUID()
         restoringEvents = []
+        sending = false
         sessionReady = false
         if currentSessionKey != key {
             liveActivityManager.dismiss()
             draftMessage = ""
+            attachment = nil
             messages.removeAll()
         }
-        connectionStore?.approvals.select(key)
+        connectionStore?.approvals.select(key, serverID: selection?.serverID)
         connectionStore?.modelStore.restoreSession(key: key, model: nil)
         currentSessionKey = key
         currentThinkingText = nil

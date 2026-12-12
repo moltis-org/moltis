@@ -51,7 +51,10 @@ struct SettingsView: View {
                 Section("Connection") {
                     Toggle("Reply and approval notifications", isOn: $sessionNotifications)
                         .onChange(of: sessionNotifications) { _, enabled in
-                            guard enabled else { return }
+                            guard enabled else {
+                                SessionNotifications.clear()
+                                return
+                            }
                             notificationError = nil
                             Task {
                                 do {

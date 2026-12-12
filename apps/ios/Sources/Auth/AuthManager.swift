@@ -445,6 +445,7 @@ final class AuthManager: ObservableObject {
 
     /// Remove a saved server and its API key.
     func removeServer(_ server: ServerConnection) {
+        SessionNotifications.clear(serverID: server.id)
         SavedSessionSelection(serverID: server.id).remove()
         server.deleteApiKey()
         servers.removeAll { $0.id == server.id }

@@ -43,7 +43,7 @@ struct PairingInvitation: Identifiable {
         timestamp.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let fractional = timestamp.date(from: envelope.expiresAt)
         timestamp.formatOptions = [.withInternetDateTime]
-        guard envelope.expiresAt.hasSuffix("Z"),
+        guard envelope.expiresAt.hasSuffix("Z") || envelope.expiresAt.hasSuffix("+00:00"),
               let expiry = fractional ?? timestamp.date(from: envelope.expiresAt) else { throw Failure.invalid }
         guard expiry > now else { throw Failure.expired }
         expiresAt = expiry

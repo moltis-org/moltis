@@ -23,6 +23,12 @@ final class PairingInvitationTests: XCTestCase {
         XCTAssertEqual(invitation.expiresAt.timeIntervalSince(now), 60.123, accuracy: 0.001)
     }
 
+    func testRelayFixtureUTCOffset() throws {
+        let invitation = try parse(["expiresAt": "2027-01-15T08:01:00.123+00:00"])
+        XCTAssertEqual(invitation.expiresAt.timeIntervalSince(now), 60.123, accuracy: 0.001)
+        XCTAssertThrowsError(try parse(["expiresAt": "2027-01-15T09:01:00+01:00"]))
+    }
+
     func testRejectsMalformedExpiredAndUnknownInvitations() {
         for fields: [String: Any] in [
             ["v": 2], ["secret": "bad"], ["route": binary + "="], ["hostFingerprint": "x"],

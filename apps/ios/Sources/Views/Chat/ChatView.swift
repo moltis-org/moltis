@@ -48,7 +48,7 @@ struct ChatView: View {
 
                         SessionApprovalView(store: connectionStore.approvals)
 
-                        // Input bar
+                        AttachmentPreview()
                         inputBar
                     }
 
@@ -86,9 +86,9 @@ struct ChatView: View {
     }
 
     private func openNotificationSession() {
-        guard let route = notifications.opened, chatStore.sessionReady,
-              route.serverID == chatStore.selection?.serverID else { return }
-        notifications.opened = nil
+        guard let route = notifications.takeRoute(
+            for: chatStore.selection?.serverID, ready: chatStore.sessionReady
+        ) else { return }
         closeSessionDrawer()
         showSettings = false
         showModelPicker = false
@@ -370,9 +370,11 @@ struct ChatView: View {
         let trimmedDraft = chatStore.draftMessage.trimmingCharacters(
             in: .whitespacesAndNewlines
         )
-        let canSend = connectionStore.state.isConnected && chatStore.sessionReady && !trimmedDraft.isEmpty
+        let canSend = connectionStore.state.isConnected && chatStore.sessionReady && !chatStore.sending
+            && (!trimmedDraft.isEmpty || chatStore.attachment != nil)
 
         return HStack(spacing: 8) {
+            AttachmentPicker()
             TextField("Message...", text: $chatStore.draftMessage, axis: .vertical)
                 .textFieldStyle(.plain)
                 .lineLimit(1...5)

@@ -23,14 +23,16 @@ final class ApprovalStore: ObservableObject {
 
     private let client: MoltisWSClient
     private var selectedKey: String?
+    private var serverID: UUID?
     private var revision = UUID()
 
     init(client: MoltisWSClient) {
         self.client = client
     }
 
-    func select(_ key: String?) {
+    func select(_ key: String?, serverID: UUID? = nil) {
         revision = UUID()
+        self.serverID = serverID
         selectedKey = key
         requests = []
         resolving = []
@@ -52,7 +54,13 @@ final class ApprovalStore: ObservableObject {
             let data = try JSONEncoder().encode(response.payload)
             let pending = try JSONDecoder().decode(Pending.self, from: data)
             guard refreshID == revision else { return }
-            requests = pending.requests.filter { $0.sessionKey == key }
+            let current = pending.requests.filter { $0.sessionKey == key }
+            if let serverID {
+                for old in requests where !current.contains(old) {
+                    SessionNotifications.clearApproval(serverID: serverID, request: old)
+                }
+            }
+            requests = current
             errorMessage = nil
         } catch {
             guard refreshID == revision else { return }

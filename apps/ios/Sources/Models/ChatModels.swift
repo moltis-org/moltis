@@ -25,6 +25,7 @@ struct ChatMessage: Identifiable, Equatable {
     var runID: String?
     var role: ChatMessageRole
     var text: String
+    var attachments: [String] = []
     let createdAt: Date
     var isStreaming: Bool
     var provider: String?
@@ -35,10 +36,10 @@ struct ChatMessage: Identifiable, Equatable {
 
     init?(history dict: [String: Any]) {
         guard let roleStr = dict["role"] as? String,
-              let role = ChatMessageRole(rawValue: roleStr),
-              let text = dict["content"] as? String else {
-            return nil
-        }
+              let role = ChatMessageRole(rawValue: roleStr) else { return nil }
+        let blocks = dict["content"] as? [[String: Any]]
+        let parts = blocks?.compactMap { $0["text"] as? String }
+        guard let text = dict["content"] as? String ?? parts?.joined(separator: "\n") else { return nil }
         self.init(
             runID: dict["run_id"] as? String,
             role: role,
@@ -49,6 +50,11 @@ struct ChatMessage: Identifiable, Equatable {
             outputTokens: dict["outputTokens"] as? Int,
             durationMs: dict["durationMs"] as? Int
         )
+        let documents = dict["documents"] as? [[String: Any]] ?? []
+        attachments = documents.compactMap { $0["display_name"] as? String }
+        for block in blocks ?? [] where block["type"] as? String == "image_url" {
+            attachments.append("Image")
+        }
     }
 
     init(

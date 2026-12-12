@@ -53,7 +53,7 @@ final class ConnectionStore: ObservableObject {
     lazy var sessionStore: SessionStore = SessionStore(connectionStore: self)
     lazy var modelStore: ModelStore = ModelStore(connectionStore: self)
 
-    private var server: ServerConnection?
+    private(set) var server: ServerConnection?
     private var initialSelection: String?
 
     // MARK: - Connect
@@ -142,12 +142,12 @@ final class ConnectionStore: ObservableObject {
         switch event {
         case "chat":
             if payload.state == .final_, let runID = payload.runId, let key = payload.sessionKey, let server {
-                SessionNotifications.post(title: "Reply ready", server: server, key: key, eventID: runID)
+                SessionNotifications.post(.reply, server: server, key: key, eventID: runID)
             }
             chatStore.handleChatEvent(payload)
         case "exec.approval.requested", "exec.approval.resolved":
             if event == "exec.approval.requested", let id = payload.requestId, let key = payload.sessionKey, let server {
-                SessionNotifications.post(title: "Command approval requested", server: server, key: key, eventID: id)
+                SessionNotifications.post(.approval, server: server, key: key, eventID: id)
             }
             Task { await approvals.refresh() }
         case "models.updated":

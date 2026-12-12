@@ -30,6 +30,30 @@ final class SessionTests: XCTestCase {
         XCTAssertNil(SessionRoute(userInfo: ["serverID": first.serverID.uuidString, "sessionKey": ""]))
     }
 
+    func testNotificationWaitsForMatchingReadyServerAndOpensOnce() {
+        let notifications = SessionNotifications()
+        let route = SessionRoute(serverID: UUID(), key: "session:secondary")
+        notifications.opened = route
+        XCTAssertNil(notifications.takeRoute(for: UUID(), ready: true))
+        XCTAssertNil(notifications.takeRoute(for: route.serverID, ready: false))
+        XCTAssertEqual(notifications.takeRoute(for: route.serverID, ready: true), route)
+        XCTAssertNil(notifications.takeRoute(for: route.serverID, ready: true))
+    }
+
+    func testNotificationKindsDoNotReplaceOneAnotherOrExposeContent() throws {
+        let server = ServerConnection(name: "Work", url: try XCTUnwrap(URL(string: "https://example.invalid")))
+        let approval = SessionAlert.approval.request(server: server, key: "a/b", eventID: "id")
+        let reply = SessionAlert.reply.request(server: server, key: "a/b", eventID: "id")
+        XCTAssertNotEqual(approval.identifier, reply.identifier)
+        XCTAssertEqual(approval.content.threadIdentifier, reply.content.threadIdentifier)
+        XCTAssertEqual(approval.content.body, "Work")
+        XCTAssertEqual(approval.content.title, "Command approval requested")
+        let route = SessionRoute(serverID: server.id, key: "a/b")
+        XCTAssertEqual(approval.content.userInfo as? [String: String], route.userInfo)
+        let other = SessionAlert.approval.request(server: server, key: "a", eventID: "b/id")
+        XCTAssertNotEqual(approval.identifier, other.identifier)
+    }
+
     func testDuplicateRunEchoIsSuppressedButIdenticalTurnsSurvive() throws {
         let connection = ConnectionStore()
         let chat = connection.chatStore

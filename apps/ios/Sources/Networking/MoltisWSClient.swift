@@ -233,6 +233,7 @@ actor MoltisWSClient {
                 if !Task.isCancelled, webSocketTask === self.webSocketTask {
                     session?.invalidateAndCancel()
                     self.webSocketTask = nil
+                    helloPayload = nil
                     failPendingRequests()
                     logger.warning("WebSocket receive error: \(self.connectionErrorDetails(error), privacy: .public)")
                     if shouldReconnect {
