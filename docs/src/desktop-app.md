@@ -167,6 +167,23 @@ Screen capture requires the guest agent and Screen Recording permission
 inside the virtual Mac. **Refresh** checks again after a failure. **Close
 Watch** stops observation without changing who has control.
 
+You can continue chatting throughout setup. Opening Watch only checks
+status. Each lifecycle action requires a separate click.
+
+- **Install** uses a compatible macOS restore image (IPSW) already on the
+  guest host. Watch shows progress and offers **Cancel installation** once
+  the installer is active. Closing Watch leaves installation running.
+- **Start** boots the installed guest. Both Install and Start require a
+  current disk space check from the host. Start does not require an IPSW.
+- **Stop** asks macOS to shut down normally. Wait for the stopped status
+  before starting again. Watch never forces a power-off.
+
+If the host cannot verify a prerequisite, Watch explains what to check.
+Use **Refresh** after resolving it. If an installation is interrupted,
+check the status and choose **Install** to try again. A completed
+installation stays available for **Start**. Watch never retries a
+lifecycle action automatically.
+
 Use **Take control** to pause agent input and **Return control** to let the
 agent resume. These buttons transfer ownership. They do not send host
 keystrokes or pointer events. Changing chats or servers, or reconnecting,

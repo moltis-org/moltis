@@ -12,14 +12,14 @@ use {
 use crate::provider::{
     connection::RuntimeCtx,
     guest_media::{self, Frame},
+    guest_policy::{Action, Binding, Capabilities, Command, Phase, Status, admin_connection},
     state::ProviderState,
 };
-
-use crate::provider::guest_policy::{Action, Binding, Command, Phase, Status, admin_connection};
 
 struct Panel {
     binding: Binding,
     pending: bool,
+    cancelling: bool,
     status: Option<Status>,
     frame: Option<Frame>,
     error: Option<String>,
@@ -28,6 +28,7 @@ struct Panel {
 #[derive(Default)]
 pub struct Guest {
     connection: Option<String>,
+    capabilities: Capabilities,
     panel: Option<Panel>,
     revision: u64,
 }
@@ -36,6 +37,7 @@ impl Guest {
     pub fn connected(hello: &HelloOk) -> Self {
         Self {
             connection: admin_connection(hello),
+            capabilities: Capabilities::advertised(hello),
             ..Self::default()
         }
     }
@@ -75,10 +77,15 @@ pub fn snapshot(state: &mut ProviderState) -> Option<Value> {
     }
     let key = key?;
     let panel = state.guest.panel.as_ref();
+    let status = panel.and_then(|p| p.status.as_ref());
     Some(json!({
         "binding": key, "local_setup": local_setup(state),
         "open": panel.is_some(), "pending": panel.is_some_and(|p|p.pending),
-        "status": panel.and_then(|p|p.status.as_ref()),
+        "status": status,
+        "revision": state.guest.revision,
+        "lifecycle": status.map(|s|s.lifecycle(&state.guest.capabilities)),
+        "cancelling": panel.is_some_and(|p|p.cancelling),
+        "control": status.is_some_and(Status::running),
         "error": panel.and_then(|p|p.error.as_ref()),
         "frame": panel.and_then(|p|p.frame.as_ref()).map(Frame::path),
     }))
@@ -100,7 +107,7 @@ pub fn receive(ctx: RuntimeCtx, value: Value, serial: Arc<Semaphore>) {
     }
     let op = {
         let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-        if binding(&state).as_ref() != Some(&cmd.binding) {
+        if binding(&state).as_ref() != Some(&cmd.binding) || cmd.revision != state.guest.revision {
             return;
         }
         let local = local_setup(&state);
@@ -113,16 +120,16 @@ pub fn receive(ctx: RuntimeCtx, value: Value, serial: Arc<Semaphore>) {
                 guest.panel = Some(Panel {
                     binding: cmd.binding.clone(),
                     pending: true,
+                    cancelling: false,
                     status: None,
                     frame: None,
                     error: None,
                 });
             },
-            action
-                if panel.is_some_and(|p| !p.pending)
-                    && before
-                        .as_ref()
-                        .is_some_and(|s| s.permits(action, cmd.generation.as_deref(), local)) =>
+            _ if panel.is_some_and(|p| !p.pending && !p.cancelling)
+                && before
+                    .as_ref()
+                    .is_some_and(|s| s.allows(&cmd, local, &guest.capabilities)) =>
             {
                 if let Some(p) = &mut guest.panel {
                     p.pending = true;
@@ -185,20 +192,34 @@ impl Operation {
         )?)
     }
 
-    async fn start(&self, ctx: &RuntimeCtx) -> Result<()> {
+    async fn start(&self, ctx: &RuntimeCtx) -> Result<Option<Status>> {
         self.check(ctx)?;
         self.socket
             .call("sessions.switch", self.cmd.binding.switch_params())
             .await?;
         if self.cmd.action == Action::Watch {
-            return Ok(());
+            return Ok(None);
         }
         let live = self.status(ctx).await?;
         ensure!(
-            self.before.as_ref() == Some(&live)
-                && live.permits(self.cmd.action, self.cmd.generation.as_deref(), self.local),
-            "Control changed. Refresh Watch."
+            self.before
+                .as_ref()
+                .is_some_and(|old| old.same_control(&live)),
+            "Guest changed. Refresh Watch."
         );
+        let capabilities = Capabilities::advertised(self.socket.hello());
+        if !live.allows(&self.cmd, self.local, &capabilities) {
+            // A fresh check may now report insufficient space or a missing image.
+            return Ok(Some(live));
+        }
+        if let Some(method) = self.cmd.action.lifecycle_method() {
+            let response = self
+                .call(ctx, method, json!({"generation":live.generation}))
+                .await?;
+            // Admission failures are structured replies. A new status request
+            // would erase their wait reason before the user could read it.
+            return Ok(Some(serde_json::from_value(response)?));
+        }
         match self.cmd.action {
             Action::Take | Action::Return => {
                 let method = if self.cmd.action == Action::Take {
@@ -244,7 +265,7 @@ impl Operation {
             },
             _ => anyhow::bail!("Invalid guest action"),
         }
-        Ok(())
+        Ok(None)
     }
 
     async fn run(self, ctx: RuntimeCtx, serial: Arc<Semaphore>) {
@@ -257,10 +278,15 @@ impl Operation {
                 return;
             }
             let result = async {
-                if first {
-                    self.start(&ctx).await?;
-                }
-                let status = self.status(&ctx).await?;
+                let response = if first {
+                    self.start(&ctx).await?
+                } else {
+                    None
+                };
+                let status = match response {
+                    Some(status) => status,
+                    None => self.status(&ctx).await?,
+                };
                 if !status.running() {
                     return Ok((status, None, None));
                 }
@@ -269,7 +295,7 @@ impl Operation {
                     .await;
                 // A transfer, console or reboot may have intervened during capture.
                 let fresh = self.status(&ctx).await?;
-                if status != fresh {
+                if !status.same_control(&fresh) || !fresh.running() {
                     return Ok((fresh, None, None));
                 }
                 let frame = match image {
@@ -289,19 +315,29 @@ impl Operation {
                 if !self.current(&state) {
                     return;
                 }
-                let Some(panel) = &mut state.guest.panel else {
+                let guest = &mut state.guest;
+                let Some(panel) = &mut guest.panel else {
                     return;
                 };
                 panel.pending = false;
                 match result {
                     Ok((status, frame, error)) => {
-                        let again = status.phase == Phase::Running && error.is_none();
+                        let again = status.polling() && error.is_none();
+                        panel.cancelling = self.cmd.action == Action::CancelInstall
+                            && status.phase == Phase::Installing
+                            && self
+                                .before
+                                .as_ref()
+                                .is_some_and(|old| old.same_control(&status))
+                            && status.lifecycle(&guest.capabilities).action
+                                == Some(Action::CancelInstall);
                         panel.status = Some(status);
                         panel.frame = frame;
                         panel.error = error;
                         again
                     },
                     Err(_) => {
+                        panel.cancelling = false;
                         panel.frame = None;
                         panel.status = None;
                         panel.error = Some(

@@ -579,14 +579,7 @@ fn login_never_publishes_password_or_key_in_the_view() -> Result<(), Box<dyn std
 fn watch_controls_send_only_bound_commands_and_keep_setup_local()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut ws = desktop()?;
-    let key = Data::map([
-        ("session", "alpha".into()),
-        ("connection", "socket-1".into()),
-        ("profile", "first".into()),
-        ("selection", Data::Integer(4)),
-        ("epoch", Data::Integer(1)),
-        ("server", Data::Integer(2)),
-    ]);
+    let key = guest_binding();
     let show =
         |ws: &mut Workspace, open: bool, local: bool, human: bool, media: bool, private: bool| {
             ws.set_host(
@@ -600,6 +593,8 @@ fn watch_controls_send_only_bound_commands_and_keep_setup_local()
                         "guest",
                         Data::map([
                             ("binding", key.clone()),
+                            ("revision", Data::Integer(7)),
+                            ("control", (!private).into()),
                             ("open", open.into()),
                             ("local_setup", local.into()),
                             ("frame", "/unused.png".into()),
@@ -635,6 +630,7 @@ fn watch_controls_send_only_bound_commands_and_keep_setup_local()
                 "guest",
                 Data::map([
                     ("binding", key.clone()),
+                    ("revision", Data::Integer(7)),
                     ("action", action.into()),
                     ("generation", "lease-generation".into())
                 ])
@@ -774,6 +770,145 @@ fn tray_and_chat_bind_local_actions_to_the_displayed_server()
             assert!(restart.is_none());
             assert!(click(&ws, "Reinstall Service").is_err());
         }
+    }
+    Ok(())
+}
+
+fn guest_binding() -> Data {
+    Data::map([
+        ("session", "alpha".into()),
+        ("connection", "socket-1".into()),
+        ("profile", "first".into()),
+        ("selection", Data::Integer(4)),
+        ("epoch", Data::Integer(1)),
+        ("server", Data::Integer(2)),
+    ])
+}
+
+#[test]
+fn guest_lifecycle_keeps_chat_open_and_emits_only_displayed_actions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut ws = desktop()?;
+    let show = |ws: &mut Workspace, phase: &str, action: Data, hint: Data, cancelling: bool| {
+        let active = matches!(phase, "installing" | "running" | "starting" | "stopping");
+        let installed = action.as_str() == Some("start")
+            || matches!(
+                phase,
+                "running" | "starting" | "stopping" | "waitingForMacSlot"
+            );
+        ws.set_host(
+            "moltis",
+            Data::map([
+                ("generation", Data::Integer(2)),
+                ("connected", true.into()),
+                ("selected_session", "alpha".into()),
+                ("chat_instance_id", "qa".into()),
+                (
+                    "guest",
+                    Data::map([
+                        ("binding", guest_binding()),
+                        ("revision", Data::Integer(8)),
+                        ("open", true.into()),
+                        ("cancelling", cancelling.into()),
+                        ("control", (phase == "running").into()),
+                        ("lifecycle", Data::map([("action", action), ("hint", hint)])),
+                        (
+                            "status",
+                            Data::map([
+                                ("phase", phase.into()),
+                                ("installed", installed.into()),
+                                (
+                                    "generation",
+                                    if active {
+                                        "g".into()
+                                    } else {
+                                        Data::Nil
+                                    },
+                                ),
+                                (
+                                    "owner",
+                                    if active {
+                                        "agent".into()
+                                    } else {
+                                        Data::Nil
+                                    },
+                                ),
+                                (
+                                    "bootID",
+                                    if phase == "running" {
+                                        "boot".into()
+                                    } else {
+                                        Data::Nil
+                                    },
+                                ),
+                                (
+                                    "installationProgress",
+                                    if phase == "installing" {
+                                        Data::Number(0.375)
+                                    } else {
+                                        Data::Nil
+                                    },
+                                ),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]),
+        );
+    };
+    let tree = |ws: &Workspace| ws.view_tree("chat", &|_| true, &|_, _| None);
+    for hint in [
+        "A compatible macOS restore image is required.",
+        "Free disk space on the guest host, then refresh.",
+    ] {
+        show(&mut ws, "stopped", Data::Nil, hint.into(), false);
+        let view = tree(&ws)?;
+        assert!(view.lines().contains(hint));
+        assert!(
+            view.nodes
+                .iter()
+                .any(|n| n.role == "textbox" && !n.disabled),
+            "{}",
+            view.lines()
+        );
+        assert!(click(&ws, "Install").is_err() && click(&ws, "Start").is_err());
+        assert!(click(&ws, "Refresh").is_ok());
+    }
+    for (phase, action, label) in [
+        ("failed", "install", "Install"),
+        ("stopped", "start", "Start"),
+        ("running", "stop", "Stop"),
+        ("installing", "cancelInstall", "Cancel installation"),
+    ] {
+        show(&mut ws, phase, action.into(), Data::Nil, false);
+        let (to, msg) = click(&ws, label)?;
+        assert_eq!(to, "provider:moltis");
+        let cmd = msg.get("guest").ok_or("missing bound guest command")?;
+        assert_eq!(cmd.get("binding"), Some(&guest_binding()));
+        assert_eq!(cmd.get("revision"), Some(&Data::Integer(8)));
+        assert_eq!(cmd.get("action").and_then(Data::as_str), Some(action));
+        let generation = matches!(phase, "running" | "installing").then_some("g");
+        assert_eq!(cmd.get("generation").and_then(Data::as_str), generation);
+    }
+    assert!(tree(&ws)?.lines().contains("37%"));
+    show(
+        &mut ws,
+        "installing",
+        "cancelInstall".into(),
+        Data::Nil,
+        true,
+    );
+    assert!(tree(&ws)?.lines().contains("Cancelling installation"));
+    assert!(click(&ws, "Cancel installation").is_err());
+    for (phase, label) in [
+        ("starting", "Starting virtual Mac"),
+        ("stopping", "Stopping virtual Mac"),
+        ("waitingForMacSlot", "Waiting for a virtual Mac slot"),
+    ] {
+        show(&mut ws, phase, Data::Nil, Data::Nil, false);
+        assert!(tree(&ws)?.lines().contains(label));
+        assert!(click(&ws, "Close Watch").is_ok());
+        assert!(click(&ws, "Stop").is_err());
     }
     Ok(())
 }
