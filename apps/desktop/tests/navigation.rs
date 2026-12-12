@@ -1,13 +1,11 @@
 use {
     moonframe::moonframe_core::{
-        AppLayer, Command, Data, Request, Roots, WindowRequest, Workspace,
+        Acting, AppLayer, Command, Data, Request, Roots, ViewAct, WindowRequest, Workspace,
     },
     std::{path::Path, process::Command as Process},
 };
 
-#[test]
-fn management_pages_share_a_window_while_chat_stays_mounted()
--> Result<(), Box<dyn std::error::Error>> {
+fn desktop_workspace() -> Result<Workspace, Box<dyn std::error::Error>> {
     // Use the same toolbox the executable resolved for this checkout.
     let check = Process::new(env!("CARGO_BIN_EXE_moltis-desktop"))
         .args(["--no-user", "--check"])
@@ -32,6 +30,13 @@ fn management_pages_share_a_window_while_chat_stays_mounted()
     let mut workspace = Workspace::open(roots, false);
     workspace.take_requests();
 
+    Ok(workspace)
+}
+
+#[test]
+fn management_pages_share_a_window_while_chat_stays_mounted()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut workspace = desktop_workspace()?;
     let main_view = |workspace: &Workspace| workspace.view_tree("shell", &|_| true, &|_, _| None);
     let initial = main_view(&workspace)?;
     assert!(initial.owners.contains("chat") && initial.owners.contains("sidebar"));
@@ -369,6 +374,186 @@ fn management_pages_share_a_window_while_chat_stays_mounted()
     assert_eq!(
         settings.get("config_toml").and_then(Data::as_str),
         Some("unsaved")
+    );
+    Ok(())
+}
+
+#[test]
+fn channel_setup_uses_the_selected_server() -> Result<(), Box<dyn std::error::Error>> {
+    let mut workspace = desktop_workspace()?;
+    let connect = |workspace: &mut Workspace, name: &str, url: &str, generation| {
+        workspace.set_host(
+            "moltis",
+            Data::map([
+                ("connected", true.into()),
+                ("generation", Data::Integer(generation)),
+                (
+                    "active_server",
+                    Data::map([("name", name.into()), ("address", url.into())]),
+                ),
+                ("web_url", url.into()),
+            ]),
+        );
+    };
+    let click =
+        |workspace: &mut Workspace, label: &str| -> Result<(), Box<dyn std::error::Error>> {
+            let tree = workspace.view_tree("channels", &|_| true, &|_, _| None)?;
+            let button = tree
+                .nodes
+                .iter()
+                .find(|node| node.role == "button" && node.name == label)
+                .ok_or_else(|| format!("missing channel button {label}"))?;
+            let Acting::Send { owner, action } =
+                workspace.view_act("channels", &|_| true, &button.reference, &ViewAct::Click)?
+            else {
+                return Err(format!("button {label} has no action").into());
+            };
+            workspace.dispatch(&owner, &action);
+            Ok(())
+        };
+
+    connect(&mut workspace, "Laptop", "http://localhost:13131", 4);
+    click(&mut workspace, "Add to Laptop")?;
+    click(&mut workspace, "Open BotFather")?;
+    assert!(
+        workspace
+            .take_requests()
+            .iter()
+            .any(|(_, r)| matches!(r, Request::Open(url) if url == "https://t.me/BotFather"))
+    );
+    click(&mut workspace, "Use my manager bot")?;
+    for (manager, disabled) in [("other.test/path", true), ("@my_manager_bot", false)] {
+        workspace.send(
+            "channels",
+            "channels",
+            Data::map([
+                ("msg", "manager-username".into()),
+                ("value", manager.into()),
+            ]),
+        );
+        assert_eq!(
+            workspace
+                .view_tree("channels", &|_| true, &|_, _| None)?
+                .nodes
+                .iter()
+                .find(|node| node.name == "Create managed bot in Telegram")
+                .ok_or("missing managed bot action")?
+                .disabled,
+            disabled
+        );
+    }
+    click(&mut workspace, "Create managed bot in Telegram")?;
+    assert!(workspace.take_requests().iter().any(
+        |(_, r)| matches!(r, Request::Open(url) if url == "https://t.me/newbot/my_manager_bot")
+    ));
+    workspace.send(
+        "channels",
+        "channels",
+        Data::map([
+            ("msg", Data::map([("field", "token".into())])),
+            ("value", "fixture-only".into()),
+        ]),
+    );
+    workspace.send(
+        "channels",
+        "channels",
+        Data::map([("msg", "account-id".into()), ("value", "my-bot".into())]),
+    );
+    click(&mut workspace, "Save Channel")?;
+    let outbox = workspace.take_outbox();
+    let add = outbox
+        .iter()
+        .map(|(_, _, req)| req)
+        .find(|req| req.get("rpc").and_then(Data::as_str) == Some("channels.add"))
+        .ok_or("missing channels.add")?;
+    assert_eq!(add.get("expected_generation"), Some(&Data::Integer(4)));
+    assert_eq!(
+        add.get("params")
+            .and_then(|p| p.get("config"))
+            .and_then(|c| c.get("token"))
+            .and_then(Data::as_str),
+        Some("fixture-only")
+    );
+
+    workspace.send(
+        "provider:moltis",
+        "channels",
+        Data::map([
+            ("reply", "ch-status".into()),
+            ("ok", true.into()),
+            (
+                "data",
+                Data::map([(
+                    "channels",
+                    Data::List(vec![Data::map([
+                        ("type", "telegram".into()),
+                        ("account_id", "my-bot".into()),
+                        ("details", "Bot: @verified_bot".into()),
+                        ("status", "connected".into()),
+                    ])]),
+                )]),
+            ),
+        ]),
+    );
+    click(&mut workspace, "Message @verified_bot")?;
+    assert!(
+        workspace
+            .take_requests()
+            .iter()
+            .any(|(_, r)| matches!(r, Request::Open(url) if url == "https://t.me/verified_bot"))
+    );
+    click(&mut workspace, "Senders & OTP")?;
+    let outbox = workspace.take_outbox();
+    assert!(
+        outbox
+            .iter()
+            .any(|(_, _, req)| req.get("rpc").and_then(Data::as_str)
+                == Some("channels.senders.list")
+                && req.get("expected_generation") == Some(&Data::Integer(4)))
+    );
+
+    connect(&mut workspace, "Remote", "https://remote.test", 5);
+    let state = workspace
+        .slot("channels")
+        .and_then(|slot| slot.state())
+        .ok_or("missing channels")??;
+    assert!(
+        state
+            .get("form_fields")
+            .and_then(|fields| fields.get("token"))
+            .is_none()
+    );
+    click(&mut workspace, "Add to Remote")?;
+    workspace.send(
+        "channels",
+        "channels",
+        Data::map([("msg", "account-id".into()), ("value", "remote-bot".into())]),
+    );
+    workspace.send(
+        "channels",
+        "channels",
+        Data::map([
+            ("action", "save-channel".into()),
+            ("generation", Data::Integer(4)),
+        ]),
+    );
+    assert!(
+        !workspace
+            .take_outbox()
+            .iter()
+            .any(|(_, _, req)| req.get("rpc").and_then(Data::as_str) == Some("channels.add"))
+    );
+    for kind in ["Matrix", "WhatsApp"] {
+        click(&mut workspace, kind)?;
+        click(&mut workspace, "Open channel wizard on Remote")?;
+        assert!(workspace.take_requests().iter().any(|(_, r)| matches!(r, Request::Open(url) if url == "https://remote.test/settings/channels")));
+    }
+    assert!(
+        !workspace
+            .view_tree("channels", &|_| true, &|_, _| None)?
+            .nodes
+            .iter()
+            .any(|node| node.name == "Save Channel")
     );
     Ok(())
 }

@@ -156,6 +156,34 @@ labelled `Moltis Desktop (<hostname>)`, saves it in your OS keychain, and
 discards the password. You can revoke keys at any time under **Settings →
 Security** or sign out from the **Servers** page.
 
+## Connect a messaging channel
+
+Open **Settings → Channels**. Check the server name and address. **Choose server**
+opens the connection manager. After connecting, return to Channels and choose
+**Add to** beside the destination name. Switching servers discards the draft.
+The selected gateway stores web- and desktop-managed channels in its own
+`data_dir()/moltis.db`.
+
+For Telegram, open **BotFather**, send `/newbot` (or use your existing bot),
+then return to the same Moltis form and paste the token. Save the channel and
+check the bot username reported by Telegram. Choose **Message @username** and
+send a direct message. With the default allowlist, open **Senders & OTP** for
+that account and reply to the bot with the pending code. Send another message
+and check that the configured model replies in Telegram.
+
+If you operate a Telegram manager bot, **Use my manager bot** opens Telegram’s
+managed-bot creation screen with that username. The manager can retrieve the
+child bot’s token. Return to Moltis manually and enter the **child** token.
+Telegram delivers the creation event to the manager. The link carries only
+its username. [Telegram managed bots](https://core.telegram.org/api/bots/managed-bots)
+
+For WhatsApp, open the selected server's channel wizard and scan the QR code
+from **Linked Devices**. Matrix supports a homeserver access token or browser
+sign-in through the wizard on compatible homeservers. The wizard also provides
+Discord installation, Slack Events API and Teams webhook setup. Your browser
+may ask you to sign in to the selected server. Return to Channels and refresh
+to check its connection status.
+
 ## Desktop windows
 
 The main window shows the session list on the left and the selected conversation beside it. Use **New Chat**, filter recent sessions, or press Enter in the search field to search message history.
