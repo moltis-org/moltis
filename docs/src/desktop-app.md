@@ -162,7 +162,9 @@ Open **Settings → Channels**. Check the server name and address. **Choose serv
 opens the connection manager. After connecting, return to Channels and choose
 **Add to** beside the destination name. Switching servers discards the draft.
 The selected gateway stores web- and desktop-managed channels in its own
-`data_dir()/moltis.db`.
+`data_dir()/moltis.db`. Desktop masks credentials and Advanced JSON, which
+can contain credentials. Both are cleared on submission. If a save fails,
+re-enter the private values before retrying.
 
 For Telegram, open **BotFather**, send `/newbot` (or use your existing bot),
 then return to the same Moltis form and paste the token. Save the channel and

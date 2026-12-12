@@ -128,6 +128,7 @@ type State = {
 	form_account_id: string,
 	form_fields: { [string]: string },
 	advanced_json: string,
+	reenter: { [string]: boolean },
 	saving: boolean,
 	-- Senders / OTP allowlist drawer
 	senders_channel: { type: string, account_id: string }?,
@@ -157,6 +158,21 @@ local function sender_rpc(state: State, method: string, params: any): any
 	})
 end
 
+local function reset_fields(state: State)
+	state.manager_username = nil
+	state.form_fields = {}
+	state.advanced_json = ""
+	state.reenter = {}
+end
+
+local function needs_reentry(state: State): boolean
+	for key in state.reenter do
+		local text = if key == "advanced-json" then state.advanced_json else state.form_fields[key]
+		if not text or not string.find(text, "%S") then return true end
+	end
+	return false
+end
+
 local function initial_state(): State
 	return {
 		loading = false,
@@ -167,6 +183,7 @@ local function initial_state(): State
 		form_account_id = "default",
 		form_fields = {},
 		advanced_json = "",
+		reenter = {},
 		saving = false,
 		senders_channel = nil,
 		sender_request = 0,
@@ -206,9 +223,7 @@ return mod {
 			state.editing = false
 			state.form_type = "telegram"
 			state.form_account_id = ""
-			state.manager_username = nil
-			state.form_fields = {}
-			state.advanced_json = ""
+			reset_fields(state)
 			state.error = nil
 		elseif type(msg) == "table" and msg.edit_channel and not state.saving then
 			local ch = msg.edit_channel
@@ -216,32 +231,27 @@ return mod {
 			state.editing = true
 			state.form_type = ch.type or "telegram"
 			state.form_account_id = ch.account_id or "default"
-			state.manager_username = nil
-			state.form_fields = {}
-			state.advanced_json = ""
+			reset_fields(state)
 			state.error = nil
 		elseif msg == "cancel-form" then
-			state.manager_username = nil
-			state.form_fields = {}
-			state.advanced_json = ""
+			reset_fields(state)
 			state.show_form = false
 			state.editing = false
 		elseif type(msg) == "table" and msg.pick_type then
 			state.form_type = msg.pick_type
-			state.advanced_json = ""
-			state.manager_username = nil
-			state.form_fields = {}
+			reset_fields(state)
 		elseif msg == "use-manager" then
 			state.manager_username = ""
 		elseif type(msg) == "table" and msg.msg == "manager-username" then
 			state.manager_username = msg.value or ""
 		elseif type(msg) == "table" and msg.msg == "account-id" then
 			state.form_account_id = msg.value or ""
-		elseif type(msg) == "table" and type(msg.msg) == "table" and msg.msg.field then
+		elseif type(msg) == "table" and type(msg.msg) == "table" and msg.msg.field and state.show_form and not state.saving then
 			state.form_fields[msg.msg.field] = msg.value or ""
-		elseif type(msg) == "table" and msg.msg == "advanced-json" then
+		elseif type(msg) == "table" and msg.msg == "advanced-json" and state.show_form and not state.saving then
 			state.advanced_json = msg.value or ""
 		elseif type(msg) == "table" and msg.action == "save-channel" and state.show_form and not state.saving then
+			if needs_reentry(state) then return state end
 			local account_id = string.gsub(state.form_account_id, "^%s*(.-)%s*$", "%1")
 			if account_id == "" then
 				state.error = "Account ID is required"
@@ -256,6 +266,15 @@ return mod {
 			end
 			state.saving = true
 			state.error = nil
+			for _, field in def_for(state.form_type).fields do
+				if field.secret then
+					if config[field.key] then state.reenter[field.key] = true end
+					state.form_fields[field.key] = nil
+				end
+			end
+			local advanced = state.advanced_json
+			if string.find(advanced, "%S") then state.reenter["advanced-json"] = true end
+			state.advanced_json = ""
 			local method = if state.editing then "channels.update" else "channels.add"
 			return state, {
 				{
@@ -264,7 +283,7 @@ return mod {
 						rpc = method,
 						expected_generation = state.generation,
 						params = { type = state.form_type, account_id = account_id, config = config },
-						json_field = { key = "config", text = state.advanced_json },
+						json_field = { key = "config", text = advanced },
 						id = "ch-save",
 					},
 				},
@@ -303,13 +322,12 @@ return mod {
 			if msg.ok then
 				state.show_form = false
 				state.editing = false
-				state.manager_username = nil
-				state.form_fields = {}
-				state.advanced_json = ""
+				reset_fields(state)
 				state.notice = "Channel configuration accepted"
 				return state, { rpc(state, "channels.status", {}, "ch-status") }
 			else
-				state.error = msg.error or "Failed to save channel"
+				state.error = if needs_reentry(state) then "Save failed. Re-enter the private fields and any advanced JSON to retry."
+					else msg.error or "Failed to save channel"
 			end
 		elseif type(msg) == "table" and msg.reply == "ch-mutated" then
 			if msg.ok then
@@ -375,14 +393,18 @@ return mod {
 
 		local field_inputs: { any } = {}
 		for _, f in def.fields do
+			local value = state.form_fields[f.key] or ""
 			table.insert(
 				field_inputs,
 				ui.column {
 					gap = "none",
 					ui.text { f.label, size = "small", tone = "muted" },
 					ui.input {
-						id = `ch-field-{def.id}-{f.key}`,
-						value = state.form_fields[f.key] or "",
+						-- Inspection reads both named live editors and bound values.
+						-- Only bind an empty value when clearing a private editor.
+						id = if f.secret then nil else `ch-field-{def.id}-{f.key}`,
+						value = if f.secret and value ~= "" then nil else value,
+						disabled = state.saving,
 						placeholder = f.placeholder,
 						secret = f.secret == true,
 						change = { field = f.key },
@@ -437,7 +459,7 @@ return mod {
 							icon = "pencil",
 							small = true,
 							variant = "outline",
-							msg = { generation = app.moltis.generation, edit_channel = ch },
+							msg = { generation = app.moltis.generation, edit_channel = { type = ch.type, account_id = ch.account_id } },
 						},
 						ch.ownership_conflict and ui.button {
 							"Retry Ownership",
@@ -552,8 +574,9 @@ return mod {
 					gap = "none",
 					ui.text { "Advanced JSON Config (optional override / escape hatch)", size = "small", tone = "muted" },
 					ui.input {
-						id = "ch-adv-json",
-						value = state.advanced_json,
+						secret = true,
+						disabled = state.saving,
+						value = if state.advanced_json == "" then "" else nil,
 						placeholder = def.json_hint,
 						multiline = true,
 						rows = 3,
@@ -562,7 +585,7 @@ return mod {
 				},
 				ui.row {
 					gap = "small",
-					not web_pairing and ui.button { if state.saving then "Saving…" else "Save Channel", icon = "check", variant = "primary", disabled = state.saving, msg = { action = "save-channel", generation = app.moltis.generation } },
+					not web_pairing and ui.button { if state.saving then "Saving…" else "Save Channel", icon = "check", variant = "primary", disabled = state.saving or needs_reentry(state), msg = { action = "save-channel", generation = app.moltis.generation } },
 					ui.button { "Cancel", variant = "outline", disabled = state.saving, msg = "cancel-form" },
 				},
 			},
