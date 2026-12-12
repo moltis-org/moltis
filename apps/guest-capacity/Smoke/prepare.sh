@@ -13,7 +13,7 @@ mkdir "$out/seed"
 cp "$here/user-data" "$out/seed/user-data"
 echo "instance-id: moltis-$(uuidgen)" > "$out/seed/meta-data"
 hdiutil makehybrid -iso -joliet -default-volume-name cidata -o "$out/seed.iso" "$out/seed"
-xcrun swiftc -parse-as-library -target arm64-apple-macos13 \
+xcrun swiftc -j 1 -parse-as-library -target arm64-apple-macos13 \
     "$here"/../Sources/GuestCapacity/*.swift "$here/Probe.swift" -o "$out/probe"
 plutil -create xml1 "$out/entitlements.plist"
 /usr/libexec/PlistBuddy -c 'Add :com.apple.security.virtualization bool true' "$out/entitlements.plist"
