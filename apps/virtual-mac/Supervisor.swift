@@ -124,7 +124,7 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
                 if let disk, !disk.ready { diskWait = .disk(disk) }
             } catch {
                 diskWait = .diskCapacityUnknown
-                requestError = GuestWaitReason.diskCapacityUnknown.message(for: session.request)
+                requestError = GuestWaitReason.diskCapacityUnknown.adminMessage(for: session.request)
             }
         }
         var waitReason: String?
@@ -212,7 +212,9 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
             }
         } catch let reason as GuestWaitReason {
             waitReason = reason.code
-            requestError = reason.message(for: session.request)
+            // Only the private helper client and the admin-gated gateway
+            // receive this diagnostic. Guest tools never forward it.
+            requestError = reason.adminMessage(for: session.request)
             if case let .disk(status) = reason { disk = status }
         } catch { requestError = error.localizedDescription }
         let ready = idle && action == "status" ? (restore != nil && restoreError == nil) : nil

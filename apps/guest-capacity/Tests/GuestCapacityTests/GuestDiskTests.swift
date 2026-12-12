@@ -67,7 +67,7 @@ final class GuestDiskTests: XCTestCase {
             XCTAssertEqual(status.requiredBytes, .max)
             let reason = GuestWaitReason.disk(status)
             XCTAssertEqual(reason.code, "disk")
-            let message = reason.message(for: request("first"))
+            let message = reason.adminMessage(for: request("first"))
             for part in ["thin guest disk growth", "restore media", "temporary staging", "Free"] {
                 XCTAssertTrue(message.contains(part))
             }
@@ -87,7 +87,10 @@ final class GuestDiskTests: XCTestCase {
         XCTAssertEqual(status.guestBytes, 5)
         XCTAssertEqual(status.availableBytes, 0)
         let cleanup = ByteCountFormatter.string(fromByteCount: 9, countStyle: .file)
-        XCTAssertTrue(GuestWaitReason.disk(status).localizedDescription.hasPrefix("Free \(cleanup) more"))
+        let diagnostic = GuestWaitReason.disk(status).adminMessage(for: request("restore"))
+        XCTAssertTrue(diagnostic.hasPrefix("Free \(cleanup) more"))
+        let reserved = ByteCountFormatter.string(fromByteCount: 12, countStyle: .file)
+        XCTAssertTrue(diagnostic.contains("available after \(reserved) reserved"))
         let retry = try plan.assess(target: DiskVolume(id: 1, free: 17), scratch: DiskVolume(id: 2, free: 7),
                                     occupied: occupied)
         XCTAssertTrue(retry.readiness.ready)

@@ -38,6 +38,7 @@ final class LinuxSessionGuestTests: XCTestCase {
                 let reason = error as? GuestWaitReason
                 XCTAssertEqual(reason?.code, "noCompatibleGuest")
                 XCTAssertTrue(reason?.message(for: task).contains("Mac") == true)
+                XCTAssertEqual(reason?.adminMessage(for: task), reason?.message(for: task))
             }
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("leases/admission.lock").path))
@@ -79,7 +80,8 @@ final class LinuxSessionGuestTests: XCTestCase {
             let reason = $0 as? GuestWaitReason
             XCTAssertEqual(reason, .memory(requiredBytes: 1, availableBytes: 0))
             XCTAssertEqual(reason?.code, "memory")
-            XCTAssertTrue(reason?.message(for: task).contains("headroom") == true)
+            XCTAssertTrue(reason?.message(for: task).contains("Retry") == true)
+            XCTAssertTrue(reason?.adminMessage(for: task).contains("headroom") == true)
         }
         let ledger = try store()
         var lease: GuestLease? = try guest.reserve(task, using: ledger)
