@@ -8,8 +8,8 @@ use moltis_common::hooks::{ChannelBinding, HookAction, HookPayload, HookRegistry
 
 use crate::{
     model::{
-        ChatMessage, ToolCall, ToolCallArgumentDiagnostic, ToolCallArgumentSource, Usage,
-        UserContent, provider_values_to_chat_messages,
+        ChatMessage, ContentPart, ToolCall, ToolCallArgumentDiagnostic, ToolCallArgumentSource,
+        Usage, UserContent, provider_values_to_chat_messages,
     },
     response_sanitizer::clean_response,
     tool_loop_detector::{
@@ -555,7 +555,30 @@ pub(crate) fn estimate_prompt_text_tokens(text: &str) -> usize {
 
 #[must_use]
 pub(crate) fn estimate_message_tokens(message: &ChatMessage) -> usize {
-    estimate_prompt_text_tokens(&message.to_openai_value().to_string())
+    let ChatMessage::User {
+        content: UserContent::Multimodal(parts),
+        name,
+    } = message
+    else {
+        return estimate_prompt_text_tokens(&message.to_openai_value().to_string());
+    };
+
+    // Vision providers charge for visual input, not the base64 transport.
+    // Budget per image until a provider-specific count is available. Keep
+    // charging the serialized text, including names and JSON escaping.
+    const ESTIMATED_TOKENS_PER_IMAGE: usize = 2_048;
+    let text: Vec<_> = parts
+        .iter()
+        .filter(|part| matches!(part, ContentPart::Text(_)))
+        .cloned()
+        .collect();
+    let image_count = parts.len() - text.len();
+    let text_message = ChatMessage::User {
+        content: UserContent::Multimodal(text),
+        name: name.clone(),
+    };
+    estimate_prompt_text_tokens(&text_message.to_openai_value().to_string())
+        .saturating_add(image_count.saturating_mul(ESTIMATED_TOKENS_PER_IMAGE))
 }
 
 #[must_use]
