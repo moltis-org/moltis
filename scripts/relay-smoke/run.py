@@ -1,0 +1,253 @@
+import argparse
+import contextlib
+import json
+import os
+import pathlib
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.request
+
+SOURCE = pathlib.Path(__file__).resolve().parent
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+@contextlib.contextmanager
+def serve(args, env, path, cwd, health):
+    with (
+        path.open("wb") as log,
+        subprocess.Popen(args, stdout=log, stderr=log, env=env, cwd=cwd) as proc,
+    ):
+        try:
+            for _ in range(240):
+                if proc.poll() is not None:
+                    raise RuntimeError(path.name + " exited")
+                try:
+                    with urllib.request.urlopen(health, timeout=1) as res:
+                        if res.status == 200:
+                            break
+                except OSError:
+                    pass
+                time.sleep(0.25)
+            else:
+                raise RuntimeError(path.name + " readiness timed out")
+            yield
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+def run(probe, model, hosted, moltis, inference):
+    with tempfile.TemporaryDirectory(prefix="moltis-relay-state-") as tmp:
+        root = pathlib.Path(tmp)
+        env = {
+            "PATH": os.defpath,
+            "HOME": tmp,
+            "MOLTIS_CONFIG_DIR": str(root / "config"),
+            "MOLTIS_DATA_DIR": str(root / "data"),
+            "MOLTIS_PASSWORD": secrets.token_urlsafe(32),
+            "MOLTIS_NO_TLS": "true",
+            "MOLTIS_BEHIND_PROXY": "true",
+        }
+        model_port, gateway_port = free_port(), free_port()
+        while gateway_port == model_port:
+            gateway_port = free_port()
+        (root / "config").mkdir()
+        (root / "data").mkdir()
+        (root / "data/.onboarded").touch()
+        (root / "data/IDENTITY.md").write_text("---\nname: Relay test\n---\n")
+        (root / "data/USER.md").write_text("---\nname: Test device\n---\n")
+        (root / "config/moltis.toml").write_text(f"""[auth]
+vault_enabled = false
+[providers]
+offered = ["custom-relay-proof"]
+[providers.custom-relay-proof]
+enabled = true
+api_key = "local-test"
+base_url = "http://127.0.0.1:{model_port}/v1"
+models = ["relay-proof"]
+fetch_models = false
+[tools]
+registry_mode = "lazy"
+[tools.browser]
+enabled = false
+[tools.policy]
+deny = ["*"]
+""")
+        with (
+            serve(
+                [
+                    inference,
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(model_port),
+                    "-m",
+                    str(model),
+                    "-a",
+                    "relay-proof",
+                    "-c",
+                    "16384",
+                    "-np",
+                    "1",
+                    "--reasoning",
+                    "off",
+                    "-n",
+                    "96",
+                    "-t",
+                    "2",
+                    "-tb",
+                    "2",
+                    "-ngl",
+                    "auto",
+                    "--no-webui",
+                ],
+                env,
+                root / "inference.log",
+                root,
+                f"http://127.0.0.1:{model_port}/health",
+            ),
+            serve(
+                [
+                    moltis,
+                    "--no-tls",
+                    "--bind",
+                    "127.0.0.1",
+                    "--port",
+                    str(gateway_port),
+                ],
+                env,
+                root / "gateway.log",
+                root,
+                f"http://127.0.0.1:{gateway_port}/health",
+            ),
+        ):
+            key_result = subprocess.run(
+                [
+                    moltis,
+                    "auth",
+                    "create-api-key",
+                    "--label",
+                    "relay-proof",
+                    "--scopes",
+                    "operator.read,operator.write",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                cwd=root,
+                check=True,
+            )
+            match = re.search(r"\bmk_[A-Za-z0-9_-]+", key_result.stdout)
+            if not match:
+                raise RuntimeError("Moltis did not issue a test API key")
+            key = match.group()
+            session_key = "session:" + secrets.token_hex(16)
+            init_req = urllib.request.Request(
+                f"http://127.0.0.1:{gateway_port}/api/rpc",
+                data=json.dumps(
+                    {
+                        "id": "setup",
+                        "method": "sessions.switch",
+                        "params": {"key": session_key},
+                    }
+                ).encode(),
+                headers={
+                    "Authorization": "Bearer " + key,
+                    "Content-Type": "application/json",
+                },
+            )
+            with urllib.request.urlopen(init_req, timeout=10) as res:
+                if not json.load(res).get("ok"):
+                    raise RuntimeError("Could not initialize test session")
+            test_env = dict(
+                env,
+                PROOF_API_KEY=key,
+                PROOF_GATEWAY_PORT=str(gateway_port),
+                PROOF_SESSION=session_key,
+            )
+            if hosted:
+                test_env["PROOF_HOSTED"] = "1"
+            subprocess.run([probe], env=test_env, cwd=root, check=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Run an isolated authenticated chat through a real Sheprd relay."
+    )
+    parser.add_argument(
+        "--sheprd", type=pathlib.Path, required=True, help="Sheprd reference checkout"
+    )
+    parser.add_argument(
+        "--model",
+        type=pathlib.Path,
+        required=True,
+        help="Local chat GGUF for llama-server",
+    )
+    parser.add_argument(
+        "--moltis", default="moltis", help="Moltis binary with GraphQL support"
+    )
+    parser.add_argument(
+        "--hosted", action="store_true", help="Use the hosted San Francisco relay"
+    )
+    args = parser.parse_args()
+    moltis = shutil.which(args.moltis)
+    inference = shutil.which("llama-server")
+    if not (moltis and inference and args.model.is_file()):
+        parser.error("Supply a local GGUF, a Moltis binary, and llama-server on PATH.")
+    sheprd = args.sheprd.resolve()
+    revision = subprocess.check_output(
+        ["git", "-C", sheprd, "rev-parse", "HEAD"], text=True
+    ).strip()
+    if revision != "137fec72cbeac8459009d87b2e22e0b7b372b632":
+        parser.error("Use the Sheprd revision specified in README.md.")
+    with tempfile.TemporaryDirectory(prefix="moltis-relay-build-") as tmp:
+        build = pathlib.Path(tmp)
+        manifest = (SOURCE / "Cargo.toml.in").read_text()
+        for marker, crate in [
+            ("@RELAY@", "sheprd-relay"),
+            ("@TUNNEL@", "sheprd-tunnel"),
+        ]:
+            manifest = manifest.replace(
+                marker, json.dumps(str(sheprd / "crates" / crate))
+            )
+        (build / "Cargo.toml").write_text(manifest)
+        for source in ["probe.rs", "Cargo.lock"]:
+            shutil.copyfile(SOURCE / source, build / source)
+        subprocess.run(
+            [
+                "cargo",
+                "+1.99.0",
+                "build",
+                "--release",
+                "--locked",
+                "-j2",
+                "--target-dir",
+                str(build / "target"),
+            ],
+            cwd=build,
+            check=True,
+        )
+        run(
+            build / "target/release/moltis-relay-proof",
+            args.model.resolve(),
+            args.hosted,
+            str(pathlib.Path(moltis).resolve()),
+            inference,
+        )
+
+
+if __name__ == "__main__":
+    main()
