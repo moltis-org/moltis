@@ -18,21 +18,56 @@ fn main() -> anyhow::Result<()> {
 async fn main() -> anyhow::Result<()> {
     use {
         anyhow::{Context, ensure},
-        moltis_client::{
-            ClientIdentity, ConnectOptions, Connection, SecretString, api::Rpc, ssh::SshTunnel,
-        },
+        moltis_client::SecretString,
         secrecy::ExposeSecret,
-        servers::{ServerKind, ServerStore, SshRequest},
+        servers::{ServerStore, SshRequest},
         std::{env, fs, path::PathBuf},
     };
 
     let mut args = env::args().skip(1);
     let path = PathBuf::from(args.next().context("missing disposable store")?);
-    let port: u16 = args.next().context("missing gateway port")?.parse()?;
     let phase = args.next().context("missing phase")?;
     let mut value = String::new();
     std::io::stdin().read_line(&mut value)?;
     let key = SecretString::new(value);
+    if matches!(phase.as_str(), "saved" | "changed-host" | "wrong-key") {
+        // A cold reconnect has no bootstrap request, destination or port.
+        let saved = fs::read(&path)?;
+        let store = ServerStore::load(Some(path.clone()));
+        let id = store.last_used().context("no active server")?;
+        let profile = store.get(id).context("saved server missing")?;
+        let expected = args.next().context("missing credential service")?;
+        ensure!(profile.keychain_url() == expected && store.servers().len() == 1);
+        let previous = args.next().context("missing previous connection ID")?;
+        let result = check_session(profile, key, Some(&previous)).await;
+        ensure!(fs::read(&path)? == saved, "reconnect rewrote the registry");
+        if phase == "saved" {
+            result?;
+        } else {
+            let error = result.err().context("unexpected saved-profile access")?;
+            let client = error
+                .downcast_ref::<moltis_client::Error>()
+                .context("unexpected reconnect error")?;
+            if phase == "changed-host" {
+                ensure!(
+                    matches!(client, moltis_client::Error::Connect(message)
+                    if message.contains("Host key verification failed")),
+                    "{client}"
+                );
+            } else {
+                ensure!(client.is_auth(), "{client}");
+            }
+        }
+        return Ok(());
+    }
+    ensure!(
+        matches!(
+            phase.as_str(),
+            "interrupt" | "resume" | "untrusted" | "invalid" | "unconfigured"
+        ),
+        "unknown probe phase"
+    );
+    let port: u16 = args.next().context("missing gateway port")?.parse()?;
     let request: SshRequest = serde_json::from_value(serde_json::json!({
         "kind": "private_ssh", "name": "Disposable", "destination": "moltis-disposable",
         "remote_port": port, "api_key": key.expose_secret(),
@@ -77,7 +112,24 @@ async fn main() -> anyhow::Result<()> {
     ensure!(stored.servers() == std::slice::from_ref(&profile));
     ensure!(stored.last_used() == Some(profile.id.as_str()));
     ensure!(!fs::read_to_string(path)?.contains(key.expose_secret()));
-    let ServerKind::Ssh { target, tls } = &stored.servers()[0].kind else {
+    let conn_id = check_session(&profile, delivered, None).await?;
+    println!("{service} {conn_id}");
+    Ok(())
+}
+
+#[cfg(feature = "ssh")]
+async fn check_session(
+    profile: &servers::ServerProfile,
+    key: moltis_client::SecretString,
+    previous: Option<&str>,
+) -> anyhow::Result<String> {
+    use {
+        anyhow::ensure,
+        moltis_client::{ClientIdentity, ConnectOptions, Connection, api::Rpc, ssh::SshTunnel},
+        serde_json::json,
+        servers::ServerKind,
+    };
+    let ServerKind::Ssh { target, tls } = &profile.kind else {
         anyhow::bail!("wrong transport");
     };
     let tunnel = SshTunnel::open(target).await?;
@@ -85,11 +137,34 @@ async fn main() -> anyhow::Result<()> {
         tunnel.endpoint(tls.clone())?,
         ClientIdentity::new("moltis-desktop", "test"),
     )
-    .with_api_key(Some(delivered));
+    .with_api_key(Some(key));
     let connection = Connection::connect(&options).await?;
-    connection.sessions_list().await?;
+    let conn_id = connection.hello().server.conn_id.clone();
+    ensure!(!conn_id.is_empty());
+    let session = format!("ssh-proof-{}", profile.id);
+    let label = match previous {
+        Some(old) => {
+            ensure!(conn_id != old, "expected a fresh gateway connection");
+            old
+        },
+        None => {
+            connection
+                .call("sessions.resolve", json!({"key":session}))
+                .await?;
+            connection
+                .call("sessions.patch", json!({"key":session,"label":conn_id}))
+                .await?;
+            &conn_id
+        },
+    };
+    let sessions = connection.sessions_list().await?;
+    ensure!(
+        sessions
+            .iter()
+            .any(|s| s.key == session && s.label.as_deref() == Some(label)),
+        "the original labeled session was not found"
+    );
     connection.close();
     tunnel.close().await;
-    println!("{}", profile.id);
-    Ok(())
+    Ok(conn_id)
 }

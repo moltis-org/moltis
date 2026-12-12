@@ -95,6 +95,29 @@ sudo apt-get install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
   libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan-dev
 ```
 
+### Verifying SSH reconnect on macOS
+
+To test a staged app's daemon without launching its UI, run the following
+from the repository root with OpenSSH, `jq`, Python 3 and OpenSSL available.
+
+```bash
+scripts/check-ssh-handoff.sh "" "$PWD/apps/desktop/target/bundle/Moltis Desktop.app/Contents/MacOS/moltis"
+```
+
+The probe creates a loopback SSH server, a temporary gateway and a private
+profile registry. It interrupts profile creation, then restarts the daemon
+and reads the original labeled session through a fresh connection. The
+credential stays in memory. This checks the key handed to the credential
+store and the saved profile, without exercising macOS Keychain.
+
+The packaged app uses the default user keychain even with a temporary
+`HOME` or `MOLTIS_CONFIG_DIR`. To test that final step, use a separately
+approved disposable macOS login. Add a private gateway, label a session,
+quit Desktop, restart the gateway and reopen Desktop. Confirm the same
+profile and session reconnect without entering the key again. Remove the
+test profile and revoke its disposable key. Leave the keychain search list
+and default keychain unchanged.
+
 ## Connecting & Daemon Management
 
 On startup the app reconnects to the last server you used (or **This computer**

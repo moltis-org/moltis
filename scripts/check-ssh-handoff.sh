@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# Exercise real OpenSSH and a disposable installed Moltis. Never use personal
-# host files, shell sessions, a cloud account or the OS keychain.
+# Usage: check-ssh-handoff.sh [probe-binary] [absolute-path-to-staged-moltis]
+# Only disposable state. The credential stays in memory instead of the OS keychain.
 set -euo pipefail
+trap 'echo "SSH handoff check failed at line $LINENO" >&2' ERR
 root=$(cd "$(dirname "$0")/.." && pwd)
 probe_binary=${1:-}
+gateway_bin=${2:-$(command -v moltis)}
+[[ "$gateway_bin" == /* && -x "$gateway_bin" ]]
 if [[ -z $probe_binary ]]; then
     (cd "$root/apps/desktop" && cargo build --locked --example ssh_handoff --no-default-features --features ssh)
     probe_binary="${CARGO_TARGET_DIR:-$root/apps/desktop/target}/debug/examples/ssh_handoff"
@@ -52,6 +55,9 @@ Host moltis-disposable
   GlobalKnownHostsFile /dev/null
   IdentityFile $dir/client
   IdentityAgent none
+  AddKeysToAgent no
+  IgnoreUnknown UseKeychain
+  UseKeychain no
   IdentitiesOnly yes
   StrictHostKeyChecking no
 EOF
@@ -60,19 +66,28 @@ printf '[127.0.0.1]:%s %s\n' "$ssh_port" "$(cat "$dir/host.pub")" > "$dir/known_
 server=$!
 
 mkdir "$dir/home" "$dir/state"
-gateway_bin=$(command -v moltis)
-(
-    cd "$dir"
-    exec env -i PATH=/usr/bin:/bin HOME="$dir/home" MOLTIS_CONFIG_DIR="$dir/state" MOLTIS_DATA_DIR="$dir/state" "$gateway_bin" --bind 127.0.0.1 --port "$remote_port" --no-tls
-) > "$dir/gateway.log" 2>&1 &
-gateway=$!
 base="http://127.0.0.1:$remote_port"
-for _ in {1..120}; do
-    if curl -q --noproxy '*' -fsS "$base/health" >/dev/null 2>&1; then break; fi
-    kill -0 "$gateway" || exit 1
-    sleep 0.25
-done
-call() { curl -q --noproxy '*' -fsS -H 'Content-Type: application/json' "$@"; }
+isolated=(env -i PATH=/usr/bin:/bin HOME="$dir/home" MOLTIS_CONFIG_DIR="$dir/state" MOLTIS_DATA_DIR="$dir/state")
+options=(--bind 127.0.0.1 --port "$remote_port" --no-tls)
+if "${isolated[@]}" "$gateway_bin" --help | grep -- '--no-open-browser' >/dev/null; then
+    options+=(--no-open-browser)
+fi
+call() { curl -q --noproxy '*' --max-time 10 -fsS -H 'Content-Type: application/json' "$@"; }
+start_gateway() {
+    (
+        cd "$dir"
+        exec "${isolated[@]}" "$gateway_bin" "${options[@]}"
+    ) > "$dir/gateway.log" 2>&1 &
+    gateway=$!
+    for _ in {1..120}; do
+        kill -0 "$gateway" || return 1
+        if call "$base/health" >/dev/null 2>&1; then return; fi
+        sleep 0.25
+    done
+    echo "Disposable gateway did not become healthy" >&2
+    return 1
+}
+start_gateway
 kill -0 "$server" "$gateway"
 call "$base/api/auth/status" | jq -e '.setup_complete == false' >/dev/null
 # Supply the isolated configuration even though OpenSSH normally reads the
@@ -84,29 +99,49 @@ exec "$ssh_bin" -F "$dir/ssh_config" "\$@"
 EOF
 chmod 700 "$dir/ssh"
 probe() {
-    PATH="$dir:$PATH" LC_ALL=C HTTP_PROXY=http://127.0.0.1:1 NO_PROXY='' no_proxy='' \
-        "$probe_binary" "$dir/servers.json" "$remote_port" "$1"
+    env -i PATH="$dir:/usr/bin:/bin" HOME="$dir/home" LC_ALL=C HTTP_PROXY=http://127.0.0.1:1 \
+        "$probe_binary" "$dir/servers.json" "$@"
 }
 mv "$dir/known_hosts" "$dir/trusted"
-printf 'unused' | probe untrusted
+printf 'unused' | probe untrusted "$remote_port"
 [[ ! -e "$dir/known_hosts" ]]
 cp "$dir/trusted" "$dir/known_hosts"
-printf 'unused' | probe unconfigured
+printf 'unused' | probe unconfigured "$remote_port"
 setup_code=$(sed -nE 's/.*setup code: ([A-Z2-9]{8}).*/\1/p' "$dir/gateway.log" | tail -1)
 password=$(openssl rand -hex 24)
-printf '{"setup_code":"%s","password":"%s"}' "$setup_code" "$password" | call -c "$dir/cookie" --data-binary @- "$base/api/auth/setup" >/dev/null
+printf '{"setup_code":"%s","password":"%s"}' "$setup_code" "$password" |
+    call -c "$dir/cookie" --data-binary @- "$base/api/auth/setup" |
+    jq -ej 'select(.ok == true) | .recovery_key // ""' > "$dir/recovery-key"
 key=$(call -b "$dir/cookie" --data-binary '{"label":"disposable SSH proof","scopes":["operator.read","operator.write","operator.approvals","operator.admin"]}' "$base/api/auth/api-keys" | jq -er '.key | strings | select(length > 0)')
-printf 'invalid' | probe invalid
+rm -f "$dir/cookie"
+unset password setup_code
+printf 'invalid' | probe invalid "$remote_port"
 [[ ! -e "$dir/servers.json" ]]
 status=0
-first=$(printf '%s' "$key" | probe interrupt) || status=$?
+first=$(printf '%s' "$key" | probe interrupt "$remote_port") || status=$?
 [[ "$status" == 42 && -n "$first" ]]
 jq -e --arg id "$first" '.last_used == null and (.servers | length) == 1 and .servers[0].id == $id' "$dir/servers.json" >/dev/null
-resumed=$(printf '%s' "$key" | probe resume)
-[[ "$resumed" == "$first" ]]
+resumed=$(printf '%s' "$key" | probe resume "$remote_port")
+read -r service conn_id <<< "$resumed"
+[[ "$service" == "moltis-desktop://$first" && -n "$conn_id" ]]
+cp "$dir/servers.json" "$dir/expected.json"
+# Interrupt the disposable daemon. A new process must recover the labeled session
+# using only the saved profile and the same key verified at the handoff boundary.
+kill -KILL "$gateway"
+wait "$gateway" 2>/dev/null || true
+gateway=
+if [[ -s "$dir/recovery-key" ]]; then
+    isolated+=("MOLTIS_VAULT_AUTO_UNSEAL_KEY_FILE=$dir/recovery-key")
+else
+    echo "Gateway setup returned no vault recovery key. Restarting without unseal credentials."
+fi
+start_gateway
+call "$base/api/auth/status" | jq -e '.setup_complete and (.authenticated | not) and (.auth_disabled | not)' >/dev/null
 printf '[127.0.0.1]:%s %s\n' "$ssh_port" "$(cat "$dir/client.pub")" > "$dir/known_hosts"
-printf '%s' "$key" | probe untrusted
+printf '%s' "$key" | probe changed-host "$service" "$conn_id"
 cp "$dir/trusted" "$dir/known_hosts"
-again=$(printf '%s' "$key" | probe resume)
-[[ "$again" == "$first" ]]
-echo "Verified SSH trust, gateway authentication, interrupted handoff and WebSocket reconnect."
+printf 'invalid' | probe wrong-key "$service" "$conn_id"
+printf '%s' "$key" | probe saved "$service" "$conn_id"
+cmp "$dir/expected.json" "$dir/servers.json"
+du -sk "$dir" | awk '{print "Disposable state (KiB):", $1}'
+echo "Verified SSH trust, interrupted handoff, daemon restart, unchanged profile and original labeled session on a new WebSocket."
