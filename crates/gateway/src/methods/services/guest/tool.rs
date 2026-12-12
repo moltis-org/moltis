@@ -18,8 +18,8 @@ use crate::{
     methods::{
         MethodContext, MethodResult,
         services::guest::{
-            Action, Input, Params, Request, control, guest_dir, helper_path, rpc, selected_session,
-            verify_helper,
+            Action, Input, Params, Request, absolute_data, control, guest_dir, helper_path, rpc,
+            selected_session, verify_helper,
         },
     },
     state::GatewayState,
@@ -85,6 +85,7 @@ impl Binding {
     }
 }
 
+#[tracing::instrument(name = "guest.private_session_id", skip_all)]
 async fn private_session_id(state: &GatewayState, session: &str) -> Result<String> {
     let metadata = state
         .services
@@ -102,6 +103,7 @@ async fn private_session_id(state: &GatewayState, session: &str) -> Result<Strin
     Ok(entry.id)
 }
 
+#[tracing::instrument(name = "guest.send", skip_all)]
 pub(super) async fn send(ctx: MethodContext) -> MethodResult {
     let session = selected_session(&ctx.state, &ctx.client_conn_id).await?;
     let turn: Turn = serde_json::from_value(ctx.params).map_err(|_| {
@@ -123,7 +125,7 @@ pub(super) async fn send(ctx: MethodContext) -> MethodResult {
         .and_then(Weak::upgrade)
         .ok_or_else(|| ErrorShape::new(error_codes::UNAVAILABLE, "Native chat unavailable"))?;
     let helper = helper_path()?;
-    let data = moltis_config::data_dir();
+    let data = absolute_data(&moltis_config::data_dir())?;
     let unavailable =
         |err: anyhow::Error| ErrorShape::new(error_codes::UNAVAILABLE, err.to_string());
     let session_id = private_session_id(&ctx.state, &session)
@@ -206,6 +208,7 @@ fn result(input: &Input, raw: Value) -> Result<Value> {
 }
 
 impl VirtualMac {
+    #[tracing::instrument(name = "guest.authorize", skip_all)]
     async fn authorize(&self) -> Result<()> {
         let state = self.state.upgrade().context("Gateway stopped")?;
         ensure!(
@@ -219,6 +222,7 @@ impl VirtualMac {
         Ok(())
     }
 
+    #[tracing::instrument(name = "guest.call", skip_all)]
     async fn call(&self, input: Input) -> Result<Value> {
         // Never wait behind another tool call. The supervisor also validates
         // the original binding on its serial queue, through the guest ACK.
@@ -266,6 +270,7 @@ impl AgentTool for VirtualMac {
         })
     }
 
+    #[tracing::instrument(name = "guest.execute", skip_all)]
     async fn execute(&self, mut params: Value) -> Result<Value> {
         ensure!(
             params.get("_session_key").and_then(Value::as_str) == Some(&self.session)

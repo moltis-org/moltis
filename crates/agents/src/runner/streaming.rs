@@ -43,7 +43,8 @@ use super::{
         resolve_agent_max_iterations,
     },
     sanitize_tool_name, streaming_tool_call_message_content,
-    tool_result::{sanitize_tool_result, tool_result_failure},
+    tool_messages::ToolMessages,
+    tool_result::tool_result_failure,
 };
 
 use crate::tool_loop_detector::ToolLoopDetector;
@@ -1032,6 +1033,7 @@ pub async fn run_agent_loop_streaming_with_limits(
         // Intervention is derived from the detector's post-batch state
         // via `consume_pending_action()` below — see the non-streaming
         // path for the rationale (issue #658).
+        let mut batch = ToolMessages::new(provider.supports_vision(), max_tool_result_bytes);
         for (tc, (success, mut result, error, rejected, mut tool_step)) in
             tool_calls.iter().zip(results)
         {
@@ -1112,10 +1114,8 @@ pub async fn run_agent_loop_streaming_with_limits(
                 }
             }
 
-            // Always sanitize tool results as strings - most LLM APIs don't support
-            // multimodal content in tool results. Images are stripped but the UI
-            // still receives them via ToolCallEnd event.
-            let tool_result_str = sanitize_tool_result(&result.to_string(), max_tool_result_bytes);
+            // Only the post-hook value may enter the provider request.
+            let tool_result_str = batch.push(tc, tools.get_source(&tc.name), success, &mut result);
             instrumentation::finish_tool_step(
                 tool_step.take(),
                 &tool_result_str,
@@ -1130,9 +1130,8 @@ pub async fn run_agent_loop_streaming_with_limits(
                 "appending tool result to messages"
             );
             trace!(tool = %tc.name, content_bytes = tool_result_str.len(), "tool result message prepared");
-
-            messages.push(ChatMessage::tool(&tc.id, &tool_result_str));
         }
+        batch.append_to(&mut messages);
 
         // Apply loop-detector intervention if one fired during this batch.
         apply_loop_detector_intervention(
