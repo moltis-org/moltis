@@ -28,8 +28,13 @@ final class Probe: NSObject, @preconcurrency VZVirtualMachineDelegate {
 
     private func run() throws {
         let args = CommandLine.arguments
-        guard args.count == 5, ["check", "admit", "boot"].contains(args[1]) else {
-            throw ProbeFailure("usage: probe check|admit|boot BUNDLE LEASE_DIRECTORY SEED_ISO")
+        if args.count >= 5, args[1] == "handoff" {
+            try handoff(bundle: URL(fileURLWithPath: args[2]), leases: URL(fileURLWithPath: args[3]),
+                        session: args[4], requirements: Set(args.dropFirst(5)))
+            return
+        }
+        guard args.count == 5, ["check", "admit", "boot", "boot-browser"].contains(args[1]) else {
+            throw ProbeFailure("usage: probe check|admit|boot|boot-browser BUNDLE LEASE_DIRECTORY SEED_ISO")
         }
         let guest = LinuxGuest(bundle: URL(fileURLWithPath: args[2]), cpuCount: 2,
                                memoryBytes: 2 << 30, capabilities: [])
@@ -56,7 +61,7 @@ final class Probe: NSObject, @preconcurrency VZVirtualMachineDelegate {
         configuration.serialPorts = [serial]
         try configuration.validate()
         print("Validated offline EFI configuration, \(configuration.cpuCount) CPUs, \(configuration.memorySize) bytes RAM")
-        guard args[1] == "boot", lease != nil else { return }
+        guard ["boot", "boot-browser"].contains(args[1]), lease != nil else { return }
 
         let vm = VZVirtualMachine(configuration: configuration)
         defer { withExtendedLifetime(vm) {} }
@@ -66,7 +71,10 @@ final class Probe: NSObject, @preconcurrency VZVirtualMachineDelegate {
         var longestInterval = 0.0
         var minimumAvailable = UInt64.max
         vm.start { result in
-            if case let .failure(error) = result {
+            switch result {
+            case .success:
+                print("VZ started after \(ProcessInfo.processInfo.systemUptime - start) seconds")
+            case let .failure(error):
                 self.failure = error
                 self.stopped = true
             }
@@ -90,12 +98,35 @@ final class Probe: NSObject, @preconcurrency VZVirtualMachineDelegate {
         let handle = try FileHandle(forReadingFrom: log)
         defer { try? handle.close() }
         let data = try handle.read(upToCount: 1024 * 1024) ?? Data()
-        let lines = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline)
-        let inventory = lines.filter { $0.hasPrefix("MOLTIS_") }
-        guard inventory.first == "MOLTIS_BEGIN aarch64", inventory.last == "MOLTIS_END" else {
-            throw ProbeFailure("Guest stopped without a complete ARM64 tool inventory")
+        guard let inventory = LinuxInventory.records(in: data) else {
+            throw ProbeFailure("Incomplete ARM64 inventory in \(data.count) serial bytes")
         }
-        for line in inventory where line.utf8.allSatisfy({ (32...126).contains($0) }) { print(line) }
+        try LinuxToolEvidence.record(inventory, in: guest.bundle)
+        for line in inventory { print(line) }
+        if args[1] == "boot-browser" {
+            guard let browser = LinuxInventory.renderedBrowser(in: inventory) else {
+                throw ProbeFailure("Supply an ARM64 image with a working Chromium or Firefox installation.")
+            }
+            print("\(browser) rendered a local page. Verify guest-agent control before enabling browser routing.")
+        }
+    }
+
+    /// Exercise the production lease and machine handoff, stopping before VM.start.
+    private func handoff(bundle: URL, leases: URL, session: String, requirements: Set<String>) throws {
+        let guest = LinuxSessionGuest(bundle: bundle, cpuCount: 2, memoryBytes: 2 << 30)
+        let store = try GuestLeaseStore(directory: leases, headroomBytes: 16 << 30)
+        let request = GuestRequest(sessionID: session, requiresMac: requirements.contains("--requires-mac"),
+                                   requiredCapabilities: requirements.subtracting(["--requires-mac"]))
+        do {
+            let lease = try guest.reserve(request, using: store)
+            let machine = try guest.machine(for: lease)
+            guard machine.state == .stopped else { throw ProbeFailure("Unexpected machine state") }
+            print("Stopped Linux machine prepared with lease \(lease.reservation.leaseID)")
+        } catch let reason as GuestWaitReason {
+            let response = ["waitReason": reason.code, "requestError": reason.message(for: request)]
+            FileHandle.standardOutput.write(try JSONEncoder().encode(response) + Data([10]))
+            throw reason
+        }
     }
 }
 

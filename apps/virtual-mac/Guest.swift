@@ -31,7 +31,7 @@ struct GuestBundle {
         try handle.truncate(atOffset: resources.disk)
     }
 
-    func machine(resources: Resources) throws -> VZVirtualMachine {
+    func machine(resources: Resources, installer: VZUSBMassStorageDeviceConfiguration? = nil) throws -> VZVirtualMachine {
         let identity = try Data(contentsOf: file("identity.bin"))
         guard let identifier = VZMacMachineIdentifier(dataRepresentation: identity),
               let model = try VZMacHardwareModel(dataRepresentation: Data(contentsOf: file("hardware.bin"))),
@@ -46,7 +46,9 @@ struct GuestBundle {
         config.cpuCount = resources.cpus
         config.memorySize = resources.memory
         let disk = try VZDiskImageStorageDeviceAttachment(url: file("disk.img"), readOnly: false)
-        config.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: disk)]
+        var storage: [VZStorageDeviceConfiguration] = [VZVirtioBlockDeviceConfiguration(attachment: disk)]
+        if let installer { storage.append(installer) }
+        config.storageDevices = storage
         let graphics = VZMacGraphicsDeviceConfiguration()
         graphics.displays = [VZMacGraphicsDisplayConfiguration(widthInPixels: 1920, heightInPixels: 1200, pixelsPerInch: 144)]
         config.graphicsDevices = [graphics]

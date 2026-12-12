@@ -746,7 +746,7 @@ async fn fetch_initial_state(
             if guard.active_model.is_none() {
                 guard.active_model = crate::models::default_model_id(&models);
             }
-            guard.models = models;
+            guard.models = Some(models);
         }
         if let Ok(identity) = identity_res {
             guard.identity = Some(identity);
@@ -968,7 +968,7 @@ fn handle_event(ctx: &RuntimeCtx, client: &ManagedClient, generation: u64, frame
                 if let Ok(models) = client_clone.models_list().await {
                     let mut guard = ctx_clone.state.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.generation == generation {
-                        guard.models = models;
+                        guard.models = Some(models);
                     }
                     drop(guard);
                     ctx_clone.publish();

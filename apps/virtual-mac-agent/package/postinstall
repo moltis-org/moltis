@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+case "$(/usr/sbin/sysctl -n hw.model)" in
+    VirtualMac*) ;;
+    *) exit 1 ;;
+esac
+[ "$3" = / ] || exit 1
+uid=$(/usr/bin/stat -f %u /dev/console)
+[ "$uid" -ge 501 ] || exit 0
+label=org.moltis.guest-agent
+domain="gui/$uid"
+if /bin/launchctl print "$domain/$label" >/dev/null 2>&1; then
+    /bin/launchctl bootout "$domain/$label"
+fi
+/bin/launchctl bootstrap "$domain" "/Library/LaunchAgents/$label.plist"

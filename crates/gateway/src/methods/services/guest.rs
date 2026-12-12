@@ -33,11 +33,28 @@ enum Action {
     AgentInput,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Params {
+    expected_session: String,
     generation: Option<Uuid>,
     input: Option<Input>,
+}
+
+impl Params {
+    // The selected key is the only routing authority. A delayed request for
+    // the previously displayed session must never follow a sessions.switch.
+    fn for_session(raw: Value, selected: &str) -> Result<Self, ErrorShape> {
+        let params: Self = serde_json::from_value(raw)
+            .map_err(|err| ErrorShape::new(error_codes::INVALID_REQUEST, err.to_string()))?;
+        if params.expected_session != selected {
+            return Err(ErrorShape::new(
+                error_codes::FORBIDDEN,
+                "Guest session changed. Refresh the selected session before continuing.",
+            ));
+        }
+        Ok(params)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -110,12 +127,7 @@ async fn dispatch(ctx: MethodContext, action: Action) -> MethodResult {
                 )
             })?
     };
-    let params: Params = if ctx.params.is_null() {
-        Params::default()
-    } else {
-        serde_json::from_value(ctx.params)
-            .map_err(|err| ErrorShape::new(error_codes::INVALID_REQUEST, err.to_string()))?
-    };
+    let params = Params::for_session(ctx.params, &session)?;
     let helper = std::env::current_exe()
         .map(|path| path.with_file_name("moltis-virtual-mac"))
         .map_err(|err| ErrorShape::new(error_codes::UNAVAILABLE, err.to_string()))?;
@@ -339,7 +351,11 @@ mod tests {
             data.path(),
             "session",
             Action::Status,
-            Params::default(),
+            Params {
+                expected_session: "session".into(),
+                generation: None,
+                input: None,
+            },
         )
         .await?;
         assert_eq!(
@@ -350,12 +366,33 @@ mod tests {
     }
 
     #[test]
+    fn reject_delayed_guest_actions_after_session_switch() {
+        use serde_json::json;
+
+        let input = json!({"expectedSession":"one", "input":{"op":"screenshot"}});
+        assert!(Params::for_session(input.clone(), "one").is_ok());
+        assert!(matches!(
+            Params::for_session(input, "two"),
+            Err(err) if err.code == "FORBIDDEN"
+        ));
+        for missing in [json!(null), json!({}), json!({"expectedSession":null})] {
+            assert!(matches!(
+                Params::for_session(missing, "one"),
+                Err(err) if err.code == "INVALID_REQUEST"
+            ));
+        }
+    }
+
+    #[test]
     fn guest_paths_and_session_binding() {
         let data = Path::new("/private/moltis");
         let one = guest_dir(data, "../../first");
         assert_eq!(one.parent(), Some(data.join("virtual-mac").as_path()));
         assert_ne!(one, guest_dir(data, "second"));
-        for input in [r#"{"_session_key":"second"}"#, r#"{"input":{"op":"exec"}}"#] {
+        for input in [
+            r#"{"expectedSession":"one","_session_key":"second"}"#,
+            r#"{"expectedSession":"one","input":{"op":"exec"}}"#,
+        ] {
             assert!(serde_json::from_str::<Params>(input).is_err());
         }
     }

@@ -197,7 +197,7 @@ impl MoltisProvider {
                         && let Ok(models) = client.models_list().await
                     {
                         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.models = models;
+                        guard.models = Some(models);
                         drop(guard);
                         self.publish(host);
                     }

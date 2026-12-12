@@ -1,13 +1,12 @@
 use {
     moonframe::moonframe_core::{
-        AppLayer, Command, Data, Request, Roots, WindowRequest, Workspace,
+        Acting, Action, AppLayer, Command, Data, Platform, Request, Roots, ViewAct, WindowRequest,
+        WindowState, Workspace,
     },
     std::{path::Path, process::Command as Process},
 };
 
-#[test]
-fn management_pages_share_a_window_while_chat_stays_mounted()
--> Result<(), Box<dyn std::error::Error>> {
+fn desktop() -> Result<Workspace, Box<dyn std::error::Error>> {
     // Use the same toolbox the executable resolved for this checkout.
     let check = Process::new(env!("CARGO_BIN_EXE_moltis-desktop"))
         .args(["--no-user", "--check"])
@@ -32,6 +31,128 @@ fn management_pages_share_a_window_while_chat_stays_mounted()
     let mut workspace = Workspace::open(roots, false);
     workspace.take_requests();
 
+    Ok(workspace)
+}
+
+fn click(workspace: &Workspace, label: &str) -> Result<(String, Data), String> {
+    let tree = workspace.view_tree("chat", &|_| true, &|_, _| None)?;
+    let button = tree
+        .nodes
+        .iter()
+        .find(|node| node.name == label && !node.disabled)
+        .ok_or_else(|| format!("missing {label} in {}", tree.lines()))?;
+    match workspace.view_act("chat", &|_| true, &button.reference, &ViewAct::Click)? {
+        Acting::Send {
+            action: Action::Send { to: Some(to), msg },
+            ..
+        } => Ok((to, msg)),
+        other => Err(format!("unexpected action for {label}: {other:?}")),
+    }
+}
+
+#[test]
+fn local_setup_recovers_and_links_to_model_settings() -> Result<(), Box<dyn std::error::Error>> {
+    let mut workspace = desktop()?;
+    let view = |ws: &Workspace| ws.view_tree("chat", &|_| true, &|_, _| None);
+    let local = |starting: bool, error: Data| {
+        Data::map([
+            ("allows_local", true.into()),
+            (
+                "phase",
+                Data::map([
+                    ("kind", "local_not_running".into()),
+                    ("can_install", true.into()),
+                    ("starting", starting.into()),
+                    ("error", error),
+                ]),
+            ),
+        ])
+    };
+    workspace.set_window(WindowState {
+        platform: Platform::Macos,
+        ..WindowState::default()
+    });
+    workspace.set_host("moltis", local(false, Data::Nil));
+    assert_eq!(
+        click(&workspace, "Use this Mac")?,
+        (
+            "provider:moltis".into(),
+            Data::map([("start_local_daemon", true.into())])
+        )
+    );
+    assert_eq!(
+        click(&workspace, "Connect to Remote Server")?,
+        ("shell".into(), Data::map([("page", "servers".into())]))
+    );
+    workspace.set_host("moltis", local(true, Data::Nil));
+    let starting = view(&workspace)?;
+    assert!(starting.lines().contains("Starting Moltis"));
+    assert!(starting.nodes.iter().all(|n| n.role != "button"));
+    workspace.set_host("moltis", local(false, "Startup interrupted".into()));
+    assert!(view(&workspace)?.lines().contains("Startup interrupted"));
+    assert_eq!(
+        click(&workspace, "Retry")?,
+        (
+            "provider:moltis".into(),
+            Data::map([("retry", true.into())])
+        )
+    );
+    workspace.set_window(WindowState {
+        platform: Platform::Linux,
+        ..WindowState::default()
+    });
+    workspace.set_host("moltis", local(false, Data::Nil));
+    assert!(click(&workspace, "Use this computer").is_ok());
+
+    let connected = |is_local: bool, models: Data| {
+        Data::map([
+            ("connected", true.into()),
+            ("phase", Data::map([("kind", "connected".into())])),
+            ("active_server", Data::map([("is_local", is_local.into())])),
+            ("models", models),
+            ("chat_instance_id", "setup".into()),
+            ("selected_session", "main".into()),
+        ])
+    };
+    workspace.set_host("moltis", connected(true, Data::Nil));
+    assert!(!view(&workspace)?.lines().contains("Set up a model"));
+    workspace.set_host("moltis", connected(true, Data::List(vec![])));
+    let (target, msg) = click(&workspace, "Set up a model")?;
+    assert_eq!(target, "shell");
+    assert_eq!(msg, Data::map([("page", "providers".into())]));
+    workspace.send("chat", &target, msg);
+    assert!(
+        workspace
+            .view_tree("settings-window", &|_| true, &|_, _| None)?
+            .owners
+            .contains("providers")
+    );
+    workspace.set_host(
+        "moltis",
+        connected(
+            true,
+            Data::List(vec![Data::map([("id", "configured".into())])]),
+        ),
+    );
+    assert!(!view(&workspace)?.lines().contains("Set up a model"));
+    workspace.set_host("moltis", connected(false, Data::List(vec![])));
+    assert!(!view(&workspace)?.lines().contains("Set up a model"));
+    workspace.set_host(
+        "moltis",
+        Data::map([
+            ("allows_local", false.into()),
+            ("phase", Data::map([("kind", "onboarding".into())])),
+        ]),
+    );
+    assert!(click(&workspace, "Add Remote Server").is_ok());
+    assert!(!view(&workspace)?.lines().contains("Use this"));
+    Ok(())
+}
+
+#[test]
+fn management_pages_share_a_window_while_chat_stays_mounted()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut workspace = desktop()?;
     let main_view = |workspace: &Workspace| workspace.view_tree("shell", &|_| true, &|_, _| None);
     let initial = main_view(&workspace)?;
     assert!(initial.owners.contains("chat") && initial.owners.contains("sidebar"));

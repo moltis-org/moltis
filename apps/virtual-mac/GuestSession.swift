@@ -10,16 +10,6 @@ struct SessionCommand: Codable {
     let input: GuestInput?
 }
 
-struct GuestInput: Codable {
-    enum Operation: String, Codable { case hello, screenshot, click, key, type }
-    let op: Operation
-    let x: Double?
-    let y: Double?
-    let key: String?
-    let modifiers: [String]?
-    let text: String?
-}
-
 final class GuestSession {
     let id: String
     let managed: Bool
@@ -70,6 +60,11 @@ final class GuestSession {
         lease = nil
         generation = UUID()
         owner = .agent
+    }
+
+    // Invalidate requests queued behind a local console open or close.
+    func rotateGeneration() {
+        generation = UUID()
     }
 
     func transfer(to next: ControlOwner, expected: UUID?) throws {

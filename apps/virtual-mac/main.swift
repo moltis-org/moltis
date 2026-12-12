@@ -1,9 +1,11 @@
+import AppKit
 import Darwin
 import Foundation
 import Virtualization
 
 let usage = """
-Usage: moltis-virtual-mac serve ABSOLUTE_PRIVATE_DIR CPUS RAM_MIB DISK_GIB [ABSOLUTE_IPSW]
+Usage: moltis-virtual-mac setup ABSOLUTE_PRIVATE_DIR SESSION
+       moltis-virtual-mac serve ABSOLUTE_PRIVATE_DIR CPUS RAM_MIB DISK_GIB [ABSOLUTE_IPSW]
        moltis-virtual-mac status|boot|install|cancelInstall|shutdown|poweroff|rpc ABSOLUTE_PRIVATE_DIR
 """
 
@@ -26,9 +28,16 @@ func run() throws {
     signal(SIGPIPE, SIG_IGN)
     try enterPrivateDirectory(args[2])
     if args[1] != "serve" {
-        guard args.count == 3 else { throw HelperError(usage) }
+        guard args.count == (args[1] == "setup" ? 4 : 3) else { throw HelperError(usage) }
         let command: String
-        if args[1] == "rpc" {
+        if args[1] == "setup" {
+            struct Current: Decodable { let generation: UUID? }
+            let query = SessionCommand(session: args[3], action: "status", generation: nil, input: nil)
+            let status = try callSupervisor(String(decoding: JSONEncoder().encode(query), as: UTF8.self))
+            let current = try JSONDecoder().decode(Current.self, from: status)
+            let request = SessionCommand(session: args[3], action: "setup", generation: current.generation, input: nil)
+            command = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+        } else if args[1] == "rpc" {
             let input = FileHandle.standardInput.readDataToEndOfFile()
             guard input.count <= 65536 else { throw HelperError("Request too large") }
             command = String(decoding: input, as: UTF8.self)
@@ -52,7 +61,10 @@ func run() throws {
                                 resources: Resources(cpus: cpus, memory: ramMiB << 20, disk: diskGiB << 30),
                                 restoreImage: imagePath.map { URL(fileURLWithPath: $0) })
     server.listenForCommands(supervisor.dispatch)
-    RunLoop.main.run()
+    // The background service needs no AppKit event handling until the
+    // explicit local setup command requests its first guest view.
+    CFRunLoopRun()
+    NSApplication.shared.run()
 }
 
 do { try run() }

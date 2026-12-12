@@ -97,16 +97,21 @@ sudo apt-get install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
 On startup the app reconnects to the last server you used (or **This computer**
 in All-in-One mode, reading `moltis.toml` and honouring `MOLTIS_CONFIG_DIR`).
 
-In All-in-One mode, if no local daemon is running yet, the app prompts **Where
-should Moltis run?**:
+On a fresh All-in-One installation, choose **Use this Mac** (**Use this
+computer** on other platforms). Moltis starts the local service in the
+background. Closing the app leaves the service running. To stop it, use
+**Servers → Stop Daemon** or `moltis service stop`.
 
-- **Start / Install Local Daemon** installs `moltis` as a user background
-  service (`launchd` on macOS, `systemd --user` or portable supervisor on Linux)
-  and connects as soon as it is ready. Closing the app leaves the daemon
-  running; use **Servers → Stop Daemon** (or `moltis service stop`) to stop it
-  explicitly.
-- **Connect to a Remote Server** opens **Servers** (`⌘⇧S`) without installing
-  anything locally.
+If startup is interrupted, reopen the app. If a connection error appears,
+choose **Retry** to check for a running service. If the service is still
+offline, choose **Use this Mac** to start it again.
+
+When the local service has no models, choose **Set up a model** in chat to
+open **Settings → LLMs & Models**. Configure a provider or a local model and
+return to chat. You can come back to this step after relaunching the app.
+
+To use another machine instead, choose **Connect to Remote Server** to open
+**Servers** (`⌘⇧S`) without installing a local service.
 
 When a locally installed daemon is already configured, the app restarts it via
 `moltis service restart` (preserving Homebrew or cargo installations) and only
@@ -223,7 +228,9 @@ reloadable Luau mods in `apps/desktop/app/mods/` and reusable components in
 
 ### Virtual Mac session control (developer preview)
 
-On Apple silicon, the gateway can start a separately signed virtual Mac helper for the current session. A reconnecting client selects the same session and calls `guest.status` to recover its boot ID, lease and input owner. Taking control rotates the input generation. Returning control keeps the guest running with the same apps and tabs. Browser and native-app input require an available agent inside the guest. [Helper build and RPC reference](https://github.com/moltis-org/moltis/tree/main/apps/virtual-mac)
+On Apple silicon, the gateway can start a separately signed virtual Mac helper for the current session. Every gateway `guest.*` request requires `expectedSession` matching the selected key. A reconnecting client selects the same session and calls `guest.status` to recover its boot ID, lease and input owner. Taking control rotates the input generation. Returning control keeps the guest running with the same apps and tabs. Browser and native-app input require an available agent inside the guest. [Helper build and RPC reference](https://github.com/moltis-org/moltis/tree/main/apps/virtual-mac)
+
+For first login, use the [local setup console and guest installer](https://github.com/moltis-org/moltis/tree/main/apps/virtual-mac#first-login-and-guest-only-permissions) in a developer bundle with the agent disk. Take control before opening the console. Inside the guest, complete Setup Assistant, install Moltis Guest Agent from the read-only disk and grant it Accessibility and Screen Recording there. Keep the host's permissions unchanged. Closing the console leaves human control in place until you explicitly return it. This preview provides the local setup command and session RPCs. Desktop Watch controls are still pending.
 
 ## Troubleshooting
 
