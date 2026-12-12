@@ -241,7 +241,7 @@ async fn control(
                     "phase":"stopped",
                     "installed":tokio::fs::try_exists(dir.join("guest")).await?,
                     "restoreReady":false,
-                    "waitReason":"diskCapacityUnknown",
+                    "waitReason":"helperUnavailable",
                     "requestError":"The signed virtual Mac helper could not verify installation prerequisites."
                 }),
             });
@@ -460,7 +460,11 @@ mod tests {
         assert_eq!(status["phase"], "stopped");
         assert_eq!(status["installed"], true);
         assert_eq!(status["restoreReady"], false);
-        assert_eq!(status["waitReason"], "diskCapacityUnknown");
+        assert_eq!(status["waitReason"], "helperUnavailable");
+        assert_eq!(
+            status["requestError"],
+            "The signed virtual Mac helper could not verify installation prerequisites."
+        );
         assert!(status.get("diskReadiness").is_none());
         Ok(())
     }
@@ -530,6 +534,14 @@ mod tests {
         assert!(boot.get("supervisorID").is_none());
         assert!(!dir.join("supervisor.lock").exists());
         assert!(!dir.join("supervisor.sock").exists());
+
+        // A live preflight can refuse an unsafe storage target. Keep this
+        // distinct from a missing or incompatible helper.
+        tokio::fs::rename(dir.join("guest"), dir.join("original")).await?;
+        tokio::fs::symlink(dir.join("original"), dir.join("guest")).await?;
+        let unavailable = status().await?;
+        assert_eq!(unavailable["waitReason"], "diskCapacityUnknown");
+        assert!(unavailable.get("diskReadiness").is_none());
         Ok(())
     }
 

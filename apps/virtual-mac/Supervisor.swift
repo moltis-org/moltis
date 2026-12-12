@@ -15,6 +15,7 @@ private struct Status: Encodable {
     let installed: Bool
     let installerAttached: Bool
     let setupOpen: Bool
+    let inputUncertain: Bool
     let installationProgress: Double?
     let lastError: String?
     let requestError: String?
@@ -53,8 +54,6 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
 
     private var installed: Bool { FileManager.default.fileExists(atPath: guest.folder.path) }
 
-    private var inputUncertain = false
-
     func dispatch(_ command: String, reply: @escaping (Data) -> Void) {
         let decoded = try? JSONDecoder().decode(SessionCommand.self, from: Data(command.utf8))
         guard decoded?.session == session.id || (!session.managed && decoded == nil) else {
@@ -83,24 +82,25 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
             if input.op == .type, let text = input.text, text.count > 512 {
                 throw HelperError("Send at most 512 characters per input")
             }
-            let mutating = ![.screenshot, .hello].contains(input.op)
             if request.action == "agentTool" {
                 guard let id, let bootID, let leaseID = session.lease?.reservation.leaseID,
                       ToolBinding(supervisorID: id, bootID: bootID, leaseID: leaseID, generation: session.generation)
-                        .permits(request, owner: session.owner, uncertain: inputUncertain)
+                        .permits(request, owner: session.owner, uncertain: session.control.inputUncertain)
                 else { throw HelperError("Guest tool authorization expired") }
             } else if request.action != "observe" {
                 let required: ControlOwner = request.action == "humanInput" ? .human : .agent
-                guard !inputUncertain, session.owner == required, request.generation == session.generation,
-                      mutating else { throw HelperError("Guest input ownership changed") }
+                guard session.owner == required, request.generation == session.generation,
+                      input.op.changesGuest else { throw HelperError("Guest input ownership changed") }
             } else {
-                guard !mutating else { throw HelperError("Invalid observation") }
+                guard !input.op.changesGuest else { throw HelperError("Invalid observation") }
             }
             GuestAgentExchange().run(device: device, input: input) { result, sent in
                 switch result {
                 case .success(let data): reply(data)
                 case .failure(let error):
-                    if mutating && sent && self.vm === vm { self.inputUncertain = true }
+                    if self.vm === vm {
+                        self.session.control.recordExchangeFailure(operation: input.op, sent: sent)
+                    }
                     reply(self.errorReply(error))
                 }
             }
@@ -158,7 +158,6 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
                     machine = try guest.machine(resources: resources, installer: media)
                     installerAttached = media != nil
                 } catch { session.release(); throw error }
-                inputUncertain = false
                 bootID = UUID()
                 vm = machine
                 phase = .starting
@@ -179,7 +178,7 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
                 guard phase == .running, let vm, installerAttached else {
                     throw HelperError("Boot a virtual Mac with Moltis Guest Agent media first")
                 }
-                try session.control.openSetup(expected: request?.generation, uncertain: inputUncertain)
+                try session.control.openSetup(expected: request?.generation)
                 let window = SetupConsole { [weak self] in
                     self?.console = nil
                     self?.session.control.closeSetup()
@@ -188,7 +187,6 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
                 window.show(machine: vm)
             case "takeControl", "returnControl":
                 guard phase == .running else { throw HelperError("Guest is not running") }
-                guard !inputUncertain else { throw HelperError("Previous input was not acknowledged; restart the guest before transfer") }
                 try session.transfer(to: request?.action == "takeControl" ? .human : .agent, expected: request?.generation)
             case "shutdown":
                 guard phase == .running, let vm else { throw HelperError("Guest is not running") }
@@ -221,6 +219,7 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
         let status = Status(supervisorID: id, bootID: bootID, restoreReady: ready, restoreError: restoreError,
                             phase: phase, installed: installed,
                             installerAttached: installerAttached, setupOpen: session.control.setupOpen,
+                            inputUncertain: session.control.inputUncertain,
                             installationProgress: installer?.progress.fractionCompleted,
                             lastError: failure, requestError: requestError,
                             leaseID: session.lease?.reservation.leaseID, owner: session.lease == nil ? nil : session.owner,

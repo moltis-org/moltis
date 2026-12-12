@@ -119,6 +119,7 @@ print(subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=subprocess
         self.assertEqual(status["phase"], "stopped")
         self.assertFalse(status["setupOpen"])
         self.assertFalse(status["restoreReady"])
+        self.assertIs(status["inputUncertain"], False)
         for key in ("leaseID", "bootID", "supervisorID"):
             self.assertNotIn(key, status)
         self.assertFalse((directory / "supervisor.sock").exists())

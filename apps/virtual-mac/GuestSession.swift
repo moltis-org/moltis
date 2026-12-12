@@ -3,6 +3,15 @@ import GuestCapacity
 
 enum ControlOwner: String, Codable { case agent, human }
 
+extension GuestInput.Operation {
+    var changesGuest: Bool {
+        switch self {
+        case .hello, .screenshot: return false
+        case .click, .key, .type: return true
+        }
+    }
+}
+
 // The gateway captures this once when the user authorizes a turn. Compare it
 // on the supervisor queue, after all earlier transfers have completed.
 struct ToolBinding: Codable, Equatable {
@@ -100,9 +109,23 @@ struct GuestControl {
     private(set) var owner = ControlOwner.agent
     private(set) var generation = UUID()
     private(set) var setupOpen = false
+    private(set) var inputUncertain = false
 
-    mutating func openSetup(expected: UUID?, uncertain: Bool) throws {
-        guard !setupOpen, !uncertain, owner == .human, expected == generation else {
+    // A failed exchange after connecting may already have changed the guest.
+    // Only a new lease may clear this state.
+    mutating func recordExchangeFailure(operation: GuestInput.Operation, sent: Bool) {
+        if sent && operation.changesGuest { inputUncertain = true }
+    }
+
+    private func requireAcknowledgedInput() throws {
+        guard !inputUncertain else {
+            throw HelperError("Previous input was not acknowledged. Stop and restart the guest.")
+        }
+    }
+
+    mutating func openSetup(expected: UUID?) throws {
+        try requireAcknowledgedInput()
+        guard !setupOpen, owner == .human, expected == generation else {
             throw HelperError("Take control before opening local guest setup")
         }
         setupOpen = true
@@ -116,12 +139,14 @@ struct GuestControl {
     }
 
     func requireRemoteAccess(action: String, operation: GuestInput.Operation) throws {
+        if action != "observe" { try requireAcknowledgedInput() }
         guard !setupOpen || (action == "observe" && operation == .hello) else {
             throw HelperError("Local guest setup is private")
         }
     }
 
     mutating func transfer(to next: ControlOwner, expected: UUID?) throws {
+        try requireAcknowledgedInput()
         guard !setupOpen else { throw HelperError("Close local guest setup before transferring control") }
         guard expected == generation else { throw HelperError("Stale guest control generation") }
         if owner != next {

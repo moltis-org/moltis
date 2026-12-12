@@ -52,6 +52,8 @@ struct Running {
     phase: Phase,
     owner: Owner,
     setup_open: bool,
+    #[serde(default)]
+    input_uncertain: bool,
     request_error: Option<String>,
 }
 
@@ -74,9 +76,14 @@ impl Binding {
             owner: Owner::Agent,
             binding,
             setup_open,
+            input_uncertain,
             request_error,
         } = serde_json::from_value(status)
             .context("A running, agent-owned virtual Mac is required")?;
+        ensure!(
+            !input_uncertain,
+            "Guest input was not acknowledged. Stop and restart the guest before sending another turn"
+        );
         ensure!(
             !setup_open && request_error.is_none() && binding.generation == expected,
             "Guest control changed. Refresh guest.status and explicitly authorize a new turn"
@@ -375,6 +382,7 @@ mod tests {
             ("owner", json!("human")),
             ("phase", json!("stopping")),
             ("setupOpen", json!(true)),
+            ("inputUncertain", Value::Null),
             ("generation", json!(Uuid::new_v4())),
             ("requestError", json!("denied")),
         ] {
@@ -382,6 +390,12 @@ mod tests {
             invalid[key] = value;
             assert!(Binding::capture(invalid, generation).is_err());
         }
+        let mut uncertain = live.clone();
+        uncertain["inputUncertain"] = json!(true);
+        let Err(error) = Binding::capture(uncertain, generation) else {
+            anyhow::bail!("unexpected guest grant after uncertain input")
+        };
+        assert!(error.to_string().contains("restart the guest"));
         let turn = json!({"expectedSession":"work","generation":generation,"message":"see guest"});
         assert!(serde_json::from_value::<Turn>(turn.clone()).is_ok());
         for key in [
