@@ -99,6 +99,10 @@ return mod {
 	end,
 
 	update = function(state: State, msg: any)
+		if msg == "leave-workspace" then
+			if not state.cloud_open and not state.cloud_error then return state end
+			msg = { cloud_action = "cancel", serial = state.cloud_serial }
+		end
 		if type(msg) == "table" and msg.topic == "provider/moltis" then
 			local generation = msg.value and msg.value.generation
 			local active_id = msg.value and msg.value.active_server and msg.value.active_server.id

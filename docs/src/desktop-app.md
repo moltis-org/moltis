@@ -235,7 +235,8 @@ Reopen a review to see the historical price. Discard the estimate and look it
 up again for a current price or a different owner. Older estimates without an
 owner remain viewable. Discard leaves a revision marker so a late lookup in
 another window cannot restore the discarded estimate. Cancelling a lookup,
-switching servers or reconnecting clears the token and closes the review.
+leaving Servers, closing Settings, switching servers or reconnecting clears
+the token and closes the review.
 Reopen it to see what was saved before the change.
 
 If the saved record indicates a creation request may already have been sent,

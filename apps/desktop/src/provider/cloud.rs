@@ -457,6 +457,10 @@ mod tests {
 
     fn send(ws: &mut Workspace, label: &str) -> Result<Request> {
         ws.send("servers", "servers", click(ws, label)?);
+        take_request(ws, label)
+    }
+
+    fn take_request(ws: &mut Workspace, label: &str) -> Result<Request> {
         let outbox: Vec<_> = ws
             .take_outbox()
             .into_iter()
@@ -881,6 +885,54 @@ mod tests {
             assert!(view.contains("Deployment changed"));
             assert!(!view.contains("Verified this Droplet"));
             assert!(!view.contains("Droplet ID:"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn leaving_servers_clears_the_draft_and_cancels_the_ticket() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let mut state = ProviderState::new(AppMode::RemoteAssistant);
+        let mut ws = workspace(&mut state);
+        for pending in [false, true] {
+            open(&mut ws, &mut state, dir).await?;
+            token(&mut ws)?;
+            let lookup = if pending {
+                let lookup = send(&mut ws, "Look up and save price")?;
+                assert!(admit(&mut state, &lookup));
+                Some(lookup)
+            } else {
+                None
+            };
+            ws.send("settings-window", "servers", "leave-workspace".into());
+            let draft = ws
+                .slot("servers")
+                .and_then(|slot| slot.state())
+                .context("missing Servers")??;
+            assert!(draft.get("cloud_token").and_then(Data::as_str) == Some(""));
+            let cancel = take_request(&mut ws, "leave-workspace")?;
+            assert!(matches!(cancel.action, Action::Cancel));
+            assert!(!admit(&mut state, &cancel));
+            if let Some(lookup) = lookup {
+                let change = Change::Quote {
+                    revision: Uuid::nil(),
+                    owner: owner(),
+                    price: price(),
+                };
+                assert!(
+                    change
+                        .commit(dir, || authorized(
+                            &mut state,
+                            &lookup.context,
+                            lookup.ticket,
+                            Check::Commit
+                        ))
+                        .is_err()
+                );
+                assert!(review::load(dir)?.saved.is_none());
+            }
+            assert!(click(&ws, "Open saved review").is_ok());
         }
         Ok(())
     }
