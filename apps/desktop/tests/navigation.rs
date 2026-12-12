@@ -1132,3 +1132,72 @@ fn guest_turn_ack_is_visible_during_and_after_failed_watch_refresh()
     }
     Ok(())
 }
+
+#[test]
+fn guest_turn_permission_refusal_keeps_only_the_bound_draft()
+-> Result<(), Box<dyn std::error::Error>> {
+    fn show(revision: i64, checking: bool, blocked: bool) -> Data {
+        let mut snapshot = watch_target();
+        let Data::Map(root) = &mut snapshot else {
+            panic!("expected snapshot")
+        };
+        let Some(Data::Map(guest)) = root.get_mut("guest") else {
+            panic!("expected guest")
+        };
+        guest.insert("revision".into(), Data::Integer(revision));
+        guest.insert("pending".into(), checking.into());
+        guest.insert("turn_checking".into(), checking.into());
+        guest.insert("turn_blocked".into(), blocked.into());
+        snapshot
+    }
+    let mut ws = desktop()?;
+    ws.set_host("moltis", watch_target());
+    ws.take_outbox();
+    open_guest_turn(&mut ws)?;
+    ws.send("chat", "chat", guest_edit(&ws, "dummy task")?);
+    let (_, send) = click(&ws, "Send guest turn")?;
+    ws.send("chat", "chat", send.clone());
+    assert_eq!(ws.take_outbox().len(), 1);
+    ws.set_host("moltis", show(10, true, false));
+    assert!(click(&ws, "Send guest turn").is_err());
+    ws.set_host("moltis", show(10, false, true));
+    assert!(click(&ws, "Send guest turn").is_err());
+    ws.send("chat", "chat", send.clone());
+    assert!(ws.take_outbox().is_empty());
+    let (to, check) = click(&ws, "Check permissions")?;
+    assert_eq!(to, "provider:moltis");
+    assert_eq!(
+        check,
+        Data::map([(
+            "guest",
+            Data::map([
+                ("action", "checkPermissions".into()),
+                ("binding", guest_binding()),
+                ("revision", Data::Integer(10)),
+                ("generation", "lease".into()),
+            ])
+        )])
+    );
+    ws.set_host("moltis", show(11, true, false));
+    ws.set_host("moltis", show(11, false, false));
+    ws.send("chat", "chat", send);
+    assert!(ws.take_outbox().is_empty());
+    let (_, fresh) = click(&ws, "Send guest turn")?;
+    ws.send("chat", "chat", fresh);
+    let sent = ws.take_outbox();
+    assert_eq!(sent.len(), 1);
+    let request = sent[0].2.get("guest").ok_or("missing guest request")?;
+    assert_eq!(request.get("revision"), Some(&Data::Integer(11)));
+    assert_eq!(
+        request
+            .get("turn")
+            .and_then(|v| v.get("message"))
+            .and_then(Data::as_str),
+        Some("dummy task")
+    );
+    ws.set_host("moltis", show(12, false, true));
+    ws.set_host("moltis", Data::map([("connected", false.into())]));
+    ws.set_host("moltis", show(13, false, false));
+    assert!(click(&ws, "Send guest turn").is_err());
+    Ok(())
+}

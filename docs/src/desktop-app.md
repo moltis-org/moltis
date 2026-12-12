@@ -214,6 +214,11 @@ virtual Mac's screen. When the agent has control and the gateway supports
 The model can receive screenshots and use the virtual Mac's keyboard and
 pointer during this turn. Keep secrets out of the prompt and off the screen.
 
+Both Screen Recording and Accessibility must be enabled inside the guest.
+If the permissions check fails before dispatch, Watch keeps the draft in
+this chat. Restore permissions and choose **Check permissions**. You must
+still choose **Send guest turn** to send it.
+
 Write the task in the separate field and choose **Send guest turn** or
 **Cancel**. The ordinary chat composer stays available and never grants
 guest access. Changing the chat, server, connection or guest control clears

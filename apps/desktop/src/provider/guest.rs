@@ -90,6 +90,8 @@ pub fn snapshot(state: &mut ProviderState) -> Option<Value> {
         "cancelling": panel.is_some_and(|p|p.cancelling),
         "control": status.is_some_and(Status::controllable),
         "turn_token": panel.and_then(|p|p.target.as_ref()).map(|target| &target.token),
+        "turn_checking": panel.is_some_and(|p| p.delivery == Delivery::Checking),
+        "turn_blocked": panel.is_some_and(|p| p.delivery == Delivery::PermissionDenied),
         "turn_sent": panel.is_some_and(|p|p.delivery == Delivery::Accepted),
         "error": panel.and_then(|p|p.error.as_ref()),
         "frame": panel.and_then(|p|p.frame.as_ref()).map(Frame::path),
@@ -119,18 +121,33 @@ pub fn receive(ctx: RuntimeCtx, value: Value, serial: Arc<Semaphore>) {
         let guest = &mut state.guest;
         let panel = guest.panel.as_ref().filter(|p| p.binding == cmd.binding);
         let before = panel.and_then(|p| p.status.clone());
-        if cmd.action == Action::Send {
-            let Some(target) = panel.and_then(|p| p.target.as_ref()) else {
+        let target = if matches!(cmd.action, Action::Send | Action::CheckPermissions) {
+            let Some(panel) = panel else {
                 return;
             };
-            if !guest_turn::supported(socket.hello())
-                || !cmd.turn.as_ref().is_some_and(|turn| target.accepts(turn))
-            {
+            let Some(target) = panel.target.as_ref() else {
+                return;
+            };
+            let allowed = match cmd.action {
+                Action::Send => {
+                    panel.delivery == Delivery::WatchOnly
+                        && cmd.turn.as_ref().is_some_and(|turn| target.accepts(turn))
+                },
+                Action::CheckPermissions => {
+                    panel.delivery == Delivery::PermissionDenied && cmd.turn.is_none()
+                },
+                _ => false,
+            };
+            if !guest_turn::supported(socket.hello()) || !allowed {
                 return;
             }
-        } else if cmd.turn.is_some() {
-            return;
-        }
+            Some(target.clone())
+        } else {
+            if cmd.turn.is_some() {
+                return;
+            }
+            None
+        };
         match cmd.action {
             Action::Close => guest.panel = None,
             Action::Watch if panel.is_none() || panel.is_some_and(|p| !p.pending) => {
@@ -152,9 +169,10 @@ pub fn receive(ctx: RuntimeCtx, value: Value, serial: Arc<Semaphore>) {
             {
                 if let Some(p) = &mut guest.panel {
                     p.pending = true;
-                    p.delivery = if cmd.action == Action::Send {
-                        Delivery::AwaitingAck
+                    p.delivery = if target.is_some() {
+                        Delivery::Checking
                     } else {
+                        p.target = None;
                         Delivery::WatchOnly
                     };
                     p.frame = None;
@@ -168,7 +186,7 @@ pub fn receive(ctx: RuntimeCtx, value: Value, serial: Arc<Semaphore>) {
             cmd,
             socket,
             revision: guest.revision,
-            target: guest.panel.as_mut().and_then(|p| p.target.take()),
+            target,
             before,
             local,
         }
@@ -225,22 +243,35 @@ impl Operation {
         Ok(sessions)
     }
 
-    async fn send_turn(&mut self, ctx: &RuntimeCtx, switched: &Value) -> Result<()> {
+    async fn permissions(&self, ctx: &RuntimeCtx) -> bool {
+        self.call(ctx, "guest.observe", json!({"input":{"op":"hello"}}))
+            .await
+            .is_ok_and(|reply| guest_turn::ready(&reply))
+    }
+
+    fn record_delivery(&self, ctx: &RuntimeCtx, delivery: Delivery) -> Result<()> {
+        let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        ensure!(self.current(&state), "Guest selection changed");
+        let panel = state
+            .guest
+            .panel
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("Watch closed"))?;
+        if delivery == Delivery::AwaitingAck {
+            panel.target = None;
+        }
+        panel.delivery = delivery;
+        Ok(())
+    }
+
+    async fn prepare_turn(&mut self, ctx: &RuntimeCtx, switched: &Value) -> Result<()> {
         let target = self
             .target
-            .take()
+            .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Missing guest target"))?;
-        let turn = self
-            .cmd
-            .turn
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("Missing guest turn"))?;
         let sessions = self.sessions(ctx).await?;
         target.validate_session(&sessions, switched, &self.cmd.binding.session)?;
-        let agent = self
-            .call(ctx, "guest.observe", json!({"input":{"op":"hello"}}))
-            .await?;
-        ensure!(guest_turn::ready(&agent), "Guest agent permissions missing");
+        let ready = self.permissions(ctx).await;
         let live = self.status(ctx).await?;
         ensure!(
             self.before
@@ -249,7 +280,22 @@ impl Operation {
                 && live.permits(Action::Send, self.cmd.generation.as_deref(), self.local),
             "Guest changed"
         );
+        if !ready {
+            self.record_delivery(ctx, Delivery::PermissionDenied)?;
+            anyhow::bail!("Guest agent permissions missing");
+        }
+        if self.cmd.action == Action::CheckPermissions {
+            // This command holds no message. Only a new user action can send.
+            return Ok(());
+        }
+        let turn = self
+            .cmd
+            .turn
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Missing guest turn"))?;
         let params = turn.params(&live, &self.cmd.binding)?;
+        self.record_delivery(ctx, Delivery::AwaitingAck)?;
+        ctx.publish();
         self.check(ctx)?;
         let result = self.socket.call("guest.send", params).await?;
         {
@@ -275,8 +321,8 @@ impl Operation {
         if self.cmd.action == Action::Watch {
             return Ok(None);
         }
-        if self.cmd.action == Action::Send {
-            self.send_turn(ctx, &switched).await?;
+        if matches!(self.cmd.action, Action::Send | Action::CheckPermissions) {
+            self.prepare_turn(ctx, &switched).await?;
             return Ok(None);
         }
         let live = self.status(ctx).await?;
@@ -350,6 +396,7 @@ impl Operation {
     async fn run(mut self, ctx: RuntimeCtx, serial: Arc<Semaphore>) {
         let mut first = true;
         let mut checked_session = false;
+        let mut missing_permissions = false;
         loop {
             let Ok(permit) = serial.acquire().await else {
                 return;
@@ -398,11 +445,25 @@ impl Operation {
                 && guest_turn::supported(self.socket.hello());
             let offer = eligible && !checked_session;
             checked_session = eligible;
-            let target = if offer {
-                self.sessions(&ctx)
+            if !eligible {
+                missing_permissions = false;
+            }
+            let target = if offer && self.cmd.action == Action::CheckPermissions {
+                self.target.take().filter(|_| {
+                    result.as_ref().is_ok_and(|(status, ..)| {
+                        self.before
+                            .as_ref()
+                            .is_some_and(|old| old.same_control(status))
+                    })
+                })
+            } else if offer {
+                let candidate = self
+                    .sessions(&ctx)
                     .await
                     .ok()
-                    .and_then(|sessions| Target::new(&sessions, &self.cmd.binding.session))
+                    .and_then(|sessions| Target::new(&sessions, &self.cmd.binding.session));
+                missing_permissions = candidate.is_some() && !self.permissions(&ctx).await;
+                candidate.filter(|_| !missing_permissions)
             } else {
                 None
             };
@@ -428,6 +489,9 @@ impl Operation {
                                 .is_some_and(|old| old.same_control(&status))
                             && status.lifecycle(&guest.capabilities).action
                                 == Some(Action::CancelInstall);
+                        if self.cmd.action == Action::CheckPermissions {
+                            panel.delivery = Delivery::WatchOnly;
+                        }
                         if first || offer {
                             panel.target = target;
                         } else if frame.is_none()
@@ -441,14 +505,20 @@ impl Operation {
                         }
                         panel.status = Some(status);
                         panel.frame = frame;
-                        panel.error = error;
+                        panel.error = if missing_permissions {
+                            Some("To send a guest turn, enable Screen Recording and Accessibility in the guest and refresh Watch.".to_owned())
+                        } else {
+                            error
+                        };
                         again
                     },
                     Err(_) => {
                         panel.cancelling = false;
-                        panel.target = None;
+                        if panel.delivery != Delivery::PermissionDenied {
+                            panel.target = None;
+                            panel.status = None;
+                        }
                         panel.frame = None;
-                        panel.status = None;
                         panel.error = Some(panel.delivery.failure().to_owned());
                         false
                     },

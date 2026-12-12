@@ -14,6 +14,8 @@ type GuestTurn = {
 	revision: number,
 	generation: string,
 	boot: string,
+	checking: boolean,
+	blocked: boolean,
 }
 
 type State = {
@@ -395,7 +397,7 @@ local function guest_target(m: any): GuestTurn?
 	local g = m and m.guest
 	local b = g and g.binding
 	local status = g and g.status
-	if not b or not status or not m.connected or m.demo or not g.open or g.pending
+	if not b or not status or not m.connected or m.demo or not g.open or (g.pending and not g.turn_checking)
 		or not g.turn_token or not g.control or status.setupOpen ~= false or status.owner ~= "agent"
 		or status.phase ~= "running" or not status.generation or not status.bootID
 		or not m.active_server or b.profile ~= m.active_server.id
@@ -405,12 +407,14 @@ local function guest_target(m: any): GuestTurn?
 	return {
 		token = g.turn_token, binding = b, revision = g.revision,
 		generation = status.generation, boot = status.bootID,
+		checking = g.turn_checking == true, blocked = g.turn_blocked == true,
 	}
 end
 
 local function same_turn(a: GuestTurn?, b: GuestTurn?): boolean
 	if not a or not b then return false end
-	return a.token == b.token and a.revision == b.revision and a.generation == b.generation
+	local next_check = (b.checking or b.blocked or a.blocked) and b.revision == a.revision + 1
+	return a.token == b.token and (a.revision == b.revision or next_check) and a.generation == b.generation
 		and a.boot == b.boot and a.binding.connection == b.binding.connection
 		and a.binding.server == b.binding.server and a.binding.profile == b.binding.profile
 		and a.binding.session == b.binding.session and a.binding.selection == b.binding.selection
@@ -419,7 +423,9 @@ end
 
 local function turn_editor(state: State, turn: GuestTurn): any
 	local text = state.guest_draft
+	local locked = turn.checking or turn.blocked or state.consumed_turn == turn.token
 	if text == nil then
+		if locked then return nil end
 		return ui.button {
 			"Use guest for this turn", variant = "outline", small = true, to = "chat",
 			msg = { open_guest_turn = turn.token, editor = state.guest_editor },
@@ -434,16 +440,17 @@ local function turn_editor(state: State, turn: GuestTurn): any
 		ui.input {
 			placeholder = "What should Moltis do in this virtual Mac?",
 			value = if text == "" then "" else nil,
+			disabled = locked,
 			change = { edit_guest_turn = turn.token, editor = state.guest_editor },
 		},
 		ui.row {
 			gap = "small", wrap = true,
-			ui.button {
+			not locked and ui.button {
 				"Send guest turn", variant = "primary", small = true,
 				disabled = not string.find(text, "%S"), to = "chat",
 				msg = { send_guest_turn = turn.token, editor = state.guest_editor },
 			},
-			ui.button {
+			not turn.checking and ui.button {
 				"Cancel", variant = "ghost", small = true, to = "chat",
 				msg = { cancel_guest_turn = turn.token, editor = state.guest_editor },
 			},
@@ -512,7 +519,11 @@ local function guest_panel(state: State, guest: any): any
 				variant = if action == "install" or action == "start" then "primary" else "outline",
 				to = "provider:moltis", msg = guest_action(guest, action),
 			},
-			not guest.pending and ui.button {
+			guest.turn_blocked and not guest.pending and ui.button {
+				"Check permissions", small = true, variant = "outline",
+				to = "provider:moltis", msg = guest_action(guest, "checkPermissions"),
+			},
+			not guest.pending and not guest.turn_blocked and ui.button {
 				"Refresh", small = true, variant = "ghost",
 				to = "provider:moltis", msg = guest_action(guest, "watch"),
 			},
@@ -788,8 +799,15 @@ return mod {
 			end
 			local m = msg.value
 			local target = guest_target(m)
-			if target and target.token == state.consumed_turn then target = nil end
-			if (state.guest_turn or target) and not same_turn(state.guest_turn, target) then
+			local same = same_turn(state.guest_turn, target)
+			if target and target.token == state.consumed_turn then
+				if same and target.blocked then
+					state.consumed_turn = nil
+				elseif not same then
+					target = nil
+				end
+			end
+			if (state.guest_turn or target) and not same then
 				state.guest_draft = nil
 				state.guest_editor += 1
 			end
@@ -811,7 +829,8 @@ return mod {
 			end
 		elseif type(msg) == "table" and msg.editor ~= nil then
 			local turn = state.guest_turn
-			if not turn or msg.editor ~= state.guest_editor then return state end
+			if not turn or msg.editor ~= state.guest_editor or turn.checking or state.consumed_turn == turn.token then return state end
+			if turn.blocked and msg.cancel_guest_turn ~= turn.token then return state end
 			if msg.open_guest_turn == turn.token and state.guest_draft == nil then
 				state.guest_editor += 1
 				state.guest_draft = ""
@@ -824,8 +843,8 @@ return mod {
 				elseif msg.send_guest_turn == turn.token and string.find(state.guest_draft, "%S") then
 					local message = state.guest_draft
 					state.guest_editor += 1
-					state.guest_draft = nil
-					state.guest_turn = nil
+					-- Keep the draft local during permission checks. Dispatch removes
+					-- the native token, even if the acknowledgement is lost.
 					state.consumed_turn = turn.token
 					return state, { { to = "provider:moltis", msg = { guest = {
 						action = "send", revision = turn.revision, generation = turn.generation,

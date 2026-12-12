@@ -17,6 +17,7 @@ pub(super) struct Turn {
     message: SecretString,
 }
 
+#[derive(Clone)]
 pub(super) struct Target {
     pub(super) token: String,
     session_id: String,
@@ -102,6 +103,8 @@ pub(super) fn ready(reply: &Value) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Delivery {
     WatchOnly,
+    Checking,
+    PermissionDenied,
     AwaitingAck,
     Accepted,
 }
@@ -125,6 +128,12 @@ impl Delivery {
 
     pub(super) fn failure(self) -> &'static str {
         match self {
+            Self::Checking => {
+                "Turn not sent. The guest or private chat could not be verified. Refresh Watch."
+            },
+            Self::PermissionDenied => {
+                "Turn not sent. Enable Screen Recording and Accessibility in the guest, then check permissions again."
+            },
             Self::AwaitingAck => {
                 "Guest turn unconfirmed. Check this chat before sending again. Nothing was retried."
             },
@@ -293,6 +302,24 @@ mod tests {
             assert!(delivery.acknowledge(&rejected).is_err());
             assert_eq!(delivery, Delivery::AwaitingAck);
         }
+    }
+
+    #[test]
+    fn before_dispatch_refusal_is_never_ambiguous_or_accepted() {
+        for mut state in [Delivery::Checking, Delivery::PermissionDenied] {
+            assert!(state.failure().contains("not sent"));
+            assert!(!state.failure().contains("unconfirmed"));
+            assert!(
+                state
+                    .acknowledge(&json!({"ok":true,"runId":"old"}))
+                    .is_err()
+            );
+        }
+        assert!(
+            Delivery::PermissionDenied
+                .failure()
+                .contains("Accessibility")
+        );
     }
 
     #[test]

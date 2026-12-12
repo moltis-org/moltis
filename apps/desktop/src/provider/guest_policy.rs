@@ -51,6 +51,7 @@ pub(super) enum Action {
     Stop,
     CancelInstall,
     Send,
+    CheckPermissions,
 }
 
 #[derive(Deserialize)]
@@ -148,7 +149,7 @@ impl Status {
         self.controllable()
             && self.generation.as_deref() == generation
             && match action {
-                Action::Send => self.agent_turn(),
+                Action::Send | Action::CheckPermissions => self.agent_turn(),
                 Action::Take => self.owner == Some(Owner::Agent),
                 Action::Return => self.owner == Some(Owner::Human),
                 Action::Setup => {
