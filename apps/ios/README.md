@@ -1,4 +1,20 @@
-# Native iOS packaged gateway check
+# Native iOS gateway tests
+
+The following tests use a disposable booted iPhone simulator, the generated Xcode project and cached dependencies. Run them from the iOS branch's repository root. The test host needs the simulator keychain for disposable credentials. The launcher selects local ad hoc signing with no development team and rejects physical destinations. Keep raw results private. Each run creates temporary credentials and deletes its XCTest bundle after inspection.
+
+## Local gateway and restricted grant
+
+```sh
+python3 -B scripts/test-ios-sessions.py "$SIMULATOR_UDID"
+python3 -B scripts/test-ios-pairing.py "$SIMULATOR_UDID" \
+  --relay-checkout "$RELAY_CHECKOUT" --gateway-test "$RELAY_GRANTS" --built-probe "$PAIRED_PROBE"
+```
+
+The first command starts an isolated ordinary gateway from `PATH`. It exercises pending approval recovery, actual command output, denial, automatic reconnect and manual retry.
+
+The second requires the matching `scripts/relay-smoke/paired.py`, `relay_grants` test executable and local Sheprd probe from the relay checkout (introduced in `dc5c35387`). It uses the real gateway router and SQLite on loopback. The host creates the pending approval and observes its decision. The restricted client must receive a forbidden response for `/sh`, retain the draft and document after a policy rejection, restore the same transcript after restart, and lose access on revocation. No model or hosted relay is used. Each run confirms one new grant. The relay fixture's separate two-cycle test covers re-enrollment of the same peer.
+
+## Packaged ordinary operator check
 
 Run from the repository root on macOS with the generated iOS project, cached Xcode dependencies, a local GGUF, `llama-server` and a disposable booted iPhone simulator. Obtain the DMG and mounted daemon SHA-256 values from the packaging handoff. Obtain the executable probe and its SHA-256 from the owner of the matching relay fixture revision. Keep the staged app together so the daemon retains its sibling resources.
 
@@ -17,7 +33,7 @@ python3 -B scripts/test-ios-pairing.py "${artifacts[@]}" "$SIMULATOR_UDID" --mod
 
 The first command needs only the artifacts and checkout. The second starts a two-thread model and uses the hosted San Francisco relay. Omit `--hosted` to use the loopback relay. The fixture creates isolated, temporary credentials and owns the encrypted handshake, confirmation controller and tunnel. The native app runs its real GraphQL, upload and chat clients. This check covers the simulator through that bridge. Production scanning, human confirmation and cellular delivery require separate acceptance.
 
-A pass requires the expected XCTest on the requested simulator, fresh enrollment, command approval and output, a document turn, local alerts, matching history after restart, live disconnect and rejected access after revocation. Share only the JSON summary. Raw fixture diagnostics and Xcode bundles can include transient credentials or conversation data.
+A pass requires the expected XCTest on the requested simulator, fresh ordinary operator credentials, command approval and output, a document turn, local alerts, matching history after restart, live disconnect and rejected access after revocation. Share only the JSON summary. Raw fixture diagnostics and Xcode bundles can include transient credentials or conversation data.
 
 Run the parser and artifact tests with `python3 -B scripts/test_ios_pairing_evidence.py`.
 

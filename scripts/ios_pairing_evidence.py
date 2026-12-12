@@ -10,7 +10,8 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-TEST = "PairedRelayTests/testConfirmedGrantApprovalReconnectAndRevocation"
+TEST = "PairedRelayTests/testPackagedOrdinaryOperatorLifecycle"
+RESTRICTED_TEST = "PairedRelayTests/testConfirmedGrantApprovalReconnectAndRevocation"
 DAEMON = Path("Moltis Desktop.app/Contents/MacOS/moltis")
 SFO = "sfo3.relay.sheprd.org"
 
@@ -107,6 +108,44 @@ def pinned_launcher(checkout, revision, destination):
     return commit
 
 
+def gateway_client(udid, bundle, test):
+    devices = json.loads(
+        subprocess.check_output(["xcrun", "simctl", "list", "devices", "--json"])
+    )["devices"]
+    if not any(
+        device["udid"] == udid and device["state"] == "Booted"
+        for runtime, entries in devices.items()
+        if ".iOS-" in runtime
+        for device in entries
+        if ".iPhone-" in device.get("deviceTypeIdentifier", "")
+    ):
+        raise ValueError("Expected a booted iPhone simulator")
+    return [
+        "xcodebuild",
+        "-quiet",
+        "-project",
+        "apps/ios/Moltis.xcodeproj",
+        "-scheme",
+        "MoltisGateway",
+        "-destination",
+        "platform=iOS Simulator,id=" + udid,
+        "-derivedDataPath",
+        "apps/ios/.derivedData-local-validate",
+        "-jobs",
+        "2",
+        "-disableAutomaticPackageResolution",
+        "-skipPackageUpdates",
+        "-parallel-testing-enabled",
+        "NO",
+        "-resultBundlePath",
+        bundle,
+        f"-only-testing:MoltisGatewayTests/{test}",
+        "CODE_SIGN_IDENTITY=-",
+        "DEVELOPMENT_TEAM=",
+        "test",
+    ]
+
+
 def test_cases(nodes):
     for node in nodes:
         if node["nodeType"] == "Test Case":
@@ -114,7 +153,7 @@ def test_cases(nodes):
         yield from test_cases(node.get("children", []))
 
 
-def simulator_evidence(results, udid):
+def simulator_evidence(results, udid, test=TEST):
     devices = results["devices"]
     if len(devices) != 1:
         raise ValueError("Expected one simulator result")
@@ -128,10 +167,10 @@ def simulator_evidence(results, udid):
     cases = list(test_cases(results["testNodes"]))
     if (
         len(cases) != 1
-        or cases[0]["nodeIdentifier"] != TEST + "()"
+        or cases[0]["nodeIdentifier"] != test + "()"
         or cases[0]["result"] != "Passed"
     ):
-        raise ValueError("Expected exactly one passing native pairing test")
+        raise ValueError("Expected exactly one passing native gateway test")
     return {key: device[key] for key in ("platform", "modelName", "osVersion")}
 
 
@@ -154,14 +193,56 @@ def verify_transport(hosted, diagnostics):
         raise ValueError("Missing relay revocation evidence")
 
 
-def acceptance(bundle, udid, hosted, diagnostics):
-    results = json.loads(
+def test_results(bundle):
+    return json.loads(
         subprocess.check_output(
             ["xcrun", "xcresulttool", "get", "test-results", "tests", "--path", bundle],
             stderr=subprocess.PIPE,
         )
     )
-    return simulator_report(results, udid, hosted, diagnostics)
+
+
+def failure_locations(bundle):
+    # Never emit assertion values, user text, tokens or raw provider errors.
+    if not bundle.exists():
+        return ""
+    try:
+        results = test_results(bundle)
+    except (subprocess.CalledProcessError, ValueError):
+        return ""
+    locations = set()
+    for case in test_cases(results.get("testNodes", [])):
+        for child in case.get("children", []):
+            if child["nodeType"] == "Failure Message":
+                locations.update(
+                    re.findall(
+                        r"(?:PairedRelayTests|GatewayTests)\.swift:\d+", child["name"]
+                    )
+                )
+    return " at " + ", ".join(sorted(locations)) if locations else ""
+
+
+def acceptance(bundle, udid, hosted, diagnostics):
+    return simulator_report(test_results(bundle), udid, hosted, diagnostics)
+
+
+def restricted_report(results, udid, diagnostics):
+    marker = (
+        b"Scoped approval, gateway restart, grant revocation and denied redial passed"
+    )
+    if marker not in diagnostics.splitlines():
+        raise ValueError("Missing restricted host and relay evidence")
+    return {
+        "result": "passed",
+        "physical_cellular": "untested",
+        "device": simulator_evidence(results, udid, RESTRICTED_TEST),
+        "client": "Moltis iOS XCTest, Apollo GraphQL, WebSocket, URLSession",
+        "transport": "Sheprd loopback test bridge, relay_grants native router",
+        "enrollment": "fresh restricted grant, replay rejected",
+        "approval": "host requested, iOS approved, manager confirmed, /sh forbidden",
+        "transcript": "seeded session unchanged after restart, blocked draft and upload retained",
+        "revocation": "live access revoked, manual retry disabled, stale grant refused",
+    }
 
 
 def simulator_report(results, udid, hosted, diagnostics):
@@ -174,7 +255,7 @@ def simulator_report(results, udid, hosted, diagnostics):
         "transport": f"Sheprd encrypted test bridge over WSS to {SFO}"
         if hosted
         else "Sheprd loopback test bridge",
-        "enrollment": "fresh grant via test controller, replay rejected",
+        "enrollment": "ordinary operator via test controller, replay rejected",
         "approval": "read/write/approvals only, allow once, stdout verified",
         "transcript": "same session, roles, text, run IDs and document after gateway restart",
         "revocation": "live socket closed, redial refused, node and operator credentials rejected",

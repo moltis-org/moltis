@@ -1,13 +1,17 @@
 """Unit coverage for the acceptance runner's artifact and evidence boundaries."""
 
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 from ios_pairing_evidence import (
+    RESTRICTED_TEST,
     TEST,
     digest,
+    restricted_report,
     simulator_evidence,
     simulator_report,
     verify_daemon,
@@ -16,6 +20,35 @@ from ios_pairing_evidence import (
 
 
 class ArtifactTests(unittest.TestCase):
+    def test_scoped_fixture_rejects_external_and_packaged_options(self):
+        script = Path(__file__).with_name("test-ios-pairing.py")
+        for flags in (
+            ["--hosted"],
+            ["--model", "dummy"],
+            ["--moltis", "dummy"],
+            ["--verify-only"],
+            ["--dmg", "dummy"],
+            ["--relay-revision", "abc"],
+        ):
+            with self.subTest(flags=flags):
+                run = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        script,
+                        "test",
+                        "--gateway-test",
+                        "dummy",
+                        "--built-probe",
+                        "dummy",
+                        *flags,
+                    ],
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(run.returncode, 2)
+                self.assertIn(b"error:", run.stderr)
+
     def test_gateway_must_be_executable_and_match_the_mounted_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "gateway with spaces"
@@ -81,6 +114,26 @@ class ResultTests(unittest.TestCase):
             self.device["platform"] = "iOS"
             with self.assertRaises(ValueError):
                 simulator_report(self.results, "private-id", hosted, log)
+
+    def test_restricted_requires_both_host_confirmation_and_correct_native_case(self):
+        marker = b"Scoped approval, gateway restart, grant revocation and denied redial passed"
+        with self.assertRaises(ValueError):
+            restricted_report(self.results, "private-id", marker)
+        self.case["nodeIdentifier"] = RESTRICTED_TEST + "()"
+        for diagnostics in (b"", marker + b" (partial)", b"temporary key"):
+            with self.assertRaises(ValueError):
+                restricted_report(self.results, "private-id", diagnostics)
+        report = restricted_report(
+            self.results, "private-id", b"private diagnostic\n" + marker
+        )
+        self.assertNotIn("private diagnostic", json.dumps(report))
+        self.assertEqual(report["physical_cellular"], "untested")
+        self.assertIn("loopback", report["transport"])
+        with self.assertRaises(ValueError):
+            simulator_evidence(self.results, "private-id")
+        self.device["platform"] = "iOS"
+        with self.assertRaises(ValueError):
+            restricted_report(self.results, "private-id", marker)
 
     def test_only_device_class_model_and_os_are_published(self):
         result = simulator_evidence(self.results, "private-id")

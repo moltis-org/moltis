@@ -15,10 +15,15 @@ from urllib.error import URLError
 from urllib.request import urlopen
 
 from ios_pairing_evidence import (
+    RESTRICTED_TEST,
     TEST,
     acceptance,
     digest,
+    failure_locations,
+    gateway_client,
     pinned_launcher,
+    restricted_report,
+    test_results,
     verify_daemon,
     verify_image,
 )
@@ -40,10 +45,15 @@ def parse_args(root):
         help="Reference checkout for building the isolated relay probe",
     )
     parser.add_argument("--model", type=Path, help="Local GGUF for llama-server")
-    parser.add_argument(
+    gateway = parser.add_mutually_exclusive_group(required=True)
+    gateway.add_argument(
+        "--gateway-test",
+        type=Path,
+        help="Local relay_grants native fixture binary (no model or hosted service)",
+    )
+    gateway.add_argument(
         "--moltis",
         type=Path,
-        required=True,
         help="Explicit gateway executable, never selected from PATH",
     )
     parser.add_argument(
@@ -76,6 +86,17 @@ def parse_args(root):
         args.relay_revision,
     )
     packaged = any(value is not None for value in pins) or args.verify_only
+    if args.gateway_test:
+        if (
+            not (args.simulator and args.built_probe)
+            or args.model
+            or args.hosted
+            or packaged
+        ):
+            parser.error(
+                "Restricted runs need a simulator and --built-probe, with no model, hosted or packaged options"
+            )
+        return args
     if packaged and not (all(pins) and args.built_probe):
         parser.error(
             "Packaged runs require --dmg, --dmg-sha256, --moltis-sha256, --built-probe, --probe-sha256 and --relay-revision"
@@ -85,7 +106,7 @@ def parse_args(root):
     return args
 
 
-def run_fixture(command, root, home):
+def run_fixture(command, root, home, bundle):
     # Relay diagnostics can contain temporary credentials or transcripts.
     # Keep only evidence recognized by this runner, even on a test failure.
     env = {
@@ -99,24 +120,57 @@ def run_fixture(command, root, home):
         cwd=root,
         env=env,
         start_new_session=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
     ) as process:
         try:
-            _, diagnostics = process.communicate(timeout=195)
+            diagnostics, _ = process.communicate(timeout=195)
         except (subprocess.TimeoutExpired, KeyboardInterrupt):
             # Terminate only this run's fixture, gateway, probe and XCTest launcher.
             os.killpg(process.pid, signal.SIGTERM)
             raise
         if process.returncode:
-            for operation in ("/confirm", "/restart", "/revoke"):
+            where = failure_locations(bundle)
+            for operation in (
+                "/confirm",
+                "/approval",
+                "/approved",
+                "/restart",
+                "/revoke",
+            ):
                 if f"Client did not request {operation}".encode() in diagnostics:
-                    raise ValueError(f"Native test stopped before {operation}")
-            raise ValueError("Relay lifecycle or native XCTest failed")
+                    raise ValueError(f"Native test stopped before {operation}{where}")
+            raise ValueError("Relay lifecycle or native XCTest failed" + where)
         return diagnostics
 
 
 def run(args, root, home):
+    if args.gateway_test:
+        bundle = home / "restricted.xcresult"
+        launcher = args.relay_checkout.resolve() / "scripts/relay-smoke/paired.py"
+        binary = args.gateway_test.resolve(strict=True)
+        probe = args.built_probe.resolve(strict=True)
+        command = [
+            sys.executable,
+            "-B",
+            launcher,
+            "--gateway-test",
+            binary,
+            "--probe",
+            probe,
+            "--client",
+            *gateway_client(args.simulator, bundle, RESTRICTED_TEST),
+        ]
+        evidence = {
+            "gateway_test_sha256": digest(binary, "relay_grants"),
+            "probe_sha256": digest(probe, "local probe"),
+        }
+        diagnostics = run_fixture(command, root, home, bundle)
+        return {
+            **evidence,
+            **restricted_report(test_results(bundle), args.simulator, diagnostics),
+        }
+
     gateway = args.moltis.resolve()
     evidence = {"gateway_sha256": verify_daemon(gateway, args.moltis_sha256)}
     launcher = args.relay_checkout.resolve() / "scripts/relay-smoke/run.py"
@@ -139,35 +193,7 @@ def run(args, root, home):
     if not launcher.is_file() or not inference or not args.model.is_file():
         raise ValueError("Need relay-smoke, llama-server and a local GGUF")
     bundle = home / "native.xcresult"
-    devices = json.loads(
-        subprocess.check_output(["xcrun", "simctl", "list", "devices", "--json"])
-    )["devices"]
-    if not any(
-        device["udid"] == args.simulator and device["state"] == "Booted"
-        for runtime, entries in devices.items()
-        if ".iOS-" in runtime
-        for device in entries
-        if ".iPhone-" in device.get("deviceTypeIdentifier", "")
-    ):
-        raise ValueError("Expected a booted iPhone simulator")
-    client = [
-        "xcodebuild",
-        "-quiet",
-        "-project",
-        "apps/ios/Moltis.xcodeproj",
-        "-scheme",
-        "MoltisGateway",
-        "-destination",
-        "id=" + args.simulator,
-        "-derivedDataPath",
-        "apps/ios/.derivedData-local-validate",
-        "-parallel-testing-enabled",
-        "NO",
-        "-resultBundlePath",
-        bundle,
-        f"-only-testing:MoltisGatewayTests/{TEST}",
-        "test",
-    ]
+    client = gateway_client(args.simulator, bundle, TEST)
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = str(listener.getsockname()[1])
@@ -236,7 +262,7 @@ def run(args, root, home):
                 time.sleep(0.25)
         else:
             raise ValueError("Local llama-server did not become ready")
-        diagnostics = run_fixture(command, root, home)
+        diagnostics = run_fixture(command, root, home, bundle)
         verify_daemon(gateway, evidence["gateway_sha256"])
         if args.dmg:
             digest(args.built_probe, "relay probe", evidence["probe_sha256"])
