@@ -10,6 +10,7 @@ local dropdown = use "dropdown"
 
 type State = {
 	generation: number?,
+	server_id: string?,
 	password: string,
 	api_key: string,
 	auth_tab: string,
@@ -34,8 +35,17 @@ type State = {
 	error: string?,
 }
 
+local function service_action(m: any, action: string): any
+	return {
+		[action .. "_local_daemon"] = true,
+		generation = m.generation,
+		server_id = m.active_server and m.active_server.id,
+	}
+end
+
 local function onboarding_view(m: any, phase: any, is_mac: boolean): any
-	local allows_local = m.allows_local == true
+	local allows_local = m.allows_local == true and not m.demo
+		and ((not m.active_server and phase.kind == "onboarding") or (m.active_server and m.active_server.is_local))
 	local starting = phase.starting == true
 	local unavailable = phase.can_install == false
 	local recovering = phase.error ~= nil or unavailable
@@ -82,14 +92,14 @@ local function onboarding_view(m: any, phase: any, is_mac: boolean): any
 					icon = "cpu",
 					variant = "primary",
 					to = "provider:moltis",
-					msg = if phase.kind == "onboarding" then { install_local_daemon = true } else { start_local_daemon = true },
+					msg = service_action(m, if phase.kind == "onboarding" then "install" else "start"),
 				},
 				allows_local and recovering and ui.button {
 					"Retry",
 					icon = "rotate-cw",
 					variant = "primary",
 					to = "provider:moltis",
-					msg = { retry = true },
+					msg = { retry = true, expected_generation = m.generation },
 				},
 				ui.button {
 					if allows_local then "Connect to Remote Server" else "Add Remote Server",
@@ -659,9 +669,11 @@ return mod {
 
 	update = function(state: State, msg: any)
 		if type(msg) == "table" and msg.topic == "provider/moltis" then
-			if msg.value and state.generation ~= msg.value.generation then
+			local server_id = msg.value and msg.value.active_server and msg.value.active_server.id
+			if msg.value and (state.generation ~= msg.value.generation or state.server_id ~= server_id) then
 				state = initial_state()
 				state.generation = msg.value.generation
+				state.server_id = server_id
 				if not msg.value.connected then return state end
 			end
 			local m = msg.value
@@ -701,13 +713,13 @@ return mod {
 			local pw = state.password
 			if pw ~= "" then
 				state.password = ""
-				return state, { { to = "provider:moltis", msg = { login_password = pw } } }
+				return state, { { to = "provider:moltis", msg = { login_password = pw, server_id = state.server_id, generation = state.generation } } }
 			end
 		elseif msg == "submit-api-key" or (type(msg) == "table" and msg.msg == "submit-api-key") then
 			local key = state.api_key
 			if key ~= "" then
 				state.api_key = ""
-				return state, { { to = "provider:moltis", msg = { login_api_key = key } } }
+				return state, { { to = "provider:moltis", msg = { login_api_key = key, server_id = state.server_id, generation = state.generation } } }
 			end
 		elseif type(msg) == "table" and msg.start_rename then
 			state.renaming = true
@@ -912,11 +924,11 @@ return mod {
 		return ui.column {
 			grow = true,
 			gap = "none",
-			(outdated or m.reinstall) and ui.row {
+			m.allows_local and not m.demo and m.active_server and m.active_server.is_local and (outdated or m.reinstall) and ui.row {
 				class = "outdated-banner",
 				align = "center",
 				gap = "small",
-				ui.icon { name = "arrow-up-circle", size = "small" },
+				ui.icon { name = "circle-arrow-up", size = "small" },
 				ui.text {
 					if m.reinstall then "Reinstall the local service to use this app’s bundled daemon." else `Local daemon ({outdated.running}) is older than this app's bundled Moltis ({outdated.bundled}).`,
 					size = "small",
@@ -927,7 +939,7 @@ return mod {
 					small = true,
 					variant = "outline",
 					to = "provider:moltis",
-					msg = if m.reinstall then { install_local_daemon = true } else { restart_local_daemon = true },
+					msg = service_action(m, if m.reinstall then "install" else "restart"),
 				},
 			},
 			needs_model and ui.row {

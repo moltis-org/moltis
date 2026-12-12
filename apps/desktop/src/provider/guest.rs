@@ -48,6 +48,7 @@ fn binding(state: &ProviderState) -> Option<Binding> {
     Some(Binding {
         epoch: state.data_epoch,
         server: state.generation,
+        profile: state.active.as_ref()?.id.clone(),
         connection: state.guest.connection.clone()?,
         session: state.sessions.selected()?.to_owned(),
         selection: state.sessions.revision(),

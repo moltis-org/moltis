@@ -1,7 +1,7 @@
 use {
     moonframe::moonframe_core::{
-        Acting, Action, AppLayer, Command, Data, Platform, Request, Roots, ViewAct, WindowRequest,
-        WindowState, Workspace,
+        Acting, Action, AppLayer, Command, Data, Platform, Request, Roots, StatusEntry, StatusItem,
+        ViewAct, WindowRequest, WindowState, Workspace,
     },
     std::{path::Path, process::Command as Process},
 };
@@ -57,6 +57,11 @@ fn local_setup_recovers_and_links_to_model_settings() -> Result<(), Box<dyn std:
     let local = |starting: bool, error: Data| {
         Data::map([
             ("allows_local", true.into()),
+            ("generation", Data::Integer(3)),
+            (
+                "active_server",
+                Data::map([("id", "local".into()), ("is_local", true.into())]),
+            ),
             (
                 "phase",
                 Data::map([
@@ -77,7 +82,11 @@ fn local_setup_recovers_and_links_to_model_settings() -> Result<(), Box<dyn std:
         click(&workspace, "Use this Mac")?,
         (
             "provider:moltis".into(),
-            Data::map([("start_local_daemon", true.into())])
+            Data::map([
+                ("start_local_daemon", true.into()),
+                ("generation", Data::Integer(3)),
+                ("server_id", "local".into())
+            ])
         )
     );
     assert_eq!(
@@ -94,7 +103,10 @@ fn local_setup_recovers_and_links_to_model_settings() -> Result<(), Box<dyn std:
         click(&workspace, "Retry")?,
         (
             "provider:moltis".into(),
-            Data::map([("retry", true.into())])
+            Data::map([
+                ("retry", true.into()),
+                ("expected_generation", Data::Integer(3))
+            ])
         )
     );
     workspace.set_window(WindowState {
@@ -497,13 +509,14 @@ fn management_pages_share_a_window_while_chat_stays_mounted()
 #[test]
 fn login_never_publishes_password_or_key_in_the_view() -> Result<(), Box<dyn std::error::Error>> {
     let mut ws = desktop()?;
-    let login = |generation| {
+    let login = |generation, id: &str| {
         Data::map([
             ("generation", Data::Integer(generation)),
+            ("active_server", Data::map([("id", id.into())])),
             ("phase", Data::map([("kind", "needs_login".into())])),
         ])
     };
-    ws.set_host("moltis", login(1));
+    ws.set_host("moltis", login(1, "first"));
     for (tab, field, action, key) in [
         ("password", "password", "submit-password", "login_password"),
         ("key", "api-key", "submit-api-key", "login_api_key"),
@@ -520,9 +533,12 @@ fn login_never_publishes_password_or_key_in_the_view() -> Result<(), Box<dyn std
         ws.take_outbox();
         ws.send("chat", "chat", action.into());
         assert!(
-            ws.take_outbox().iter().any(
-                |(_, _, msg)| msg.get(key).and_then(Data::as_str) == Some("dummy-editor-value")
-            )
+            ws.take_outbox()
+                .iter()
+                .any(|(_, _, msg)| msg.get(key).and_then(Data::as_str)
+                    == Some("dummy-editor-value")
+                    && msg.get("server_id").and_then(Data::as_str) == Some("first")
+                    && msg.get("generation") == Some(&Data::Integer(1)))
         );
         ws.send("chat", "chat", action.into());
         assert!(ws.take_outbox().is_empty());
@@ -533,6 +549,12 @@ fn login_never_publishes_password_or_key_in_the_view() -> Result<(), Box<dyn std
         ws.take_outbox();
         ws.send("chat", "chat", action.into());
         assert!(ws.take_outbox().is_empty());
+        ws.send("chat", "chat", edit.clone());
+        ws.set_host("moltis", login(1, "second"));
+        ws.take_outbox();
+        ws.send("chat", "chat", action.into());
+        assert!(ws.take_outbox().is_empty());
+        ws.set_host("moltis", login(1, "first"));
         ws.send("chat", "chat", edit);
         ws.send("chat", "chat", Data::map([("auth_tab", "password".into())]));
         ws.send("chat", "chat", action.into());
@@ -546,7 +568,7 @@ fn login_never_publishes_password_or_key_in_the_view() -> Result<(), Box<dyn std
             ("value", "dummy-interrupted".into()),
         ]),
     );
-    ws.set_host("moltis", login(2));
+    ws.set_host("moltis", login(2, "first"));
     ws.take_outbox();
     ws.send("chat", "chat", "submit-password".into());
     assert!(ws.take_outbox().is_empty());
@@ -560,6 +582,7 @@ fn watch_controls_send_only_bound_commands_and_keep_setup_local()
     let key = Data::map([
         ("session", "alpha".into()),
         ("connection", "socket-1".into()),
+        ("profile", "first".into()),
         ("selection", Data::Integer(4)),
         ("epoch", Data::Integer(1)),
         ("server", Data::Integer(2)),
@@ -650,5 +673,107 @@ fn watch_controls_send_only_bound_commands_and_keep_setup_local()
     );
     let tree = ws.view_tree("chat", &|_| true, &|_, _| None)?;
     assert!(!tree.lines().contains("Watch"));
+    Ok(())
+}
+
+#[test]
+fn tray_and_chat_bind_local_actions_to_the_displayed_server()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut ws = desktop()?;
+    let mut queued = None;
+    for (generation, local, demo, allowed) in [
+        (1, true, false, true),
+        (2, true, false, true),
+        (3, false, false, true),
+        (4, true, true, true),
+        (5, true, false, false),
+    ] {
+        ws.set_host(
+            "moltis",
+            Data::map([
+                (
+                    "active_server",
+                    Data::map([
+                        (
+                            "id",
+                            if local {
+                                "local".into()
+                            } else {
+                                "ssh".into()
+                            },
+                        ),
+                        ("is_local", local.into()),
+                        ("name", "Test".into()),
+                    ]),
+                ),
+                ("connected", true.into()),
+                ("chat_instance_id", "tray".into()),
+                ("selected_session", "main".into()),
+                ("phase", Data::map([("kind", "connected".into())])),
+                ("generation", Data::Integer(generation)),
+                ("demo", demo.into()),
+                ("allows_local", allowed.into()),
+                ("reinstall", true.into()),
+            ]),
+        );
+        let tray = ws
+            .take_requests()
+            .into_iter()
+            .find_map(|(_, request)| match request {
+                Request::StatusItem(StatusItem::Show(look)) => Some(look.items),
+                _ => None,
+            })
+            .ok_or_else(|| format!("missing tray update for {generation}: {:?}", ws.problems()))?;
+        let restart = tray.into_iter().find_map(|item| match item {
+            StatusEntry::Item {
+                label,
+                to,
+                msg,
+                enabled: true,
+                ..
+            } if label == "Restart Background Daemon" => Some((to, msg)),
+            _ => None,
+        });
+        if generation == 3 {
+            let original: Data = queued.take().ok_or("missing queued click")?;
+            ws.take_outbox();
+            ws.send("tray", "tray", original.clone());
+            assert!(
+                ws.take_outbox()
+                    .iter()
+                    .any(|(target, from, msg)| target == "moltis"
+                        && from == "tray"
+                        && msg == &original)
+            );
+        }
+        if local && allowed && !demo {
+            queued = restart.as_ref().and_then(|(_, msg)| msg.clone());
+            assert_eq!(
+                restart,
+                Some((
+                    Some("tray".into()),
+                    Some(Data::map([
+                        ("restart_local_daemon", true.into()),
+                        ("generation", Data::Integer(generation)),
+                        ("server_id", "local".into())
+                    ]))
+                ))
+            );
+            assert_eq!(
+                click(&ws, "Reinstall Service")?,
+                (
+                    "provider:moltis".into(),
+                    Data::map([
+                        ("install_local_daemon", true.into()),
+                        ("generation", Data::Integer(generation)),
+                        ("server_id", "local".into())
+                    ])
+                )
+            );
+        } else {
+            assert!(restart.is_none());
+            assert!(click(&ws, "Reinstall Service").is_err());
+        }
+    }
     Ok(())
 }

@@ -32,6 +32,7 @@ pub(super) fn admin_connection(hello: &HelloOk) -> Option<String> {
 pub(super) struct Binding {
     pub(super) epoch: u64,
     pub(super) server: u64,
+    pub(super) profile: String,
     pub(super) connection: String,
     pub(super) session: String,
     pub(super) selection: u64,
@@ -170,6 +171,7 @@ mod tests {
             session: "chat-a".into(),
             selection: 1,
             server: 7,
+            profile: "local".into(),
             epoch: 1,
             connection: "socket".into(),
         };
@@ -195,6 +197,10 @@ mod tests {
             },
             Binding {
                 selection: 3,
+                ..binding.clone()
+            },
+            Binding {
+                profile: "ssh".into(),
                 ..binding.clone()
             },
             Binding {
