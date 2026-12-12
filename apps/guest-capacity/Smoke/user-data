@@ -1,0 +1,39 @@
+#!/bin/sh
+# NoCloud runs this once per probe instance. All output stays on the guest console.
+set -eu
+[ -c /dev/hvc0 ] || exit 1
+trap 'systemctl --no-block poweroff' EXIT
+exec >/dev/hvc0 2>&1
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/snap/bin
+printf 'MOLTIS_BEGIN %s\n' "$(uname -m)"
+for tool in cloud-init curl wget ssh sshd python3 node git firefox chromium chromium-browser google-chrome; do
+    if path=$(command -v "$tool"); then
+        printf 'MOLTIS_TOOL %s %s\n' "$tool" "$path"
+        if package=$(dpkg-query -S "$path" 2>/dev/null | head -n 1 | cut -d : -f 1) && [ -n "$package" ]; then
+            dpkg-query -W -f='MOLTIS_PACKAGE ${Package} ${Version}\n' "$package" || true
+        fi
+    else
+        printf 'MOLTIS_MISSING %s\n' "$tool"
+    fi
+done
+
+# A browser launcher can be an unprovisioned snap stub. Exercise an actual page.
+work=$(mktemp -d)
+chown nobody "$work"
+printf '<html><body><script>document.body.textContent = 6 * 7</script></body></html>\n' > "$work/test.html"
+chmod 644 "$work/test.html"
+for browser in chromium chromium-browser google-chrome firefox; do
+    command -v "$browser" >/dev/null || continue
+    if [ "$browser" = firefox ]; then
+        if timeout 25 runuser -u nobody -- env HOME="$work" firefox --headless \
+            --screenshot "$work/page.png" "file://$work/test.html" >/dev/null 2>&1 &&
+            [ -s "$work/page.png" ]; then
+            printf 'MOLTIS_SCREENSHOT %s\n' "$browser"
+        fi
+    elif timeout 25 runuser -u nobody -- env HOME="$work" "$browser" --headless \
+        --user-data-dir="$work/profile" --dump-dom "file://$work/test.html" 2>/dev/null |
+        grep -q '<body>42</body>'; then
+        printf 'MOLTIS_DOM %s\n' "$browser"
+    fi
+done
+printf 'MOLTIS_END\n'

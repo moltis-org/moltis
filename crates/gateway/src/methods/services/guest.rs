@@ -1,0 +1,362 @@
+//! Session-scoped access to the local, signed Virtualization.framework helper.
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+
+use {
+    anyhow::{Context, Result, bail, ensure},
+    moltis_protocol::{ErrorShape, error_codes},
+    serde::{Deserialize, Serialize},
+    serde_json::{Value, json},
+    sha2::{Digest, Sha256},
+    tokio::{io::AsyncWriteExt, process::Command, time},
+    uuid::Uuid,
+};
+
+use crate::methods::{MethodContext, MethodRegistry, MethodResult};
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Action {
+    Status,
+    Install,
+    CancelInstall,
+    Boot,
+    Shutdown,
+    Poweroff,
+    TakeControl,
+    ReturnControl,
+    Observe,
+    HumanInput,
+    AgentInput,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Params {
+    generation: Option<Uuid>,
+    input: Option<Input>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+enum Input {
+    Hello,
+    Screenshot,
+    Click {
+        x: f64,
+        y: f64,
+    },
+    Type {
+        text: String,
+    },
+    Key {
+        key: String,
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
+}
+
+#[derive(Serialize)]
+struct Request<'a> {
+    session: &'a str,
+    action: Action,
+    generation: Option<Uuid>,
+    input: Option<Input>,
+}
+
+pub(crate) fn register(reg: &mut MethodRegistry) {
+    // Administrative scopes are required for guest lifecycle and input. The
+    // dispatcher defaults unlisted methods to operator.admin.
+    for (method, action) in [
+        ("guest.status", Action::Status),
+        ("guest.install", Action::Install),
+        ("guest.cancelInstall", Action::CancelInstall),
+        ("guest.boot", Action::Boot),
+        ("guest.shutdown", Action::Shutdown),
+        ("guest.poweroff", Action::Poweroff),
+        ("guest.takeControl", Action::TakeControl),
+        ("guest.returnControl", Action::ReturnControl),
+        ("guest.observe", Action::Observe),
+        ("guest.humanInput", Action::HumanInput),
+        ("guest.agentInput", Action::AgentInput),
+    ] {
+        reg.register(method, Box::new(move |ctx| Box::pin(dispatch(ctx, action))));
+    }
+}
+
+async fn dispatch(ctx: MethodContext, action: Action) -> MethodResult {
+    let session = {
+        // HTTP RPC uses a shared synthetic connection. Only a live WebSocket
+        // connection has its own selected session and can acquire guest control.
+        let registry = ctx.state.client_registry.read().await;
+        if !registry.clients.contains_key(&ctx.client_conn_id) {
+            return Err(ErrorShape::new(
+                error_codes::FORBIDDEN,
+                "Guest control requires a live WebSocket connection",
+            ));
+        }
+        registry
+            .active_sessions
+            .get(&ctx.client_conn_id)
+            .filter(|key| !key.trim().is_empty() && !key.contains('\0'))
+            .cloned()
+            .ok_or_else(|| {
+                ErrorShape::new(
+                    error_codes::INVALID_REQUEST,
+                    "Select a session with sessions.switch first",
+                )
+            })?
+    };
+    let params: Params = if ctx.params.is_null() {
+        Params::default()
+    } else {
+        serde_json::from_value(ctx.params)
+            .map_err(|err| ErrorShape::new(error_codes::INVALID_REQUEST, err.to_string()))?
+    };
+    let helper = std::env::current_exe()
+        .map(|path| path.with_file_name("moltis-virtual-mac"))
+        .map_err(|err| ErrorShape::new(error_codes::UNAVAILABLE, err.to_string()))?;
+    let data = moltis_config::data_dir();
+    control(&helper, &data, &session, action, params)
+        .await
+        .map_err(|err| ErrorShape::new(error_codes::UNAVAILABLE, format!("{err:#}")))
+}
+
+fn guest_dir(data: &Path, session: &str) -> PathBuf {
+    data.join("virtual-mac")
+        .join(format!("{:x}", Sha256::digest(session.as_bytes())))
+}
+
+// A terminated helper can leave its socket behind. The supervisor owns an
+// exclusive flock for its lifetime, including during startup. A successful
+// shared probe means no supervisor currently owns this directory.
+async fn supervisor_absent(dir: &Path) -> Result<bool> {
+    let lock = match tokio::fs::File::open(dir.join("supervisor.lock")).await {
+        Ok(file) => file.into_std().await,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(!tokio::fs::try_exists(dir.join("supervisor.sock")).await?);
+        },
+        Err(err) => return Err(err.into()),
+    };
+    match lock.try_lock_shared() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(err)) => Err(err.into()),
+    }
+}
+
+async fn control(
+    helper: &Path,
+    data: &Path,
+    session: &str,
+    action: Action,
+    params: Params,
+) -> Result<Value> {
+    let dir = guest_dir(data, session);
+    let socket = dir.join("supervisor.sock");
+    let status = Request {
+        session,
+        action: Action::Status,
+        generation: None,
+        input: None,
+    };
+    if matches!(action, Action::Status) && supervisor_absent(&dir).await? {
+        return Ok(
+            json!({"phase":"stopped", "installed":tokio::fs::try_exists(dir.join("guest")).await?}),
+        );
+    }
+    verify_helper(helper).await?;
+    if matches!(action, Action::Install | Action::Boot)
+        && (!tokio::fs::try_exists(&socket).await? || rpc(helper, &dir, &status).await.is_err())
+    {
+        start(helper, data, &dir, &status).await?;
+    }
+    rpc(helper, &dir, &Request {
+        session,
+        action,
+        generation: params.generation,
+        input: params.input,
+    })
+    .await
+}
+
+async fn verify_helper(helper: &Path) -> Result<()> {
+    let verified = Command::new("/usr/bin/codesign")
+        .args([
+            "--verify",
+            "--strict",
+            r#"-R=entitlement["com.apple.security.virtualization"] exists"#,
+        ])
+        .arg(helper)
+        .output()
+        .await?;
+    ensure!(
+        verified.status.success(),
+        "Bundled virtual Mac helper is unavailable or incorrectly signed"
+    );
+    Ok(())
+}
+
+async fn start(helper: &Path, data: &Path, dir: &Path, status: &Request<'_>) -> Result<()> {
+    tokio::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .await?;
+    let mut child = Command::new(helper)
+        .arg("serve")
+        .arg(dir)
+        .args(["4", "8192", "64"])
+        .arg(data.join("virtual-mac").join("restore.ipsw"))
+        .env_clear()
+        .env("MOLTIS_GUEST_SESSION", status.session)
+        .env("MOLTIS_GUEST_DATA_DIR", data)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start virtual Mac supervisor")?;
+    // Dropping the RPC connection leaves the supervisor alive. A competing
+    // start can lose the directory lock while the winning owner is starting.
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+    for _ in 0..40 {
+        if tokio::fs::try_exists(dir.join("supervisor.sock")).await?
+            && rpc(helper, dir, status).await.is_ok()
+        {
+            return Ok(());
+        }
+        time::sleep(Duration::from_millis(50)).await;
+    }
+    bail!("Virtual Mac supervisor did not become ready")
+}
+
+async fn rpc(helper: &Path, dir: &Path, request: &Request<'_>) -> Result<Value> {
+    let bytes = serde_json::to_vec(request)?;
+    ensure!(bytes.len() <= 65536, "Guest request exceeds 64 KiB");
+    let mut child = Command::new(helper)
+        .arg("rpc")
+        .arg(dir)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().context("open supervisor client stdin")?;
+    stdin.write_all(&bytes).await?;
+    drop(stdin);
+    let output = time::timeout(Duration::from_secs(20), child.wait_with_output()).await??;
+    // Admission refusals and guest errors are structured replies. Preserve the
+    // wait reason so the client can distinguish a busy host from a failed boot.
+    if !output.stdout.is_empty() {
+        return Ok(serde_json::from_slice(&output.stdout)?);
+    }
+    bail!(
+        "Virtual Mac supervisor unavailable: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        crate::methods::services::guest::{Action, Params, control, guest_dir, supervisor_absent},
+        std::path::Path,
+    };
+
+    #[tokio::test]
+    async fn guest_rpc_rejects_shared_http_session_and_non_admin() {
+        use crate::{
+            auth::{AuthMode, ResolvedAuth},
+            methods::{MethodContext, MethodRegistry},
+            services::GatewayServices,
+            state::GatewayState,
+        };
+
+        let state = GatewayState::new(
+            ResolvedAuth {
+                mode: AuthMode::Token,
+                token: None,
+                password: None,
+            },
+            GatewayServices::noop(),
+        );
+        let registry = MethodRegistry::new();
+        state
+            .client_registry
+            .write()
+            .await
+            .active_sessions
+            .insert("http-rpc".into(), "other-session".into());
+        for (scope, expected) in [
+            ("operator.admin", "FORBIDDEN"),
+            ("operator.write", "UNAUTHORIZED"),
+        ] {
+            let response = registry
+                .dispatch(MethodContext {
+                    request_id: "test".into(),
+                    method: "guest.boot".into(),
+                    params: serde_json::Value::Null,
+                    client_conn_id: "http-rpc".into(),
+                    client_role: "operator".into(),
+                    client_scopes: vec![scope.into()],
+                    state: state.clone(),
+                    channel: None,
+                })
+                .await;
+            assert_eq!(
+                response.error.as_ref().map(|e| e.code.as_str()),
+                Some(expected)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_socket_reports_installed_guest_without_starting_a_helper() -> anyhow::Result<()>
+    {
+        use std::{fs::File, os::unix::net::UnixListener};
+
+        // Keep the socket path within Darwin's sun_path.
+        let data = tempfile::tempdir_in("/tmp")?;
+        let dir = guest_dir(data.path(), "session");
+        std::fs::create_dir_all(dir.join("guest"))?;
+        let owner = File::create(dir.join("supervisor.lock"))?;
+        owner.try_lock()?;
+        assert!(!supervisor_absent(&dir).await?);
+        let path = data.path().join("sock");
+        let listener = UnixListener::bind(&path)?;
+        std::fs::rename(path, dir.join("supervisor.sock"))?;
+        assert!(!supervisor_absent(&dir).await?);
+        drop(listener);
+        drop(owner);
+
+        let status = control(
+            &data.path().join("missing-helper"),
+            data.path(),
+            "session",
+            Action::Status,
+            Params::default(),
+        )
+        .await?;
+        assert_eq!(
+            status,
+            serde_json::json!({"phase":"stopped","installed":true})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn guest_paths_and_session_binding() {
+        let data = Path::new("/private/moltis");
+        let one = guest_dir(data, "../../first");
+        assert_eq!(one.parent(), Some(data.join("virtual-mac").as_path()));
+        assert_ne!(one, guest_dir(data, "second"));
+        for input in [r#"{"_session_key":"second"}"#, r#"{"input":{"op":"exec"}}"#] {
+            assert!(serde_json::from_str::<Params>(input).is_err());
+        }
+    }
+}

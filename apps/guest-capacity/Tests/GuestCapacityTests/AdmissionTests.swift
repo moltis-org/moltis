@@ -97,6 +97,25 @@ final class AdmissionTests: XCTestCase {
         }
     }
 
+    func testOnlyConfirmedRunningMacIsDeductedFromProcessSurvey() throws {
+        let store = try GuestLeaseStore(directory: root, headroomBytes: 1)
+        let available = HostCapacity(externalMacGuests: 0, availableBytes: 64)
+        let mac = candidate("mac", os: .macOS)
+        var lease: GuestLease? = try store.reserve(request("one"), candidates: [mac]) { available }
+        func countRunning(_ expected: Int) throws {
+            let transient = try store.reserve(request("linux"), candidates: [candidate("linux")]) { count in
+                XCTAssertEqual(count, expected)
+                return available
+            }
+            XCTAssertEqual(transient.reservation.request.sessionID, "linux")
+        }
+        try countRunning(0)
+        try XCTUnwrap(lease).markRunning()
+        try countRunning(1)
+        lease = nil
+        try countRunning(0)
+    }
+
     func testPeerExitReclaimsKernelLockedReservation() throws {
         let store = try GuestLeaseStore(directory: root, headroomBytes: 4)
         let guests = [candidate("linux")]
@@ -131,6 +150,23 @@ final class AdmissionTests: XCTestCase {
         child.waitUntilExit()
         let retry = try store.reserve(request("next"), candidates: guests) { host }
         XCTAssertNotEqual(retry.reservation.leaseID, leaseID)
+    }
+
+    @MainActor
+    func testMixedCatalogCannotUseAnotherGuestsLeaseOrChangeItsRAM() throws {
+        let store = try GuestLeaseStore(directory: root, headroomBytes: 4)
+        let guest = LinuxGuest(bundle: root.appendingPathComponent("one"), cpuCount: 2,
+                               memoryBytes: 4, capabilities: browser)
+        let lease = try store.reserve(request("browser"), candidates: [guest.candidate]) { host }
+        let other = LinuxGuest(bundle: root.appendingPathComponent("two"), cpuCount: 2,
+                               memoryBytes: 4, capabilities: browser)
+        let larger = LinuxGuest(bundle: guest.bundle, cpuCount: 2, memoryBytes: 8, capabilities: browser)
+        let missingTool = LinuxGuest(bundle: guest.bundle, cpuCount: 2, memoryBytes: 4, capabilities: [])
+        for invalid in [other, larger, missingTool] {
+            XCTAssertThrowsError(try invalid.machine(for: lease)) { error in
+                XCTAssertEqual((error as? CocoaError)?.code, .validationMissingMandatoryProperty)
+            }
+        }
     }
 
     @MainActor

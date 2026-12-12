@@ -221,6 +221,10 @@ command approvals into Moonframe's reactive state tree. UI pages live as hot-
 reloadable Luau mods in `apps/desktop/app/mods/` and reusable components in
 `apps/desktop/app/components/`.
 
+### Virtual Mac session control (developer preview)
+
+On Apple silicon, the gateway can start a separately signed virtual Mac helper for the current session. A reconnecting client selects the same session and calls `guest.status` to recover its boot ID, lease and input owner. Taking control rotates the input generation. Returning control keeps the guest running with the same apps and tabs. Browser and native-app input require an available agent inside the guest. [Helper build and RPC reference](https://github.com/moltis-org/moltis/tree/main/apps/virtual-mac)
+
 ## Troubleshooting
 
 - Verbose logs: run with `MOLTIS_DESKTOP_LOG=debug`.

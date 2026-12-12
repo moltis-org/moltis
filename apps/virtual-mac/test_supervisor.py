@@ -18,6 +18,7 @@ class SupervisorTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
+        self.env = dict(os.environ, MOLTIS_GUEST_DATA_DIR=str(self.root))
 
     def client(self, command, *, check=True):
         return subprocess.run(
@@ -34,7 +35,7 @@ class SupervisorTests(unittest.TestCase):
              "import subprocess,sys; print(subprocess.Popen(sys.argv[1:], "
              "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, "
              "stderr=subprocess.DEVNULL, start_new_session=True).pid)", *args],
-            text=True, capture_output=True, check=True, timeout=5,
+            text=True, capture_output=True, check=True, timeout=5, env=self.env,
         )
         pid = int(parent.stdout)
         def terminate():
@@ -84,6 +85,25 @@ class SupervisorTests(unittest.TestCase):
             self.assertEqual(state["phase"], "failed")
             self.assertTrue(state["lastError"])
             self.assertFalse(state["installed"])
+
+    def test_managed_session_is_exclusive(self):
+        self.env["MOLTIS_GUEST_SESSION"] = "first"
+        server = subprocess.Popen([HELPER, "serve", self.root, "2", "512", "64"], env=self.env)
+        self.addCleanup(server.wait, 5)
+        self.addCleanup(server.terminate)
+        def rpc(session, action):
+            return subprocess.run([HELPER, "rpc", self.root], capture_output=True, text=True, timeout=5,
+                                  input=json.dumps({"session": session, "action": action}))
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if rpc("first", "status").returncode == 0:
+                break
+            time.sleep(0.02)
+        self.assertEqual(json.loads(rpc("first", "status").stdout)["phase"], "stopped")
+        for session, action in [("other", "status"), ("other", "install"), ("first", "takeControl")]:
+            self.assertNotEqual(rpc(session, action).returncode, 0)
+        self.assertNotEqual(self.client("status", check=False).returncode, 0)
+        self.assertEqual(list((self.root / "guest-capacity").glob("*.lease")), [])
 
     def test_insecure_directory(self):
         self.root.chmod(0o755)

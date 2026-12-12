@@ -28,11 +28,21 @@ public struct LinuxGuest {
     /// Use this entry point after reserving from a mixed Mac/Linux catalog.
     @MainActor
     public func machine(for lease: GuestLease) throws -> VZVirtualMachine {
-        let selected = lease.reservation.guest
-        guard selected.os == .linux, selected.guestID == candidate.guestID,
-              selected.memoryBytes == candidate.memoryBytes,
-              lease.reservation.request.requiredCapabilities.isSubset(of: candidate.capabilities) else {
-            throw CocoaError(.validationMissingMandatoryProperty)
+        let configuration = try configuration(for: lease)
+        try configuration.validate()
+        return VZVirtualMachine(configuration: configuration)
+    }
+
+    @MainActor
+    func configuration(for lease: GuestLease?) throws -> VZVirtualMachineConfiguration {
+        // Offline inspection can attach the disk read-only before a boot window is available.
+        if let lease {
+            let selected = lease.reservation.guest
+            guard selected.os == .linux, selected.guestID == candidate.guestID,
+                  selected.memoryBytes == candidate.memoryBytes,
+                  lease.reservation.request.requiredCapabilities.isSubset(of: candidate.capabilities) else {
+                throw CocoaError(.validationMissingMandatoryProperty)
+            }
         }
         let configuration = VZVirtualMachineConfiguration()
         configuration.cpuCount = cpuCount
@@ -47,7 +57,7 @@ public struct LinuxGuest {
         let boot = VZEFIBootLoader()
         boot.variableStore = VZEFIVariableStore(url: try artifact("NVRAM"))
         configuration.bootLoader = boot
-        let disk = try VZDiskImageStorageDeviceAttachment(url: artifact("Disk.img"), readOnly: false)
+        let disk = try VZDiskImageStorageDeviceAttachment(url: artifact("Disk.img"), readOnly: lease == nil)
         configuration.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: disk)]
         let network = VZVirtioNetworkDeviceConfiguration()
         network.attachment = VZNATNetworkDeviceAttachment()
@@ -59,8 +69,7 @@ public struct LinuxGuest {
         configuration.pointingDevices = [VZUSBScreenCoordinatePointingDeviceConfiguration()]
         configuration.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
         configuration.socketDevices = [VZVirtioSocketDeviceConfiguration()]
-        try configuration.validate()
-        return VZVirtualMachine(configuration: configuration)
+        return configuration
     }
 
     private func artifact(_ name: String) throws -> URL {
