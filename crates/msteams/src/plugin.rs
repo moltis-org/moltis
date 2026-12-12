@@ -873,6 +873,19 @@ impl Default for MsTeamsPlugin {
     }
 }
 
+fn parse_account_config(config: serde_json::Value) -> ChannelResult<MsTeamsAccountConfig> {
+    let cfg: MsTeamsAccountConfig = serde_json::from_value(config)?;
+    if cfg.app_id.is_empty() {
+        return Err(ChannelError::invalid_input("Teams app_id is required"));
+    }
+    if cfg.app_password.expose_secret().is_empty() {
+        return Err(ChannelError::invalid_input(
+            "Teams app_password is required",
+        ));
+    }
+    Ok(cfg)
+}
+
 #[async_trait]
 impl ChannelPlugin for MsTeamsPlugin {
     fn id(&self) -> &str {
@@ -883,20 +896,16 @@ impl ChannelPlugin for MsTeamsPlugin {
         "Microsoft Teams"
     }
 
+    fn validate_account_config(&self, config: &serde_json::Value) -> ChannelResult<()> {
+        parse_account_config(config.clone()).map(drop)
+    }
+
     async fn start_account(
         &mut self,
         account_id: &str,
         config: serde_json::Value,
     ) -> ChannelResult<()> {
-        let cfg: MsTeamsAccountConfig = serde_json::from_value(config)?;
-        if cfg.app_id.is_empty() {
-            return Err(ChannelError::invalid_input("Teams app_id is required"));
-        }
-        if cfg.app_password.expose_secret().is_empty() {
-            return Err(ChannelError::invalid_input(
-                "Teams app_password is required",
-            ));
-        }
+        let cfg = parse_account_config(config)?;
 
         let http = moltis_common::http_client::build_default_http_client();
 

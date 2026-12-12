@@ -556,6 +556,12 @@ pub trait ChannelPlugin: Send + Sync {
     /// Human-readable channel name.
     fn name(&self) -> &str;
 
+    /// Reject locally invalid edits before interrupting a running account.
+    /// Startup remains authoritative for checks that require connecting.
+    fn validate_account_config(&self, _config: &serde_json::Value) -> Result<()> {
+        Ok(())
+    }
+
     /// Start an account connection.
     async fn start_account(&mut self, account_id: &str, config: serde_json::Value) -> Result<()>;
 

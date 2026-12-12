@@ -51,8 +51,8 @@ return mod {
 		-- Focus and size changes reach the page before its props update.
 		-- Opening or closing a mod window rehomes the page after redraw,
 		-- so only a change of window context reports the new revision.
-		if msg.page_window == state.window_revision and state.page == "servers" then
-			return state, { { to = "servers", msg = "leave-workspace" } }
+		if msg.page_window == state.window_revision and (state.page == "channels" or state.page == "servers") then
+			return state, { { to = state.page, msg = "leave-workspace" } }
 		end
 		if msg.review_session then
 			return state, {
@@ -65,8 +65,8 @@ return mod {
 			for _, item in group.items do
 				if item.id == page then
 					local effects = {}
-					if state.page == "servers" and page ~= "servers" then
-						table.insert(effects, { to = "servers", msg = "leave-workspace" })
+					if state.page ~= page and (state.page == "channels" or state.page == "servers") then
+						table.insert(effects, { to = state.page, msg = "leave-workspace" })
 					end
 					state.page = page
 					if page ~= "servers" then
