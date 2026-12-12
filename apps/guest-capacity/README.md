@@ -11,3 +11,18 @@ The memory probe counts free and inactive pages. Admission subtracts host headro
 For an admitted Linux guest, pass the returned lease to `LinuxGuest.machine(for:)`. For a single named Linux guest, `prepare(_:using:)` combines reservation and preparation. Supply a separate writable EFI bundle for each guest containing `Disk.img`, `NVRAM` and `MachineIdentifier` from the installation. The supervisor owns the returned VZ machine, attaches its delegate, starts the VM and retains the lease until installation or execution actually stops. The kernel releases the lease on helper exit. A desktop client disconnect leaves the helper's lease intact.
 
 Run the integration tests on macOS with `swift test --package-path apps/guest-capacity --jobs 2`. These exercise the filesystem lock, process exit, host memory probe and EFI bundle failure path without allocating a guest. A boot smoke test requires a supervisor signed with the Apple virtualization entitlement and a disposable installed EFI image matching the host architecture. [Apple's Linux guest sample](https://developer.apple.com/documentation/virtualization/running-gui-linux-in-a-virtual-machine-on-a-mac)
+
+## Verify an ARM64 Ubuntu cloud image
+
+On Apple silicon, set `BUNDLE` to a disposable EFI bundle containing a writable raw cloud disk, `LEASES` to the shared lease directory, and `PROBE` to a new private output directory. From the repository root, build the ad-hoc signed test program and validate its configuration with the disk attached read-only.
+
+```sh
+bash apps/guest-capacity/Smoke/prepare.sh "$BUNDLE" "$LEASES" "$PROBE"
+"$PROBE/probe" admit "$BUNDLE" "$LEASES" "$PROBE/seed.iso"
+```
+
+The separate `admit` check briefly reserves capacity and releases it on exit. A later boot must pass admission again. This test uses 2 vCPUs, 2 GiB guest RAM and 16 GiB host headroom. These values apply only to the probe.
+
+During an allocated hardware window, run `"$PROBE/probe" boot "$BUNDLE" "$LEASES" "$PROBE/seed.iso"`. Boot writes to the guest disk and EFI store. Use a fresh probe directory for each run so cloud-init sees a new instance ID. The guest reads the NoCloud ISO with networking disabled, reports executable paths and package versions over the serial console, and powers off. The host reports elapsed time, minimum available RAM and its longest sampling interval. A 210-second timeout ends the probe.
+
+`MOLTIS_DOM` records a Chromium-family browser executing JavaScript on a local page. `MOLTIS_SCREENSHOT` records a successful Firefox screenshot. An installed launcher alone qualifies for neither result. Verify guest-agent control separately before routing a session to the browser.

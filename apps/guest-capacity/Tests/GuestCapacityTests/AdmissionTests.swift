@@ -134,6 +134,23 @@ final class AdmissionTests: XCTestCase {
     }
 
     @MainActor
+    func testMixedCatalogCannotUseAnotherGuestsLeaseOrChangeItsRAM() throws {
+        let store = try GuestLeaseStore(directory: root, headroomBytes: 4)
+        let guest = LinuxGuest(bundle: root.appendingPathComponent("one"), cpuCount: 2,
+                               memoryBytes: 4, capabilities: browser)
+        let lease = try store.reserve(request("browser"), candidates: [guest.candidate]) { host }
+        let other = LinuxGuest(bundle: root.appendingPathComponent("two"), cpuCount: 2,
+                               memoryBytes: 4, capabilities: browser)
+        let larger = LinuxGuest(bundle: guest.bundle, cpuCount: 2, memoryBytes: 8, capabilities: browser)
+        let missingTool = LinuxGuest(bundle: guest.bundle, cpuCount: 2, memoryBytes: 4, capabilities: [])
+        for invalid in [other, larger, missingTool] {
+            XCTAssertThrowsError(try invalid.machine(for: lease)) { error in
+                XCTAssertEqual((error as? CocoaError)?.code, .validationMissingMandatoryProperty)
+            }
+        }
+    }
+
+    @MainActor
     func testMissingEFIBundleReleasesReservationAndLiveMemoryProbeWorks() throws {
         let store = try GuestLeaseStore(directory: root, headroomBytes: 1)
         let guest = LinuxGuest(bundle: root.appendingPathComponent("missing"), cpuCount: 2,

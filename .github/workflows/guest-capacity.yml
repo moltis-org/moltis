@@ -21,3 +21,9 @@ jobs:
         with:
           persist-credentials: false
       - run: swift test --package-path apps/guest-capacity --jobs 2
+      - name: Check the Linux boot probe without starting a VM
+        working-directory: apps/guest-capacity
+        run: |
+          bash -n Smoke/prepare.sh
+          sh -n Smoke/user-data
+          xcrun swiftc -parse-as-library -typecheck Sources/GuestCapacity/*.swift Smoke/Probe.swift
