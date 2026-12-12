@@ -9,6 +9,8 @@ type Review = {
 }
 
 type State = {
+	generation: number?,
+	active_id: string?,
 	cloud_open: boolean,
 	cloud_busy: boolean,
 	cloud_token: string,
@@ -29,6 +31,7 @@ type State = {
 
 return mod {
 	title = "Servers",
+	subscribe = { "provider/moltis" },
 
 	styles = {
 		[".srv-page"] = { padding = { 24, 32 }, gap = 20 },
@@ -72,7 +75,16 @@ return mod {
 	end,
 
 	update = function(state: State, msg: any)
-		if msg == "cloud-open" or msg == "cloud-quote" or msg == "cloud-discard" or msg == "cloud-recover" then
+		if type(msg) == "table" and msg.topic == "provider/moltis" then
+			local generation = msg.value and msg.value.generation
+			local active_id = msg.value and msg.value.active_server and msg.value.active_server.id
+			if generation ~= state.generation or active_id ~= state.active_id then
+				state.gateway_key = ""
+				state.cloud_token = ""
+				state.generation = generation
+				state.active_id = active_id
+			end
+		elseif msg == "cloud-open" or msg == "cloud-quote" or msg == "cloud-discard" or msg == "cloud-recover" then
 			if state.cloud_busy then return state end
 			local request: any = { action = "open" }
 			if msg == "cloud-quote" then

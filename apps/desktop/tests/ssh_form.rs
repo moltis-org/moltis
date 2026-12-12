@@ -6,6 +6,79 @@ use {
 };
 
 #[test]
+fn server_drafts_survive_refresh_but_clear_on_external_switch() -> Result<(), String> {
+    let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("app");
+    let mut workspace = Workspace::open(Roots::new([app]), false);
+    let snapshot = |generation, id: &str, connected: bool| {
+        Data::map([
+            ("generation", Data::Integer(generation)),
+            ("active_server", Data::map([("id", id.into())])),
+            ("connected", connected.into()),
+            ("supports_ssh", true.into()),
+        ])
+    };
+    workspace.set_host("moltis", snapshot(1, "first", true));
+    workspace.send(
+        "servers",
+        "servers",
+        Data::map([("kind", "private_ssh".into())]),
+    );
+    workspace.send(
+        "servers",
+        "servers",
+        Data::map([("msg", "destination".into()), ("value", "studio".into())]),
+    );
+    workspace.send("servers", "servers", "cloud-open".into());
+    workspace.take_outbox();
+    workspace.send(
+        "provider:moltis",
+        "servers",
+        Data::map([("reply", "cloud-review".into()), ("ok", true.into())]),
+    );
+    let marker = uuid::Uuid::new_v4().to_string();
+    let check = |workspace: &Workspace, expected: &str| -> Result<(), String> {
+        let state = workspace
+            .slot("servers")
+            .and_then(|slot| slot.state())
+            .ok_or("missing state")?
+            .map_err(|e| e.to_string())?;
+        for field in ["gateway_key", "cloud_token"] {
+            assert!(
+                state.get(field).and_then(Data::as_str) == Some(expected),
+                "{field}"
+            );
+        }
+        let view = workspace.view_tree("servers", &|_| true, &|_, _| None)?;
+        for name in ["Verify & Connect", "Look up and save price"] {
+            assert!(
+                view.nodes
+                    .iter()
+                    .any(|node| node.name == name && node.disabled == expected.is_empty()),
+                "{name}"
+            );
+        }
+        assert!(!view.lines().contains(&marker));
+        Ok(())
+    };
+    for (generation, id, next_generation, next_id) in
+        [(1, "first", 2, "first"), (2, "first", 2, "second")]
+    {
+        for field in ["gateway-key", "cloud-token"] {
+            workspace.send(
+                "servers",
+                "servers",
+                Data::map([("msg", field.into()), ("value", marker.as_str().into())]),
+            );
+        }
+        workspace.set_host("moltis", snapshot(generation, id, false));
+        check(&workspace, &marker)?;
+        workspace.set_host("moltis", snapshot(next_generation, next_id, true));
+        check(&workspace, "")?;
+    }
+    Ok(())
+}
+
+#[test]
 fn private_gateway_sends_one_explicit_request_and_clears_the_key() -> Result<(), String> {
     let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("app");
     let mut workspace = Workspace::open(Roots::new([app]), false);
