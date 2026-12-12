@@ -214,6 +214,7 @@ portable = [
   "telegram",
   "telephony",
   "tls",
+  "tracing",
   "trusted-network",
   "vault",
   "vercel-sandbox",
@@ -289,6 +290,7 @@ tailscale = ["moltis-httpd/tailscale", "moltis-web?/tailscale"]
 telegram = ["moltis-gateway/telegram"]
 telephony = ["moltis-httpd/telephony"]
 tls = ["moltis-httpd/tls"]
+tracing = ["moltis-gateway/tracing"]
 trusted-network = ["moltis-httpd/trusted-network"]
 vault = ["moltis-httpd/vault", "moltis-web?/vault"]
 vercel-sandbox = ["moltis-tools/vercel-sandbox"]

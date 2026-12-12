@@ -125,6 +125,7 @@ impl PendingRelayGrant {
 
 impl PairingStore {
     /// The generation invalidates sibling pending handles after a grant is issued.
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
     pub async fn prepare_relay_grant(
         &self,
         peer: RelayPeer,
@@ -154,6 +155,7 @@ impl PairingStore {
 
     /// Call only for an acknowledgment on the original authenticated channel.
     /// If the commit receipt is lost, use recover_relay_grant on reconnect.
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
     pub async fn activate_relay_grant(
         &self,
         acknowledged_peer: RelayPeer,
@@ -231,6 +233,7 @@ impl PairingStore {
 
     /// Restore the dial allowlist for this host only. Recovery never mints
     /// credentials or treats missing or malformed scopes as unrestricted.
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
     pub async fn relay_grants(&self, host_fingerprint: [u8; 32]) -> Result<Vec<RelayGrant>> {
         let rows = sqlx::query_as::<_, (String, i64, Vec<u8>, Vec<u8>, String, String)>(
             "SELECT g.device_id, g.api_key_id, g.peer_key, g.dial_key, a.scopes, g.token_hash
@@ -275,6 +278,7 @@ impl PairingStore {
 
     /// Bind a transport to the exact authenticated host, peer and dial key,
     /// even if a different grant for the same peer was previously revoked.
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
     pub async fn recover_relay_grant(
         &self,
         peer: RelayPeer,
@@ -298,6 +302,7 @@ impl PairingStore {
     /// Subscribe before reading to avoid losing a revoke between verification
     /// and registration. A missing credential is a rejected handshake, while a
     /// valid, unrelated credential needs no relay watcher.
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
     pub async fn relay_lease(&self, credential: RelayCredential<'_>) -> Result<Option<RelayLease>> {
         let changes = self.grant_changes.subscribe();
         let id: Option<Option<i64>> = match credential {
@@ -332,6 +337,7 @@ pub struct RelayLease {
 impl RelayLease {
     /// An embedded router can have only a credential store. A migrated
     /// database still requires grant enforcement even without a watcher.
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
     pub async fn classify(
         pairing: Option<&PairingStore>,
         auth: Option<&moltis_auth::CredentialStore>,
@@ -367,6 +373,7 @@ impl RelayLease {
 
     /// A new enrollment for the same peer cannot revive an old connection.
     /// Also cover out-of-process changes and API key resets without a wakeup.
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
     pub async fn revoked(mut self) -> Result<()> {
         loop {
             tokio::select! {
@@ -399,16 +406,148 @@ mod tests {
         std::time::Duration,
     };
 
+    fn test_peer() -> RelayPeer {
+        RelayPeer {
+            host_fingerprint: [1; 32],
+            x25519: [2; 32],
+            dial_key: [3; 33],
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_revoke_invalidates_pending_reenrollment_but_allows_fresh_grant() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        crate::run_migrations(&pool).await.unwrap();
+        let store = PairingStore::new(pool.clone());
+        let peer = test_peer();
+        let initial = store
+            .prepare_relay_grant(peer, RelayAccess::Chat)
+            .await
+            .unwrap();
+        let original = store
+            .activate_relay_grant(peer, &initial.grant_id(), initial)
+            .await
+            .unwrap();
+        store.revoke_token(&peer.device_id()).await.unwrap();
+
+        let pending = store
+            .prepare_relay_grant(peer, RelayAccess::ChatAndApprovals)
+            .await
+            .unwrap();
+        let stale = pending.grant_id();
+        // A second store models a revocation from another connection owner.
+        let other = PairingStore::new(pool.clone());
+        other.revoke_token(&peer.device_id()).await.unwrap();
+        let activation = store.activate_relay_grant(peer, &stale, pending).await;
+        assert!(
+            matches!(activation, Err(Error::AlreadyEnrolled)),
+            "repeated revoke must invalidate the pending grant"
+        );
+        assert!(store.list_devices().await.unwrap().is_empty());
+        let live: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM api_keys WHERE revoked_at IS NULL),
+                    (SELECT COUNT(*) FROM device_tokens WHERE revoked = 0)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(live, (0, 0));
+
+        let fresh = store
+            .prepare_relay_grant(peer, RelayAccess::Chat)
+            .await
+            .unwrap();
+        let grant = store
+            .activate_relay_grant(peer, &fresh.grant_id(), fresh)
+            .await
+            .unwrap();
+        for id in [original.grant_id, stale] {
+            assert!(
+                other
+                    .recover_relay_grant(peer, &id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let (recovered, _) = other
+            .recover_relay_grant(peer, &grant.grant_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered, grant);
+    }
+
+    #[cfg(feature = "tracing")]
+    #[tokio::test]
+    async fn grant_spans_do_not_record_arguments() {
+        use {
+            std::sync::mpsc,
+            tracing::{
+                Subscriber,
+                span::{Attributes, Id},
+            },
+            tracing_subscriber::{
+                Layer,
+                layer::{Context, SubscriberExt},
+            },
+        };
+
+        struct GrantSpans(mpsc::Sender<&'static str>);
+
+        impl<S: Subscriber> Layer<S> for GrantSpans {
+            fn on_new_span(&self, attrs: &Attributes<'_>, _: &Id, _: Context<'_, S>) {
+                let meta = attrs.metadata();
+                if meta
+                    .module_path()
+                    .is_some_and(|path| path.ends_with("pairing::relay"))
+                {
+                    assert!(meta.fields().is_empty());
+                    self.0.send(meta.name()).unwrap();
+                }
+            }
+        }
+
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        crate::run_migrations(&pool).await.unwrap();
+        let store = PairingStore::new(pool);
+        let (tx, rx) = mpsc::channel();
+        let subscriber = tracing_subscriber::registry().with(GrantSpans(tx));
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let peer = test_peer();
+        let pending = store
+            .prepare_relay_grant(peer, RelayAccess::Chat)
+            .await
+            .unwrap();
+        let id = pending.grant_id();
+        store
+            .activate_relay_grant(peer, &id, pending)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .recover_relay_grant(peer, &id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let spans: Vec<_> = rx.try_iter().collect();
+        for name in [
+            "prepare_relay_grant",
+            "activate_relay_grant",
+            "recover_relay_grant",
+            "relay_grants",
+        ] {
+            assert!(spans.contains(&name));
+        }
+    }
+
     #[tokio::test]
     async fn acknowledgment_expires_even_if_the_peer_matches() {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::run_migrations(&pool).await.unwrap();
         let store = PairingStore::new(pool);
-        let peer = RelayPeer {
-            host_fingerprint: [1; 32],
-            x25519: [2; 32],
-            dial_key: [3; 33],
-        };
+        let peer = test_peer();
         let mut pending = store
             .prepare_relay_grant(peer, RelayAccess::Chat)
             .await

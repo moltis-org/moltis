@@ -180,8 +180,12 @@ and dial key, grant ID and access before sending a bearer. Fresh enrollment
 replaces the ID even when the peer keys are unchanged.
 
 Revoking the device with `device.token.revoke` or deleting the linked API key
-revokes both credentials and removes the grant. Active gateway WebSockets
-receive close code `4003` (`device revoked`) when delivery is possible.
+revokes both credentials and removes the grant. Repeating device revocation
+also cancels any pending re-enrollment for that peer. A later acknowledgment
+cannot restore access. The host must approve a fresh grant.
+
+Active gateway WebSockets receive close code `4003` (`device revoked`) when
+delivery is possible.
 Only trust that signal on an authenticated connection. Treat a dropped
 connection as unreachable until the transport can verify the grant again.
 

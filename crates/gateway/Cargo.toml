@@ -167,6 +167,7 @@ default = [
   "telegram",
   "telephony",
   "tls",
+  "tracing",
   "trusted-network",
   "vault",
   "voice",
@@ -243,6 +244,7 @@ tailscale = ["dep:moltis-tailscale"]
 telegram = ["dep:moltis-telegram", "moltis-chat/telegram"]
 telephony = ["dep:moltis-telephony"]
 tls = []
+tracing = []
 trusted-network = ["dep:moltis-network-filter"]
 vault = [
   "dep:moltis-vault",

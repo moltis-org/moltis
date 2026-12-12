@@ -4,6 +4,7 @@ use {
     anyhow::{Context, Result, ensure},
     futures_util::{SinkExt, StreamExt},
     p256::ecdsa::SigningKey,
+    secrecy::{ExposeSecret, Secret},
     serde_json::{Value, json},
     sheprd_relay::{
         Endpoint, Limits,
@@ -127,7 +128,7 @@ async fn run() -> Result<()> {
     if env::var_os("PROOF_PAIRING").is_some() {
         return pairing::run(port, endpoint, relay).await;
     }
-    let api_key = env::var("PROOF_API_KEY")?;
+    let api_key = Secret::new(env::var("PROOF_API_KEY")?);
     let session_key = env::var("PROOF_SESSION")?;
     let host = Arc::new(Keys::generate()?);
     let phone = Arc::new(Keys::generate()?);
@@ -187,9 +188,14 @@ async fn run() -> Result<()> {
     });
     let open = || TcpStream::connect(address);
     sessions(open().await?, None, None).await?;
-    sessions(open().await?, Some(&api_key), Some(&session_key)).await?;
+    sessions(
+        open().await?,
+        Some(api_key.expose_secret()),
+        Some(&session_key),
+    )
+    .await?;
     println!("Authenticated session query passed");
-    let mut ws = open_chat(open().await?, &api_key).await?;
+    let mut ws = open_chat(open().await?, api_key.expose_secret()).await?;
     let mut delta = false;
     let mut sent = false;
     let mut accepted_run = None;

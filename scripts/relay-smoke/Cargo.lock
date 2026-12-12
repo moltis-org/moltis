@@ -994,6 +994,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "p256",
+ "secrecy",
  "serde_json",
  "sheprd-relay",
  "sheprd-tunnel",
@@ -1379,6 +1380,15 @@ dependencies = [
  "der",
  "hybrid-array",
  "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "secrecy"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9bd1c54ea06cfd2f6b63219704de0b9b4f72dcc2b8fdef820be6cd799780e91e"
+dependencies = [
  "zeroize",
 ]
 

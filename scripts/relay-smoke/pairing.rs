@@ -4,6 +4,7 @@ use {
     anyhow::{Context, Result, ensure},
     futures_util::{SinkExt, StreamExt},
     p256::ecdsa::SigningKey,
+    secrecy::{ExposeSecret, Secret},
     serde_json::{Value, json},
     sheprd_relay::{
         Endpoint, Limits, RouteId,
@@ -70,10 +71,17 @@ struct Device {
     host: Identity,
     route: RouteId,
     id: String,
-    token: String,
-    bearer: String,
+    token: Secret<String>,
+    bearer: Secret<String>,
     session: String,
     grant_id: Option<String>,
+}
+
+fn take_secret(value: &mut Value, field: &str) -> Result<Secret<String>> {
+    match value.get_mut(field).map(Value::take) {
+        Some(Value::String(secret)) if !secret.is_empty() => Ok(Secret::new(secret)),
+        _ => anyhow::bail!("missing grant credential"),
+    }
 }
 
 impl Host {
@@ -199,12 +207,15 @@ impl Host {
         } else {
             json!({"op":"confirmed"})
         };
-        let grant = control(confirmed).await?.to_string();
-        server.io.write_u16(u16::try_from(grant.len())?).await?;
-        server.io.write_all(grant.as_bytes()).await?;
+        let grant = Secret::new(serde_json::to_vec(&control(confirmed).await?)?);
+        server
+            .io
+            .write_u16(u16::try_from(grant.expose_secret().len())?)
+            .await?;
+        server.io.write_all(grant.expose_secret()).await?;
         let mut bytes = vec![0; usize::from(client.io.read_u16().await?)];
         client.io.read_exact(&mut bytes).await?;
-        let received: Value = serde_json::from_slice(&bytes)?;
+        let mut received: Value = serde_json::from_slice(Secret::new(bytes).expose_secret())?;
         if self.authority {
             // The receipt must come back through this exact pairing stream.
             ensure!(
@@ -249,8 +260,8 @@ impl Host {
             host,
             route,
             id: received["device"].as_str().context("device id")?.into(),
-            token: received["token"].as_str().context("device token")?.into(),
-            bearer: received["bearer"].as_str().context("operator key")?.into(),
+            token: take_secret(&mut received, "token")?,
+            bearer: take_secret(&mut received, "bearer")?,
             grant_id: received["grantId"].as_str().map(str::to_owned),
             session: received["session"].as_str().context("session")?.into(),
         })
@@ -279,7 +290,7 @@ impl Host {
     ) -> Result<(WebSocketStream<DuplexStream>, String)> {
         sessions(
             self.open(device).await?,
-            Some(&device.bearer),
+            Some(device.bearer.expose_secret()),
             Some(&device.session),
         )
         .await?;
@@ -304,7 +315,7 @@ async fn node<S: AsyncRead + AsyncWrite + Unpin>(
         "type": "req", "id": "node", "method": "connect",
         "params": {"minProtocol": 4, "maxProtocol": 4, "role": "node",
             "client": {"id": device.id, "version": "1", "platform": "ios", "mode": "node"},
-            "auth": {"deviceToken": device.token}}
+            "auth": {"deviceToken": device.token.expose_secret()}}
     });
     ws.send(Message::text(hello.to_string())).await?;
     let frame = response(&mut ws, "node").await?;
@@ -367,7 +378,7 @@ impl NativeClient {
             // Forward only the grant received by the device over the pairing tunnel.
             request["client"] = json!({
                 "port": self.proxy.local_addr()?.port(),
-                "bearer": device.bearer,
+                "bearer": device.bearer.expose_secret(),
                 "session": device.session,
                 "fingerprint": device.host.fingerprint(),
             });
@@ -498,7 +509,7 @@ pub(crate) async fn run(port: u16, endpoint: Endpoint, relay: Option<TestRelay>)
         client.wait(&mut host, &device, "revoke").await?;
         None
     } else {
-        let mut chat = open_chat(host.open(&device).await?, &device.bearer).await?;
+        let mut chat = open_chat(host.open(&device).await?, device.bearer.expose_secret()).await?;
         let connected = response(&mut chat, "connect").await?;
         ensure!(connected["ok"] == true && connected["payload"]["auth"]["role"] == "operator");
         control(json!({"op": "revoke"})).await?;
@@ -526,7 +537,7 @@ pub(crate) async fn run(port: u16, endpoint: Endpoint, relay: Option<TestRelay>)
         denied["ok"] == false && denied["error"]["code"] == "UNAUTHORIZED",
         "expected revoked node rejection"
     );
-    sessions(direct().await?, Some(&device.bearer), None).await?;
+    sessions(direct().await?, Some(device.bearer.expose_secret()), None).await?;
     if let Some(client) = &mut client {
         client.wait(&mut host, &device, "revoked").await?;
     }
@@ -579,4 +590,23 @@ async fn revoked(mut ws: WebSocketStream<DuplexStream>) -> Result<()> {
         }
     }
     anyhow::bail!("missing authenticated close")
+}
+
+#[cfg(test)]
+mod tests {
+    use {crate::pairing::take_secret, secrecy::ExposeSecret, serde_json::json};
+
+    #[test]
+    fn credentials_move_out_of_the_frame_and_debug_is_redacted() {
+        let mut frame = json!({"token":"test-node-value", "bearer":"test-operator-value"});
+        for field in ["token", "bearer"] {
+            let credential = take_secret(&mut frame, field).unwrap();
+            assert!(frame[field].is_null());
+            assert!(!format!("{credential:?}").contains(credential.expose_secret()));
+            assert!(take_secret(&mut frame, field).is_err());
+        }
+        for mut invalid in [json!({}), json!({"token":""}), json!({"token":42})] {
+            assert!(take_secret(&mut invalid, "token").is_err());
+        }
+    }
 }

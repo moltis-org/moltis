@@ -466,10 +466,15 @@ impl PairingStore {
     }
 
     /// Revoke all tokens for a device and mark device as revoked.
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
     pub async fn revoke_token(&self, device_id: &str) -> Result<()> {
         let mut tx = self.pool.begin().await?;
+        // Revoke also cancels re-enrollment prepared while already revoked.
+        // Generation zero is reserved for ordinary paired devices.
         let updated = sqlx::query(
-            "UPDATE paired_devices SET status = 'revoked', revoked_at = datetime('now') WHERE device_id = ?",
+            "UPDATE paired_devices SET status = 'revoked', revoked_at = datetime('now'),
+                 relay_generation = CASE WHEN relay_generation > 0 THEN relay_generation + 1 ELSE 0 END
+             WHERE device_id = ?",
         )
         .bind(device_id)
         .execute(&mut *tx)
@@ -1112,6 +1117,13 @@ mod tests {
 
         // Revoke device.
         store.revoke_token("dev-1").await.unwrap();
+        let generation: i64 = sqlx::query_scalar(
+            "SELECT relay_generation FROM paired_devices WHERE device_id = 'dev-1'",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(generation, 0);
         let revoked_verify = store.verify_device_token(&new_token.token).await.unwrap();
         assert!(revoked_verify.is_none());
 
