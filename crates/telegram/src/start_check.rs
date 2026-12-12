@@ -61,23 +61,25 @@ mod tests {
         teloxide::types::Message,
     };
 
-    fn start(parameter: &str) -> Message {
+    fn start(parameter: &str) -> serde_json::Result<Message> {
         serde_json::from_value(json!({
             "message_id": 10, "date": 1,
             "chat": {"id": 42, "type": "private", "first_name": "Fixture"},
             "from": {"id": 42, "is_bot": false, "first_name": "Fixture"},
             "text": format!("/start {parameter}"),
         }))
-        .unwrap()
     }
 
     #[test]
-    fn start_only_confirms_the_issuing_runtime_once() {
+    fn start_only_confirms_the_issuing_runtime_once() -> Result<(), Box<dyn std::error::Error>> {
         let now = Instant::now();
         let mut local = StartCheck::default();
         let mut remote = StartCheck::default();
-        let first = remote.status(now)["start_parameter"].clone();
-        let message = start(first.as_str().unwrap());
+        let initial = remote.status(now);
+        let first = initial["start_parameter"]
+            .as_str()
+            .ok_or("missing remote Start parameter")?;
+        let message = start(first)?;
         assert_ne!(local.status(now)["start_parameter"], first);
         local.receive(&message, now);
         assert!(local.status(now)["received_start"].is_null());
@@ -87,30 +89,36 @@ mod tests {
         assert_ne!(status["start_parameter"], first);
         remote.receive(&message, now + LIFETIME / 2);
         assert!(remote.status(now + LIFETIME)["received_start"].is_null());
+        Ok(())
     }
 
     #[test]
-    fn start_rejects_expired_mismatched_or_nonprivate_messages() {
+    fn start_rejects_expired_mismatched_or_nonprivate_messages()
+    -> Result<(), Box<dyn std::error::Error>> {
         let now = Instant::now();
         let mut check = StartCheck::default();
-        let parameter = check.status(now)["start_parameter"].clone();
-        let message = start(parameter.as_str().unwrap());
+        let initial = check.status(now);
+        let parameter = initial["start_parameter"]
+            .as_str()
+            .ok_or("missing Start parameter")?;
+        let message = start(parameter)?;
         let mut other = message.clone();
         other.chat.id.0 = 43;
         check.receive(&other, now);
         let mut bot = message.clone();
-        bot.from.as_mut().unwrap().is_bot = true;
+        bot.from.as_mut().ok_or("missing fixture sender")?.is_bot = true;
         check.receive(&bot, now);
-        let mut group = serde_json::to_value(&message).unwrap();
+        let mut group = serde_json::to_value(&message)?;
         group["chat"] = json!({"id": 42, "type": "group", "title": "Fixture"});
-        check.receive(&serde_json::from_value(group).unwrap(), now);
-        let mut forwarded = serde_json::to_value(&message).unwrap();
+        check.receive(&serde_json::from_value(group)?, now);
+        let mut forwarded = serde_json::to_value(&message)?;
         forwarded["forward_origin"] =
             json!({"type":"hidden_user", "date":1, "sender_user_name":"Fixture"});
-        check.receive(&serde_json::from_value(forwarded).unwrap(), now);
-        check.receive(&start("wrong"), now);
+        check.receive(&serde_json::from_value(forwarded)?, now);
+        check.receive(&start("wrong")?, now);
         assert!(check.status(now)["received_start"].is_null());
         check.receive(&message, now + LIFETIME);
         assert!(check.status(now + LIFETIME)["received_start"].is_null());
+        Ok(())
     }
 }
