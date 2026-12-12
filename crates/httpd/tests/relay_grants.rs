@@ -11,6 +11,12 @@ mod upgrade;
 use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 use {
+    axum::{
+        Router,
+        body::{Body, to_bytes},
+        extract::ConnectInfo,
+        http::{Request, StatusCode, header},
+    },
     futures::{SinkExt, StreamExt},
     moltis_auth::{AuthMode, CredentialStore, ResolvedAuth},
     moltis_gateway::{
@@ -34,6 +40,7 @@ use {
         MaybeTlsStream, WebSocketStream, connect_async,
         tungstenite::{Message, client::IntoClientRequest},
     },
+    tower::ServiceExt,
 };
 
 fn peer() -> RelayPeer {
@@ -95,7 +102,7 @@ impl Stores {
         );
     }
 
-    async fn serve(&self) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    async fn serve(&self) -> (SocketAddr, tokio::task::JoinHandle<()>, Router) {
         let mut state = GatewayState::new(
             ResolvedAuth {
                 mode: AuthMode::Token,
@@ -118,6 +125,7 @@ impl Stores {
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let host = app.clone();
         let task = tokio::spawn(async move {
             axum::serve(
                 listener,
@@ -126,7 +134,7 @@ impl Stores {
             .await
             .unwrap();
         });
-        (addr, task)
+        (addr, task, host)
     }
 }
 
@@ -315,7 +323,12 @@ async fn lifecycle() {
         .unwrap();
     let (_, admin) = db
         .auth
-        .create_api_key("control", Some(&["operator.admin".into()]))
+        .create_api_key("host", Some(&["operator.admin".into()]))
+        .await
+        .unwrap();
+    let (_, observer) = db
+        .auth
+        .create_api_key("control", Some(&["operator.read".into()]))
         .await
         .unwrap();
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -363,7 +376,7 @@ async fn lifecycle() {
             Some(PairStatus::Pending)
         );
 
-        let (addr, server) = db.serve().await;
+        let (addr, server, _) = db.serve().await;
         let mut first = connect(addr, Some(key), json!({}), true).await;
         first.close(None).await.unwrap();
         server.abort();
@@ -428,11 +441,11 @@ async fn lifecycle() {
                 .scopes,
             expected
         );
-        let (addr, server) = reopened.serve().await;
+        let (addr, server, host) = reopened.serve().await;
         let header = connect(addr, Some(key), json!({}), true).await;
         let frame = connect(addr, None, json!({"api_key": key}), true).await;
         let node = connect(addr, None, json!({"deviceToken": token}), true).await;
-        let mut control = connect(addr, Some(&admin), json!({}), true).await;
+        let mut control = connect(addr, Some(&observer), json!({}), true).await;
         let id = last_id.unwrap();
         let revoke = json!({"method":"device.token.revoke", "params":{"deviceId":device}});
         let url = format!("http://{addr}/api/rpc");
@@ -447,6 +460,20 @@ async fn lifecycle() {
             .await
             .unwrap();
         assert_eq!(denied["ok"], false);
+        // Administrative requests stay in the host process. Use the very
+        // router serving the live sockets, including its auth middleware.
+        let delete_key = |bearer: &str| {
+            Request::delete(format!("/api/auth/api-keys/{id}"))
+                .extension(ConnectInfo(addr))
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        for denied in [key, &observer] {
+            let response = host.clone().oneshot(delete_key(denied)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert!(reopened.auth.verify_api_key(key).await.unwrap().is_some());
+        }
         if access == RelayAccess::Chat {
             sqlx::query(
                 "CREATE TRIGGER interrupt BEFORE UPDATE OF revoked_at ON api_keys
@@ -469,25 +496,20 @@ async fn lifecycle() {
                 .execute(&reopened.pool)
                 .await
                 .unwrap();
-            let result: Value = http
-                .post(&url)
-                .bearer_auth(&admin)
-                .json(&revoke)
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
+            let request = Request::post("/api/rpc")
+                .extension(ConnectInfo(addr))
+                .header(header::AUTHORIZATION, format!("Bearer {admin}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(revoke.to_string()))
                 .unwrap();
+            let response = host.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            let result: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(result["ok"], true);
         } else {
-            let result = http
-                .delete(format!("http://{addr}/api/auth/api-keys/{id}"))
-                .bearer_auth(&admin)
-                .send()
-                .await
-                .unwrap();
-            assert!(result.status().is_success());
+            let response = host.oneshot(delete_key(&admin)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
         }
         timeout(Duration::from_secs(3), async {
             lease.revoked().await.unwrap();

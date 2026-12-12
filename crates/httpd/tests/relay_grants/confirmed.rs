@@ -83,7 +83,7 @@ pub(crate) async fn exercise(binary: &Path) {
         .set_initial_password(&uuid::Uuid::new_v4().to_string())
         .await
         .unwrap();
-    let (addr, mut server) = db.serve().await;
+    let (addr, mut server, _) = db.serve().await;
     let mut child = Command::new(binary)
         .current_dir(dir.path())
         .env_clear()
@@ -183,7 +183,7 @@ pub(crate) async fn exercise(binary: &Path) {
         db.pool.close().await;
         drop(db);
         db = Stores::open(dir.path()).await;
-        let (addr, next) = db.serve().await;
+        let (addr, next, _) = db.serve().await;
         server = next;
         let expected = request["grantId"].as_str().unwrap();
         assert!(

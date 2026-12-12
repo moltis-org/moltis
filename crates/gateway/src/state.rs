@@ -256,7 +256,7 @@ pub struct DiscoveredHookInfo {
 /// this connection had the destination selected.
 pub struct RelaySelection {
     pub key_id: i64,
-    pub uploads: std::collections::VecDeque<(String, String)>,
+    pub uploads: VecDeque<(String, String)>,
 }
 
 /// Client connection tracking, split from GatewayInner to avoid lock contention.
