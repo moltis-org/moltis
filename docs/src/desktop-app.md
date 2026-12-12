@@ -177,12 +177,15 @@ child bot’s token. Return to Moltis manually and enter the **child** token.
 Telegram delivers the creation event to the manager. The link carries only
 its username. [Telegram managed bots](https://core.telegram.org/api/bots/managed-bots)
 
-For WhatsApp, open the selected server's channel wizard and scan the QR code
+The desktop link opens the chosen provider’s form when the gateway offers it.
+Older gateways may ask you to select the provider again. For WhatsApp, start
+pairing in that form and scan the QR code
 from **Linked Devices**. Matrix supports a homeserver access token or browser
 sign-in through the wizard on compatible homeservers. The wizard also provides
 Discord installation, Slack Events API and Teams webhook setup. Your browser
-may ask you to sign in to the selected server. Return to Channels and refresh
-to check its connection status.
+may ask you to sign in to the selected server. If sign-in opens chat, click
+the wizard button in Desktop again. After setup, return to Channels and
+refresh to check the connection status.
 
 ## Desktop windows
 

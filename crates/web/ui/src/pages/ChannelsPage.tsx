@@ -635,92 +635,48 @@ function ChannelCard({ channel: ch }: ChannelCardProps): VNode {
 
 // ── Connect channel buttons ──────────────────────────────────
 
+const channelWizards = [
+	{ id: "telegram", label: "Telegram", open: showAddTelegram },
+	{ id: "msteams", label: "Microsoft Teams", open: showAddTeams },
+	{ id: "discord", label: "Discord", open: showAddDiscord },
+	{ id: "slack", label: "Slack", open: showAddSlack },
+	{ id: "matrix", label: "Matrix", open: showAddMatrix },
+	{ id: "whatsapp", label: "WhatsApp", open: showAddWhatsApp },
+	{ id: "nostr", label: "Nostr", open: showAddNostr },
+	{ id: "signal", label: "Signal", open: showAddSignal },
+];
+
+function offeredWizards() {
+	const offered = getGon("channels_offered") ?? ["telegram", "whatsapp", "discord", "slack", "matrix"];
+	return channelWizards.filter((wizard) => offered.includes(wizard.id));
+}
+
+function openRequestedWizard(): void {
+	const url = new URL(window.location.href);
+	const requested = url.searchParams.get("connect");
+	if (requested === null) return;
+	url.searchParams.delete("connect");
+	history.replaceState(history.state, "", url);
+	const wizard = offeredWizards().find(({ id }) => id === requested);
+	if (wizard) wizard.open.value = true;
+	else showToast("This server does not offer the requested channel.");
+}
+
 function ConnectButtons(): VNode {
-	const offered = new Set(
-		(getGon("channels_offered") || ["telegram", "whatsapp", "discord", "slack", "matrix"]) as string[],
-	);
 	return (
 		<div className="flex gap-2 flex-wrap">
-			{offered.has("telegram") && (
+			{offeredWizards().map(({ id, label, open }) => (
 				<button
+					key={id}
+					type="button"
 					className="provider-btn provider-btn-secondary inline-flex items-center gap-1.5"
 					onClick={() => {
-						if (connected.value) showAddTelegram.value = true;
+						if (connected.value) open.value = true;
 					}}
 				>
-					<span className="icon icon-telegram" /> Connect Telegram
+					<span className={`icon icon-${id}`} /> Connect {label}
 				</button>
-			)}
-			{offered.has("msteams") && (
-				<button
-					className="provider-btn provider-btn-secondary inline-flex items-center gap-1.5"
-					onClick={() => {
-						if (connected.value) showAddTeams.value = true;
-					}}
-				>
-					<span className="icon icon-msteams" /> Connect Microsoft Teams
-				</button>
-			)}
-			{offered.has("discord") && (
-				<button
-					className="provider-btn provider-btn-secondary inline-flex items-center gap-1.5"
-					onClick={() => {
-						if (connected.value) showAddDiscord.value = true;
-					}}
-				>
-					<span className="icon icon-discord" /> Connect Discord
-				</button>
-			)}
-			{offered.has("slack") && (
-				<button
-					className="provider-btn provider-btn-secondary inline-flex items-center gap-1.5"
-					onClick={() => {
-						if (connected.value) showAddSlack.value = true;
-					}}
-				>
-					<span className="icon icon-slack" /> Connect Slack
-				</button>
-			)}
-			{offered.has("matrix") && (
-				<button
-					className="provider-btn provider-btn-secondary inline-flex items-center gap-1.5"
-					onClick={() => {
-						if (connected.value) showAddMatrix.value = true;
-					}}
-				>
-					<span className="icon icon-matrix" /> Connect Matrix
-				</button>
-			)}
-			{offered.has("whatsapp") && (
-				<button
-					className="provider-btn provider-btn-secondary inline-flex items-center gap-1.5"
-					onClick={() => {
-						if (connected.value) showAddWhatsApp.value = true;
-					}}
-				>
-					<span className="icon icon-whatsapp" /> Connect WhatsApp
-				</button>
-			)}
-			{offered.has("nostr") && (
-				<button
-					className="provider-btn provider-btn-secondary inline-flex items-center gap-1.5"
-					onClick={() => {
-						if (connected.value) showAddNostr.value = true;
-					}}
-				>
-					<span className="icon icon-nostr" /> Connect Nostr
-				</button>
-			)}
-			{offered.has("signal") && (
-				<button
-					className="provider-btn provider-btn-secondary inline-flex items-center gap-1.5"
-					onClick={() => {
-						if (connected.value) showAddSignal.value = true;
-					}}
-				>
-					<span className="icon icon-signal" /> Connect Signal
-				</button>
-			)}
+			))}
 		</div>
 	);
 }
@@ -921,7 +877,10 @@ function ChannelsPageComponent(): VNode {
 		S.setRefreshChannelsPage(loadChannels);
 		// Use prefetched cache for instant render
 		if (S.cachedChannels !== null) channels.value = S.cachedChannels as Channel[];
-		if (connected.value) loadChannels();
+		if (connected.value) {
+			openRequestedWizard();
+			loadChannels();
+		}
 
 		const unsub = onEvent("channel", handleChannelEvent);
 		S.setChannelEventUnsub(unsub);
@@ -976,14 +935,7 @@ export function initChannels(container: HTMLElement): void {
 	_channelsContainer = container;
 	container.style.cssText = "flex-direction:column;padding:0;overflow:hidden;";
 	activeTab.value = "channels";
-	showAddTelegram.value = false;
-	showAddTeams.value = false;
-	showAddDiscord.value = false;
-	showAddSlack.value = false;
-	showAddMatrix.value = false;
-	showAddNostr.value = false;
-	showAddSignal.value = false;
-	showAddWhatsApp.value = false;
+	for (const wizard of channelWizards) wizard.open.value = false;
 	editingChannel.value = null;
 	sendersAccount.value = "";
 	senders.value = [];

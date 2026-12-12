@@ -65,7 +65,7 @@ local CHANNEL_DEFS: { ChannelDef } = {
 	},
 	{
 		id = "whatsapp",
-		setup = "Open the server wizard, select Connect WhatsApp and scan its QR code from Linked Devices on your phone.",
+		setup = "Open the WhatsApp wizard and start pairing. Scan its QR code from Linked Devices on your phone.",
 		label = "WhatsApp",
 		fields = {
 			{ key = "dm_policy", label = "DM Policy", placeholder = "allowlist | open | disabled" },
@@ -530,7 +530,7 @@ return mod {
 						ui.text { "After creation, return here with the new bot’s token. Keep the manager token on your server.", size = "small", wrap = true },
 					}),
 				not state.editing and web_url and def.id ~= "telegram" and ui.button {
-					"Open channel wizard on " .. server.name, to = "app:open", msg = web_url .. "/settings/channels",
+					"Open " .. def.label .. " wizard on " .. server.name, to = "app:open", msg = web_url .. "/settings/channels?connect=" .. def.id,
 				},
 				not web_pairing and ui.column {
 					gap = "none",

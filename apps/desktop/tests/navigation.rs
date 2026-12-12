@@ -543,10 +543,24 @@ fn channel_setup_uses_the_selected_server() -> Result<(), Box<dyn std::error::Er
             .iter()
             .any(|(_, _, req)| req.get("rpc").and_then(Data::as_str) == Some("channels.add"))
     );
-    for kind in ["Matrix", "WhatsApp"] {
+    for (kind, id) in [
+        ("Discord", "discord"),
+        ("Slack", "slack"),
+        ("MS Teams", "msteams"),
+        ("Signal", "signal"),
+        ("Nostr", "nostr"),
+        ("Matrix", "matrix"),
+        ("WhatsApp", "whatsapp"),
+    ] {
         click(&mut workspace, kind)?;
-        click(&mut workspace, "Open channel wizard on Remote")?;
-        assert!(workspace.take_requests().iter().any(|(_, r)| matches!(r, Request::Open(url) if url == "https://remote.test/settings/channels")));
+        click(&mut workspace, &format!("Open {kind} wizard on Remote"))?;
+        let expected = format!("https://remote.test/settings/channels?connect={id}");
+        assert!(
+            workspace
+                .take_requests()
+                .iter()
+                .any(|(_, r)| matches!(r, Request::Open(url) if url == &expected))
+        );
     }
     assert!(
         !workspace

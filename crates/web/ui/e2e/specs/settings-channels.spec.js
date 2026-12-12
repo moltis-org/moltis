@@ -107,6 +107,38 @@ async function mockChannelsStatus(page, { channels, senders = [], allowRetryOwne
 }
 
 test.describe("Settings channels", () => {
+	for (const [provider, heading] of Object.entries({
+		telegram: "Connect Telegram",
+		msteams: "Connect Microsoft Teams",
+		discord: "Connect Discord",
+		slack: "Connect Slack",
+		matrix: "Connect Matrix",
+		whatsapp: "Connect WhatsApp",
+		nostr: "Connect Nostr",
+		signal: "Connect Signal",
+	})) {
+		test(`desktop handoff opens the ${provider} wizard`, async ({ page }) => {
+			const pageErrors = await navigateAndWait(page, `/settings/channels?connect=${provider}&source=desktop`);
+			await waitForWsConnected(page);
+			await expect(page.getByRole("heading", { name: heading, exact: true })).toBeVisible();
+			await expect(page).toHaveURL(/\/settings\/channels\?source=desktop$/);
+			await page.reload();
+			await waitForWsConnected(page);
+			await expect(page.getByRole("heading", { name: "Channels", exact: true })).toBeVisible();
+			await expect(page.getByRole("heading", { name: heading, exact: true })).toHaveCount(0);
+			expect(pageErrors).toEqual([]);
+		});
+	}
+
+	test("desktop handoff ignores an unknown provider", async ({ page }) => {
+		const pageErrors = await navigateAndWait(page, "/settings/channels?connect=unknown");
+		await waitForWsConnected(page);
+		await expect(page).toHaveURL(/\/settings\/channels$/);
+		await expect(page.getByRole("heading", { name: "Channels", exact: true })).toBeVisible();
+		await expect(page.getByRole("heading", { name: /^Connect / })).toHaveCount(0);
+		expect(pageErrors).toEqual([]);
+	});
+
 	test("channels add telegram token field is treated as a password", async ({ page }) => {
 		const pageErrors = watchPageErrors(page);
 		await navigateAndWait(page, "/settings/channels");
