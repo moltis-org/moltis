@@ -13,6 +13,9 @@ use {
     tokio::{io::AsyncReadExt, process::Child},
 };
 
+#[cfg(feature = "metrics")]
+use moltis_metrics::{client as metric, counter};
+
 use crate::{
     auth::AuthClient,
     endpoint::Endpoint,
@@ -133,7 +136,19 @@ impl SshTunnel {
     /// Verify a provisioned private service before handing its key to Desktop.
     /// A loopback-only setup page or auth-disabled daemon may allow anonymous
     /// requests, which is not evidence that the supplied key was accepted.
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
     pub async fn verify_gateway(target: &SshTarget, key: &secrecy::SecretString) -> Result<()> {
+        #[cfg(feature = "metrics")]
+        counter!(metric::SSH_VERIFY_ATTEMPTS_TOTAL).increment(1);
+        let result = Self::verify_gateway_inner(target, key).await;
+        #[cfg(feature = "metrics")]
+        if result.is_err() {
+            counter!(metric::SSH_VERIFY_ERRORS_TOTAL).increment(1);
+        }
+        result
+    }
+
+    async fn verify_gateway_inner(target: &SshTarget, key: &secrecy::SecretString) -> Result<()> {
         let mut tunnel = Self::open(target).await?;
         let auth = AuthClient::new(tunnel.endpoint(TlsTrust::System)?)?;
         let initial = auth.status(None).await?;
@@ -301,6 +316,16 @@ mod tests {
             .is_err()
         );
         assert!(target("studio").validate().is_ok());
+    }
+
+    #[tokio::test]
+    async fn verification_rejects_invalid_target_without_exposing_key() {
+        let key = secrecy::SecretString::new("private-test-marker".into());
+        let error = SshTunnel::verify_gateway(&target(""), &key)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidUrl(_)));
+        assert!(!error.to_string().contains("private-test-marker"));
     }
 
     #[tokio::test]

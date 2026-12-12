@@ -425,9 +425,9 @@ impl MoltisProvider {
         let request: crate::servers::SshRequest = serde_json::from_value(spec.clone())?;
         let path = crate::servers::ServerStore::default_path()
             .ok_or_else(|| anyhow::anyhow!("Desktop config directory unavailable"))?;
-        let (store, profile) = request.connect(path, keychain::store_api_key).await?;
+        let handoff = request.connect(path, keychain::store_api_key).await?;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.store = store;
+        let profile = handoff.apply(&mut guard.store)?;
         guard.reset_for_server_switch();
         guard.active = Some(profile);
         Ok(())

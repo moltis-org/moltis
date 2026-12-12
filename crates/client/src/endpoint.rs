@@ -111,6 +111,23 @@ impl Endpoint {
         url
     }
 
+    /// Build the HTTP transport shared by authentication and REST requests.
+    /// Never redirect credentials or proxy a loopback SSH forward.
+    pub fn http_client(&self, timeout: std::time::Duration) -> Result<reqwest::Client> {
+        let mut builder = reqwest::Client::builder()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none());
+        if self.is_loopback() {
+            // A forwarded gateway credential must stay inside the SSH tunnel.
+            builder = builder.no_proxy();
+        }
+        if self.is_tls() {
+            let config = crate::tls::client_config(&self.tls)?;
+            builder = builder.tls_backend_preconfigured((*config).clone());
+        }
+        Ok(builder.build()?)
+    }
+
     /// An HTTP URL under the base, e.g. `/api/auth/status`.
     #[must_use]
     pub fn http_url(&self, path: &str) -> Url {

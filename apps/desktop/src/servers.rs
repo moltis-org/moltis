@@ -37,13 +37,30 @@ enum SshLogin {
     PrivateSsh { api_key: SecretString },
 }
 
+/// The registry can advance even when credential storage fails. Install the
+/// durable snapshot before exposing the result of selecting the new server.
+#[cfg(feature = "ssh")]
+#[must_use]
+pub struct SshHandoff {
+    store: ServerStore,
+    selection: anyhow::Result<ServerProfile>,
+}
+
+#[cfg(feature = "ssh")]
+impl SshHandoff {
+    pub fn apply(self, store: &mut ServerStore) -> anyhow::Result<ServerProfile> {
+        *store = self.store;
+        self.selection
+    }
+}
+
 #[cfg(feature = "ssh")]
 impl SshRequest {
     pub async fn connect(
         self,
         path: PathBuf,
         save_key: impl FnOnce(&ServerProfile, &SecretString) -> anyhow::Result<()> + Send + 'static,
-    ) -> anyhow::Result<(ServerStore, ServerProfile)> {
+    ) -> anyhow::Result<SshHandoff> {
         use secrecy::ExposeSecret;
         let (tls, key) = match self.login {
             SshLogin::Ssh { tls } => (tls, None),
@@ -277,7 +294,7 @@ impl ServerStore {
         target: SshTarget,
         name: Option<String>,
         save_credential: impl FnOnce(&ServerProfile) -> anyhow::Result<()>,
-    ) -> anyhow::Result<(Self, ServerProfile)> {
+    ) -> anyhow::Result<SshHandoff> {
         use std::fs;
 
         target.validate()?;
@@ -347,10 +364,15 @@ impl ServerStore {
                 profile
             },
         };
-        save_credential(&profile)?;
-        store.set_last_used(&profile.id);
-        store.save()?;
-        Ok((store, profile))
+        let selection = save_credential(&profile).and_then(|()| {
+            let previous = store.file.last_used.replace(profile.id.clone());
+            if let Err(error) = store.save() {
+                store.file.last_used = previous;
+                return Err(error.into());
+            }
+            Ok(profile)
+        });
+        Ok(SshHandoff { store, selection })
     }
 
     /// Insert or replace by id. The local daemon is never stored.
@@ -563,12 +585,14 @@ mod tests {
     fn saved_forwards_stay_remote_after_reconnect_and_switch() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("servers.json");
-        let (mut store, ssh) = ServerStore::handoff_ssh(
+        let mut store = ServerStore::load(Some(path.clone()));
+        let ssh = ServerStore::handoff_ssh(
             &path,
             ssh_target(),
             Some("This computer".into()),
             |_| Ok(()),
-        )?;
+        )?
+        .apply(&mut store)?;
         let forwarded = ServerProfile::direct("This computer", endpoint("http://127.0.0.1:13131"));
         store.upsert(forwarded.clone());
         for profile in [&ssh, &forwarded, &ssh] {
@@ -593,7 +617,9 @@ mod tests {
     fn saved_profiles_cannot_claim_the_local_daemon_id() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("servers.json");
-        let (mut store, ssh) = ServerStore::handoff_ssh(&path, ssh_target(), None, |_| Ok(()))?;
+        let mut store = ServerStore::load(Some(path.clone()));
+        let ssh =
+            ServerStore::handoff_ssh(&path, ssh_target(), None, |_| Ok(()))?.apply(&mut store)?;
         let mut reserved = ssh.clone();
         reserved.id = LOCAL_ID.into();
         assert!(!reserved.is_local());
@@ -626,11 +652,54 @@ mod tests {
 
     #[cfg(feature = "ssh")]
     #[test]
+    fn failed_credential_write_survives_selection_and_retry() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("servers.json");
+        let mut store = ServerStore::load(Some(path.clone()));
+        let other = ServerProfile::direct("Existing", endpoint("https://example.com"));
+        store.upsert(other.clone());
+        store.set_last_used(LOCAL_ID);
+        store.save()?;
+
+        // A directory cannot accept a credential file. Fail after reservation
+        // without accessing the OS credential store.
+        let failed = ServerStore::handoff_ssh(&path, ssh_target(), None, |profile| {
+            std::fs::write(dir.path(), profile.keychain_url())?;
+            Ok(())
+        })?;
+        assert!(failed.apply(&mut store).is_err());
+        assert_eq!(store.last_used(), Some(LOCAL_ID));
+        let reserved = ServerStore::load(Some(path.clone())).servers()[1].clone();
+        assert_eq!(store.get(&reserved.id), Some(&reserved));
+        store.set_last_used(&other.id);
+        store.save()?;
+        assert_eq!(
+            ServerStore::load(Some(path.clone())).get(&reserved.id),
+            Some(&reserved)
+        );
+
+        let delivered = dir.path().join("address");
+        let retry = ServerStore::handoff_ssh(&path, ssh_target(), None, |profile| {
+            std::fs::write(&delivered, profile.keychain_url())?;
+            Ok(())
+        })?
+        .apply(&mut store)?;
+        assert_eq!(retry, reserved);
+        assert_eq!(std::fs::read_to_string(delivered)?, reserved.keychain_url());
+        let saved = ServerStore::load(Some(path));
+        assert_eq!(saved.last_used(), Some(reserved.id.as_str()));
+        assert_eq!(saved.servers(), &[other, reserved]);
+        Ok(())
+    }
+
+    #[cfg(feature = "ssh")]
+    #[test]
     fn competing_ssh_handoffs_reuse_the_original_keychain_entry() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("servers.json");
-        let (_, first) =
-            ServerStore::handoff_ssh(&path, ssh_target(), Some("Original".into()), |_| Ok(()))?;
+        let first =
+            ServerStore::handoff_ssh(&path, ssh_target(), Some("Original".into()), |_| Ok(()))?
+                .selection?;
         std::thread::scope(|scope| {
             let attempts: Vec<_> = (0..6)
                 .map(|_| {
@@ -645,7 +714,9 @@ mod tests {
                 })
                 .collect();
             for attempt in attempts {
-                let (store, profile) = attempt.join().unwrap().unwrap();
+                let handoff = attempt.join().unwrap().unwrap();
+                let profile = handoff.selection.unwrap();
+                let store = handoff.store;
                 assert_eq!(profile, first);
                 assert_eq!(profile.keychain_url(), first.keychain_url());
                 assert_eq!(store.servers(), std::slice::from_ref(&first));
@@ -662,8 +733,9 @@ mod tests {
     fn conflicting_ssh_settings_and_damaged_registries_are_preserved() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("servers.json");
-        let (mut store, mut profile) =
-            ServerStore::handoff_ssh(&path, ssh_target(), None, |_| Ok(()))?;
+        let mut store = ServerStore::load(Some(path.clone()));
+        let mut profile =
+            ServerStore::handoff_ssh(&path, ssh_target(), None, |_| Ok(()))?.apply(&mut store)?;
         let before = std::fs::read(&path)?;
         let different = SshTarget {
             tls: true,

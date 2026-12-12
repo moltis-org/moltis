@@ -132,7 +132,9 @@ async fn main() -> anyhow::Result<()> {
         ensure!(fs::read(&path).ok() == before);
         return Ok(());
     }
-    let (_, profile) = result?;
+    let mut store = ServerStore::load(None);
+    let profile = result?.apply(&mut store)?;
+    ensure!(store.last_used() == Some(profile.id.as_str()));
     let (service, delivered) = receive.await?;
     ensure!(service == profile.keychain_url());
     ensure!(delivered.expose_secret() == key.expose_secret());
