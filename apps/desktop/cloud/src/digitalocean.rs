@@ -49,6 +49,8 @@ impl Size {
     }
 }
 
+const API: &str = "https://api.digitalocean.com/v2";
+
 fn client() -> Result<Client, Error> {
     Ok(Client::builder()
         .timeout(Duration::from_secs(15))
@@ -56,11 +58,8 @@ fn client() -> Result<Client, Error> {
         .build()?)
 }
 
-fn request(client: &Client, token: &SecretString, path: &str) -> Result<Request, Error> {
-    Ok(client
-        .get(format!("https://api.digitalocean.com/v2/{path}"))
-        .bearer_auth(token.expose_secret())
-        .build()?)
+fn request(client: &Client, token: &SecretString, url: String) -> Result<Request, Error> {
+    Ok(client.get(url).bearer_auth(token.expose_secret()).build()?)
 }
 
 fn check_status(status: StatusCode) -> Result<(), Error> {
@@ -85,7 +84,7 @@ struct Catalog {
 }
 
 impl Catalog {
-    fn next(&mut self, client: &Client, token: &SecretString) -> Result<Request, Error> {
+    fn next(&mut self, client: &Client, token: &SecretString, api: &str) -> Result<Request, Error> {
         self.page += 1;
         if self.page > 100 {
             return Err(Error::InvalidResponse);
@@ -93,7 +92,7 @@ impl Catalog {
         request(
             client,
             token,
-            &format!("sizes?page={}&per_page=200", self.page),
+            format!("{api}/sizes?page={}&per_page=200", self.page),
         )
     }
 
@@ -114,18 +113,25 @@ impl Catalog {
 pub async fn quote(token: &SecretString, size: &str, region: &str) -> Result<Quote, Error> {
     measured!(
         "quote",
-        async {
-            let client = client()?;
-            let mut catalog = Catalog::default();
-            loop {
-                let page = fetch(&client, catalog.next(&client, token)?).await?;
-                if let Some(quote) = catalog.select(page, size, region)? {
-                    return Ok(quote);
-                }
-            }
-        }
-        .await
+        async { quote_from(&client()?, API, token, size, region).await }.await
     )
+}
+
+#[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
+async fn quote_from(
+    client: &Client,
+    api: &str,
+    token: &SecretString,
+    size: &str,
+    region: &str,
+) -> Result<Quote, Error> {
+    let mut catalog = Catalog::default();
+    loop {
+        let page = fetch(client, catalog.next(client, token, api)?).await?;
+        if let Some(quote) = catalog.select(page, size, region)? {
+            return Ok(quote);
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -203,12 +209,12 @@ pub async fn lookup(
         async {
             let client = client()?;
             let identity: AccountResponse =
-                fetch(&client, request(&client, token, "account")?).await?;
+                fetch(&client, request(&client, token, format!("{API}/account"))?).await?;
             if &identity.account.owner()? != expected {
                 return Err(Error::WrongOwner);
             }
-            let path = format!("droplets?tag_name={}&per_page=2", review.tag());
-            let matches: Matches = fetch(&client, request(&client, token, &path)?).await?;
+            let path = format!("{API}/droplets?tag_name={}&per_page=2", review.tag());
+            let matches: Matches = fetch(&client, request(&client, token, path)?).await?;
             matches.unique(review)
         }
         .await
@@ -221,7 +227,9 @@ mod tests {
 
     use {
         crate::{
-            digitalocean::{Account, Catalog, Matches, Page, check_status, client},
+            digitalocean::{
+                API, Account, Catalog, Matches, Page, check_status, client, quote_from,
+            },
             error::Error,
             review::{Owner, Quote, Review},
         },
@@ -229,6 +237,62 @@ mod tests {
         secrecy::SecretString,
         uuid::Uuid,
     };
+
+    // Serve fixed HTTP responses over a real socket, exercising reqwest's
+    // request serialization, response decoding and the complete page loop.
+    async fn lookup_pages(responses: &[(u16, &str)]) -> Result<Quote, Error> {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}/v2", listener.local_addr().unwrap());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let token = SecretString::new("fixture".into());
+        let serve = async {
+            for (index, (status, body)) in responses.iter().enumerate() {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut socket).lines();
+                let path = format!("GET /v2/sizes?page={}&per_page=200 HTTP/1.1", index + 1);
+                assert_eq!(lines.next_line().await.unwrap().unwrap(), path);
+                let mut authorized = false;
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                    authorized |= line.eq_ignore_ascii_case("authorization: Bearer fixture");
+                }
+                assert!(authorized);
+                let response = format!(
+                    "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (result, ()) = tokio::join!(quote_from(&http, &api, &token, "s", "nyc3"), serve);
+            result
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn catalog_http_follows_pages_and_rejects_failed_or_malformed_responses() {
+        let first = r#"{"meta":{"total":2},"sizes":[{"slug":"other","regions":["nyc3"],"available":true,"price_hourly":1,"price_monthly":20}]}"#;
+        let second = r#"{"meta":{"total":2},"sizes":[{"slug":"s","regions":["nyc3"],"available":true,"price_hourly":0.01,"price_monthly":6}]}"#;
+        let quote = lookup_pages(&[(200, first), (200, second)]).await.unwrap();
+        assert_eq!((quote.hourly_usd, quote.monthly_usd), (0.01, 6.0));
+        assert!(matches!(
+            lookup_pages(&[(200, first), (401, "denied")]).await,
+            Err(Error::Denied)
+        ));
+        assert!(
+            matches!(lookup_pages(&[(200, "{")]).await, Err(Error::Transport(error)) if error.is_decode())
+        );
+    }
 
     fn page(slug: &str, available: bool) -> Page {
         serde_json::from_value(serde_json::json!({
@@ -245,7 +309,7 @@ mod tests {
         let http = client().unwrap();
         let token = SecretString::new(Uuid::new_v4().to_string());
         for (number, slug) in [(1, "other"), (2, "selected")] {
-            let request = catalog.next(&http, &token).unwrap();
+            let request = catalog.next(&http, &token, API).unwrap();
             assert_eq!(request.method(), Method::GET);
             assert_eq!(
                 request.url().as_str(),
