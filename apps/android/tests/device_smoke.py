@@ -1,10 +1,12 @@
 """Exercise the Android UI on a dedicated, disposable emulator with two real TLS gateways."""
 
 import argparse
+import base64
 import json
 import os
 import re
 import secrets
+import select
 import shlex
 import shutil
 import socket
@@ -14,6 +16,7 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 from contextlib import ExitStack
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.error import URLError
 from urllib.request import Request, urlopen
@@ -21,6 +24,9 @@ from urllib.request import Request, urlopen
 PACKAGE = "org.moltis.android"
 ALERT = "A command needs your approval"
 NOTIFY = "Notify about replies and approvals while connected"
+INVITATION = "Preview pairing invitation"
+PASTE = "Paste a Moltis invitation"
+NOTICE = "Preview only. Relay enrollment is unavailable in this build."
 
 
 def prepare(root, gradle):
@@ -172,6 +178,13 @@ class Gateway:
     def revoke(self):
         self.request("/api/auth/api-keys/" + self.key_id, method="DELETE")
 
+    def grants(self):
+        req = Request(self.origin + "/api/auth/api-keys", headers={"Authorization": "Bearer " + self.admin})
+        with urlopen(req, context=self.context, timeout=10) as response:
+            keys = json.load(response)["api_keys"]
+        scopes = {key["id"]: key["scopes"] for key in keys}
+        return scopes, self.rpc("device.pair.list", {}), self.rpc("node.pair.list", {})
+
 
 class Device:
     def __init__(self, serial):
@@ -196,8 +209,8 @@ class Device:
     def shell(self, command):
         return self.adb("shell", command)
 
-    def connect(self, gateway, resources):
-        port = "tcp:" + gateway.port
+    def connect(self, port, resources):
+        port = "tcp:" + port
         self.adb("reverse", "--no-rebind", port, port)
         resources.callback(self.adb, "reverse", "--remove", port)
 
@@ -226,7 +239,7 @@ class Device:
             time.sleep(0.2)
         raise AssertionError("Unexpected Android notification state")
 
-    def wait(self, label, timeout=15, *, enabled=None, contains=False):
+    def screen(self, label, timeout=15, *, enabled=None, contains=False):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             dump = self.adb("exec-out", "uiautomator", "dump", "/dev/tty")
@@ -237,11 +250,16 @@ class Device:
                 text = view.get("text", "").casefold().replace("’", "'")
                 matches = label.casefold() in text if contains else label.casefold() == text
                 if matches and (enabled is None or (view.get("enabled") == "true") == enabled):
-                    return view
+                    return tree, view
         raise AssertionError("Timed out waiting for " + label)
 
+    def wait(self, label, timeout=15, *, enabled=None, contains=False):
+        return self.screen(label, timeout, enabled=enabled, contains=contains)[1]
+
     def tap(self, label):
-        node = self.wait(label, enabled=True)
+        self.tap_node(self.wait(label, enabled=True))
+
+    def tap_node(self, node):
         x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.get("bounds")))
         self.shell(f"input tap {(x1 + x2) // 2} {(y1 + y2) // 2}")
 
@@ -258,14 +276,145 @@ class Device:
         self.wait("main")
 
     def conversation(self, gateway):
-        self.wait(gateway.origin)
-        self.wait(gateway.seed, contains=True)
-        self.wait("Send", enabled=True)
+        tree, _ = self.screen("Send", enabled=True)
+        labels = [node.get("text", "") for node in tree.iter("node")]
+        if gateway.origin not in labels or not any(gateway.seed in label for label in labels):
+            raise AssertionError("Ready conversation did not match its server and transcript")
+
+    def profile(self):
+        files = self.shell(f"run-as {PACKAGE} ls shared_prefs").splitlines()
+        if not {"servers.xml", "credentials.xml", "navigation.xml"}.issubset(files):
+            raise AssertionError("Missing saved server state")
+        prefs = " ".join(shlex.quote("shared_prefs/" + name) for name in sorted(files))
+        if "android.permission.POST_NOTIFICATIONS: granted=false" not in self.shell(
+            "dumpsys package " + PACKAGE
+        ):
+            raise AssertionError("Expected notification permission to remain denied")
+        hashes = self.shell(f"run-as {PACKAGE} sha256sum {prefs}")
+        if len(re.findall(r"^[0-9a-f]{64} ", hashes, re.MULTILINE)) != len(files):
+            raise AssertionError("Could not verify saved server state")
+        return hashes
 
 
-def exercise(device, first, second):
+def invitation(relay, *, expired=False, invalid=False):
+    def encode(data):
+        return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+    pin = secrets.token_bytes(32)
+    expiry = datetime.now(UTC) + timedelta(minutes=-2 if expired else 2)
+    data = {
+        "v": 1,
+        "relays": [relay],
+        "route": secrets.token_urlsafe(32),
+        "secret": secrets.token_urlsafe(32),
+        "hostX25519": secrets.token_urlsafe(32),
+        "hostFingerprint": encode(pin),
+        "expiresAt": expiry.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    if invalid:
+        data["token"] = secrets.token_urlsafe(32)
+    value = "moltis-pair:" + encode(json.dumps(data, separators=(",", ":")).encode())
+    details = (
+        f"Host fingerprint from invitation\n{pin.hex(' ', 4)}\n\nRelays\n{relay}"
+        f"\n\nExpires at {data['expiresAt']}"
+    )
+    return value, details
+
+
+def check_dialog(tree, expected):
+    # Never include the accessibility dump or invitation data in failures.
+    nodes = list(tree.iter("node"))
+    labels = {node.get("text", "") for node in nodes}
+    if NOTICE not in labels or expected not in labels:
+        raise AssertionError("Missing preview-only notice or incorrect invitation details")
+    allowed = {"Pairing invitation", NOTICE, expected, PASTE, "Close", "Preview", ""}
+    if not {label.casefold() for label in labels} <= {label.casefold() for label in allowed}:
+        raise AssertionError("Unexpected text in pairing dialog")
+    return [node for node in nodes if node.get("class") == "android.widget.EditText"]
+
+
+def masked_action(device, label, length):
+    # The dialog action is enabled even while Android is processing input.
+    # Wait for every character, including the briefly echoed last one, to be masked.
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        tree, action = device.screen(label, enabled=True)
+        fields = [node for node in tree.iter("node") if node.get("class") == "android.widget.EditText"]
+        if len(fields) != 1 or fields[0].get("password") != "true":
+            raise AssertionError("Invitation input is not a password field")
+        text = fields[0].get("text", "")
+        if not re.fullmatch(r"•*[A-Za-z0-9_-]?", text) or "moltis-pair:" in ET.tostring(tree, "unicode"):
+            raise AssertionError("Invitation visible in accessibility tree")
+        if text == "•" * length:
+            return action
+    raise AssertionError(f"Masked input has {len(text)} of {length} characters")
+
+
+def check_invitation(device, relay, *, expired=False, invalid=False, cancel=False):
+    value, details = invitation(relay, expired=expired, invalid=invalid)
+    device.tap(PASTE)
+    # A single long input command can lose key events on a two-core emulator.
+    for offset in range(0, len(value), 64):
+        device.type(value[offset : offset + 64])
+    device.tap_node(masked_action(device, "Close" if cancel else "Preview", len(value)))
+    if cancel:
+        return
+    error = None
+    if invalid:
+        error = "Invalid pairing invitation."
+    elif expired:
+        error = "Invitation expired. Create a new one on the host."
+    tree, _ = device.screen(error or "Host fingerprint from invitation", contains=True)
+    fields = check_dialog(tree, error or details)
+    if error:
+        if len(fields) != 1 or fields[0].get("text") != PASTE:
+            raise AssertionError("Rejected invitation was not cleared")
+    elif fields or any(node.get("text", "").casefold() == "preview" for node in tree.iter("node")):
+        raise AssertionError("Valid preview left input or submit action available")
+
+
+def preview(device, first, second):
+    device.tap("Switch server")
+    device.wait(first.origin)
+    before = device.profile(), first.grants(), second.grants()
+    with socket.socket() as listener, ExitStack() as resources:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = str(listener.getsockname()[1])
+        device.connect(port, resources)
+        relay = "https://127.0.0.1:" + port
+        device.tap(INVITATION)
+        check_invitation(device, relay, cancel=True)
+        device.tap(INVITATION)
+        check_invitation(device, relay, invalid=True)
+        check_invitation(device, relay, expired=True)
+        check_invitation(device, relay)
+        device.tap("Close")
+        device.wait(first.origin)
+        if before != (device.profile(), first.grants(), second.grants()):
+            raise AssertionError("Preview changed saved state or gateway grants")
+        if select.select([listener], [], [], 0)[0]:
+            raise AssertionError("Preview contacted the advertised relay")
+    device.expect_alert(False)
+    print(
+        "Passed masked cancel, invalid, expired and valid offline previews. Profiles and grants unchanged.",
+        flush=True,
+    )
+    device.save(second)
+    device.tap("Switch server")
+    device.tap(first.origin)
+    device.wait("main")
+
+
+def exercise(device, first, second, *, preview_only):
     device.start()
     device.save(first)
+    preview(device, first, second)
+    if preview_only:
+        device.tap("main")
+        device.conversation(first)
+        print("Returned to saved server with the correct transcript.", flush=True)
+        return
     device.tap(NOTIFY)
     device.tap("Don't allow")
     if device.wait(NOTIFY).get("checked") != "false":
@@ -293,7 +442,8 @@ def exercise(device, first, second):
     device.expect_alert(True)
     device.tap("All sessions")
     device.tap("Switch server")
-    device.save(second)
+    device.tap(second.origin)
+    device.wait("main")
     if device.wait(NOTIFY).get("checked") != "false":
         raise AssertionError("Opt-in crossed the server boundary")
     device.tap("main")
@@ -329,16 +479,16 @@ def exercise(device, first, second):
     print("Revocation cleared the affected credential and preserved the other server.", flush=True)
 
 
-def run(root, serial):
+def run(root, serial, *, preview_only):
     device = Device(serial)
     with tempfile.TemporaryDirectory() as temp, ExitStack() as resources:
         first = Gateway(Path(temp), root, "Alpha", resources)
         second = Gateway(Path(temp), root, "Beta", resources)
-        device.connect(first, resources)
-        device.connect(second, resources)
+        device.connect(first.port, resources)
+        device.connect(second.port, resources)
         device.adb("install", root / "app/build/outputs/apk/debug/MoltisAndroid-debug.apk")
         resources.callback(device.adb, "uninstall", PACKAGE)
-        exercise(device, first, second)
+        exercise(device, first, second, preview_only=preview_only)
 
 
 if __name__ == "__main__":
@@ -347,8 +497,13 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--prepare", metavar="GRADLE")
     mode.add_argument("--serial")
+    parser.add_argument(
+        "--preview-only", action="store_true", help="Stop after checking the original transcript"
+    )
     args = parser.parse_args()
+    if args.preview_only and not args.serial:
+        parser.error("--preview-only requires --serial")
     if args.prepare:
         prepare(args.directory.resolve(), args.prepare)
     else:
-        run(args.directory.resolve(), args.serial)
+        run(args.directory.resolve(), args.serial, preview_only=args.preview_only)
