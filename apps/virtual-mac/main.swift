@@ -1,0 +1,54 @@
+import Darwin
+import Foundation
+import Virtualization
+
+let usage = """
+Usage: moltis-virtual-mac serve ABSOLUTE_PRIVATE_DIR CPUS RAM_MIB DISK_GIB [ABSOLUTE_IPSW]
+       moltis-virtual-mac status|boot|install|shutdown|poweroff ABSOLUTE_PRIVATE_DIR
+"""
+
+func enterPrivateDirectory(_ path: String) throws {
+    guard path.hasPrefix("/") else { throw HelperError(usage) }
+    let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+    guard fd >= 0 else { throw HelperError("Cannot open guest directory") }
+    defer { close(fd) }
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o077 == 0 else {
+        throw HelperError("Guest directory must be private to the current user (mode 0700)")
+    }
+    guard fchdir(fd) == 0 else { throw HelperError("Cannot enter guest directory") }
+}
+
+func run() throws {
+    let args = CommandLine.arguments
+    guard args.count >= 3 else { throw HelperError(usage) }
+    umask(0o077)
+    signal(SIGPIPE, SIG_IGN)
+    try enterPrivateDirectory(args[2])
+    if args[1] != "serve" {
+        guard args.count == 3 else { throw HelperError(usage) }
+        let data = try callSupervisor(args[1])
+        FileHandle.standardOutput.write(data + Data([10]))
+        struct Response: Decodable { let requestError: String? }
+        if try JSONDecoder().decode(Response.self, from: data).requestError != nil { exit(EXIT_FAILURE) }
+        return
+    }
+    guard (6...7).contains(args.count), let cpus = Int(args[3]),
+          let ramMiB = UInt64(args[4]), let diskGiB = UInt64(args[5]),
+          cpus > 0, ramMiB > 0, ramMiB <= UInt64.max >> 20,
+          diskGiB > 0, diskGiB <= UInt64(Int64.max) >> 30 else { throw HelperError(usage) }
+    let imagePath = args.count == 7 ? args[6] : nil
+    guard imagePath?.hasPrefix("/") != false else { throw HelperError(usage) }
+    let server = try ControlSocket()
+    let supervisor = Supervisor(root: URL(fileURLWithPath: FileManager.default.currentDirectoryPath),
+                                resources: Resources(cpus: cpus, memory: ramMiB << 20, disk: diskGiB << 30),
+                                restoreImage: imagePath.map { URL(fileURLWithPath: $0) })
+    server.listenForCommands(supervisor.handle)
+    RunLoop.main.run()
+}
+
+do { try run() }
+catch {
+    FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
+    exit(EXIT_FAILURE)
+}
