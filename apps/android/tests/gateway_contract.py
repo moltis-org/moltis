@@ -1,5 +1,6 @@
 """Compile the app's gateway client and exercise it against an isolated local Moltis."""
 import argparse
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -10,11 +11,14 @@ import socket
 import subprocess
 import tempfile
 import time
+from threading import Event, Thread
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--android-runtime", type=Path, required=True, help="Android framework runtime jar containing org.json")
+parser.add_argument("--socket-classpath", help="Resolved Android WebSocket runtime dependencies")
+parser.add_argument("--model", type=Path, help="Existing local chat GGUF for token streaming")
 args = parser.parse_args()
 tests = Path(__file__).resolve().parent
 jdk = Path(os.environ["JAVA_HOME"]) / "bin"
@@ -22,7 +26,22 @@ binary = shutil.which("moltis")
 if not binary:
     raise SystemExit("Install Moltis or add a workspace build to PATH")
 
-with tempfile.TemporaryDirectory(prefix="moltis-android-test-") as temp:
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def stop(process):
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+with tempfile.TemporaryDirectory(prefix="moltis-android-test-") as temp, ExitStack() as resources:
     root = Path(temp)
     # Reproduce the legacy on-disk history layout, which current servers also read.
     sessions = root / "data" / "sessions"
@@ -30,19 +49,62 @@ with tempfile.TemporaryDirectory(prefix="moltis-android-test-") as temp:
     (sessions / "main.jsonl").write_text(json.dumps({"role": "user", "content": "Android contract fixture"}) + "\n")
     config = root / "config"
     config.mkdir()
-    (config / "moltis.toml").write_text('[tools.exec.sandbox]\nmode = "off"\n')
-    subprocess.run([jdk / "javac", "-cp", args.android_runtime, "-d", root,
-                    tests.parent / "src/main/java/org/moltis/android/Gateway.java", tests / "GatewayContract.java"], check=True)
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
+    contents = '[tools.exec]\napproval_mode = "always"\n[tools.exec.sandbox]\nmode = "off"\n'
+    if args.model:
+        model_port = free_port()
+        log = resources.enter_context(open(root / "model.log", "w"))
+        model = subprocess.Popen(["llama-server", "--host", "127.0.0.1", "--port", str(model_port),
+                                  "-m", args.model.resolve(), "-a", "android-test", "-c", "16384", "-np", "1",
+                                  "--reasoning", "off", "-n", "64", "-t", "2", "-tb", "2", "--no-webui"],
+                                 cwd=root, env={k: os.environ[k] for k in ("HOME", "PATH", "TMPDIR") if k in os.environ}, stdout=log, stderr=log)
+        resources.callback(stop, model)
+        for _ in range(120):
+            if model.poll() is not None:
+                raise RuntimeError("Local inference process exited: " + (root / "model.log").read_text()[-1600:])
+            try:
+                with urlopen(f"http://127.0.0.1:{model_port}/health", timeout=1):
+                    break
+            except URLError:
+                time.sleep(0.25)
+        else:
+            raise RuntimeError("Local inference startup timed out")
+        contents += f"""
+[providers]
+offered = ["custom-android"]
+[providers.custom-android]
+enabled = true
+api_key = "local-test"
+base_url = "http://127.0.0.1:{model_port}/v1"
+models = ["android-test"]
+fetch_models = false
+[tools]
+registry_mode = "lazy"
+[tools.browser]
+enabled = false
+[tools.policy]
+deny = ["*"]
+"""
+        (root / "data" / ".onboarded").touch()
+        (root / "data" / "IDENTITY.md").write_text("---\nname: Android test\n---\n")
+        (root / "data" / "USER.md").write_text("---\nname: Test device\n---\n")
+    (config / "moltis.toml").write_text(contents)
+    sources = tests.parent / "src/main/java/org/moltis/android"
+    jars = [str(args.android_runtime)]
+    files = [sources / "Gateway.java", tests / "GatewayContract.java"]
+    if args.socket_classpath:
+        jars.append(args.socket_classpath)
+        files.extend([sources / "SessionSocket.java", tests / "SocketContract.java"])
+    subprocess.run([jdk / "javac", "-cp", os.pathsep.join(jars), "-d", root, *files], check=True)
+    port = free_port()
     base = f"http://127.0.0.1:{port}"
     cmd = [binary, "--config-dir", config, "--data-dir", root / "data"]
     env = {k: os.environ[k] for k in ("PATH", "TMPDIR", "MOLTIS_SHARE_DIR") if k in os.environ}
     env["MOLTIS_PASSWORD"] = secrets.token_urlsafe(32)
     with open(root / "gateway.log", "w") as log:
-        process = subprocess.Popen(cmd + ["--no-tls", "--bind", "127.0.0.1", "--port", str(port), "gateway"],
+        def start_gateway():
+            return subprocess.Popen(cmd + ["--no-tls", "--bind", "127.0.0.1", "--port", str(port), "gateway"],
                                    env=env, cwd=root, stdout=log, stderr=log)
+        process = start_gateway()
         try:
             for _ in range(100):
                 if process.poll() is not None:
@@ -63,6 +125,34 @@ with tempfile.TemporaryDirectory(prefix="moltis-android-test-") as temp:
             client = [jdk / "java", "-cp", os.pathsep.join([str(root), str(args.android_runtime)]),
                       "org.moltis.android.GatewayContract", base]
             subprocess.run(client, input=key[1] + "\n", text=True, check=True)
+            if args.socket_classpath:
+                approved = subprocess.run(cmd + ["auth", "create-api-key", "--label", "Test approvals", "--scopes",
+                                                 "operator.read,operator.write,operator.approvals"], cwd=root,
+                                          env=env, capture_output=True, text=True, check=True)
+                full = re.search(r"^\s*(mk_[\w-]+)\s*$", approved.stdout, flags=re.MULTILINE)
+                if not full:
+                    raise RuntimeError("Missing scoped approval credential")
+                marker = root / "restart"
+                finished = Event()
+                gateway = [process]
+
+                def restart_requested():
+                    while not finished.wait(0.05):
+                        if marker.exists():
+                            stop(gateway[0])
+                            gateway[0] = start_gateway()
+                            return
+
+                restarter = Thread(target=restart_requested)
+                restarter.start()
+                try:
+                    subprocess.run([jdk / "java", "-cp", os.pathsep.join([str(root), *jars]),
+                                    "org.moltis.android.SocketContract", base, marker, *(["stream"] if args.model else [])],
+                                   input=full[1] + "\n" + key[1] + "\n", text=True, check=True, timeout=235)
+                finally:
+                    finished.set()
+                    restarter.join()
+                    process = gateway[0]
             key_id = re.search(r"ID:\s*(\d+)", created.stdout)[1]
             login = Request(base + "/api/auth/login", data=json.dumps({"password": env["MOLTIS_PASSWORD"]}).encode(),
                             headers={"Content-Type": "application/json"})

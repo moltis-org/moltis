@@ -15,6 +15,9 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.net.URI;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import okhttp3.OkHttpClient;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -32,7 +35,18 @@ public final class SessionsActivity extends Activity {
     private EditText composer;
     private Button send, attach;
     private Uri selectedFile;
-    private boolean visible;
+    private boolean visible, connected, sending;
+    private String liveRun;
+    private Button stop;
+    private TextView live;
+    private LinearLayout approvals;
+    private SessionSocket socket;
+    private final OkHttpClient http = new OkHttpClient.Builder().followRedirects(false)
+            .followSslRedirects(false).retryOnConnectionFailure(false).pingInterval(15, TimeUnit.SECONDS).build();
+    private final SessionSocket.Loop loop = new SessionSocket.Loop() {
+        public void execute(Runnable action) { main.post(action); }
+        public void later(Runnable action, long delay) { main.postDelayed(action, delay); }
+    };
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -42,11 +56,20 @@ public final class SessionsActivity extends Activity {
         serverId = navigation.getString("server", null);
         if (serverId != null && servers.contains(serverId)) {
             session = navigation.getString("session." + serverId, null);
-            if (session != null) conversation(); else list();
+            if (session != null) {
+                conversation();
+                if (state != null && serverId.equals(state.getString("draftServer"))
+                        && session.equals(state.getString("draftSession"))) {
+                    composer.setText(state.getString("draftText", ""));
+                    selectedFile = state.getParcelable("draftFile");
+                    if (selectedFile != null) attach.setText("Remove attachment");
+                }
+            } else list();
         } else picker("");
     }
 
     private void screen(String title) {
+        disconnect();
         generation++;
         main.removeCallbacksAndMessages(null);
         selectedFile = null;
@@ -116,7 +139,7 @@ public final class SessionsActivity extends Activity {
                 String token = key.getText().toString().trim();
                 if (token.isEmpty()) throw new IllegalArgumentException("Enter the server API key");
                 String id = byAddress.getOrDefault(origin, UUID.randomUUID().toString());
-                secrets.save(origin, token);
+                secrets.save(id, token);
                 servers.edit().putString(id, origin).apply();
                 key.setText("");
                 select(id);
@@ -137,10 +160,11 @@ public final class SessionsActivity extends Activity {
 
     private void request(Request request, Result result, Runnable failed) {
         int owner = generation;
+        String ownerId = serverId;
         URI server = Gateway.origin(address());
         network.execute(() -> {
             try {
-                Object value = request.run(server, secrets.load(server.toString()));
+                Object value = request.run(server, secrets.load(ownerId, server.toString()));
                 main.post(() -> {
                     if (owner != generation) return;
                     try { result.show(value); } catch (Exception error) { status.setText("Unexpected gateway response"); }
@@ -149,7 +173,7 @@ public final class SessionsActivity extends Activity {
                 main.post(() -> {
                     if (owner != generation) return;
                     if (error instanceof Gateway.Unauthorized) {
-                        getSharedPreferences("credentials", MODE_PRIVATE).edit().remove(server.toString()).apply();
+                        secrets.forget(ownerId, server.toString());
                         picker(server + " • " + error.getMessage());
                     } else {
                         status.setText(error.getMessage());
@@ -192,7 +216,12 @@ public final class SessionsActivity extends Activity {
         screen(session);
         label(page, address());
         button(page, "All sessions", this::list);
-        history = label(scrolling(), "");
+        LinearLayout messages = scrolling();
+        history = label(messages, "");
+        live = label(messages, "");
+        approvals = new LinearLayout(this);
+        approvals.setOrientation(LinearLayout.VERTICAL);
+        messages.addView(approvals);
         history.setTextIsSelectable(true);
         composer = input("Message", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
         attach = button(page, "Attach file", () -> {
@@ -203,73 +232,171 @@ public final class SessionsActivity extends Activity {
         LinearLayout actions = new LinearLayout(this);
         page.addView(actions);
         send = button(actions, "Send", this::send);
-        button(actions, "Stop", () -> {
-            String selected = session;
-            request((server, token) -> Gateway.call(server, token, "chat.abort", new JSONObject().put("sessionKey", selected)),
-                    value -> status.setText(((JSONObject) value).optBoolean("aborted") ? "Stopped" : "No active turn"), () -> {});
+        stop = button(actions, "Stop", () -> {
+            if (socket != null) socket.stop((value, error) -> status.setText(error != null ? error
+                    : ((JSONObject) value).optBoolean("aborted") ? "Stopped" : "No active turn"));
         });
-        status.setText("Loading conversation…");
-        if (visible) main.post(readHistory);
+        controls();
+        if (visible) connect();
+    }
+
+    private void controls() {
+        send.setEnabled(connected && !sending);
+        stop.setEnabled(connected);
+        composer.setEnabled(!sending);
+        attach.setEnabled(!sending);
     }
 
     private void send() {
         String selected = session;
         String text = composer.getText().toString().trim();
         Uri attachment = selectedFile;
-        if (text.isEmpty() && attachment == null) return;
-        send.setEnabled(false);
-        composer.setEnabled(false);
-        attach.setEnabled(false);
-        Runnable enable = () -> { send.setEnabled(true); composer.setEnabled(true); attach.setEnabled(true); };
+        if (!connected || sending || (text.isEmpty() && attachment == null)) return;
+        SessionSocket target = socket;
+        sending = true;
+        controls();
         request((server, token) -> {
-            JSONObject params = new JSONObject().put("sessionKey", selected).put("text", text);
+            JSONObject params = SessionSocket.fields("text", text);
             if (attachment != null) Attachment.prepare(params, getContentResolver(), attachment, text, server, token, selected);
-            return Gateway.call(server, token, "chat.send", params);
-        }, value -> {
-            enable.run();
-            if (((JSONObject) value).optBoolean("rejected")) { status.setText("Message rejected"); return; }
-            composer.setText("");
-            selectedFile = null;
-            attach.setText("Attach file");
-            status.setText("Sent");
-        }, enable);
+            return params;
+        }, params -> {
+            if (socket != target) return;
+            target.send((JSONObject) params, (value, error) -> {
+                sending = false;
+                controls();
+                if (error != null) { status.setText(error); return; }
+                if (((JSONObject) value).optBoolean("rejected")) { status.setText("Message rejected"); return; }
+                composer.setText("");
+                selectedFile = null;
+                attach.setText("Attach file");
+            });
+        }, () -> { if (socket == target) { sending = false; controls(); } });
     }
 
-    private final Runnable readHistory = new Runnable() {
-        @Override public void run() {
-            if (!visible || session == null) return;
-            String selected = session;
-            request((server, token) -> Gateway.transcript((JSONArray) Gateway.call(server, token, "chat.history",
-                    new JSONObject().put("sessionKey", selected))), value -> {
-                String transcript = (String) value;
-                if (!transcript.contentEquals(history.getText())) history.setText(transcript);
-                if (status.getText().equals("Loading conversation…") || status.getText().toString().startsWith("Reconnecting: ")) status.setText("");
-                schedule(4000);
-            }, () -> {
-                status.setText("Reconnecting: " + status.getText());
-                schedule(8000);
+    private void disconnect() {
+        if (socket != null) socket.close();
+        socket = null;
+        connected = sending = false;
+        liveRun = null;
+        if (approvals != null) approvals.removeAllViews();
+    }
+
+    private void connect() {
+        if (!visible || session == null || socket != null) return;
+        status.setText("Connecting…");
+        String origin = address();
+        try {
+            socket = new SessionSocket(session, loop, new SessionSocket.Listener() {
+                public void ready() {
+                    connected = true;
+                    controls();
+                    status.setText("");
+                    main.postDelayed(checkCredential, 15000);
+                }
+                public void history(String text) { history.setText(text); }
+                public void approvals(Map<String, String> commands) {
+                    approvals.removeAllViews();
+                    SessionSocket owner = socket;
+                    commands.forEach((id, command) -> {
+                        label(approvals, command);
+                        LinearLayout choices = new LinearLayout(SessionsActivity.this);
+                        approvals.addView(choices);
+                        button(choices, "Allow once", () -> owner.resolve(id, true));
+                        button(choices, "Deny", () -> owner.resolve(id, false));
+                    });
+                }
+                public void chat(JSONObject event) { showChat(event); }
+                public void error(String message) { status.setText(message); }
+                public void disconnected(String message, boolean unauthorized, boolean retry) {
+                    generation++;
+                    connected = sending = false;
+                    liveRun = null;
+                    approvals.removeAllViews();
+                    main.removeCallbacks(checkCredential);
+                    controls();
+                    live.setText("");
+                    if (unauthorized) {
+                        secrets.forget(serverId, origin);
+                        picker(origin + " • Enter a new API key");
+                    } else if (retry) {
+                        status.setText(message + " • reconnecting");
+                    } else status.setText(message);
+                }
             });
+            socket.connect(http, Gateway.origin(origin), secrets.load(serverId, origin));
+        } catch (Exception error) {
+            disconnect();
+            controls();
+            status.setText(error.getMessage());
         }
-        private void schedule(long delay) {
-            main.removeCallbacks(this);
-            if (visible) main.postDelayed(this, delay);
+    }
+
+    // Recheck the credential on gateways that authenticate sockets only during upgrade.
+    private final Runnable checkCredential = new Runnable() {
+        public void run() {
+            if (!connected || !visible) return;
+            String selected = session;
+            SessionSocket owner = socket;
+            request((server, token) -> Gateway.call(server, token, "chat.peek", SessionSocket.fields("sessionKey", selected)),
+                    value -> { if (socket == owner) main.postDelayed(this, 15000); },
+                    () -> { if (socket == owner) main.postDelayed(this, 15000); });
         }
     };
+
+    private void showChat(JSONObject event) {
+        String run = event.optString("runId");
+        switch (event.optString("state")) {
+            case "thinking":
+                liveRun = run;
+                live.setText("");
+                break;
+            case "delta":
+                if (liveRun != null && !liveRun.equals(run)) break;
+                liveRun = run;
+                live.append(event.optString("text"));
+                break;
+            case "error":
+                JSONObject error = event.optJSONObject("error");
+                status.setText(error == null ? "Chat failed" : error.optString("message", "Chat failed"));
+                // A failed run is terminal too.
+            case "aborted": case "final":
+                if (liveRun == null || liveRun.equals(run)) { liveRun = null; live.setText(""); }
+                break;
+        }
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        if (session == null || composer == null) return;
+        state.putString("draftServer", serverId);
+        state.putString("draftSession", session);
+        state.putString("draftText", composer.getText().toString());
+        state.putParcelable("draftFile", selectedFile);
+    }
 
     @Override protected void onStart() {
         super.onStart();
         visible = true;
-        if (session != null) main.post(readHistory);
+        if (session != null) connect();
     }
     @Override protected void onStop() {
         visible = false;
-        main.removeCallbacks(readHistory);
+        if (session != null) {
+            generation++;
+            main.removeCallbacksAndMessages(null);
+            disconnect();
+            controls();
+            live.setText("");
+        }
         super.onStop();
     }
     @Override protected void onDestroy() {
         generation++;
+        disconnect();
         main.removeCallbacksAndMessages(null);
         network.shutdownNow();
+        http.dispatcher().executorService().shutdown();
+        http.connectionPool().evictAll();
         super.onDestroy();
     }
     @Override public void onBackPressed() {

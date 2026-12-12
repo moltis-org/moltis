@@ -120,7 +120,7 @@ Verify releases with `gh attestation verify <artifact> -R moltis-org/moltis` or 
 
 ## Features
 
-- **Android sessions**. A native client for saved HTTPS servers, conversation history, file attachments, and stopping a turn. [Android setup](docs/src/android.md)
+- **Android sessions**. A native client for saved HTTPS servers, streaming chat, file attachments, session-scoped execution approvals, and reconnect. [Android setup](docs/src/android.md)
 
 - **Reasoning Defaults** - Configurable default thinking effort for model-less and new main sessions, with explicit per-session Off or level overrides
 - **AI Gateway** — Multi-provider LLM support (OpenAI Codex, GitHub Copilot, Local), streaming responses, agent loop with sub-agent delegation, session modes, parallel tool execution

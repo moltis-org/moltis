@@ -31,22 +31,34 @@ final class ServerStore {
         return generator.generateKey();
     }
 
-    void save(String origin, String token) throws Exception {
+    synchronized void save(String id, String token) throws Exception {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE, key());
-        cipher.updateAAD(origin.getBytes(StandardCharsets.UTF_8));
+        cipher.updateAAD(id.getBytes(StandardCharsets.UTF_8));
         byte[] encrypted = cipher.doFinal(token.getBytes(StandardCharsets.UTF_8));
-        preferences.edit().putString(origin, Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP)
+        preferences.edit().putString(id, Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP)
                 + "." + Base64.encodeToString(encrypted, Base64.NO_WRAP)).apply();
     }
 
-    String load(String origin) throws Exception {
-        String stored = preferences.getString(origin, "");
+    synchronized String load(String id, String legacyOrigin) throws Exception {
+        if (!preferences.contains(id) && preferences.contains(legacyOrigin)) {
+            save(id, decrypt(legacyOrigin));
+            preferences.edit().remove(legacyOrigin).apply();
+        }
+        return decrypt(id);
+    }
+
+    synchronized void forget(String id, String origin) {
+        preferences.edit().remove(id).remove(origin).apply();
+    }
+
+    private String decrypt(String id) throws Exception {
+        String stored = preferences.getString(id, "");
         String[] parts = stored.split("\\.", 2);
         if (parts.length != 2) throw new IllegalStateException("Enter the API key again");
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.DECRYPT_MODE, key(), new GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP)));
-        cipher.updateAAD(origin.getBytes(StandardCharsets.UTF_8));
+        cipher.updateAAD(id.getBytes(StandardCharsets.UTF_8));
         return new String(cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), StandardCharsets.UTF_8);
     }
 }
