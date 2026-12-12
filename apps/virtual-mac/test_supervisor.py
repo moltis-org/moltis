@@ -11,7 +11,8 @@ import tempfile
 import time
 import unittest
 
-from test_boot import cloned_guest
+# SwiftPM treats Python bytecode beside the Swift sources as an unhandled file.
+sys.dont_write_bytecode = True
 
 HELPER = str(Path(sys.argv.pop(1)).resolve())
 
@@ -72,6 +73,8 @@ print(subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=subprocess
             self.assertEqual(partial.recv(1), b"")
 
     def test_clone_is_private_and_beside_base(self):
+        from test_boot import cloned_guest
+
         base = self.root / "base"
         base.mkdir()
         for name in ("hardware.bin", "auxiliary.bin", "disk.img"):
