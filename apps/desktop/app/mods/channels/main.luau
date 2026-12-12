@@ -169,6 +169,12 @@ local function sender_rpc(state: State, method: string, params: any): any
 	})
 end
 
+local function close_senders(state: State)
+	state.senders_channel = nil
+	state.senders = {}
+	state.senders_loading = false
+end
+
 local function reset_fields(state: State)
 	state.form_revision += 1
 	state.manager_username = nil
@@ -294,12 +300,13 @@ return mod {
 			state.form_account_id = ch.account_id or "default"
 			reset_fields(state)
 			state.error = nil
-		elseif msg == "cancel-form" or msg == "choose-server" then
+		elseif msg == "cancel-form" or msg == "choose-server" or msg == "leave-workspace" then
 			reset_fields(state)
 			state.show_form = false
 			state.editing = false
 			state.saving = false
 			state.error = nil
+			if msg ~= "cancel-form" then close_senders(state) end
 			if msg == "choose-server" then
 				return state, { { to = "settings-window", msg = { page = "servers" } } }
 			end
@@ -368,9 +375,7 @@ return mod {
 			state.notice = nil
 			return state, { sender_rpc(state, "channels.senders.list", msg.open_senders) }
 		elseif msg == "close-senders" then
-			state.senders_channel = nil
-			state.senders = {}
-			state.senders_loading = false
+			close_senders(state)
 		elseif type(msg) == "table" and (msg.approve_sender or msg.deny_sender) and state.senders_channel then
 			if msg.sender_request ~= state.sender_request or state.senders_loading then return state end
 			local method = if msg.approve_sender then "channels.senders.approve" else "channels.senders.deny"

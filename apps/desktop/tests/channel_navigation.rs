@@ -39,9 +39,7 @@ fn click(workspace: &mut Workspace, label: &str) -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
-#[test]
-fn changing_destination_clears_private_drafts_and_rejects_delayed_edits()
--> Result<(), Box<dyn std::error::Error>> {
+fn bundled_roots() -> Result<Roots, Box<dyn std::error::Error>> {
     // The server chooser routes through settings-window, which uses the bundled toolbox.
     let check = Command::new(env!("CARGO_BIN_EXE_moltis-desktop"))
         .args(["--no-user", "--check"])
@@ -57,6 +55,129 @@ fn changing_destination_clears_private_drafts_and_rejects_delayed_edits()
         path: Path::new(env!("CARGO_MANIFEST_DIR")).join("app"),
         keep: vec![],
     });
+    Ok(roots)
+}
+
+#[test]
+fn leaving_channels_invalidates_the_rendered_save_action() -> Result<(), Box<dyn std::error::Error>>
+{
+    let roots = bundled_roots()?;
+    let refresh = |ws: &mut Workspace| connect(ws, "Laptop", "http://localhost:13131", 4);
+    let page = |ws: &mut Workspace, name: &str| {
+        ws.send("sidebar", "shell", Data::map([("page", name.into())]));
+    };
+    let open = |ws: &mut Workspace| -> Result<(), Box<dyn std::error::Error>> {
+        page(ws, "channels");
+        click(ws, "Add to Laptop")?;
+        ws.send(
+            "channels",
+            "channels",
+            Data::map([("msg", "account-id".into()), ("value", "same".into())]),
+        );
+        Ok(())
+    };
+    for destination in [
+        "providers",
+        "servers",
+        "chat",
+        "terminal",
+        "new-chat",
+        "focus-search",
+    ] {
+        let mut workspace = Workspace::open(roots.clone(), false);
+        refresh(&mut workspace);
+        open(&mut workspace)?;
+        let marker = uuid::Uuid::new_v4().to_string();
+        let token = channel_input::private_change(&workspace, "token", &marker)?;
+        let json = format!(r#"{{"key":"{marker}"}}"#);
+        let advanced = channel_input::private_change(&workspace, "advanced-json", &json)?;
+        for edit in [&token, &advanced] {
+            workspace.send("channels", "channels", edit.clone());
+        }
+        let Acting::Send { owner, action } = channel_action(&workspace, "Save Channel")? else {
+            return Err("missing save action".into());
+        };
+        workspace.take_outbox();
+        match destination {
+            "new-chat" | "focus-search" => workspace.send("shell", "shell", destination.into()),
+            "servers" => workspace.send(
+                "settings-window",
+                "settings-window",
+                Data::map([("page", destination.into())]),
+            ),
+            _ => page(&mut workspace, destination),
+        }
+        if destination == "providers" {
+            workspace.send(
+                "moltis",
+                "providers",
+                Data::map([("reply", "pr-saved".into()), ("ok", true.into())]),
+            );
+            refresh(&mut workspace);
+        }
+        let state = workspace
+            .slot("channels")
+            .and_then(|s| s.state())
+            .ok_or("missing draft")??;
+        assert!(
+            state
+                .get("form_fields")
+                .and_then(|f| f.get("token"))
+                .is_none(),
+            "retained token on {destination}"
+        );
+        assert_eq!(
+            state.get("advanced_json").and_then(Data::as_str),
+            Some(""),
+            "{destination}"
+        );
+        workspace.dispatch(&owner, &action);
+        assert!(
+            !workspace.take_outbox().iter().any(|(_, _, msg)| {
+                msg.get("rpc").and_then(Data::as_str) == Some("channels.add")
+            }),
+            "stale save on {destination}"
+        );
+
+        // The same account on the same gateway must still get a fresh editor.
+        open(&mut workspace)?;
+        let fresh = uuid::Uuid::new_v4().to_string();
+        let current = channel_input::private_change(&workspace, "token", &fresh)?;
+        workspace.send("channels", "channels", current);
+        workspace.send("channels", "channels", token);
+        workspace.send("channels", "channels", advanced);
+        workspace.take_outbox();
+        workspace.dispatch(&owner, &action);
+        assert!(workspace.take_outbox().is_empty());
+        refresh(&mut workspace);
+        click(&mut workspace, "Save Channel")?;
+        let outbox = workspace.take_outbox();
+        let [(_, _, save)] = outbox.as_slice() else {
+            return Err("expected one current save".into());
+        };
+        assert_eq!(save.get("rpc").and_then(Data::as_str), Some("channels.add"));
+        assert_eq!(save.get("expected_generation"), Some(&Data::Integer(4)));
+        assert!(
+            save.get("params")
+                .and_then(|p| p.get("config"))
+                .and_then(|c| c.get("token"))
+                .and_then(Data::as_str)
+                == Some(fresh.as_str())
+        );
+        assert!(
+            save.get("json_field")
+                .and_then(|f| f.get("text"))
+                .and_then(Data::as_str)
+                == Some("")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn changing_destination_clears_private_drafts_and_rejects_delayed_edits()
+-> Result<(), Box<dyn std::error::Error>> {
+    let roots = bundled_roots()?;
     let local = "http://localhost:13131";
     for transition in [
         "account",
@@ -299,7 +420,22 @@ fn sender_approval_stays_with_the_open_account() -> Result<(), Box<dyn std::erro
     let remote = open(&mut workspace, "first", 5)?;
     deliver(&mut workspace, first, "101");
     assert_loading(&workspace)?;
+    deliver(&mut workspace, remote.clone(), "404");
+    let Acting::Send { owner, action } = channel_action(&workspace, "Approve")? else {
+        return Err("missing remote approval action".into());
+    };
+    workspace.send("settings-window", "channels", "leave-workspace".into());
     deliver(&mut workspace, remote, "404");
+    workspace.dispatch(&owner, &action);
+    assert!(workspace.take_outbox().is_empty());
+    let state = workspace
+        .slot("channels")
+        .and_then(|s| s.state())
+        .ok_or("missing channels")??;
+    assert!(state.get("senders_channel").is_none());
+    assert!(!format!("{state:?}").contains("123456"));
+    let reopened = open(&mut workspace, "first", 5)?;
+    deliver(&mut workspace, reopened, "404");
     click(&mut workspace, "Deny / Revoke")?;
     assert!(workspace.take_outbox().iter().any(|(_, _, req)| {
         req.get("rpc").and_then(Data::as_str) == Some("channels.senders.deny")

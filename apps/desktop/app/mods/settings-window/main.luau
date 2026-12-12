@@ -53,11 +53,15 @@ return mod {
 		for _, group in groups do
 			for _, item in group.items do
 				if item.id == page then
+					local effects = {}
+					if state.page == "channels" and page ~= "channels" then
+						table.insert(effects, { to = "channels", msg = "leave-workspace" })
+					end
 					state.page = page
 					if page ~= "servers" then
-						return state, { { to = page, msg = "load" } }
+						table.insert(effects, { to = page, msg = "load" })
 					end
-					return state
+					return state, effects
 				end
 			end
 		end
