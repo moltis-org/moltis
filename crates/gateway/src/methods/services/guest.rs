@@ -111,7 +111,10 @@ pub(crate) fn register(reg: &mut MethodRegistry) {
     }
 }
 
-#[tracing::instrument(name = "guest.selected_session", skip_all)]
+#[cfg_attr(
+    feature = "tracing",
+    tracing::instrument(name = "guest.selected_session", skip_all)
+)]
 async fn selected_session(
     state: &crate::state::GatewayState,
     connection: &str,
@@ -153,7 +156,10 @@ fn helper_path() -> Result<PathBuf, ErrorShape> {
         .map_err(|err| ErrorShape::new(error_codes::UNAVAILABLE, err.to_string()))
 }
 
-#[tracing::instrument(name = "guest.dispatch", skip_all)]
+#[cfg_attr(
+    feature = "tracing",
+    tracing::instrument(name = "guest.dispatch", skip_all)
+)]
 async fn dispatch(ctx: MethodContext, action: Action) -> MethodResult {
     let session = selected_session(&ctx.state, &ctx.client_conn_id).await?;
     let params = Params::for_session(ctx.params, &session)?;
@@ -176,7 +182,10 @@ fn guest_dir(data: &Path, session: &str) -> PathBuf {
         .join(format!("{:x}", Sha256::digest(session.as_bytes())))
 }
 
-#[tracing::instrument(name = "guest.stopped_status", skip_all)]
+#[cfg_attr(
+    feature = "tracing",
+    tracing::instrument(name = "guest.stopped_status", skip_all)
+)]
 async fn stopped_status(
     helper: &Path,
     data: &Path,
@@ -195,7 +204,10 @@ async fn stopped_status(
 // A terminated helper can leave its socket behind. The supervisor owns an
 // exclusive flock for its lifetime, including during startup. A successful
 // shared probe means no supervisor currently owns this directory.
-#[tracing::instrument(name = "guest.supervisor_absent", skip_all)]
+#[cfg_attr(
+    feature = "tracing",
+    tracing::instrument(name = "guest.supervisor_absent", skip_all)
+)]
 async fn supervisor_absent(dir: &Path) -> Result<bool> {
     let lock = match tokio::fs::File::open(dir.join("supervisor.lock")).await {
         Ok(file) => file.into_std().await,
@@ -211,7 +223,10 @@ async fn supervisor_absent(dir: &Path) -> Result<bool> {
     }
 }
 
-#[tracing::instrument(name = "guest.control", skip_all)]
+#[cfg_attr(
+    feature = "tracing",
+    tracing::instrument(name = "guest.control", skip_all)
+)]
 async fn control(
     helper: &Path,
     data: &Path,
@@ -261,7 +276,10 @@ async fn control(
     .await
 }
 
-#[tracing::instrument(name = "guest.verify_helper", skip_all)]
+#[cfg_attr(
+    feature = "tracing",
+    tracing::instrument(name = "guest.verify_helper", skip_all)
+)]
 async fn verify_helper(helper: &Path) -> Result<()> {
     let verified = Command::new("/usr/bin/codesign")
         .args([
@@ -279,7 +297,10 @@ async fn verify_helper(helper: &Path) -> Result<()> {
     Ok(())
 }
 
-#[tracing::instrument(name = "guest.start", skip_all)]
+#[cfg_attr(
+    feature = "tracing",
+    tracing::instrument(name = "guest.start", skip_all)
+)]
 async fn start(helper: &Path, data: &Path, dir: &Path, status: &Request<'_>) -> Result<()> {
     tokio::fs::DirBuilder::new()
         .recursive(true)
@@ -309,7 +330,7 @@ async fn start(helper: &Path, data: &Path, dir: &Path, status: &Request<'_>) -> 
     bail!("Virtual Mac supervisor did not become ready")
 }
 
-#[tracing::instrument(name = "guest.rpc", skip_all)]
+#[cfg_attr(feature = "tracing", tracing::instrument(name = "guest.rpc", skip_all))]
 async fn rpc(helper: &Path, dir: &Path, request: &Request<'_>) -> Result<Value> {
     let bytes = serde_json::to_vec(request)?;
     ensure!(bytes.len() <= 65536, "Guest request exceeds 64 KiB");

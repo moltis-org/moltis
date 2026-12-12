@@ -87,6 +87,61 @@ fn daemon_buttons_require_and_bind_the_active_local_profile() -> Result<(), Stri
     check(snapshot(5, &local), true)
 }
 
+fn key_change(workspace: &Workspace, value: &str) -> Result<Data, String> {
+    let state = workspace
+        .slot("servers")
+        .and_then(|slot| slot.state())
+        .ok_or("missing servers state")?
+        .map_err(|e| e.to_string())?;
+    let serial = state
+        .get("key_serial")
+        .cloned()
+        .ok_or("missing key serial")?;
+    Ok(Data::map([
+        ("msg", "gateway-key".into()),
+        ("key_serial", serial),
+        ("value", value.into()),
+    ]))
+}
+
+#[test]
+fn leaving_servers_invalidates_unsent_key_and_delayed_edits() -> Result<(), String> {
+    let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("app");
+    let mut workspace = Workspace::open(Roots::new([app]), false);
+    workspace.set_host("moltis", Data::map([("supports_ssh", true.into())]));
+    workspace.send(
+        "servers",
+        "servers",
+        Data::map([("kind", "private_ssh".into())]),
+    );
+    let marker = uuid::Uuid::new_v4().to_string();
+    let edit = key_change(&workspace, &marker)?;
+    workspace.send("servers", "servers", edit.clone());
+    let check = |workspace: &Workspace, empty: bool| -> Result<(), String> {
+        let state = workspace
+            .slot("servers")
+            .and_then(|slot| slot.state())
+            .ok_or("missing state")?
+            .map_err(|e| e.to_string())?;
+        assert!(
+            state.get("gateway_key").and_then(Data::as_str)
+                == Some(if empty {
+                    ""
+                } else {
+                    &marker
+                })
+        );
+        Ok(())
+    };
+    check(&workspace, false)?;
+    workspace.send("servers", "servers", "leave-workspace".into());
+    check(&workspace, true)?;
+    workspace.send("servers", "servers", edit);
+    check(&workspace, true)?;
+    workspace.send("servers", "servers", key_change(&workspace, &marker)?);
+    check(&workspace, false)
+}
+
 #[test]
 fn ssh_draft_survives_refresh_but_clears_on_external_switch() -> Result<(), String> {
     let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("app");
@@ -126,14 +181,7 @@ fn ssh_draft_survives_refresh_but_clears_on_external_switch() -> Result<(), Stri
     for (generation, id, next_generation, next_id) in
         [(1, "first", 2, "first"), (2, "first", 2, "second")]
     {
-        workspace.send(
-            "servers",
-            "servers",
-            Data::map([
-                ("msg", "gateway-key".into()),
-                ("value", marker.as_str().into()),
-            ]),
-        );
+        workspace.send("servers", "servers", key_change(&workspace, &marker)?);
         workspace.set_host("moltis", snapshot(generation, id, false));
         check(&workspace, &marker)?;
         workspace.set_host("moltis", snapshot(next_generation, next_id, true));
@@ -154,11 +202,13 @@ fn private_gateway_sends_one_explicit_request_and_clears_the_key() -> Result<(),
         |field: &str, value: &str| Data::map([("msg", field.into()), ("value", value.into())]);
     send(&mut workspace, change("destination", "studio"));
     let token = uuid::Uuid::new_v4().to_string();
-    send(&mut workspace, change("gateway-key", &token));
+    let edit = key_change(&workspace, &token)?;
+    send(&mut workspace, edit);
     send(&mut workspace, change("destination", "other"));
     send(&mut workspace, "add-server".into());
     assert!(workspace.take_outbox().is_empty());
-    send(&mut workspace, change("gateway-key", &token));
+    let edit = key_change(&workspace, &token)?;
+    send(&mut workspace, edit);
     let live = |_: &str, id: &str| (id == "srv-gateway-key").then(|| token.clone());
     let view = workspace.view_tree("servers", &|_| true, &live)?;
     assert!(

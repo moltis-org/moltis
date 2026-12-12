@@ -29,6 +29,7 @@ type State = {
 	url: string,
 	destination: string,
 	gateway_key: string,
+	key_serial: number,
 	adding: boolean,
 	remote_port: string,
 	tls: boolean,
@@ -38,6 +39,11 @@ type State = {
 
 local function context(state: State): any
 	return { generation = state.generation, server_id = state.active_id, data_epoch = state.data_epoch, connected = state.connected }
+end
+
+local function clear_gateway_key(state: State)
+	state.key_serial += 1
+	state.gateway_key = ""
 end
 
 local function reset_cloud(state: State)
@@ -91,6 +97,7 @@ return mod {
 			url = "https://",
 			destination = "",
 			gateway_key = "",
+			key_serial = 0,
 			adding = false,
 			remote_port = "18789",
 			tls = true,
@@ -100,6 +107,7 @@ return mod {
 
 	update = function(state: State, msg: any)
 		if msg == "leave-workspace" then
+			clear_gateway_key(state)
 			if not state.cloud_open and not state.cloud_error then return state end
 			msg = { cloud_action = "cancel", serial = state.cloud_serial }
 		end
@@ -109,7 +117,7 @@ return mod {
 			local connected = msg.value and msg.value.connected == true
 			local epoch = msg.value and msg.value.data_epoch
 			if generation ~= state.generation or active_id ~= state.active_id then
-				state.gateway_key = ""
+				clear_gateway_key(state)
 			end
 			if generation ~= state.generation or active_id ~= state.active_id
 				or connected ~= state.connected or epoch ~= state.data_epoch then
@@ -189,7 +197,7 @@ return mod {
 			elseif msg.msg == "cloud-region" then state.cloud_region = msg.value or "" end
 		elseif type(msg) == "table" and msg.kind then
 			if state.adding then return state end
-			state.gateway_key = ""
+			clear_gateway_key(state)
 			if msg.kind == "private_ssh" then
 				state.remote_port = "13131"
 			elseif state.kind == "private_ssh" then
@@ -202,12 +210,14 @@ return mod {
 		elseif type(msg) == "table" and msg.msg == "url" then
 			state.url = msg.value or ""
 		elseif type(msg) == "table" and msg.msg == "destination" then
-			if state.destination ~= msg.value then state.gateway_key = "" end
+			if state.destination ~= msg.value then clear_gateway_key(state) end
 			state.destination = msg.value or ""
 		elseif type(msg) == "table" and msg.msg == "gateway-key" then
-			state.gateway_key = msg.value or ""
+			if msg.key_serial == state.key_serial and state.kind == "private_ssh" and not state.adding then
+				state.gateway_key = msg.value or ""
+			end
 		elseif type(msg) == "table" and msg.msg == "remote_port" then
-			if state.remote_port ~= msg.value then state.gateway_key = "" end
+			if state.remote_port ~= msg.value then clear_gateway_key(state) end
 			state.remote_port = msg.value or ""
 		elseif msg == "toggle-tls" then
 			state.tls = not state.tls
@@ -228,7 +238,7 @@ return mod {
 				if state.kind == "private_ssh" then
 					if state.gateway_key == "" or state.destination == "" then return state end
 					payload.api_key = state.gateway_key
-					state.gateway_key = ""
+					clear_gateway_key(state)
 				else
 					payload.tls = state.tls
 				end
@@ -236,7 +246,7 @@ return mod {
 			state.adding = true
 			return state, { { to = "provider:moltis", msg = { add_server = payload, id = "add-server" } } }
 		elseif type(msg) == "table" and msg.connect_server then
-			state.gateway_key = ""
+			clear_gateway_key(state)
 			state.cloud_token = ""
 			state.server_error = nil
 			return state, {
@@ -253,7 +263,7 @@ return mod {
 			end
 		elseif type(msg) == "table" and msg.connect_nearby then
 			if state.adding then return state end
-			state.gateway_key = ""
+			clear_gateway_key(state)
 			state.cloud_token = ""
 			state.adding = true
 			return state, {
@@ -267,7 +277,7 @@ return mod {
 			}
 		elseif type(msg) == "table" and msg.reply == "add-server" then
 			state.adding = false
-			state.gateway_key = ""
+			clear_gateway_key(state)
 			if msg.ok then
 				state.name = ""
 				state.url = "https://"
@@ -601,7 +611,7 @@ return mod {
 					state.kind == "private_ssh" and ui.column {
 						gap = "small",
 						ui.text { "For a configured Moltis gateway serving HTTP on remote loopback. Desktop verifies your Moltis API key over SSH before saving it in the keychain.", wrap = true },
-						ui.input { secret = true, value = if state.gateway_key == "" then "" else nil, change = "gateway-key", placeholder = "Moltis API key (mk_…)" },
+						ui.input { secret = true, value = if state.gateway_key == "" then "" else nil, change = { msg = "gateway-key", key_serial = state.key_serial }, placeholder = "Moltis API key (mk_…)" },
 					},
 				},
 				state.error and ui.column {

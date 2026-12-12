@@ -8,6 +8,7 @@ final class ChatStore: ObservableObject {
     @Published var activeToolCalls: [ToolCallInfo] = []
     @Published private(set) var currentSessionKey: String = "main"
     @Published private(set) var sessionReady = false
+    @Published private(set) var historyIncomplete = false
     private(set) var selectionRevision = UUID()
     var selection: SavedSessionSelection?
     @Published var draftMessage = ""
@@ -112,6 +113,7 @@ final class ChatStore: ObservableObject {
         restoringEvents = nil
         sending = false
         sessionReady = false
+        historyIncomplete = false
         // The terminal event may never arrive, even if we rejoin this session.
         liveActivityManager.dismiss()
         resetReply()
@@ -160,6 +162,7 @@ extension ChatStore {
         case .aborted:
             finishReply(success: false)
         case .sessionCleared:
+            historyIncomplete = false
             messages.removeAll()
             finishReply(success: false)
         default:
@@ -299,6 +302,7 @@ extension ChatStore {
         restoringEvents = []
         sending = false
         sessionReady = false
+        historyIncomplete = false
         if currentSessionKey != key {
             liveActivityManager.dismiss()
             draftMessage = ""
@@ -310,6 +314,10 @@ extension ChatStore {
         currentSessionKey = key
         peekResult = nil
         resetReply()
+    }
+
+    static func needsFullHistory(_ result: [String: Any]) -> Bool {
+        result["historyTruncated"] as? Bool == true || (result["historyDroppedCount"] as? Int ?? 0) > 0
     }
 
     func switchSession(key: String) async {
@@ -324,7 +332,21 @@ extension ChatStore {
                   let history = result["history"] as? [[String: Any]] else {
                 throw AuthError.serverError(0, "Missing session history")
             }
-            installHistory(history, replying: result["replying"] as? Bool == true,
+            var restored = history
+            if Self.needsFullHistory(result) {
+                // Show the snapshot immediately. Keep buffering events until the full read settles.
+                messages = history.compactMap(ChatMessage.init(history:))
+                let full = try? await wsClient.send(
+                    method: "chat.history", params: ["sessionKey": AnyCodable(key)]
+                )
+                guard revision == selectionRevision else { return }
+                if let rows = full?.payload?.value as? [[String: Any]] {
+                    restored = rows
+                } else {
+                    historyIncomplete = true
+                }
+            }
+            installHistory(restored, replying: result["replying"] as? Bool == true,
                            thinkingText: result["thinkingText"] as? String)
             let entry = result["entry"] as? [String: Any]
             connectionStore?.modelStore.restoreSession(key: key, model: entry?["model"] as? String)

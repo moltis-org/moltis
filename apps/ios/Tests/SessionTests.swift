@@ -98,6 +98,29 @@ final class SessionTests: XCTestCase {
         XCTAssertFalse(chat.isStreaming)
     }
 
+    func testOnlyOmittedHistoryRequiresASecondRead() {
+        XCTAssertFalse(ChatStore.needsFullHistory([:]))
+        XCTAssertFalse(ChatStore.needsFullHistory(["historyTruncated": false, "historyDroppedCount": 0]))
+        XCTAssertTrue(ChatStore.needsFullHistory(["historyTruncated": true]))
+        XCTAssertTrue(ChatStore.needsFullHistory(["historyDroppedCount": 10]))
+    }
+
+    func testFullHistoryReplacesSnapshotAndReplaysInFlightEventsOnce() throws {
+        let connection = ConnectionStore()
+        let chat = connection.chatStore
+        chat.beginSessionRestore(key: "main")
+        chat.messages = [ChatMessage(role: .user, text: "recent")]
+        let event = #"{"sessionKey":"main","state":"final","runId":"r1","text":"reply"}"#
+        chat.handleChatEvent(try JSONDecoder().decode(ChatEventPayload.self, from: Data(event.utf8)))
+        chat.installHistory([
+            ["role": "user", "content": "older"],
+            ["role": "user", "content": "recent"],
+            ["role": "assistant", "content": "reply", "run_id": "r1"]
+        ], replying: true, thinkingText: nil)
+        XCTAssertEqual(chat.messages.map(\.text), ["older", "recent", "reply"])
+        XCTAssertFalse(chat.isStreaming)
+    }
+
     func testFinalDuringRestoreWinsOverStaleReplyingAndDeduplicatesHistory() throws {
         for persisted in [false, true] {
             let connection = ConnectionStore()

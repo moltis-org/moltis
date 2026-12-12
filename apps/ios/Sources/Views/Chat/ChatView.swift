@@ -293,6 +293,12 @@ extension ChatView {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 12) {
+                    if chatStore.historyIncomplete {
+                        Button("Retry loading earlier messages") {
+                            Task { await chatStore.switchSession(key: chatStore.currentSessionKey) }
+                        }
+                        .disabled(!chatStore.sessionReady || chatStore.sending || chatStore.isStreaming)
+                    }
                     ForEach(chatStore.messages) { message in
                         MessageBubble(
                             message: message,
