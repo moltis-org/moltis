@@ -13,7 +13,73 @@ use {
 };
 
 #[cfg(feature = "ssh")]
-use moltis_client::ssh::SshTarget;
+use moltis_client::{
+    SecretString,
+    ssh::{SshTarget, SshTunnel},
+};
+
+#[cfg(feature = "ssh")]
+#[derive(Deserialize)]
+pub struct SshRequest {
+    name: Option<String>,
+    destination: String,
+    remote_port: u16,
+    ssh_port: Option<u16>,
+    #[serde(flatten)]
+    login: SshLogin,
+}
+
+#[cfg(feature = "ssh")]
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum SshLogin {
+    Ssh { tls: bool },
+    PrivateSsh { api_key: SecretString },
+}
+
+#[cfg(feature = "ssh")]
+impl SshRequest {
+    pub async fn connect(
+        self,
+        path: PathBuf,
+        save_key: impl FnOnce(&ServerProfile, &SecretString) -> anyhow::Result<()> + Send + 'static,
+    ) -> anyhow::Result<(ServerStore, ServerProfile)> {
+        use secrecy::ExposeSecret;
+        let (tls, key) = match self.login {
+            SshLogin::Ssh { tls } => (tls, None),
+            SshLogin::PrivateSsh { api_key } => {
+                let trimmed = api_key.expose_secret().trim();
+                anyhow::ensure!(!trimmed.is_empty(), "Enter a Moltis API key.");
+                (false, Some(SecretString::new(trimmed.to_owned())))
+            },
+        };
+        let target = SshTarget {
+            destination: self.destination.trim().to_owned(),
+            remote_port: self.remote_port,
+            ssh_port: self.ssh_port,
+            identity_file: None,
+            tls,
+        };
+        if let Some(key) = &key {
+            SshTunnel::verify_gateway(&target, key).await?;
+        } else {
+            SshTunnel::open(&target).await?.close().await;
+        }
+        let name = self
+            .name
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        tokio::task::spawn_blocking(move || {
+            ServerStore::handoff_ssh(&path, target, name, |profile| {
+                if let Some(key) = key {
+                    save_key(profile, &key)?;
+                }
+                Ok(())
+            })
+        })
+        .await?
+    }
+}
 
 /// Id of the daemon configured on this machine (never saved to disk).
 pub const LOCAL_ID: &str = "local";
@@ -199,6 +265,87 @@ impl ServerStore {
         self.file.last_used.as_deref()
     }
 
+    /// Reserve a stable keychain address before saving a credential. A crash
+    /// between the two writes leaves a reusable profile and the prior selection.
+    #[cfg(feature = "ssh")]
+    fn handoff_ssh(
+        path: &Path,
+        target: SshTarget,
+        name: Option<String>,
+        save_credential: impl FnOnce(&ServerProfile) -> anyhow::Result<()>,
+    ) -> anyhow::Result<(Self, ServerProfile)> {
+        use std::fs;
+
+        target.validate()?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("ssh.lock"))?;
+        lock.lock()?;
+        // Reload after taking the lock. A second process may already have
+        // published this target. Never overwrite an unreadable registry.
+        let file: StoreFile = match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => StoreFile::default(),
+            Err(error) => return Err(error.into()),
+        };
+        let mut store = Self {
+            path: Some(path.to_owned()),
+            file,
+        };
+        let mut matches = store.servers().iter().filter(|profile| {
+            matches!(&profile.kind, ServerKind::Ssh { target: saved, .. }
+                if saved.destination == target.destination && saved.ssh_port == target.ssh_port
+                && saved.remote_port == target.remote_port)
+        });
+        let profile = match matches.next() {
+            Some(existing) => {
+                anyhow::ensure!(
+                    matches.next().is_none(),
+                    "Multiple saved SSH profiles match. Select the intended server in Servers."
+                );
+                anyhow::ensure!(
+                    matches!(&existing.kind, ServerKind::Ssh { target: saved, .. } if saved == &target),
+                    "A saved SSH profile uses different TLS or identity settings. Select that profile instead."
+                );
+                anyhow::ensure!(
+                    !existing.is_local()
+                        && !existing.id.is_empty()
+                        && store
+                            .servers()
+                            .iter()
+                            .filter(|other| other.id == existing.id)
+                            .count()
+                            == 1,
+                    "Invalid saved SSH profile identity."
+                );
+                existing.clone()
+            },
+            None => {
+                let profile = ServerProfile {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    name: name.unwrap_or_else(|| target.destination.clone()),
+                    kind: ServerKind::Ssh {
+                        target,
+                        tls: TlsTrust::System,
+                    },
+                };
+                store.upsert(profile.clone());
+                store.save()?;
+                profile
+            },
+        };
+        save_credential(&profile)?;
+        store.set_last_used(&profile.id);
+        store.save()?;
+        Ok((store, profile))
+    }
+
     /// Insert or replace by id. The local daemon is never stored.
     pub fn upsert(&mut self, profile: ServerProfile) {
         if profile.is_local() {
@@ -234,21 +381,38 @@ fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, contents)?;
+    use std::io::Write;
+    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut options = std::fs::File::options();
+    options.create_new(true).write(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    std::fs::rename(&temp, path)
+    let mut file = options.open(&temp)?;
+    let result = (|| {
+        file.write_all(contents)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::*;
+    use crate::servers::*;
 
     fn endpoint(url: &str) -> Endpoint {
         Endpoint::parse(url, TlsTrust::System).unwrap()
@@ -374,6 +538,84 @@ mod tests {
         assert!(profile.keychain_url().starts_with("moltis-desktop://"));
         assert_eq!(profile.address(), "https://h:2");
         assert!(!profile.is_local());
+    }
+
+    #[cfg(feature = "ssh")]
+    fn ssh_target() -> SshTarget {
+        SshTarget {
+            destination: "me@box".into(),
+            remote_port: 13131,
+            ssh_port: None,
+            identity_file: None,
+            tls: false,
+        }
+    }
+
+    #[cfg(feature = "ssh")]
+    #[test]
+    fn competing_ssh_handoffs_reuse_the_original_keychain_entry() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("servers.json");
+        let (_, first) =
+            ServerStore::handoff_ssh(&path, ssh_target(), Some("Original".into()), |_| Ok(()))?;
+        std::thread::scope(|scope| {
+            let attempts: Vec<_> = (0..6)
+                .map(|_| {
+                    scope.spawn(|| {
+                        ServerStore::handoff_ssh(
+                            &path,
+                            ssh_target(),
+                            Some("Another name".into()),
+                            |_| Ok(()),
+                        )
+                    })
+                })
+                .collect();
+            for attempt in attempts {
+                let (store, profile) = attempt.join().unwrap().unwrap();
+                assert_eq!(profile, first);
+                assert_eq!(profile.keychain_url(), first.keychain_url());
+                assert_eq!(store.servers(), std::slice::from_ref(&first));
+            }
+        });
+        let loaded = ServerStore::load(Some(path));
+        assert_eq!(loaded.last_used(), Some(first.id.as_str()));
+        assert_eq!(loaded.servers(), &[first]);
+        Ok(())
+    }
+
+    #[cfg(feature = "ssh")]
+    #[test]
+    fn conflicting_ssh_settings_and_damaged_registries_are_preserved() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("servers.json");
+        let (mut store, mut profile) =
+            ServerStore::handoff_ssh(&path, ssh_target(), None, |_| Ok(()))?;
+        let before = std::fs::read(&path)?;
+        let different = SshTarget {
+            tls: true,
+            ..ssh_target()
+        };
+        assert!(
+            ServerStore::handoff_ssh(&path, different, None, |_| panic!("unexpected key write"))
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path)?, before);
+        profile.id = uuid::Uuid::new_v4().to_string();
+        store.upsert(profile);
+        store.save()?;
+        let duplicate = std::fs::read(&path)?;
+        for invalid in [duplicate, b"{".to_vec()] {
+            std::fs::write(&path, &invalid)?;
+            assert!(
+                ServerStore::handoff_ssh(&path, ssh_target(), None, |_| panic!(
+                    "unexpected key write"
+                ))
+                .is_err()
+            );
+            assert_eq!(std::fs::read(&path)?, invalid);
+        }
+        Ok(())
     }
 
     #[cfg(feature = "ssh")]

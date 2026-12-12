@@ -136,10 +136,17 @@ unencrypted over the network.
 
 ### SSH Tunnel
 
-Enter an SSH destination (`user@host` or an alias from `~/.ssh/config`) and the
-daemon's remote port. The app spawns your system `ssh` client (honouring your
-SSH config, agent, and hardware keys) with a local port forward to remote
-loopback and automatically reconnects with backoff if the tunnel drops.
+First verify the SSH host key fingerprint against a trusted source such as
+the host's console. Connect once in your terminal with the exact destination
+(`user@host` or a `~/.ssh/config` alias) to save the verified key. Desktop
+requires a trusted host key on every connection. If the key changes, confirm
+the new fingerprint with the host operator before updating your SSH trust.
+
+For a general gateway, choose **SSH Tunnel**, enter the destination and the
+daemon's remote port, and set **Remote TLS** to match the daemon. Desktop uses
+the system SSH client with your SSH config, agent and hardware keys. It
+forwards a local port to remote loopback and reconnects with backoff if the
+tunnel drops.
 
 ```admonish note
 Before a daemon's first-run setup is complete, loopback connections are trusted
@@ -147,10 +154,21 @@ without credentials. Because an SSH tunnel terminates on remote loopback, finish
 setup (set a password) on any daemon reachable over SSH.
 ```
 
+### Private gateway
+
 For the [private Docker service](deploy-vps.md#private-service-for-moltis-desktop-over-ssh),
-select **SSH Tunnel**, use remote port `13131` and set **Remote TLS** to **Off**.
-The SSH destination publishes HTTP at `127.0.0.1:13131`. For unattended restarts,
-configure the host's vault recovery-key file as described in the VPS guide.
+finish setup on the host first. Configure the host's vault recovery-key file
+for unattended restarts. In **Servers → Private gateway**, enter the verified
+SSH destination and a Moltis API key from that gateway. The default endpoint
+is HTTP at `127.0.0.1:13131` on the remote host, reached over SSH.
+
+Choose **Verify & Connect**. Desktop checks that anonymous access is denied
+and the key is accepted before saving it to the OS keychain. It never mints a
+new key during this step. If interrupted, repeat with the same destination,
+port and key. Desktop reuses the saved profile ID and display name. Different
+SSH aliases are separate destinations. If several old profiles already match,
+select the intended one in Servers instead.
+
 After an upgrade, reconnect with the existing saved profile. Its ID identifies the local keychain
 entry (`moltis-desktop://<profile-id>`). The remote gateway keeps its credential
 records, sessions and channel configuration in the `moltis-remote_state`

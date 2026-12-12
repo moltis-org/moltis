@@ -61,6 +61,10 @@ impl AuthClient {
         let mut builder = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(20))
             .redirect(reqwest::redirect::Policy::none());
+        if endpoint.is_loopback() {
+            // A forwarded gateway credential must stay inside the SSH tunnel.
+            builder = builder.no_proxy();
+        }
         if endpoint.is_tls() {
             let config = client_config(&endpoint.tls)?;
             builder = builder.tls_backend_preconfigured((*config).clone());

@@ -20,6 +20,8 @@ type State = {
 	name: string,
 	url: string,
 	destination: string,
+	gateway_key: string,
+	adding: boolean,
 	remote_port: string,
 	tls: boolean,
 	error: string?,
@@ -61,6 +63,8 @@ return mod {
 			name = "",
 			url = "https://",
 			destination = "",
+			gateway_key = "",
+			adding = false,
 			remote_port = "18789",
 			tls = true,
 			error = nil,
@@ -97,6 +101,13 @@ return mod {
 		elseif type(msg) == "table" and msg.msg == "cloud-region" then
 			state.cloud_region = msg.value or ""
 		elseif type(msg) == "table" and msg.kind then
+			if state.adding then return state end
+			state.gateway_key = ""
+			if msg.kind == "private_ssh" then
+				state.remote_port = "13131"
+			elseif state.kind == "private_ssh" then
+				state.remote_port = "18789"
+			end
 			state.kind = msg.kind
 			state.error = nil
 		elseif type(msg) == "table" and msg.msg == "name" then
@@ -104,28 +115,51 @@ return mod {
 		elseif type(msg) == "table" and msg.msg == "url" then
 			state.url = msg.value or ""
 		elseif type(msg) == "table" and msg.msg == "destination" then
+			if state.destination ~= msg.value then state.gateway_key = "" end
 			state.destination = msg.value or ""
+		elseif type(msg) == "table" and msg.msg == "gateway-key" then
+			state.gateway_key = msg.value or ""
 		elseif type(msg) == "table" and msg.msg == "remote_port" then
+			if state.remote_port ~= msg.value then state.gateway_key = "" end
 			state.remote_port = msg.value or ""
 		elseif msg == "toggle-tls" then
 			state.tls = not state.tls
 		elseif msg == "add-server" then
+			if state.adding then return state end
 			state.error = nil
 			local payload: any = { kind = state.kind, name = state.name }
 			if state.kind == "direct" then
 				payload.url = state.url
 			else
+				local port = tonumber(state.remote_port)
+				if not port or port < 1 or port > 65535 or port % 1 ~= 0 then
+					state.error = "Enter a remote port from 1 to 65535."
+					return state
+				end
 				payload.destination = state.destination
-				payload.remote_port = tonumber(state.remote_port) or 18789
-				payload.tls = state.tls
+				payload.remote_port = port
+				if state.kind == "private_ssh" then
+					if state.gateway_key == "" or state.destination == "" then return state end
+					payload.api_key = state.gateway_key
+					state.gateway_key = ""
+				else
+					payload.tls = state.tls
+				end
 			end
+			state.adding = true
 			return state, { { to = "provider:moltis", msg = { add_server = payload, id = "add-server" } } }
 		elseif type(msg) == "table" and msg.connect_server then
+			state.gateway_key = ""
+			state.cloud_token = ""
 			return state, {
 				{ to = "provider:moltis", msg = { select_server = msg.connect_server } },
 				{ to = "shell", msg = { page = "chat" } },
 			}
 		elseif type(msg) == "table" and msg.connect_nearby then
+			if state.adding then return state end
+			state.gateway_key = ""
+			state.cloud_token = ""
+			state.adding = true
 			return state, {
 				{
 					to = "provider:moltis",
@@ -136,6 +170,8 @@ return mod {
 				},
 			}
 		elseif type(msg) == "table" and msg.reply == "add-server" then
+			state.adding = false
+			state.gateway_key = ""
 			if msg.ok then
 				state.name = ""
 				state.url = "https://"
@@ -408,6 +444,12 @@ return mod {
 						variant = if state.kind == "ssh" then "primary" else "outline",
 						msg = { kind = "ssh" },
 					},
+					supports_ssh and ui.button {
+						"Private gateway",
+						small = true,
+						variant = if state.kind == "private_ssh" then "primary" else "outline",
+						msg = { kind = "private_ssh" },
+					},
 				},
 				ui.input {
 					id = "srv-name",
@@ -421,8 +463,9 @@ return mod {
 					placeholder = "https://moltis.example.com:18789",
 					change = "url",
 				},
-				state.kind == "ssh" and ui.column {
+				state.kind ~= "direct" and ui.column {
 					gap = "small",
+					ui.text { "Verify the host key in your SSH client first. Unknown or changed keys block the connection.", wrap = true },
 					ui.input {
 						id = "srv-ssh-dest",
 						value = state.destination,
@@ -439,12 +482,17 @@ return mod {
 							change = "remote_port",
 							width = 200,
 						},
-						ui.button {
+						state.kind == "ssh" and ui.button {
 							if state.tls then "Remote TLS: On" else "Remote TLS: Off",
 							small = true,
 							variant = "outline",
 							msg = "toggle-tls",
 						},
+					},
+					state.kind == "private_ssh" and ui.column {
+						gap = "small",
+						ui.text { "For a configured Moltis gateway serving HTTP on remote loopback. Desktop verifies your Moltis API key over SSH before saving it in the keychain.", wrap = true },
+						ui.input { secret = true, value = if state.gateway_key == "" then "" else nil, change = "gateway-key", placeholder = "Moltis API key (mk_…)" },
 					},
 				},
 				state.error and ui.column {
@@ -454,7 +502,8 @@ return mod {
 				ui.row {
 					gap = "small",
 					ui.button {
-						"Add & Connect",
+						if state.adding then "Connecting…" elseif state.kind == "private_ssh" then "Verify & Connect" else "Add & Connect",
+						disabled = state.adding or (state.kind == "private_ssh" and (state.gateway_key == "" or state.destination == "")),
 						icon = "plus",
 						variant = "primary",
 						msg = "add-server",
