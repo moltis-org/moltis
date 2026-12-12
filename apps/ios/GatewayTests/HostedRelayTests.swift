@@ -1,7 +1,7 @@
 @testable import Moltis
 import XCTest
 
-private actor RelayChatEvents {
+actor RelayChatEvents {
     private var deltas: Set<String> = []
     private var finals: Set<String> = []
 
