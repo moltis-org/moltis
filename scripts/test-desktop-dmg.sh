@@ -18,6 +18,10 @@ PLIST
 printf 'int main(void) { return 0; }\n' | xcrun clang -x c - -o "$app/Contents/MacOS/moltis-desktop"
 cp "$app/Contents/MacOS/moltis-desktop" "$app/Contents/MacOS/moltis"
 codesign --force --sign - "$app/Contents/MacOS/moltis"
+if DESKTOP_GUEST_MEDIA=1 DESKTOP_SIGN_IDENTITY=distribution "$scripts/package-desktop-vm-helper.sh" "$app"; then
+  echo "accepted diagnostic media with a signing identity" >&2
+  exit 1
+fi
 DESKTOP_SIGN_IDENTITY="" "$scripts/package-desktop-vm-helper.sh" "$app"
 codesign --force --sign - "$app"
 if [[ "$(uname -m)" == arm64 && "$(sw_vers -productVersion | cut -d. -f1)" -ge 14 ]]; then
@@ -25,6 +29,17 @@ if [[ "$(uname -m)" == arm64 && "$(sw_vers -productVersion | cut -d. -f1)" -ge 1
 fi
 DESKTOP_SIGN_IDENTITY='' "$scripts/package-desktop-dmg.sh" "$app" "$image"
 "$scripts/verify-desktop-dmg.sh" "$image"
+
+if [[ "${DESKTOP_GUEST_MEDIA:-0}" == 1 ]]; then
+  if DESKTOP_GUEST_MEDIA=0 "$scripts/verify-desktop-dmg.sh" "$image"; then
+    echo "accepted diagnostic media without explicit opt-in" >&2
+    exit 1
+  fi
+  if DESKTOP_SIGN_IDENTITY=distribution "$scripts/package-desktop-dmg.sh" "$app" "$work/distribution.dmg"; then
+    echo "accepted diagnostic media for distribution" >&2
+    exit 1
+  fi
+fi
 
 # A valid outer signature alone does not give the supervisor permission to use VZ.
 helper="$app/Contents/MacOS/moltis-virtual-mac"

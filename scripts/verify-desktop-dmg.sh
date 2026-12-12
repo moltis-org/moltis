@@ -38,6 +38,14 @@ if entitlements.keys() != {"com.apple.security.virtualization"} or entitlements[
     sys.exit(f"Unexpected virtual Mac helper entitlements: {entitlements!r}")
 '
 fi
+media="$app/Contents/Resources/MoltisGuestAgent.img"
+if [[ "${DESKTOP_GUEST_MEDIA:-0}" == 1 && -z "$gatekeeper" ]]; then
+  [[ -f "$media" && ! -L "$media" ]]
+  "$(dirname "$0")/test-virtual-mac-agent.sh" "$media"
+elif [[ -e "$media" || -L "$media" ]]; then
+  echo "Unexpected diagnostic guest media in desktop image" >&2
+  exit 1
+fi
 if [[ "$gatekeeper" == --gatekeeper ]]; then
   xcrun stapler validate "$app"
   spctl --assess --type execute --verbose "$app"
