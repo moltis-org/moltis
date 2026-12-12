@@ -63,7 +63,7 @@ An authenticated operator with admin scope selects a session with `sessions.swit
 
 ### One guest-only chat turn
 
-With the installed v1 agent reporting both permissions, select a private native session on a live admin WebSocket. Read `guest.status` and confirm `phase=running`, `owner=agent` and `setupOpen=false`. Send `guest.send` with `{"expectedSession":"work","generation":"<current UUID>","message":"Open the downloaded PDF in Preview"}`. This returns ordinary chat run admission and uses chat events. Guest screenshots are sent to the selected model. Keep secrets out of the guest.
+With the installed v1 agent reporting both permissions, select a private native session on a live admin WebSocket. Read `guest.status` and confirm `phase=running`, `owner=agent` and `setupOpen=false`. Send `guest.send` with `{"expectedSession":"work","generation":"<current UUID>","message":"Open the downloaded PDF in Preview"}`. This returns ordinary chat run admission and uses chat events. Choose a vision-capable model. It receives guest screenshots as images after each batch of tool replies. Text-only models receive a notice to stop. Keep secrets out of the guest.
 
 The gateway checks the session record, connection and administrator scope on each operation. Only the native turn receives the trusted `virtual_mac` tool, subject to configured tool policy. No shell, host browser, session overlay, steering or queued grant is available. Example model calls include `{"input":{"op":"screenshot"}}`, `{"input":{"op":"click","x":90,"y":120}}`, `{"input":{"op":"key","key":"l","modifiers":["cmd"]}}` and `{"input":{"op":"type","text":"example.org"}}`.
 
@@ -105,7 +105,7 @@ The v1 agent only accepts the hypervisor peer on virtio port 7470. It has no TCP
 
 ## Hardware test
 
-With one macOS slot and sufficient memory reserved, run the following on the same APFS volume as a shut-down Sheprd base image. The test clones only guest disk, auxiliary storage and hardware model. It creates a new machine identifier, reconnects to the running VM, requests shutdown, and explicitly powers off the disposable clone if guest shutdown times out. It measures exclusive file bytes and removes the clone on exit.
+With one macOS slot and sufficient memory reserved, use a shut-down Sheprd base image with a writable parent directory on APFS. The temporary clone is created alongside the base, regardless of the working directory or TMPDIR. The test clones only guest disk, auxiliary storage and hardware model. It creates a new machine identifier, reconnects to the running VM, requests shutdown, and explicitly powers off the disposable clone if guest shutdown times out. It measures exclusive file bytes and removes the clone on exit.
 
 ```sh
 python3 apps/virtual-mac/test_boot.py "$helper" "$base_image_dir"

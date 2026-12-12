@@ -8,10 +8,9 @@ private enum Phase: String, Encodable {
 
 private struct Status: Encodable {
     let supervisorID: UUID?
+    let bootID: UUID?
     let restoreReady: Bool?
     let restoreError: String?
-    let diskReadiness: GuestDiskReadiness?
-    let bootID: UUID?
     let phase: Phase
     let installed: Bool
     let installerAttached: Bool
@@ -21,6 +20,7 @@ private struct Status: Encodable {
     let requestError: String?
     let leaseID: UUID?
     let owner: ControlOwner?
+    let diskReadiness: GuestDiskReadiness?
     let generation: UUID?
     let waitReason: String?
 }
@@ -57,9 +57,12 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
 
     func dispatch(_ command: String, reply: @escaping (Data) -> Void) {
         let decoded = try? JSONDecoder().decode(SessionCommand.self, from: Data(command.utf8))
+        guard decoded?.session == session.id || (!session.managed && decoded == nil) else {
+            reply(Data(#"{"requestError":"Guest belongs to a different session"}"#.utf8))
+            return
+        }
         let action = decoded?.action ?? command
-        if (action == "status" || action == "install"), idle, !installed,
-           (decoded?.session == session.id || (!session.managed && decoded == nil)) {
+        if (action == "status" || action == "install"), idle, !installed {
             ValidatedRestore.inspect(restoreImage, resources: resources) { result in
                 reply(self.handle(action, request: decoded, restore: result))
             }
@@ -71,12 +74,10 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
             return
         }
         do {
-            guard request.session == session.id, phase == .running, let vm,
+            guard phase == .running, let vm,
                   let device = vm.socketDevices.first as? VZVirtioSocketDevice,
                   let input = request.input else { throw HelperError("Session guest unavailable") }
-            guard console == nil || (request.action == "observe" && input.op == .hello) else {
-                throw HelperError("Local guest setup is private")
-            }
+            try session.control.requireRemoteAccess(action: request.action, operation: input.op)
             // The guest emits Unicode key events individually. Bound each batch so
             // typing can finish within the acknowledgement deadline.
             if input.op == .type, let text = input.text, text.count > 512 {
@@ -112,35 +113,35 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
 
     private func handle(_ action: String, request: SessionCommand?,
                         restore: Result<ValidatedRestore, HelperError>? = nil) -> Data {
-        var disk: GuestDiskReadiness?
         var restoreError: String?
         if case let .failure(error) = restore { restoreError = error.message }
         var requestError: String?
+        var diskWait: GuestWaitReason?
+        var disk: GuestDiskReadiness?
+        if action == "status", idle {
+            do {
+                disk = try session.readiness(for: installed ? .boot : .install)
+                if let disk, !disk.ready { diskWait = .disk(disk) }
+            } catch {
+                diskWait = .diskCapacityUnknown
+                requestError = GuestWaitReason.diskCapacityUnknown.message(for: session.request)
+            }
+        }
         var waitReason: String?
         do {
-            if session.managed || request != nil {
-                guard request?.session == session.id else {
-                    return Data(#"{"requestError":"Guest belongs to a different session"}"#.utf8)
-                }
-            }
             if let expected = request?.generation, ["shutdown", "poweroff", "cancelInstall"].contains(action) {
                 guard session.lease != nil, session.generation == expected else {
                     throw HelperError("Stale guest control generation")
                 }
             }
             switch action {
-            case "status":
-                if idle {
-                    do { disk = try session.readiness(for: installed ? .boot : .install) }
-                    catch { throw GuestWaitReason.diskCapacityUnknown }
-                    if let disk, !disk.ready { waitReason = GuestWaitReason.disk(disk).code }
-                }
+            case "status": break
             case "install":
                 guard !installed else { throw HelperError("Guest already installed") }
                 try requireIdle()
                 guard let restore else { throw HelperError("Missing restore validation") }
                 let media = try restore.get()
-                try session.reserve(.install)
+                try session.reserve(installing: media)
                 phase = .installing
                 failure = nil
                 do { try install(media) } catch { fail(error) }
@@ -150,7 +151,7 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
             case "boot":
                 try requireIdle()
                 guard installed else { throw HelperError("Install the guest before booting") }
-                try session.reserve(.boot)
+                try session.reserve()
                 let machine: VZVirtualMachine
                 do {
                     let media = try InstallerMedia.device()
@@ -178,19 +179,14 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
                 guard phase == .running, let vm, installerAttached else {
                     throw HelperError("Boot a virtual Mac with Moltis Guest Agent media first")
                 }
-                guard console == nil, !inputUncertain, session.owner == .human,
-                      request?.generation == session.generation else {
-                    throw HelperError("Take control before opening local guest setup")
-                }
-                session.rotateGeneration()
+                try session.control.openSetup(expected: request?.generation, uncertain: inputUncertain)
                 let window = SetupConsole { [weak self] in
                     self?.console = nil
-                    self?.session.rotateGeneration()
+                    self?.session.control.closeSetup()
                 }
                 console = window
                 window.show(machine: vm)
             case "takeControl", "returnControl":
-                guard console == nil else { throw HelperError("Close local guest setup before transferring control") }
                 guard phase == .running else { throw HelperError("Guest is not running") }
                 guard !inputUncertain else { throw HelperError("Previous input was not acknowledged; restart the guest before transfer") }
                 try session.transfer(to: request?.action == "takeControl" ? .human : .agent, expected: request?.generation)
@@ -222,14 +218,13 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
             if case let .disk(status) = reason { disk = status }
         } catch { requestError = error.localizedDescription }
         let ready = idle && action == "status" ? (restore != nil && restoreError == nil) : nil
-        let status = Status(supervisorID: id, restoreReady: ready,
-                            restoreError: restoreError, diskReadiness: disk,
-                            bootID: bootID, phase: phase, installed: installed,
-                            installerAttached: installerAttached, setupOpen: console != nil,
+        let status = Status(supervisorID: id, bootID: bootID, restoreReady: ready, restoreError: restoreError,
+                            phase: phase, installed: installed,
+                            installerAttached: installerAttached, setupOpen: session.control.setupOpen,
                             installationProgress: installer?.progress.fractionCompleted,
                             lastError: failure, requestError: requestError,
                             leaseID: session.lease?.reservation.leaseID, owner: session.lease == nil ? nil : session.owner,
-                            generation: session.lease == nil ? nil : session.generation, waitReason: waitReason)
+                            diskReadiness: disk, generation: session.lease == nil ? nil : session.generation, waitReason: waitReason ?? diskWait?.code)
         do { return try JSONEncoder().encode(status) }
         catch { return Data(#"{"requestError":"Unable to encode supervisor state"}"#.utf8) }
     }

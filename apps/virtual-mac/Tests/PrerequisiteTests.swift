@@ -11,26 +11,34 @@ final class PrerequisiteTests: XCTestCase {
         let profile = try GuestOperation.boot.plan(root: root)
         let initial = try store.preflight(profile)
         XCTAssertEqual(initial.requiredBytes, 4 << 30)
-        guard initial.ready else { return XCTFail("Insufficient disk space for the boot profile") }
+        XCTAssertEqual(initial.ready, initial.availableBytes >= initial.requiredBytes)
+
+        // Exercise the same locked admission path on constrained CI volumes.
+        // Only the synthetic race scales. The production boot cost stays fixed.
+        let unit = initial.availableBytes / 4
+        XCTAssertGreaterThan(unit, 0)
+        let racing = GuestDiskPlan(destination: root, guestBytes: 2 * unit)
+        let before = try store.preflight(racing)
+        XCTAssertTrue(before.ready)
 
         // The reservation takes no physical space. Hold the actual lease lock
         // in a disposable ledger while a second client attempts admission.
-        let charge = GuestDiskPlan(destination: root, guestBytes: initial.freeBytes - (1 << 30))
+        let charge = GuestDiskPlan(destination: root, guestBytes: 3 * unit)
         let other = GuestCandidate(guestID: "other", os: .linux, capabilities: [], memoryBytes: 1, disk: charge)
         let request = GuestRequest(sessionID: "other", requiresMac: false, requiredCapabilities: [])
         let lease = try store.reserve(request, candidates: [other]) { try HostCapacity.read(externalMacGuests: 0) }
         try withExtendedLifetime(lease) {
-            let status = try store.preflight(profile)
+            let status = try store.preflight(racing)
             XCTAssertFalse(status.ready)
             XCTAssertEqual(status.reservedBytes, charge.guestBytes)
-            let candidate = GuestCandidate(guestID: "mac", os: .macOS, capabilities: [], memoryBytes: 1, disk: profile)
+            let candidate = GuestCandidate(guestID: "mac", os: .macOS, capabilities: [], memoryBytes: 1, disk: racing)
             let mac = GuestRequest(sessionID: "mac", requiresMac: true, requiredCapabilities: [])
             XCTAssertThrowsError(try store.reserve(mac, candidates: [candidate]) { running in
                 XCTAssertEqual(running, 0)
                 return try HostCapacity.read(externalMacGuests: 0)
             }) { error in
                 guard case let GuestWaitReason.disk(refused) = error else { return XCTFail("\(error)") }
-                XCTAssertEqual(refused.requiredBytes, initial.requiredBytes)
+                XCTAssertEqual(refused.requiredBytes, before.requiredBytes)
                 XCTAssertFalse(refused.ready)
             }
         }

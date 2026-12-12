@@ -60,6 +60,7 @@ enum Admission {
 impl LiveChatService {
     /// A server-authorized capability lives for one turn. Never serialize it
     /// into request parameters, store it in an overlay or replay it from a queue.
+    #[tracing::instrument(skip_all)]
     pub async fn send_with_isolated_tool(
         &self,
         session: &str,

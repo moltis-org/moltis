@@ -72,10 +72,19 @@ public struct GuestDiskReadiness: Codable, Equatable {
         ready = requiredBytes <= availableBytes
     }
 
+    // Available space bottoms out at zero, but a drop in free space can leave
+    // existing reservations underfunded. Cleanup must cover that gap too.
+    var shortfallBytes: UInt64 {
+        guard requiredBytes > availableBytes else { return 0 }
+        let uncovered = reservedBytes - min(reservedBytes, freeBytes)
+        let (bytes, overflow) = (requiredBytes - availableBytes).addingReportingOverflow(uncovered)
+        return overflow ? .max : bytes
+    }
+
     fileprivate func isTighter(than other: Self) -> Bool {
         if ready != other.ready { return !ready }
         if ready { return availableBytes - requiredBytes < other.availableBytes - other.requiredBytes }
-        return requiredBytes - availableBytes > other.requiredBytes - other.availableBytes
+        return shortfallBytes > other.shortfallBytes
     }
 }
 

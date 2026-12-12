@@ -40,6 +40,7 @@ impl Admission {
 }
 
 impl crate::LiveChatService {
+    #[tracing::instrument(skip_all)]
     pub(super) async fn registry_with_overlay(
         &self,
         session: &str,

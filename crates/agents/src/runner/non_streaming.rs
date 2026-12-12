@@ -37,7 +37,8 @@ use super::{
         resolve_agent_max_iterations,
     },
     sanitize_tool_name,
-    tool_result::{sanitize_tool_result, tool_result_failure},
+    tool_messages::ToolMessages,
+    tool_result::tool_result_failure,
 };
 
 use crate::tool_loop_detector::ToolLoopDetector;
@@ -870,6 +871,7 @@ pub async fn run_agent_loop_with_context_and_limits(
         //      stale intervention — the reset() abandons it cleanly.
         //   2. A batch that races through both escalation stages must still
         //      deliver the stage-1 nudge first, not skip straight to strip.
+        let mut batch = ToolMessages::new(provider.supports_vision(), max_tool_result_bytes);
         for (tc, (success, mut result, error, rejected, mut tool_step)) in
             response.tool_calls.iter().zip(results)
         {
@@ -952,10 +954,8 @@ pub async fn run_agent_loop_with_context_and_limits(
                 }
             }
 
-            // Always sanitize tool results as strings - most LLM APIs don't support
-            // multimodal content in tool results. Images are stripped but the UI
-            // still receives them via ToolCallEnd event.
-            let tool_result_str = sanitize_tool_result(&result.to_string(), max_tool_result_bytes);
+            // Only the post-hook value may enter the provider request.
+            let tool_result_str = batch.push(tc, tools.get_source(&tc.name), success, &mut result);
             instrumentation::finish_tool_step(
                 tool_step.take(),
                 &tool_result_str,
@@ -970,9 +970,8 @@ pub async fn run_agent_loop_with_context_and_limits(
                 "appending tool result to messages"
             );
             trace!(tool = %tc.name, content_bytes = tool_result_str.len(), "tool result message prepared");
-
-            messages.push(ChatMessage::tool(&tc.id, &tool_result_str));
         }
+        batch.append_to(&mut messages);
 
         // Apply loop-detector intervention if one fired during this batch.
         apply_loop_detector_intervention(

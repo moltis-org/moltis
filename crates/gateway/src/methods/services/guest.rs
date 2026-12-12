@@ -110,6 +110,7 @@ pub(crate) fn register(reg: &mut MethodRegistry) {
     }
 }
 
+#[tracing::instrument(name = "guest.selected_session", skip_all)]
 async fn selected_session(
     state: &crate::state::GatewayState,
     connection: &str,
@@ -151,14 +152,22 @@ fn helper_path() -> Result<PathBuf, ErrorShape> {
         .map_err(|err| ErrorShape::new(error_codes::UNAVAILABLE, err.to_string()))
 }
 
+#[tracing::instrument(name = "guest.dispatch", skip_all)]
 async fn dispatch(ctx: MethodContext, action: Action) -> MethodResult {
     let session = selected_session(&ctx.state, &ctx.client_conn_id).await?;
     let params = Params::for_session(ctx.params, &session)?;
     let helper = helper_path()?;
-    let data = moltis_config::data_dir();
+    let data = absolute_data(&moltis_config::data_dir())?;
     control(&helper, &data, &session, action, params)
         .await
         .map_err(|err| ErrorShape::new(error_codes::UNAVAILABLE, format!("{err:#}")))
+}
+
+// The helper changes directory to address its Unix socket. Resolve relative
+// CLI paths in the daemon first, including roots that do not exist yet.
+fn absolute_data(data: &Path) -> Result<PathBuf, ErrorShape> {
+    std::path::absolute(data)
+        .map_err(|err| ErrorShape::new(error_codes::UNAVAILABLE, err.to_string()))
 }
 
 fn guest_dir(data: &Path, session: &str) -> PathBuf {
@@ -166,9 +175,29 @@ fn guest_dir(data: &Path, session: &str) -> PathBuf {
         .join(format!("{:x}", Sha256::digest(session.as_bytes())))
 }
 
+#[tracing::instrument(name = "guest.stopped_status", skip_all)]
+async fn stopped_status(helper: &Path, data: &Path, dir: &Path, session: &str) -> Result<Value> {
+    verify_helper(helper).await?;
+    let mut command = Command::new(helper);
+    configure_profile(command.arg("preflight"), data, dir, session);
+    let output =
+        time::timeout(Duration::from_secs(15), command.kill_on_drop(true).output()).await??;
+    ensure!(output.status.success(), "Virtual Mac preflight failed");
+    let status: Value = serde_json::from_slice(&output.stdout)?;
+    ensure!(
+        status["phase"] == "stopped"
+            && status["restoreReady"].is_boolean()
+            && status["installed"].is_boolean()
+            && status["supervisorID"].is_null(),
+        "Invalid virtual Mac preflight response"
+    );
+    Ok(status)
+}
+
 // A terminated helper can leave its socket behind. The supervisor owns an
 // exclusive flock for its lifetime, including during startup. A successful
 // shared probe means no supervisor currently owns this directory.
+#[tracing::instrument(name = "guest.supervisor_absent", skip_all)]
 async fn supervisor_absent(dir: &Path) -> Result<bool> {
     let lock = match tokio::fs::File::open(dir.join("supervisor.lock")).await {
         Ok(file) => file.into_std().await,
@@ -184,6 +213,7 @@ async fn supervisor_absent(dir: &Path) -> Result<bool> {
     }
 }
 
+#[tracing::instrument(name = "guest.control", skip_all)]
 async fn control(
     helper: &Path,
     data: &Path,
@@ -233,6 +263,7 @@ async fn control(
     .await
 }
 
+#[tracing::instrument(name = "guest.verify_helper", skip_all)]
 async fn verify_helper(helper: &Path) -> Result<()> {
     let verified = Command::new("/usr/bin/codesign")
         .args([
@@ -250,54 +281,16 @@ async fn verify_helper(helper: &Path) -> Result<()> {
     Ok(())
 }
 
-enum Mode {
-    Preflight,
-    Serve,
-}
-
-// The gateway selects all paths, the lease store and the resource profile.
-// No client-supplied restore URL, disk estimate or readiness flag is accepted.
-fn profile_command(mode: Mode, helper: &Path, data: &Path, dir: &Path, session: &str) -> Command {
-    let mut command = Command::new(helper);
-    command
-        .arg(match mode {
-            Mode::Preflight => "preflight",
-            Mode::Serve => "serve",
-        })
-        .arg(dir)
-        .args(["4", "8192", "64"])
-        .arg(data.join("virtual-mac").join("restore.ipsw"))
-        .env_clear()
-        .env("MOLTIS_GUEST_SESSION", session)
-        .env("MOLTIS_GUEST_DATA_DIR", data)
-        .stdin(Stdio::null());
-    command
-}
-
-async fn stopped_status(helper: &Path, data: &Path, dir: &Path, session: &str) -> Result<Value> {
-    verify_helper(helper).await?;
-    let mut command = profile_command(Mode::Preflight, helper, data, dir, session);
-    let output =
-        time::timeout(Duration::from_secs(15), command.kill_on_drop(true).output()).await??;
-    ensure!(output.status.success(), "Virtual Mac preflight failed");
-    let status: Value = serde_json::from_slice(&output.stdout)?;
-    ensure!(
-        status["phase"] == "stopped"
-            && status["restoreReady"].is_boolean()
-            && status["installed"].is_boolean()
-            && status["supervisorID"].is_null(),
-        "Invalid virtual Mac preflight response"
-    );
-    Ok(status)
-}
-
+#[tracing::instrument(name = "guest.start", skip_all)]
 async fn start(helper: &Path, data: &Path, dir: &Path, status: &Request<'_>) -> Result<()> {
     tokio::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(dir)
         .await?;
-    let mut child = profile_command(Mode::Serve, helper, data, dir, status.session)
+    let mut command = Command::new(helper);
+    configure_profile(command.arg("serve"), data, dir, status.session);
+    let mut child = command
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -318,6 +311,7 @@ async fn start(helper: &Path, data: &Path, dir: &Path, status: &Request<'_>) -> 
     bail!("Virtual Mac supervisor did not become ready")
 }
 
+#[tracing::instrument(name = "guest.rpc", skip_all)]
 async fn rpc(helper: &Path, dir: &Path, request: &Request<'_>) -> Result<Value> {
     let bytes = serde_json::to_vec(request)?;
     ensure!(bytes.len() <= 65536, "Guest request exceeds 64 KiB");
@@ -344,12 +338,42 @@ async fn rpc(helper: &Path, dir: &Path, request: &Request<'_>) -> Result<Value> 
     )
 }
 
+// The gateway selects all paths, the lease store and the resource profile.
+fn configure_profile(command: &mut Command, data: &Path, dir: &Path, session: &str) {
+    command
+        .arg(dir)
+        .args(["4", "8192", "64"])
+        .arg(data.join("virtual-mac").join("restore.ipsw"))
+        .env_clear()
+        .env("MOLTIS_GUEST_SESSION", session)
+        .env("MOLTIS_GUEST_DATA_DIR", data)
+        .stdin(Stdio::null());
+}
+
 #[cfg(test)]
 mod tests {
     use {
         crate::methods::services::guest::{Action, Params, control, guest_dir, supervisor_absent},
         std::path::Path,
     };
+
+    #[test]
+    fn relative_data_dir_is_resolved_before_the_helper_changes_directory() {
+        use crate::methods::services::guest::{absolute_data, configure_profile};
+
+        let data = absolute_data(Path::new("./missing guest root")).unwrap();
+        assert!(data.is_absolute());
+        let dir = guest_dir(&data, "selected");
+        let mut cmd = tokio::process::Command::new("/helper");
+        configure_profile(cmd.arg("serve"), &data, &dir, "selected");
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        assert_eq!(Path::new(args[1]), dir);
+        assert!(dir.is_absolute());
+        assert_eq!(Path::new(args[5]), data.join("virtual-mac/restore.ipsw"));
+        assert!(cmd.as_std().get_envs().any(|(name, value)| {
+            name == "MOLTIS_GUEST_DATA_DIR" && value == Some(data.as_os_str())
+        }));
+    }
 
     #[tokio::test]
     async fn guest_rpc_rejects_shared_http_session_and_non_admin() {

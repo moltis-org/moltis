@@ -1,6 +1,7 @@
 """Run with HELPER and a shut-down Sheprd macOS base image after reserving a host slot."""
 
 import argparse
+from contextlib import contextmanager
 import ctypes
 import fcntl
 import os
@@ -11,12 +12,6 @@ import subprocess
 import tempfile
 import time
 
-parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("helper", type=Path)
-parser.add_argument("base", type=Path)
-parser.add_argument("--require-agent", action="store_true", help="wait for the agent and test guest input")
-args = parser.parse_args()
-helper, base = args.helper.resolve(), args.base.resolve()
 libc = ctypes.CDLL(None, use_errno=True)
 
 
@@ -38,113 +33,130 @@ def private_bytes(path):
     return size
 
 
-with tempfile.TemporaryDirectory() as directory:
-    root = Path(directory).resolve()
-    disk = root / "guest"
-    disk.mkdir()
-    for name in ("hardware.bin", "auxiliary.bin", "disk.img"):
-        clone(base / name, disk / name)
-    subprocess.run(
-        ["xcrun", "swift", "-e", "import Foundation; import Virtualization; "
-         "try VZMacMachineIdentifier().dataRepresentation.write(to: "
-         "URL(fileURLWithPath: CommandLine.arguments[1]))", disk / "identity.bin"],
-        check=True, timeout=60,
-    )
+@contextmanager
+def cloned_guest(base):
+    # The shell's working directory and TMPDIR may both be on other volumes.
+    with tempfile.TemporaryDirectory(dir=base.parent) as directory:
+        root = Path(directory).resolve()
+        disk = root / "guest"
+        disk.mkdir()
+        for name in ("hardware.bin", "auxiliary.bin", "disk.img"):
+            clone(base / name, disk / name)
+        yield root, disk
 
-    def status(command="status", check=True, session="clone-smoke", **params):
-        body = json.dumps(dict(session=session, action=command, **params))
-        result = subprocess.run([helper, "rpc", root], input=body, capture_output=True,
-                                check=check, text=True, timeout=18)
-        return json.loads(result.stdout) if result.stdout else None
 
-    peak_usage = 0
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("helper", type=Path)
+    parser.add_argument("base", type=Path)
+    parser.add_argument("--require-agent", action="store_true", help="wait for the agent and test guest input")
+    args = parser.parse_args()
+    helper, base = args.helper.resolve(), args.base.resolve()
+    with cloned_guest(base) as (root, disk):
+        create_id = """
+import Foundation
+import Virtualization
+try VZMacMachineIdentifier().dataRepresentation.write(to: URL(fileURLWithPath: CommandLine.arguments[1]))
+"""
+        subprocess.run(
+            ["xcrun", "swift", "-e", create_id, disk / "identity.bin"],
+            check=True, timeout=60,
+        )
 
-    def wait_for(phase, timeout):
-        global peak_usage
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            used = sum(private_bytes(file) for file in disk.iterdir())
-            peak_usage = max(used, peak_usage)
-            if used > 4 * 1024**3:
-                raise RuntimeError(f"Guest exceeded COW budget: {used} bytes")
-            state = status(check=False)
-            if state and state["phase"] == phase:
-                return state
-            if state and state["phase"] in ("failed", "waitingForMacSlot"):
-                raise RuntimeError(state)
-            time.sleep(0.25)
-        raise TimeoutError(f"Guest did not reach {phase}: {state}")
+        def status(command="status", check=True, session="clone-smoke", **params):
+            body = json.dumps(dict(session=session, action=command, **params))
+            result = subprocess.run([helper, "rpc", root], input=body, capture_output=True,
+                                    check=check, text=True, timeout=18)
+            return json.loads(result.stdout) if result.stdout else None
 
-    env = dict(os.environ, MOLTIS_GUEST_SESSION="clone-smoke", MOLTIS_GUEST_DATA_DIR=str(root))
-    process = subprocess.Popen([helper, "serve", root, "4", "8192", "64"], env=env)
-    try:
-        wait_for("stopped", 5)
-        first = status("boot")
-        running = wait_for("running", 45)
-        assert running["bootID"] == first["bootID"]
-        assert running["supervisorID"] == first["supervisorID"]
-        assert running["leaseID"] == first["leaseID"]
-        lease = root / "guest-capacity" / (running["leaseID"] + ".lease")
-        with lease.open("rb") as handle:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                pass
-            else:
-                raise AssertionError("Lease was released while guest was running")
-        assert status(session="another-session", check=False)["requestError"]
-        deadline = time.monotonic() + (90 if args.require_agent else 0)
-        while True:
-            wait_for("running", 3)
-            probe = status("observe", input={"op": "hello"}, check=False)
-            if probe and probe.get("ok"):
-                assert probe["version"] == 1
-                break
-            if time.monotonic() >= deadline:
-                if args.require_agent:
-                    raise RuntimeError(f"Guest agent unavailable: {probe}")
-                break
-            time.sleep(1)
-        print("Guest agent probe:", probe, flush=True)
-        human = status("takeControl", generation=running["generation"])
-        assert human["owner"] == "human"
-        assert human["generation"] != running["generation"]
-        key = {"op": "key", "key": "shift"}
-        assert status("agentInput", generation=running["generation"], input=key, check=False)["requestError"]
-        if args.require_agent:
-            # Escape is sent inside the disposable VM, through the real guest agent.
-            press = {"op": "key", "key": "escape"}
-            assert status("humanInput", generation=human["generation"], input=press)["ok"]
-        resumed = status("returnControl", generation=human["generation"])
-        assert resumed["owner"] == "agent" and resumed["leaseID"] == running["leaseID"]
-        assert status("humanInput", generation=human["generation"], input=key, check=False)["requestError"]
-        assert resumed["bootID"] == running["bootID"]
-        if args.require_agent:
-            assert status("agentInput", generation=resumed["generation"], input=press)["ok"]
-        print("Fresh client reattached; tested exclusive lease and takeover", running, flush=True)
-        # Give the guest time to reach the OS and accept an ACPI power request.
-        deadline = time.monotonic() + 90
-        while True:
-            wait_for("running", 3)
-            request = status("shutdown", check=False)
-            if request and request["phase"] == "stopping":
-                break
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"Guest refused shutdown: {request}")
-            time.sleep(1)
+        peak_usage = 0
+
+        def wait_for(phase, timeout):
+            global peak_usage
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                used = sum(private_bytes(file) for file in disk.iterdir())
+                peak_usage = max(used, peak_usage)
+                if used > 4 * 1024**3:
+                    raise RuntimeError(f"Guest exceeded COW budget: {used} bytes")
+                state = status(check=False)
+                if state and state["phase"] == phase:
+                    return state
+                if state and state["phase"] in ("failed", "waitingForMacSlot"):
+                    raise RuntimeError(state)
+                time.sleep(0.25)
+            raise TimeoutError(f"Guest did not reach {phase}: {state}")
+
+        env = dict(os.environ, MOLTIS_GUEST_SESSION="clone-smoke", MOLTIS_GUEST_DATA_DIR=str(root))
+        process = subprocess.Popen([helper, "serve", root, "4", "8192", "64"], env=env)
         try:
-            wait_for("stopped", 30)
-            stop_method = "guest shutdown"
-        except TimeoutError:
-            # Only for this disposable clone. A real session keeps waiting
-            # until the user explicitly chooses poweroff.
-            status("poweroff")
-            wait_for("stopped", 30)
-            stop_method = "explicit poweroff"
-        with lease.open("rb") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        assert "leaseID" not in status()
-        print(f"Stopped via {stop_method}; peak exclusive guest data {peak_usage} bytes", flush=True)
-    finally:
-        process.terminate()
-        process.wait(timeout=10)
+            wait_for("stopped", 5)
+            first = status("boot")
+            running = wait_for("running", 45)
+            assert running["bootID"] == first["bootID"]
+            assert running["supervisorID"] == first["supervisorID"]
+            assert running["leaseID"] == first["leaseID"]
+            lease = root / "guest-capacity" / (running["leaseID"] + ".lease")
+            with lease.open("rb") as handle:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    raise AssertionError("Lease was released while guest was running")
+            assert status(session="another-session", check=False)["requestError"]
+            deadline = time.monotonic() + (90 if args.require_agent else 0)
+            while True:
+                wait_for("running", 3)
+                probe = status("observe", input={"op": "hello"}, check=False)
+                if probe and probe.get("ok"):
+                    assert probe["version"] == 1
+                    break
+                if time.monotonic() >= deadline:
+                    if args.require_agent:
+                        raise RuntimeError(f"Guest agent unavailable: {probe}")
+                    break
+                time.sleep(1)
+            print("Guest agent probe:", probe, flush=True)
+            human = status("takeControl", generation=running["generation"])
+            assert human["owner"] == "human"
+            assert human["generation"] != running["generation"]
+            key = {"op": "key", "key": "shift"}
+            assert status("agentInput", generation=running["generation"], input=key, check=False)["requestError"]
+            if args.require_agent:
+                # Escape is sent inside the disposable VM, through the real guest agent.
+                press = {"op": "key", "key": "escape"}
+                assert status("humanInput", generation=human["generation"], input=press)["ok"]
+            resumed = status("returnControl", generation=human["generation"])
+            assert resumed["owner"] == "agent" and resumed["leaseID"] == running["leaseID"]
+            assert status("humanInput", generation=human["generation"], input=key, check=False)["requestError"]
+            assert resumed["bootID"] == running["bootID"]
+            if args.require_agent:
+                assert status("agentInput", generation=resumed["generation"], input=press)["ok"]
+            print("Fresh client reattached; tested exclusive lease and takeover", running, flush=True)
+            # Give the guest time to reach the OS and accept an ACPI power request.
+            deadline = time.monotonic() + 90
+            while True:
+                wait_for("running", 3)
+                request = status("shutdown", check=False)
+                if request and request["phase"] == "stopping":
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Guest refused shutdown: {request}")
+                time.sleep(1)
+            try:
+                wait_for("stopped", 30)
+                stop_method = "guest shutdown"
+            except TimeoutError:
+                # Only for this disposable clone. A real session keeps waiting
+                # until the user explicitly chooses poweroff.
+                status("poweroff")
+                wait_for("stopped", 30)
+                stop_method = "explicit poweroff"
+            with lease.open("rb") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert "leaseID" not in status()
+            print(f"Stopped via {stop_method}; peak exclusive guest data {peak_usage} bytes", flush=True)
+        finally:
+            process.terminate()
+            process.wait(timeout=10)

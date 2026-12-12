@@ -24,6 +24,12 @@ struct SessionCommand: Codable {
     var binding: ToolBinding?
 }
 
+extension GuestSession {
+    func readiness(for operation: GuestOperation) throws -> GuestDiskReadiness {
+        try store.preflight(operation.plan(root: root))
+    }
+}
+
 final class GuestSession {
     let id: String
     let managed: Bool
@@ -32,8 +38,9 @@ final class GuestSession {
     var request: GuestRequest { GuestRequest(sessionID: id, requiresMac: true, requiredCapabilities: []) }
     private let store: GuestLeaseStore
     private(set) var lease: GuestLease?
-    private(set) var owner = ControlOwner.agent
-    private(set) var generation = UUID()
+    var control = GuestControl()
+    var owner: ControlOwner { control.owner }
+    var generation: UUID { control.generation }
 
     init(root: URL, memory: UInt64) throws {
         let env = ProcessInfo.processInfo.environment
@@ -50,11 +57,10 @@ final class GuestSession {
         store = try GuestLeaseStore(directory: data.appendingPathComponent("guest-capacity"), headroomBytes: headroom << 20)
     }
 
-    func readiness(for operation: GuestOperation) throws -> GuestDiskReadiness {
-        try store.preflight(operation.plan(root: root))
-    }
-
-    func reserve(_ operation: GuestOperation) throws {
+    func reserve(installing media: ValidatedRestore? = nil) throws {
+        if let media, !media.unchanged { throw HelperError("Restore image changed before admission") }
+        let request = GuestRequest(sessionID: id, requiresMac: true, requiredCapabilities: [])
+        let operation: GuestOperation = media == nil ? .boot : .install
         let candidate = GuestCandidate(guestID: root.path, os: .macOS, capabilities: [],
                                        memoryBytes: memory, disk: try operation.plan(root: root))
         lease = try store.reserve(request, candidates: [candidate]) { running in
@@ -74,23 +80,50 @@ final class GuestSession {
             }.count
             return try HostCapacity.read(externalMacGuests: max(0, count - running))
         }
-        owner = .agent
-        generation = UUID()
+        control = GuestControl()
     }
 
     func release() {
         lease = nil
-        generation = UUID()
-        owner = .agent
-    }
-
-    // Invalidate requests queued behind a local console open or close.
-    func rotateGeneration() {
-        generation = UUID()
+        control = GuestControl()
     }
 
     func transfer(to next: ControlOwner, expected: UUID?) throws {
-        guard lease != nil, expected == generation else { throw HelperError("Stale guest control generation") }
+        guard lease != nil else { throw HelperError("Stale guest control generation") }
+        try control.transfer(to: next, expected: expected)
+    }
+}
+
+// Main-queue state of a live lease. Setup is private even to the remote
+// human controller. Closing the window never hands control back to an agent.
+struct GuestControl {
+    private(set) var owner = ControlOwner.agent
+    private(set) var generation = UUID()
+    private(set) var setupOpen = false
+
+    mutating func openSetup(expected: UUID?, uncertain: Bool) throws {
+        guard !setupOpen, !uncertain, owner == .human, expected == generation else {
+            throw HelperError("Take control before opening local guest setup")
+        }
+        setupOpen = true
+        generation = UUID()
+    }
+
+    mutating func closeSetup() {
+        guard setupOpen else { return }
+        setupOpen = false
+        generation = UUID()
+    }
+
+    func requireRemoteAccess(action: String, operation: GuestInput.Operation) throws {
+        guard !setupOpen || (action == "observe" && operation == .hello) else {
+            throw HelperError("Local guest setup is private")
+        }
+    }
+
+    mutating func transfer(to next: ControlOwner, expected: UUID?) throws {
+        guard !setupOpen else { throw HelperError("Close local guest setup before transferring control") }
+        guard expected == generation else { throw HelperError("Stale guest control generation") }
         if owner != next {
             owner = next
             generation = UUID()
