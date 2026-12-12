@@ -18,12 +18,13 @@ from urllib.request import Request, urlopen
 parser = argparse.ArgumentParser()
 parser.add_argument("--android-runtime", type=Path, required=True, help="Android framework runtime jar containing org.json")
 parser.add_argument("--socket-classpath", help="Resolved Android WebSocket runtime dependencies")
+parser.add_argument("--relay", action="store_true", help="Use the pre-enrolled Sheprd relay fixture")
 parser.add_argument("--model", type=Path, help="Existing local chat GGUF for token streaming")
 args = parser.parse_args()
 tests = Path(__file__).resolve().parent
 jdk = Path(os.environ["JAVA_HOME"]) / "bin"
 binary = shutil.which("moltis")
-if not binary:
+if not binary and not args.relay:
     raise SystemExit("Install Moltis or add a workspace build to PATH")
 
 def free_port():
@@ -43,6 +44,18 @@ def stop(process):
 
 with tempfile.TemporaryDirectory(prefix="moltis-android-test-") as temp, ExitStack() as resources:
     root = Path(temp)
+    sources = tests.parent / "src/main/java/org/moltis/android"
+    jars = [str(args.android_runtime)]
+    files = [sources / "Gateway.java", sources / "AlertRoute.java", tests / "GatewayContract.java"]
+    if args.socket_classpath:
+        jars.append(args.socket_classpath)
+        files.extend([sources / "SessionSocket.java", tests / "SocketContract.java"])
+    subprocess.run([jdk / "javac", "-cp", os.pathsep.join(jars), "-d", root, *files], check=True)
+    if args.relay:
+        subprocess.run([jdk / "java", "-cp", os.pathsep.join([str(root), *jars]),
+                        "org.moltis.android.SocketContract", "--relay"], check=True, timeout=110)
+        raise SystemExit(0)
+
     # Reproduce the legacy on-disk history layout, which current servers also read.
     sessions = root / "data" / "sessions"
     sessions.mkdir(parents=True)
@@ -88,13 +101,6 @@ deny = ["*"]
         (root / "data" / "IDENTITY.md").write_text("---\nname: Android test\n---\n")
         (root / "data" / "USER.md").write_text("---\nname: Test device\n---\n")
     (config / "moltis.toml").write_text(contents)
-    sources = tests.parent / "src/main/java/org/moltis/android"
-    jars = [str(args.android_runtime)]
-    files = [sources / "Gateway.java", tests / "GatewayContract.java"]
-    if args.socket_classpath:
-        jars.append(args.socket_classpath)
-        files.extend([sources / "SessionSocket.java", tests / "SocketContract.java"])
-    subprocess.run([jdk / "javac", "-cp", os.pathsep.join(jars), "-d", root, *files], check=True)
     port = free_port()
     base = f"http://127.0.0.1:{port}"
     cmd = [binary, "--config-dir", config, "--data-dir", root / "data"]
@@ -125,6 +131,17 @@ deny = ["*"]
             client = [jdk / "java", "-cp", os.pathsep.join([str(root), str(args.android_runtime)]),
                       "org.moltis.android.GatewayContract", base]
             subprocess.run(client, input=key[1] + "\n", text=True, check=True)
+            def revoke_key():
+                key_id = re.search(r"ID:\s*(\d+)", created.stdout)[1]
+                login = Request(base + "/api/auth/login", data=json.dumps({"password": env["MOLTIS_PASSWORD"]}).encode(),
+                                headers={"Content-Type": "application/json"})
+                with urlopen(login, timeout=10) as response:
+                    cookie = response.headers["Set-Cookie"].split(";", 1)[0]
+                revoke = Request(base + "/api/auth/api-keys/" + key_id, method="DELETE", headers={"Cookie": cookie})
+                with urlopen(revoke, timeout=10) as response:
+                    if not json.load(response)["ok"]:
+                        raise AssertionError("Disposable server failed to revoke test key")
+
             if args.socket_classpath:
                 approved = subprocess.run(cmd + ["auth", "create-api-key", "--label", "Test approvals", "--scopes",
                                                  "operator.read,operator.write,operator.approvals"], cwd=root,
@@ -141,6 +158,10 @@ deny = ["*"]
                         if marker.exists():
                             stop(gateway[0])
                             gateway[0] = start_gateway()
+                            break
+                    while not finished.wait(0.05):
+                        if marker.with_suffix(".revoke").exists():
+                            revoke_key()
                             return
 
                 restarter = Thread(target=restart_requested)
@@ -153,20 +174,8 @@ deny = ["*"]
                     finished.set()
                     restarter.join()
                     process = gateway[0]
-            key_id = re.search(r"ID:\s*(\d+)", created.stdout)[1]
-            login = Request(base + "/api/auth/login", data=json.dumps({"password": env["MOLTIS_PASSWORD"]}).encode(),
-                            headers={"Content-Type": "application/json"})
-            with urlopen(login, timeout=10) as response:
-                cookie = response.headers["Set-Cookie"].split(";", 1)[0]
-            revoke = Request(base + "/api/auth/api-keys/" + key_id, method="DELETE", headers={"Cookie": cookie})
-            with urlopen(revoke, timeout=10) as response:
-                if not json.load(response)["ok"]:
-                    raise AssertionError("Disposable server failed to revoke test key")
+            else:
+                revoke_key()
             subprocess.run(client + ["revoked"], input=key[1] + "\n", text=True, check=True)
         finally:
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+            stop(process)

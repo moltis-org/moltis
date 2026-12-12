@@ -15,6 +15,7 @@ public final class SocketContract {
     static final class Probe implements SessionSocket.Listener, AutoCloseable {
         final ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
         final BlockingQueue<Map<String, String>> pending = new LinkedBlockingQueue<>();
+        final BlockingQueue<String> transcripts = new LinkedBlockingQueue<>();
         final BlockingQueue<JSONObject> events = new LinkedBlockingQueue<>();
         final CompletableFuture<Void> ready = new CompletableFuture<>();
         final CompletableFuture<String> lost = new CompletableFuture<>();
@@ -22,6 +23,7 @@ public final class SocketContract {
         final BlockingQueue<Boolean> bindings = new LinkedBlockingQueue<>();
         volatile String history;
         volatile Throwable failure;
+        final CompletableFuture<Boolean> revoked = new CompletableFuture<>();
 
         Probe(OkHttpClient http, URI origin, String token, String key) throws Exception {
             socket = new SessionSocket(key, new SessionSocket.Loop() {
@@ -33,11 +35,12 @@ public final class SocketContract {
             catch (Exception e) { close(); throw e; }
         }
         public void ready() { bindings.add(true); ready.complete(null); }
-        public void history(String text) { history = text; }
+        public void history(String text) { history = text; transcripts.add(text); }
         public void approvals(Map<String, String> requests) { pending.add(requests); }
         public void chat(JSONObject event) { events.add(event); }
         public void error(String message) { failure = new AssertionError(message); }
         public void disconnected(String message, boolean unauthorized, boolean retry) {
+            if (unauthorized && !retry) revoked.complete(true);
             lost.complete(message);
             ready.completeExceptionally(new AssertionError(message));
         }
@@ -72,14 +75,81 @@ public final class SocketContract {
         }
     }
 
+    private static void checkStream(Probe stream) throws Exception {
+        String prompt = "Reply with one short greeting. Use no tools.";
+        String previous = stream.history;
+        String run = stream.send(prompt);
+        if (run.isBlank()) throw new AssertionError("Missing accepted run ID");
+        until(stream.events, e -> run.equals(e.optString("runId")) && "delta".equals(e.optString("state"))
+                && !e.optString("text").isEmpty(), 85);
+        JSONObject terminal = until(stream.events, e -> run.equals(e.optString("runId"))
+                && "final".equals(e.optString("state")), 20);
+        String answer = terminal.optString("text").trim();
+        if (answer.isEmpty()) throw new AssertionError("Missing final answer");
+        until(stream.transcripts, text -> text.length() > previous.length()
+                && text.substring(previous.length()).contains(answer), 10);
+        System.out.println("Matched acknowledged run, nonempty delta, final and restored answer.");
+    }
+
+    private static void checkStop(Probe stream) throws Exception {
+        String run = stream.send("Count from one to one hundred in words. Use no tools.");
+        CompletableFuture<JSONObject> stopped = new CompletableFuture<>();
+        stream.executor.execute(() -> stream.socket.stop((value, error) -> {
+            if (error != null) stopped.completeExceptionally(new AssertionError(error));
+            else stopped.complete((JSONObject) value);
+        }));
+        JSONObject reply = stopped.get(10, TimeUnit.SECONDS);
+        if (run.isBlank() || !reply.getBoolean("aborted") || !run.equals(reply.getString("runId")))
+            throw new AssertionError("Stop did not cancel the acknowledged run");
+        until(stream.events, e -> run.equals(e.optString("runId")) && "aborted".equals(e.optString("state")), 10);
+        System.out.println("Active Stop returned the acknowledged run ID and its aborted event.");
+    }
+
+    private static void relay(OkHttpClient http) throws Exception {
+        int port = Integer.parseInt(System.getenv("TEST_RUNNER_MOLTIS_TEST_PORT"));
+        URI origin = URI.create("http://127.0.0.1:" + port);
+        String token = System.getenv("TEST_RUNNER_MOLTIS_TEST_TOKEN");
+        String key = System.getenv("TEST_RUNNER_MOLTIS_TEST_SESSION");
+        if (key == null || key.isBlank() || token == null || token.isBlank())
+            throw new IllegalArgumentException("Missing relay fixture session or credential");
+        checkConversation(http, origin, token, key);
+    }
+
+    private static void checkConversation(OkHttpClient http, URI origin, String token, String key) throws Exception {
+        JSONArray entries = (JSONArray) Gateway.call(origin, token, "sessions.list", new JSONObject());
+        boolean found = false;
+        for (int i = 0; i < entries.length(); i++) found |= key.equals(entries.getJSONObject(i).getString("key"));
+        if (!found) throw new AssertionError("Gateway did not return the seeded session");
+        String completed;
+        try (Probe stream = new Probe(http, origin, token, key)) {
+            if (stream.history.isBlank()) throw new AssertionError("Missing seeded conversation");
+            checkStream(stream);
+            completed = stream.history;
+        }
+        try (Probe reopened = new Probe(http, origin, token, key)) {
+            if (!completed.equals(reopened.history)) throw new AssertionError("Fresh connection lost session history");
+        }
+        System.out.println("Android listed the seeded session and reopened the completed transcript on a fresh connection.");
+    }
+
     public static void main(String[] args) throws Exception {
+        OkHttpClient http = new OkHttpClient.Builder().followRedirects(false).build();
+        try {
+            if (args[0].equals("--relay")) relay(http);
+            else local(http, args);
+        } finally {
+            http.dispatcher().executorService().shutdownNow();
+            http.connectionPool().evictAll();
+        }
+    }
+
+    private static void local(OkHttpClient http, String[] args) throws Exception {
         URI origin = URI.create(args[0]);
         BufferedReader input = new BufferedReader(new InputStreamReader(System.in));
         String token = input.readLine();
         String limited = input.readLine();
         String session = "android-approval";
         String command = "printf android-session-test";
-        OkHttpClient http = new OkHttpClient.Builder().followRedirects(false).build();
         try (Probe other = new Probe(http, origin, token, "other");
              Probe reader = new Probe(http, origin, limited, session)) {
             String id;
@@ -116,27 +186,29 @@ public final class SocketContract {
                 until(second.events, event -> deniedRun.equals(event.optString("runId"))
                         && "tool_call_end".equals(event.optString("state")) && event.has("success") && !event.optBoolean("success"), 10);
                 second.bindings.clear();
+                reader.bindings.clear();
                 java.nio.file.Files.createFile(java.nio.file.Path.of(args[1]));
                 second.lost.get(10, TimeUnit.SECONDS);
                 until(second.bindings, value -> value, 25);
+                until(reader.bindings, value -> value, 25);
                 if (!second.history.contains("/sh " + command)) throw new AssertionError("Failed to rebind the saved session");
                 if (!reader.pending.isEmpty() || other.pending.stream().anyMatch(rows -> !rows.isEmpty())
                         || !other.events.isEmpty()) throw new AssertionError("Session or capability filter failed");
             }
             System.out.println("Allowed and denied real approvals; pending decision recovered across sockets; daemon restart, scope and session isolation passed.");
             if (args.length > 2) {
+                checkConversation(http, origin, limited, "main");
                 try (Probe stream = new Probe(http, origin, token, "android-model")) {
-                    String run = stream.send("Reply with one short greeting. Use no tools.");
-                    if (run.isBlank()) throw new AssertionError("Missing accepted run ID");
-                    until(stream.events, e -> run.equals(e.optString("runId")) && "delta".equals(e.optString("state"))
-                            && !e.optString("text").isEmpty(), 150);
-                    until(stream.events, e -> run.equals(e.optString("runId")) && "final".equals(e.optString("state")), 50);
-                    System.out.println("Real local inference returned a nonempty text delta and final for the acknowledged run.");
+                    checkStop(stream);
                 }
             }
-        } finally {
-            http.dispatcher().executorService().shutdownNow();
-            http.connectionPool().evictAll();
+            java.nio.file.Files.createFile(java.nio.file.Path.of(args[1] + ".revoke"));
+            reader.revoked.get(35, TimeUnit.SECONDS);
+            CompletableFuture<String> rejected = new CompletableFuture<>();
+            reader.executor.execute(() -> reader.socket.send(SessionSocket.fields("text", "must stay local"),
+                    (value, error) -> rejected.complete(error)));
+            if (rejected.get(2, TimeUnit.SECONDS) == null) throw new AssertionError("Revoked socket accepted a send");
+            System.out.println("Active read/write socket detected revocation and stopped reconnecting.");
         }
     }
 }

@@ -8,6 +8,21 @@ import org.json.JSONObject;
 
 /** Runs the Android transport against the disposable Moltis process started by gateway_contract.py. */
 public final class GatewayContract {
+    private static void checkAlertRoutes() {
+        String key = "session:shared/with # and 日本語";
+        AlertRoute first = new AlertRoute(java.util.UUID.randomUUID().toString(), key);
+        AlertRoute other = new AlertRoute(java.util.UUID.randomUUID().toString(), key);
+        AlertRoute newer = new AlertRoute(first.serverId, "main");
+        if (!key.equals(AlertRoute.resolve(first.saved(), first.serverId, first.ticket).session)
+                || AlertRoute.resolve(first.saved(), other.serverId, first.ticket) != null
+                || AlertRoute.resolve(first.saved(), first.serverId, other.ticket) != null
+                || AlertRoute.resolve(newer.saved(), first.serverId, first.ticket) != null
+                || AlertRoute.resolve(null, first.serverId, first.ticket) != null
+                || AlertRoute.resolve(first.saved(), first.serverId, null) != null)
+            throw new AssertionError("Notification selected the wrong server or a stale route");
+        System.out.println("Notification routes preserved session keys and rejected mismatched, replaced and cleared tickets.");
+    }
+
     public static void main(String[] args) throws Exception {
         URI server = URI.create(args[0]);
         String token = new BufferedReader(new InputStreamReader(System.in)).readLine();
@@ -20,6 +35,7 @@ public final class GatewayContract {
                 return;
             }
         }
+        checkAlertRoutes();
         for (String invalid : new String[]{"http://example.com", "https://user@example.com", "https://example.com/a",
                 "https://example.com/?key=secret", "https://example.com/#fragment", "https://example.com:99999"}) {
             try {

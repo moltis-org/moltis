@@ -4,6 +4,7 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.IOException;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -11,8 +12,12 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 
+import okhttp3.Call;
+import okhttp3.Callback;
+import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
+import okhttp3.RequestBody;
 import okhttp3.Response;
 import okhttp3.WebSocket;
 import okhttp3.WebSocketListener;
@@ -43,6 +48,7 @@ final class SessionSocket {
     private int sequence, approvalRevision, historyRevision;
     private boolean authenticated, approvalScope, ready, closed;
     private WebSocket ws;
+    private Call credentialCheck;
     private int retryDelayMillis = 1000;
     private Runnable reconnect;
 
@@ -63,7 +69,7 @@ final class SessionSocket {
                 .header("Authorization", "Bearer " + token).build();
         ws = client.newWebSocket(request, new WebSocketListener() {
             @Override public void onOpen(WebSocket socket, Response response) {
-                loop.execute(() -> { if (ws == socket) handshake(token); });
+                loop.execute(() -> { if (ws == socket) handshake(client, origin, token); });
             }
             @Override public void onMessage(WebSocket socket, String text) {
                 loop.execute(() -> { if (ws == socket) receive(text); });
@@ -80,7 +86,34 @@ final class SessionSocket {
         });
     }
 
-    private void handshake(String token) {
+    // An older gateway can leave an upgraded socket open after revoking its bearer.
+    // Check over a separately authenticated HTTP request and bind the result to this dial.
+    private void scheduleCredentialCheck(OkHttpClient client, Request request, WebSocket owner) {
+        loop.later(() -> {
+            if (ws != owner || !ready) return;
+            credentialCheck = client.newCall(request);
+            credentialCheck.enqueue(new Callback() {
+                @Override public void onFailure(Call call, IOException error) {
+                    loop.execute(() -> {
+                        if (ws == owner) end("Credential check unavailable", false, true);
+                    });
+                }
+
+                @Override public void onResponse(Call call, Response response) {
+                    int status = response.code();
+                    response.close();
+                    loop.execute(() -> {
+                        if (ws != owner) return;
+                        if (status == 401) end("API key rejected", true, false);
+                        else if (status == 200) scheduleCredentialCheck(client, request, owner);
+                        else end("Credential check returned HTTP " + status, false, status >= 500);
+                    });
+                }
+            });
+        }, 15000);
+    }
+
+    private void handshake(OkHttpClient http, URI origin, String token) {
         if (closed) return;
         JSONObject client = fields("id", "android", "version", "1", "platform", "android", "mode", "operator");
         rpc("connect", fields("client", client, "role", "operator", "minProtocol", 4, "maxProtocol", 4,
@@ -95,9 +128,19 @@ final class SessionSocket {
             }
             rpc("sessions.switch", fields("key", key), (snapshot, failure) -> {
                 if (failure != null) { end(failure, false, false); return; }
-                listener.history(Gateway.transcript(object(snapshot).getJSONArray("history")));
+                JSONObject selected = object(snapshot);
+                if (!key.equals(selected.getJSONObject("entry").getString("key"))) {
+                    end("Gateway returned a different session", false, false);
+                    return;
+                }
+                listener.history(Gateway.transcript(selected.getJSONArray("history")));
                 retryDelayMillis = 1000;
                 ready = true;
+                Request check = new Request.Builder().url(origin.resolve("/api/rpc").toString())
+                        .header("Authorization", "Bearer " + token)
+                        .post(RequestBody.create(fields("method", "health", "params", new JSONObject()).toString(),
+                                MediaType.get("application/json"))).build();
+                scheduleCredentialCheck(http, check, ws);
                 listener.ready();
                 refreshApprovals();
             });
@@ -121,7 +164,7 @@ final class SessionSocket {
                 reply.receive(frame.opt("payload"), failure);
                 return;
             }
-            if (!"event".equals(frame.optString("type"))) return;
+            if (!ready || !"event".equals(frame.optString("type"))) return;
             JSONObject event = frame.optJSONObject("payload");
             if (event == null) return;
             switch (frame.optString("event")) {
@@ -130,7 +173,7 @@ final class SessionSocket {
                     listener.chat(event);
                     switch (event.optString("state")) {
                         case "final": case "aborted": case "error": case "user_message": case "session_cleared":
-                            if (ready) refreshHistory();
+                            refreshHistory();
                     }
                     break;
                 case "exec.approval.requested": case "exec.approval.resolved":
@@ -243,6 +286,8 @@ final class SessionSocket {
         authenticated = false;
         approvalScope = false;
         resolving.clear();
+        if (credentialCheck != null) credentialCheck.cancel();
+        credentialCheck = null;
         if (ws != null) ws.cancel();
         ws = null;
     }

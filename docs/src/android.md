@@ -13,7 +13,9 @@ Select a session or tap **New conversation**. The conversation shows the owning 
 
 The open conversation receives token deltas over the authenticated `/ws/chat` socket. **Stop** targets that session. When a command requires a decision, the app shows its command text with **Allow once** and **Deny**. Only pending requests for the open session appear.
 
-After a network interruption or gateway restart, Android reconnects, reopens the saved session and reloads its transcript and pending approvals. If the connection drops during a send, check the recovered history before sending the message again. After a rejected credential, enter a replacement key in **Servers**. Direct access requires a reachable HTTPS gateway. Relay enrollment and background push delivery are pending.
+On the **Sessions** screen, enable **Notify about replies and approvals while connected** for each server you want alerts from. Allow notifications when Android asks. Each server keeps one alert, with no command or message text. Tap it to reopen that server and conversation. Android asks before discarding a draft from another conversation. Alerts rely on the open conversation's live connection, which closes when the app stops. Background push delivery is pending.
+
+After a network interruption or gateway restart, Android reconnects, reopens the saved session and reloads its transcript and pending approvals. If the connection drops during a send, check the recovered history before sending the message again. While connected, Android rechecks the key every 15 seconds on a separate authenticated request. A rejected key clears the saved credential and alerts for that server. Enter a replacement key in **Servers**. Direct access requires a reachable HTTPS gateway. In-app relay enrollment is pending.
 
 ## Gateway contract test
 
@@ -23,4 +25,16 @@ Use a local Moltis executable on PATH and set `JAVA_HOME` to the JDK. Pass an An
 gradle -p apps/android gatewayContract -PandroidRuntimeJar=/path/to/android-all.jar
 ```
 
-The test starts a disposable loopback gateway with ephemeral credentials. It exercises file upload, session isolation, reconnect after a daemon restart, recovery and resolution of pending approvals, and API key revocation. Add `-PlocalModel=/path/to/chat.gguf` with `llama-server` on PATH to verify a nonempty delta and final event for the accepted run against local inference.
+The test starts a disposable loopback gateway with ephemeral credentials. It exercises file upload, session isolation, notification routing, reconnect after a daemon restart, recovery and resolution of pending approvals, and key revocation on an active socket. Add `-PlocalModel=/path/to/chat.gguf` with `llama-server` on PATH to verify a nonempty delta and final event for the accepted run, reopen the saved answer, and stop a second live run.
+
+## Paired transport test
+
+Use the [relay smoke fixture](https://github.com/moltis-org/moltis/pull/1374) from a separate checkout and the Sheprd revision pinned there. The fixture supplies a temporary local bridge to a pinned encrypted tunnel, a scoped bearer and a seeded session. It runs on loopback by default. Add `--hosted` before `--client` to exercise the hosted relay.
+
+```sh
+python3 "$RELAY_CHECKOUT/scripts/relay-smoke/run.py" --sheprd "$SHEPRD" --model "$LOCAL_GGUF" \
+  --client gradle -p "$PWD/apps/android" --offline --max-workers=2 --no-daemon \
+  -Dorg.gradle.jvmargs=-Xmx768m -PandroidRuntimeJar="$ANDROID_FRAMEWORK_JAR" -PrelayFixture gatewayContract
+```
+
+The JVM runs the app's HTTP and WebSocket clients to list the session, stream another turn and verify its persisted answer on a fresh connection. The fixture owns the pre-enrolled keys and tunnel. Only the test runner accepts its loopback origin. The Android app continues to require HTTPS.

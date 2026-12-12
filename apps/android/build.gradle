@@ -31,6 +31,7 @@ tasks.register('gatewayContract', Exec) {
         def runtime = providers.gradleProperty('androidRuntimeJar').get()
         def args = ['python3', 'tests/gateway_contract.py', '--android-runtime', runtime,
                     '--socket-classpath', configurations.debugRuntimeClasspath.asPath]
+        if (project.hasProperty('relayFixture')) args += ['--relay']
         if (project.hasProperty('localModel')) args += ['--model', project.property('localModel')]
         commandLine args
     }

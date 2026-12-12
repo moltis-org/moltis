@@ -1,6 +1,7 @@
 package org.moltis.android;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
@@ -28,6 +29,8 @@ public final class SessionsActivity extends Activity {
     private final Handler main = new Handler(Looper.getMainLooper());
     private SharedPreferences servers, navigation;
     private ServerStore secrets;
+    private SessionAlerts alerts;
+    private CheckBox notifications;
     private String serverId, session;
     private int generation;
     private LinearLayout page;
@@ -53,6 +56,12 @@ public final class SessionsActivity extends Activity {
         servers = getSharedPreferences("servers", MODE_PRIVATE);
         navigation = getSharedPreferences("navigation", MODE_PRIVATE);
         secrets = new ServerStore(getSharedPreferences("credentials", MODE_PRIVATE));
+        alerts = new SessionAlerts(this);
+        AlertRoute route = alerts.consume(getIntent(), servers);
+        if (route != null) {
+            openAlert(route);
+            return;
+        }
         serverId = navigation.getString("server", null);
         if (serverId != null && servers.contains(serverId)) {
             session = navigation.getString("session." + serverId, null);
@@ -66,6 +75,23 @@ public final class SessionsActivity extends Activity {
                 }
             } else list();
         } else picker("");
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        AlertRoute route = alerts.consume(intent, servers);
+        if (route == null || (route.serverId.equals(serverId) && route.session.equals(session))) return;
+        if (session != null && (composer.length() > 0 || selectedFile != null)) {
+            new AlertDialog.Builder(this).setMessage("Discard this draft and open the other conversation?")
+                    .setNegativeButton("Keep editing", null)
+                    .setPositiveButton("Discard draft", (dialog, which) -> openAlert(route)).show();
+        } else openAlert(route);
+    }
+
+    private void openAlert(AlertRoute route) {
+        serverId = route.serverId;
+        navigation.edit().putString("server", serverId).apply();
+        openSession(route.session);
     }
 
     private void screen(String title) {
@@ -174,6 +200,7 @@ public final class SessionsActivity extends Activity {
                     if (owner != generation) return;
                     if (error instanceof Gateway.Unauthorized) {
                         secrets.forget(ownerId, server.toString());
+                        alerts.forget(ownerId);
                         picker(server + " • " + error.getMessage());
                     } else {
                         status.setText(error.getMessage());
@@ -192,6 +219,14 @@ public final class SessionsActivity extends Activity {
         button(page, "Switch server", () -> picker(""));
         button(page, "New conversation", () -> openSession(UUID.randomUUID().toString()));
         button(page, "Refresh sessions", this::list);
+        notifications = new CheckBox(this);
+        notifications.setText("Notify about replies and approvals while connected");
+        notifications.setChecked(alerts.enabled(serverId));
+        notifications.setOnClickListener(view -> {
+            if (notifications.isChecked()) alerts.enable(serverId);
+            else alerts.forget(serverId);
+        });
+        page.addView(notifications);
         LinearLayout items = scrolling();
         status.setText("Loading sessions…");
         request((server, token) -> Gateway.call(server, token, "sessions.list", new JSONObject()), value -> {
@@ -291,11 +326,11 @@ public final class SessionsActivity extends Activity {
                     connected = true;
                     controls();
                     status.setText("");
-                    main.postDelayed(checkCredential, 15000);
                 }
                 public void history(String text) { history.setText(text); }
                 public void approvals(Map<String, String> commands) {
                     approvals.removeAllViews();
+                    if (!commands.isEmpty()) alerts.post(serverId, session, commands.keySet().iterator().next(), true);
                     SessionSocket owner = socket;
                     commands.forEach((id, command) -> {
                         label(approvals, command);
@@ -312,11 +347,11 @@ public final class SessionsActivity extends Activity {
                     connected = sending = false;
                     liveRun = null;
                     approvals.removeAllViews();
-                    main.removeCallbacks(checkCredential);
                     controls();
                     live.setText("");
                     if (unauthorized) {
                         secrets.forget(serverId, origin);
+                        alerts.forget(serverId);
                         picker(origin + " • Enter a new API key");
                     } else if (retry) {
                         status.setText(message + " • reconnecting");
@@ -331,20 +366,9 @@ public final class SessionsActivity extends Activity {
         }
     }
 
-    // Recheck the credential on gateways that authenticate sockets only during upgrade.
-    private final Runnable checkCredential = new Runnable() {
-        public void run() {
-            if (!connected || !visible) return;
-            String selected = session;
-            SessionSocket owner = socket;
-            request((server, token) -> Gateway.call(server, token, "chat.peek", SessionSocket.fields("sessionKey", selected)),
-                    value -> { if (socket == owner) main.postDelayed(this, 15000); },
-                    () -> { if (socket == owner) main.postDelayed(this, 15000); });
-        }
-    };
-
     private void showChat(JSONObject event) {
         String run = event.optString("runId");
+        if ("final".equals(event.optString("state"))) alerts.post(serverId, session, run, false);
         switch (event.optString("state")) {
             case "thinking":
                 liveRun = run;
@@ -362,6 +386,14 @@ public final class SessionsActivity extends Activity {
             case "aborted": case "final":
                 if (liveRun == null || liveRun.equals(run)) { liveRun = null; live.setText(""); }
                 break;
+        }
+    }
+
+    @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(code, permissions, results);
+        if (code == 2 && serverId != null && notifications != null) {
+            notifications.setChecked(alerts.enabled(serverId));
+            if (!notifications.isChecked()) status.setText("Notifications are disabled in Android settings");
         }
     }
 
