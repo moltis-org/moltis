@@ -53,7 +53,7 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
 
     func dispatch(_ command: String, reply: @escaping (Data) -> Void) {
         guard let request = try? JSONDecoder().decode(SessionCommand.self, from: Data(command.utf8)),
-              ["agentInput", "humanInput", "observe"].contains(request.action) else {
+              ["agentInput", "humanInput", "observe", "agentTool"].contains(request.action) else {
             reply(handle(command))
             return
         }
@@ -69,13 +69,18 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
             if input.op == .type, let text = input.text, text.count > 512 {
                 throw HelperError("Send at most 512 characters per input")
             }
-            let mutating = request.action != "observe"
-            if mutating {
+            let mutating = ![.screenshot, .hello].contains(input.op)
+            if request.action == "agentTool" {
+                guard let bootID, let leaseID = session.lease?.reservation.leaseID,
+                      ToolBinding(supervisorID: id, bootID: bootID, leaseID: leaseID, generation: session.generation)
+                        .permits(request, owner: session.owner, uncertain: inputUncertain)
+                else { throw HelperError("Guest tool authorization expired") }
+            } else if request.action != "observe" {
                 let required: ControlOwner = request.action == "humanInput" ? .human : .agent
                 guard !inputUncertain, session.owner == required, request.generation == session.generation,
-                      [.click, .type, .key].contains(input.op) else { throw HelperError("Guest input ownership changed") }
+                      mutating else { throw HelperError("Guest input ownership changed") }
             } else {
-                guard [.screenshot, .hello].contains(input.op) else { throw HelperError("Invalid observation") }
+                guard !mutating else { throw HelperError("Invalid observation") }
             }
             GuestAgentExchange().run(device: device, input: input) { result, sent in
                 switch result {

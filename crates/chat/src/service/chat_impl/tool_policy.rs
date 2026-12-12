@@ -19,7 +19,43 @@ use moltis_agents::tool_registry::{ToolAudience, ToolRegistry};
 
 use moltis_tools::policy::ToolPolicy;
 
-use crate::service::types::QueuedMessage;
+use crate::service::{chat_impl::Admission, types::QueuedMessage};
+
+impl Admission {
+    pub(super) fn isolated_registry(
+        self,
+        private: bool,
+        shell: bool,
+    ) -> Result<Option<Arc<RwLock<ToolRegistry>>>, String> {
+        let Self::Isolated(tool) = self else {
+            return Ok(None);
+        };
+        if !private || shell {
+            return Err("isolated tool turns require private chat without shell commands".into());
+        }
+        let mut registry = ToolRegistry::new();
+        registry.register(tool);
+        Ok(Some(Arc::new(RwLock::new(registry))))
+    }
+}
+
+impl crate::LiveChatService {
+    pub(super) async fn registry_with_overlay(
+        &self,
+        session: &str,
+    ) -> Option<Arc<RwLock<ToolRegistry>>> {
+        let overlay = self
+            .session_tool_overlays
+            .read()
+            .await
+            .get(session)
+            .cloned()?;
+        let mut combined = self.tool_registry.read().await.clone_allowed_by(|_| true);
+        let overlay = overlay.read().await;
+        combined.extend_from(&overlay);
+        Some(Arc::new(RwLock::new(combined)))
+    }
+}
 
 /// Parse the request's `_tool_policy`, if present.
 ///
@@ -194,6 +230,31 @@ mod tests {
             registry.register(Box::new(StubTool(name)));
         }
         Arc::new(RwLock::new(registry))
+    }
+
+    #[tokio::test]
+    async fn isolated_registry_preserves_audience_and_policy() -> anyhow::Result<()> {
+        use moltis_tools::calc::CalcTool;
+        let isolated = || Admission::Isolated(Box::new(CalcTool::new()));
+        assert!(isolated().isolated_registry(false, false).is_err());
+        assert!(isolated().isolated_registry(true, true).is_err());
+        let base = isolated()
+            .isolated_registry(true, false)
+            .map_err(anyhow::Error::msg)?
+            .ok_or_else(|| anyhow::anyhow!("missing isolated registry"))?;
+        assert_eq!(base.read().await.list_names(), ["calc"]);
+        let deny = ToolPolicy {
+            deny: vec!["calc".into()],
+            ..Default::default()
+        };
+        for (policy, audience) in [
+            (None, ToolAudience::Public),
+            (Some(&deny), ToolAudience::Trusted),
+        ] {
+            let filtered = resolve_request_tool_registry(&base, policy, audience).await;
+            assert!(filtered.read().await.is_empty());
+        }
+        Ok(())
     }
 
     #[test]

@@ -230,6 +230,10 @@ reloadable Luau mods in `apps/desktop/app/mods/` and reusable components in
 
 On Apple silicon, the gateway can start a separately signed virtual Mac helper for the current session. Every gateway `guest.*` request requires `expectedSession` matching the selected key. A reconnecting client selects the same session and calls `guest.status` to recover its boot ID, lease and input owner. Taking control rotates the input generation. Returning control keeps the guest running with the same apps and tabs. Browser and native-app input require an available agent inside the guest. [Helper build and RPC reference](https://github.com/moltis-org/moltis/tree/main/apps/virtual-mac)
 
+After guest setup, an administrator can authorize one native chat turn on the active WebSocket with `guest.send`. Send `{"expectedSession":"work","generation":"<current UUID>","message":"Open Preview inside this Mac"}` using the generation from `guest.status`. The agent needs both guest permissions and control of the running Mac. Keep the private session selected. This turn exposes only the policy-filtered `virtual_mac` tool. Guest screenshots become model input, so use a guest without sensitive content.
+
+A busy session rejects the request. Take control to interrupt the agent. An input already in progress finishes before the transfer. Returning control invalidates the previous grant. Refresh status and explicitly start a new turn to continue. Never replay a failed input automatically.
+
 For first login, use the [local setup console and guest installer](https://github.com/moltis-org/moltis/tree/main/apps/virtual-mac#first-login-and-guest-only-permissions) in a developer bundle with the agent disk. Take control before opening the console. Inside the guest, complete Setup Assistant, install Moltis Guest Agent from the read-only disk and grant it Accessibility and Screen Recording there. Keep the host's permissions unchanged. Closing the console leaves human control in place until you explicitly return it. This preview provides the local setup command and session RPCs. Desktop Watch controls are still pending.
 
 ## Troubleshooting

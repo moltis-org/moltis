@@ -11,7 +11,7 @@ use {
     serde_json::Value,
     tokio::{
         sync::{Mutex, RwLock},
-        task::{JoinHandle, JoinSet},
+        task::JoinSet,
     },
     tracing::{info, warn},
 };
@@ -65,24 +65,11 @@ use crate::{
 
 #[path = "run_with_tools/channel_tasks.rs"]
 mod channel_tasks;
+mod steering;
 use channel_tasks::channel_task_update;
 
 #[cfg(feature = "push-notifications")]
 use crate::channel_push::send_chat_push_notification;
-
-struct AbortTask(JoinHandle<()>);
-
-impl AbortTask {
-    fn new(task: JoinHandle<()>) -> Self {
-        Self(task)
-    }
-}
-
-impl Drop for AbortTask {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
 
 pub(crate) async fn run_with_tools(
     persona: PromptPersona,
@@ -116,6 +103,7 @@ pub(crate) async fn run_with_tools(
     sender_name: Option<String>,
     tool_controls: Option<AgentToolControls>,
     private_context: bool,
+    allow_steering: bool,
 ) -> Option<AssistantTurnOutput> {
     let run_started = Instant::now();
     let skills = if private_context {
@@ -1019,22 +1007,9 @@ pub(crate) async fn run_with_tools(
         }
     }
 
-    // Create a shared steer inbox that the gateway can push steering text into.
-    // A background task polls the ChatRuntime and forwards any `/steer` text.
-    let steer_inbox: moltis_agents::runner::SteerInbox = Arc::new(Mutex::new(Vec::new()));
-    let steer_inbox_writer = steer_inbox.clone();
-    let steer_state = state.clone();
-    let steer_session_key = session_key.to_string();
-    let steer_task = AbortTask::new(tokio::spawn(async move {
-        // Drain any stale steering text left over from a previous run.
-        let _ = steer_state.take_steer_text(&steer_session_key).await;
-        loop {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            if let Some(texts) = steer_state.take_steer_text(&steer_session_key).await {
-                steer_inbox_writer.lock().await.extend(texts);
-            }
-        }
-    }));
+    // A different sender's steering must never inherit an isolated grant.
+    let steer_task = allow_steering.then(|| steering::start(state, session_key));
+    let steer_inbox = steer_task.as_ref().map(|(inbox, _)| inbox.clone());
 
     let provider_ref = provider.clone();
     let first_agent_future = run_agent_loop_streaming_with_limits(
@@ -1047,7 +1022,7 @@ pub(crate) async fn run_with_tools(
         Some(tool_context.clone()),
         hook_registry.clone(),
         sender_name.clone(),
-        Some(steer_inbox.clone()),
+        steer_inbox.clone(),
         AgentLoopLimits {
             max_iterations: Some(runtime_limits.max_iterations),
         },
@@ -1157,7 +1132,7 @@ pub(crate) async fn run_with_tools(
                         Some(tool_context),
                         hook_registry.clone(),
                         sender_name,
-                        Some(steer_inbox.clone()),
+                        steer_inbox.clone(),
                         AgentLoopLimits {
                             max_iterations: Some(runtime_limits.max_iterations),
                         },
