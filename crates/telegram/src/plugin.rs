@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
     time::Instant,
 };
 
@@ -22,7 +22,8 @@ use moltis_channels::{
 };
 
 use crate::{
-    bot, config::TelegramAccountConfig, outbound::TelegramOutbound, state::AccountStateMap,
+    bot, config::TelegramAccountConfig, outbound::TelegramOutbound, start_check::StartCheck,
+    state::AccountStateMap,
 };
 
 /// Cache TTL for probe results (30 seconds).
@@ -35,6 +36,7 @@ pub struct TelegramPlugin {
     message_log: Option<Arc<dyn MessageLog>>,
     event_sink: Option<Arc<dyn ChannelEventSink>>,
     probe_cache: RwLock<HashMap<String, (ChannelHealthSnapshot, Instant)>>,
+    start_checks: HashMap<String, Arc<Mutex<StartCheck>>>,
 }
 
 impl TelegramPlugin {
@@ -49,7 +51,23 @@ impl TelegramPlugin {
             message_log: None,
             event_sink: None,
             probe_cache: RwLock::new(HashMap::new()),
+            start_checks: HashMap::new(),
         }
+    }
+
+    fn with_start_check(&self, mut snapshot: ChannelHealthSnapshot) -> ChannelHealthSnapshot {
+        // The health probe is cached, but a Start receipt must be visible immediately.
+        if snapshot.connected
+            && let Some(check) = self.start_checks.get(&snapshot.account_id)
+        {
+            snapshot.extra = Some(
+                check
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .status(Instant::now()),
+            );
+        }
+        snapshot
     }
 
     pub fn with_message_log(mut self, log: Arc<dyn MessageLog>) -> Self {
@@ -155,22 +173,53 @@ impl ChannelPlugin for TelegramPlugin {
             ));
         }
 
+        // Starting another poller would let two account bindings compete for
+        // the same Telegram updates. Updates stop the old binding first.
+        {
+            let accounts = self.accounts.read().unwrap_or_else(|e| e.into_inner());
+            if accounts.contains_key(account_id) {
+                return Err(ChannelError::invalid_input(
+                    "Telegram account already active. Edit the existing account.",
+                ));
+            }
+            if accounts
+                .values()
+                .any(|account| account.bot.token() == tg_config.token.expose_secret())
+            {
+                return Err(ChannelError::invalid_input(
+                    "This Telegram bot is already connected to another account.",
+                ));
+            }
+        }
+
         info!(account_id, "starting telegram account");
 
-        bot::start_polling(
+        let check = Arc::new(Mutex::new(StartCheck::default()));
+        bot::start_polling_with_check(
             account_id.to_string(),
             tg_config,
             Arc::clone(&self.accounts),
             self.message_log.clone(),
             self.event_sink.clone(),
+            Some(Arc::clone(&check)),
         )
         .await
         .map_err(|e| ChannelError::unavailable(format!("start telegram polling: {e}")))?;
+        self.probe_cache
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(account_id);
+        self.start_checks.insert(account_id.to_owned(), check);
 
         Ok(())
     }
 
     async fn stop_account(&mut self, account_id: &str) -> ChannelResult<()> {
+        self.probe_cache
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(account_id);
+        self.start_checks.remove(account_id);
         let cancel = {
             let accounts = self.accounts.read().unwrap_or_else(|e| e.into_inner());
             accounts.get(account_id).map(|s| s.cancel.clone())
@@ -273,7 +322,7 @@ impl ChannelStatus for TelegramPlugin {
             && let Some((snap, ts)) = cache.get(account_id)
             && ts.elapsed() < PROBE_CACHE_TTL
         {
-            return Ok(snap.clone());
+            return Ok(self.with_start_check(snap.clone()));
         }
 
         let bot = {
@@ -311,7 +360,7 @@ impl ChannelStatus for TelegramPlugin {
             cache.insert(account_id.to_string(), (result.clone(), Instant::now()));
         }
 
-        Ok(result)
+        Ok(self.with_start_check(result))
     }
 }
 
@@ -344,6 +393,70 @@ mod tests {
             event_sink: None,
             otp: std::sync::Mutex::new(OtpState::new(300)),
         }
+    }
+
+    #[tokio::test]
+    async fn start_check_rejects_duplicate_account_or_bot_before_polling() {
+        let mut plugin = TelegramPlugin::new();
+        let cancel = CancellationToken::new();
+        let account = test_account_state(&plugin.accounts, cancel.clone());
+        let same_token = serde_json::json!({"token": account.bot.token()});
+        plugin
+            .accounts
+            .write()
+            .unwrap()
+            .insert("test".into(), account);
+        let other_token = serde_json::json!({"token":"fixture-only"});
+        let duplicate_account = plugin.start_account("test", other_token).await.unwrap_err();
+        assert!(duplicate_account.to_string().contains("already active"));
+        let duplicate_bot = plugin.start_account("other", same_token).await.unwrap_err();
+        assert!(duplicate_bot.to_string().contains("already connected"));
+        assert_eq!(plugin.account_ids(), ["test"]);
+        assert!(!cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn start_check_refreshes_cached_probe_and_resets_on_stop() {
+        let mut plugin = TelegramPlugin::new();
+        plugin.accounts.write().unwrap().insert(
+            "test".into(),
+            test_account_state(&plugin.accounts, CancellationToken::new()),
+        );
+        let check = Arc::new(Mutex::new(StartCheck::default()));
+        plugin
+            .start_checks
+            .insert("test".into(), Arc::clone(&check));
+        plugin.probe_cache.write().unwrap().insert(
+            "test".into(),
+            (
+                ChannelHealthSnapshot {
+                    connected: true,
+                    account_id: "test".into(),
+                    details: Some("Bot: @test_bot".into()),
+                    extra: None,
+                },
+                Instant::now(),
+            ),
+        );
+        let before = plugin.probe("test").await.unwrap().extra.unwrap();
+        let parameter = before["start_parameter"].as_str().unwrap();
+        let message = serde_json::from_value(serde_json::json!({
+            "message_id": 1, "date": 1,
+            "chat": {"type":"private", "id":42, "first_name":"Fixture"},
+            "from": {"is_bot":false, "id":42, "first_name":"Fixture"},
+            "text":format!("/start {parameter}"),
+        }))
+        .unwrap();
+        check.lock().unwrap().receive(&message, Instant::now());
+        let after = plugin.probe("test").await.unwrap().extra.unwrap();
+        assert_eq!(after["received_start"], parameter);
+        assert_ne!(after["start_parameter"], parameter);
+        assert!(plugin.pending_otp_challenges("test").is_empty());
+        plugin.stop_account("test").await.unwrap();
+        assert!(!plugin.start_checks.contains_key("test"));
+        let stopped = plugin.probe("test").await.unwrap();
+        assert!(!stopped.connected);
+        assert!(stopped.extra.is_none());
     }
 
     #[tokio::test]

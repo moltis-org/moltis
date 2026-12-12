@@ -119,7 +119,9 @@ end
 type State = {
 	generation: number?,
 	loading: boolean,
+	status_request: number,
 	channels: { any },
+	telegram_test: { account_id: string, bot: string, parameter: string }?,
 	-- Add / Edit form
 	show_form: boolean,
 	editing: boolean,
@@ -139,10 +141,16 @@ type State = {
 	error: string?,
 }
 
-type SenderRequest = { generation: number?, sender_request: number, method: string }
+type ChannelRequest = { generation: number?, status_request: number } | { generation: number?, sender_request: number, method: string }
 
-local function rpc(state: State, method: string, params: any, id: string | SenderRequest): any
+local function rpc(state: State, method: string, params: any, id: string | ChannelRequest): any
 	return { to = "provider:moltis", msg = { rpc = method, params = params, id = id, expected_generation = state.generation } }
+end
+
+local function status_rpc(state: State): any
+	state.loading = true
+	state.status_request += 1
+	return rpc(state, "channels.status", {}, { generation = state.generation, status_request = state.status_request })
 end
 
 -- Two drawers on the same connection can have outstanding requests. Only
@@ -176,6 +184,7 @@ end
 local function initial_state(): State
 	return {
 		loading = false,
+		status_request = 0,
 		channels = {},
 		show_form = false,
 		editing = false,
@@ -194,6 +203,22 @@ local function initial_state(): State
 	}
 end
 
+local function telegram_bot(ch: any): string?
+	if ch.type ~= "telegram" or ch.status ~= "connected" or type(ch.account_id) ~= "string" or ch.account_id == ""
+		or type(ch.details) ~= "string" or ch.details == "Bot: @unknown" then
+		return nil
+	end
+	return string.match(ch.details, "^Bot: @([%w_]+)$")
+end
+
+local function start_parameter(ch: any): string?
+	local parameter = type(ch.extra) == "table" and ch.extra.start_parameter
+	if type(parameter) == "string" and #parameter == 39 and string.match(parameter, "^moltis_%x+$") then
+		return parameter
+	end
+	return nil
+end
+
 return mod {
 	title = "Channels",
 	subscribe = { "provider/moltis" },
@@ -204,10 +229,19 @@ return mod {
 		if type(msg) == "table" and msg.generation ~= nil and msg.generation ~= state.generation then
 			return state
 		end
-		if msg == "load" then
-			state.loading = true
+		if type(msg) == "table" and msg.test_telegram then
+			for _, ch in state.channels do
+				local bot = telegram_bot(ch)
+				local parameter = start_parameter(ch)
+				if ch.account_id == msg.test_telegram and bot and bot == msg.bot and parameter and parameter == msg.parameter then
+					state.telegram_test = { account_id = ch.account_id, bot = bot, parameter = parameter }
+					return state, { { to = "app:open", msg = "https://t.me/" .. bot .. "?start=" .. parameter } }
+				end
+			end
+			return state
+		elseif msg == "load" then
 			state.error = nil
-			return state, { rpc(state, "channels.status", {}, "ch-status") }
+			return state, { status_rpc(state) }
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
 			if msg.value and (state.generation ~= msg.value.generation or not msg.value.connected) then
 				state = initial_state()
@@ -215,8 +249,7 @@ return mod {
 				if not msg.value.connected then return state end
 			end
 			if msg.value and msg.value.connected and #state.channels == 0 and not state.loading then
-				state.loading = true
-				return state, { rpc(state, "channels.status", {}, "ch-status") }
+				return state, { status_rpc(state) }
 			end
 		elseif type(msg) == "table" and msg.action == "new-channel" and not state.saving then
 			state.show_form = true
@@ -310,7 +343,10 @@ return mod {
 				identifier = msg.approve_sender or msg.deny_sender,
 				peer_id = msg.peer_id,
 			}) }
-		elseif type(msg) == "table" and msg.reply == "ch-status" then
+		elseif type(msg) == "table" and type(msg.reply) == "table" and msg.reply.status_request then
+			if msg.reply.generation ~= state.generation or msg.reply.status_request ~= state.status_request then
+				return state
+			end
 			state.loading = false
 			if msg.ok and type(msg.data) == "table" then
 				state.channels = msg.data.channels or msg.data
@@ -324,7 +360,7 @@ return mod {
 				state.editing = false
 				reset_fields(state)
 				state.notice = "Channel configuration accepted"
-				return state, { rpc(state, "channels.status", {}, "ch-status") }
+				return state, { status_rpc(state) }
 			else
 				state.error = if needs_reentry(state) then "Save failed. Re-enter the private fields and any advanced JSON to retry."
 					else msg.error or "Failed to save channel"
@@ -332,7 +368,7 @@ return mod {
 		elseif type(msg) == "table" and msg.reply == "ch-mutated" then
 			if msg.ok then
 				state.notice = "Channel updated"
-				return state, { rpc(state, "channels.status", {}, "ch-status") }
+				return state, { status_rpc(state) }
 			else
 				state.error = msg.error or "Channel action failed"
 			end
@@ -416,8 +452,16 @@ return mod {
 		local cards: { any } = {}
 		for idx, ch in state.channels do
 			local status = ch.status or (if ch.connected then "connected" else "disconnected")
-			local bot = if ch.type == "telegram" and status == "connected" and type(ch.details) == "string" and ch.details ~= "Bot: @unknown"
-				then string.match(ch.details, "^Bot: @([%w_]+)$") else nil
+			local bot = telegram_bot(ch)
+			local parameter = bot and start_parameter(ch)
+			local test = state.telegram_test
+			local receipt = nil
+			if bot and parameter and test and test.account_id == ch.account_id and test.bot == bot then
+				receipt = if ch.extra.received_start == test.parameter
+					then "Start received on " .. server.name .. ". Check Senders & OTP, then send a test message and confirm the reply in Telegram."
+					elseif parameter == test.parameter then "Press Start in Telegram, then refresh Channels to check delivery."
+					else "This check has expired or the bot has restarted. Open a fresh link."
+			end
 			local tone = if status == "connected" or status == "running"
 				then "success"
 				elseif status == "error" or status == "failed" then "danger"
@@ -443,8 +487,16 @@ return mod {
 								ui.row { class = "tag-pill", state = tone, ui.text { status, size = "small" } },
 							},
 							ch.details and ui.text { ch.details, size = "small", tone = "muted", wrap = true },
-							bot and ui.text { "Send a DM. If prompted, open Senders & OTP and reply with the code. Send a test message and check the reply in Telegram.", size = "small", wrap = true },
-							bot and ui.button { "Message @" .. bot, small = true, to = "app:open", msg = "https://t.me/" .. bot },
+							bot and not receipt and ui.text {
+								if parameter then "Open the bot and press Start to check delivery to this server."
+									else "Send a DM. If prompted, open Senders & OTP and reply with the code. Send a test message and check the reply in Telegram.",
+								size = "small", wrap = true,
+							},
+							bot and (if parameter then ui.button {
+								"Message @" .. bot, small = true,
+								msg = { generation = app.moltis.generation, test_telegram = ch.account_id, bot = bot, parameter = parameter },
+							} else ui.button { "Message @" .. bot, small = true, to = "app:open", msg = "https://t.me/" .. bot }),
+							receipt and ui.text { receipt, size = "small", wrap = true },
 							ch.error and ui.text { ch.error, size = "small", tone = "danger", wrap = true },
 						},
 						ui.button {

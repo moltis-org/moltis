@@ -548,10 +548,105 @@ fn sender_approval_stays_with_the_open_account() -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
+fn status_request(workspace: &mut Workspace) -> Result<Data, Box<dyn std::error::Error>> {
+    workspace
+        .take_outbox()
+        .into_iter()
+        .find(|(_, _, req)| req.get("rpc").and_then(Data::as_str) == Some("channels.status"))
+        .and_then(|(_, _, req)| req.get("id").cloned())
+        .ok_or_else(|| "missing channel status request".into())
+}
+
+fn telegram_status(workspace: &mut Workspace, reply: Data, account: &str, extra: Data) {
+    workspace.send(
+        "provider:moltis",
+        "channels",
+        Data::map([
+            ("reply", reply),
+            ("ok", true.into()),
+            (
+                "data",
+                Data::map([(
+                    "channels",
+                    Data::List(vec![Data::map([
+                        ("type", "telegram".into()),
+                        ("account_id", account.into()),
+                        ("details", "Bot: @verified_bot".into()),
+                        ("status", "connected".into()),
+                        ("extra", extra),
+                    ])]),
+                )]),
+            ),
+        ]),
+    );
+}
+
+#[test]
+fn telegram_start_receipt_matches_the_clicked_account_and_server()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut workspace = desktop_workspace()?;
+    let parameter = "moltis_0123456789abcdef0123456789abcdef";
+    let next = "moltis_11111111111111111111111111111111";
+    let pending = Data::map([("start_parameter", parameter.into())]);
+    let received = Data::map([
+        ("start_parameter", next.into()),
+        ("received_start", parameter.into()),
+    ]);
+    let refresh = |workspace: &mut Workspace| {
+        workspace.send("channels", "channels", "load".into());
+        status_request(workspace)
+    };
+    let receipt = |workspace: &Workspace| -> Result<Option<String>, Box<dyn std::error::Error>> {
+        let tree = workspace.view_tree("channels", &|_| true, &|_, _| None)?;
+        Ok(tree
+            .nodes
+            .iter()
+            .find(|node| node.name.starts_with("Start received on "))
+            .map(|node| node.name.clone()))
+    };
+    connect(&mut workspace, "Laptop", "http://localhost:13131", 4);
+    let local = status_request(&mut workspace)?;
+    telegram_status(&mut workspace, local, "shared", pending.clone());
+    let Acting::Send { owner, action } = channel_action(&workspace, "Message @verified_bot")?
+    else {
+        return Err("missing start action".into());
+    };
+    let stale = refresh(&mut workspace)?;
+    connect(&mut workspace, "Remote", "https://remote.test", 5);
+    let remote = status_request(&mut workspace)?;
+    telegram_status(&mut workspace, remote, "shared", pending);
+    telegram_status(&mut workspace, stale, "shared", received.clone());
+    workspace.dispatch(&owner, &action);
+    assert!(
+        !workspace
+            .take_requests()
+            .iter()
+            .any(|(_, r)| matches!(r, Request::Open(_)))
+    );
+    click(&mut workspace, "Message @verified_bot")?;
+    let expected = format!("https://t.me/verified_bot?start={parameter}");
+    assert!(
+        workspace
+            .take_requests()
+            .iter()
+            .any(|(_, r)| matches!(r, Request::Open(url) if url == &expected))
+    );
+    assert!(receipt(&workspace)?.is_none());
+    let request = refresh(&mut workspace)?;
+    telegram_status(&mut workspace, request, "other", received.clone());
+    assert!(receipt(&workspace)?.is_none());
+    let request = refresh(&mut workspace)?;
+    telegram_status(&mut workspace, request, "shared", received);
+    assert!(receipt(&workspace)?.is_some_and(|text| text.starts_with("Start received on Remote.")));
+    assert!(workspace.take_outbox().is_empty());
+    Ok(())
+}
+
 #[test]
 fn channel_setup_uses_the_selected_server() -> Result<(), Box<dyn std::error::Error>> {
     let mut workspace = desktop_workspace()?;
     connect(&mut workspace, "Laptop", "http://localhost:13131", 4);
+    let status = status_request(&mut workspace)?;
     click(&mut workspace, "Add to Laptop")?;
     click(&mut workspace, "Open BotFather")?;
     assert!(
@@ -614,26 +709,7 @@ fn channel_setup_uses_the_selected_server() -> Result<(), Box<dyn std::error::Er
         Some("fixture-only")
     );
 
-    workspace.send(
-        "provider:moltis",
-        "channels",
-        Data::map([
-            ("reply", "ch-status".into()),
-            ("ok", true.into()),
-            (
-                "data",
-                Data::map([(
-                    "channels",
-                    Data::List(vec![Data::map([
-                        ("type", "telegram".into()),
-                        ("account_id", "my-bot".into()),
-                        ("details", "Bot: @verified_bot".into()),
-                        ("status", "connected".into()),
-                    ])]),
-                )]),
-            ),
-        ]),
-    );
+    telegram_status(&mut workspace, status, "my-bot", Data::Nil);
     click(&mut workspace, "Message @verified_bot")?;
     assert!(
         workspace

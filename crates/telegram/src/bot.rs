@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use {
     secrecy::ExposeSecret,
@@ -17,6 +17,7 @@ use crate::{
     config::TelegramAccountConfig,
     handlers,
     outbound::TelegramOutbound,
+    start_check::StartCheck,
     state::{AccountState, AccountStateMap},
 };
 
@@ -30,6 +31,17 @@ pub async fn start_polling(
     accounts: AccountStateMap,
     message_log: Option<Arc<dyn MessageLog>>,
     event_sink: Option<Arc<dyn ChannelEventSink>>,
+) -> crate::Result<CancellationToken> {
+    start_polling_with_check(account_id, config, accounts, message_log, event_sink, None).await
+}
+
+pub(crate) async fn start_polling_with_check(
+    account_id: String,
+    config: TelegramAccountConfig,
+    accounts: AccountStateMap,
+    message_log: Option<Arc<dyn MessageLog>>,
+    event_sink: Option<Arc<dyn ChannelEventSink>>,
+    start_check: Option<Arc<Mutex<StartCheck>>>,
 ) -> crate::Result<CancellationToken> {
     // Build bot with a client timeout longer than the long-polling timeout (30s)
     // so the HTTP client doesn't abort the request before Telegram responds.
@@ -129,6 +141,16 @@ pub async fn start_polling(
                         offset = update.id.as_offset();
                         match update.kind {
                             UpdateKind::Message(msg) => {
+                                if let Some(check) = &start_check
+                                    && msg
+                                        .text()
+                                        .is_some_and(|text| text.starts_with("/start moltis_"))
+                                {
+                                    check
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .receive(&msg, std::time::Instant::now());
+                                }
                                 debug!(
                                     account_id = aid,
                                     chat_id = msg.chat.id.0,

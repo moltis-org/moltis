@@ -168,8 +168,19 @@ re-enter the private values before retrying.
 
 For Telegram, open **BotFather**, send `/newbot` (or use your existing bot),
 then return to the same Moltis form and paste the token. Save the channel and
-check the bot username reported by Telegram. Choose **Message @username** and
-send a direct message. With the default allowlist, open **Senders & OTP** for
+check the bot username reported by Telegram. An active Telegram account ID
+or bot token cannot be added again on the same gateway. Use **Edit** to
+change the existing account.
+
+Choose **Message @username**, press **Start** in Telegram and refresh
+Channels. A compatible gateway reports **Start received** on the selected
+server when its bot receives the matching private message. The link uses
+a single-use [Telegram Start parameter](https://core.telegram.org/bots/features#deep-linking)
+that expires after five minutes or when that account stops. Refresh Channels
+and open a new link if the check expires. Older gateways open the bot chat
+directly, so send a DM there.
+
+The receipt confirms inbound delivery only. With the default allowlist, open **Senders & OTP** for
 that account and reply to the bot with the pending code. Send another message
 and check that the configured model replies in Telegram.
 
@@ -180,8 +191,10 @@ servers, the drawer ignores late replies and clicks from the previous list.
 If you operate a Telegram manager bot, **Use my manager bot** opens Telegram’s
 managed-bot creation screen with that username. The manager can retrieve the
 child bot’s token. Return to Moltis manually and enter the **child** token.
-Telegram delivers the creation event to the manager. The link carries only
-its username. [Telegram managed bots](https://core.telegram.org/api/bots/managed-bots)
+Telegram delivers the [creation event](https://core.telegram.org/bots/api#managedbotupdated)
+to the manager. The [creation link](https://core.telegram.org/api/links#managed-bot-creation-request-links)
+has no callback to Moltis. Verify the manager in Telegram and keep its token
+on the manager host. The Start receipt cannot establish manager ownership.
 
 The desktop link opens the chosen provider’s form when the gateway offers it.
 Older gateways may ask you to select the provider again. For WhatsApp, start
