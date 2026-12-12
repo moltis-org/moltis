@@ -1,0 +1,38 @@
+plugins {
+    id 'com.android.application' version '8.9.1'
+}
+
+android {
+    namespace 'org.moltis.android'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'org.moltis.android'
+        minSdk 29
+        targetSdk 35
+        versionCode 1
+        versionName '0.1'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    constraints {
+        implementation 'org.jetbrains.kotlin:kotlin-stdlib:2.1.20'
+    }
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+}
+
+tasks.register('gatewayContract', Exec) {
+    workingDir projectDir
+    doFirst {
+        def runtime = providers.gradleProperty('androidRuntimeJar').get()
+        def args = ['python3', 'tests/gateway_contract.py', '--android-runtime', runtime,
+                    '--socket-classpath', configurations.debugRuntimeClasspath.asPath]
+        if (project.hasProperty('relayFixture')) args += ['--relay']
+        if (project.hasProperty('localModel')) args += ['--model', project.property('localModel')]
+        commandLine args
+    }
+}
