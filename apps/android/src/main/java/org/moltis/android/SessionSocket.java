@@ -6,6 +6,7 @@ import org.json.JSONObject;
 
 import java.io.IOException;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -25,6 +26,7 @@ import okhttp3.WebSocketListener;
 /** One authenticated socket bound to one saved server and one session.
  * All public operations and listener callbacks run on the owning event loop. */
 final class SessionSocket {
+    private static final int DEFAULT_MAX_PAYLOAD = 512 * 1024;
     interface Loop {
         void execute(Runnable action);
         void later(Runnable action, long delayMillis);
@@ -46,6 +48,7 @@ final class SessionSocket {
     private final Map<String, String> approvals = new LinkedHashMap<>();
     private final Set<String> resolving = new HashSet<>();
     private int sequence, approvalRevision, historyRevision;
+    private int maxPayload = DEFAULT_MAX_PAYLOAD;
     private boolean authenticated, approvalScope, ready, closed;
     private WebSocket ws;
     private Call credentialCheck;
@@ -128,7 +131,10 @@ final class SessionSocket {
                 "auth", fields("api_key", token)), (payload, error) -> {
             if (error != null) { end(error, false, false); return; }
             authenticated = true;
-            JSONObject auth = object(payload).optJSONObject("auth");
+            JSONObject hello = object(payload);
+            JSONObject policy = hello.optJSONObject("policy");
+            maxPayload = policy == null ? DEFAULT_MAX_PAYLOAD : policy.optInt("maxPayload", DEFAULT_MAX_PAYLOAD);
+            JSONObject auth = hello.optJSONObject("auth");
             JSONArray scopes = auth == null ? null : auth.optJSONArray("scopes");
             for (int i = 0; scopes != null && i < scopes.length(); i++) {
                 String scope = scopes.getString(i);
@@ -253,10 +259,27 @@ final class SessionSocket {
         else deliver(reply, null, "Disconnected");
     }
 
+    static boolean accepted(Object payload) {
+        if (!(payload instanceof JSONObject result) || result.optBoolean("rejected")
+                || !result.optBoolean("ok", true)) return false;
+        return result.optBoolean("queued") || (result.opt("runId") instanceof String run && !run.isEmpty());
+    }
+
+    static String requestFrame(String id, String method, JSONObject params, int limit) {
+        String frame = fields("type", "req", "id", id, "method", method, "params", params).toString();
+        // Base64, JSON escaping, the session key and the envelope all count.
+        return frame.getBytes(StandardCharsets.UTF_8).length <= limit ? frame : null;
+    }
+
     private void rpc(String method, JSONObject params, Reply reply) {
         String id = Integer.toString(++sequence);
+        String frame = requestFrame(id, method, params, maxPayload);
+        if (frame == null) {
+            deliver(reply, null, "Message too large. Shorten the text or choose a smaller image.");
+            return;
+        }
         pending.put(id, reply);
-        if (!ws.send(fields("type", "req", "id", id, "method", method, "params", params).toString())) {
+        if (!ws.send(frame)) {
             end("Connection lost", false, true);
             return;
         }

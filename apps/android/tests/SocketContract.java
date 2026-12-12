@@ -60,6 +60,7 @@ public final class SocketContract {
             CompletableFuture<String> ack = new CompletableFuture<>();
             executor.execute(() -> socket.send(message, (value, error) -> {
                 if (error != null) ack.completeExceptionally(new AssertionError(error));
+                else if (!SessionSocket.accepted(value)) ack.completeExceptionally(new AssertionError("Rejected turn"));
                 else ack.complete(((JSONObject) value).optString("runId"));
             }));
             return ack.get(20, TimeUnit.SECONDS);
@@ -231,6 +232,41 @@ public final class SocketContract {
         }
     }
 
+    private static void checkFrameLimit(Probe session, URI origin, String token, String key) throws Exception {
+        JSONObject rejected = SessionSocket.fields("ok", true, "payload",
+                SessionSocket.fields("ok", false, "rejected", true, "reason", "private"));
+        if (SessionSocket.accepted(rejected.get("payload"))
+                || SessionSocket.accepted(SessionSocket.fields("rejected", true, "runId", "blocked"))
+                || SessionSocket.accepted(SessionSocket.fields("ok", false, "queued", true))
+                || SessionSocket.accepted(new JSONObject())
+                || !SessionSocket.accepted(SessionSocket.fields("ok", true, "queued", true, "mode", "followup"))
+                || !SessionSocket.accepted(SessionSocket.fields("runId", "accepted")))
+            throw new AssertionError("Only an accepted turn can clear the draft");
+
+        int limit = 524_288;
+        JSONObject params = SessionSocket.fields("sessionKey", key, "text", "界\n\"\\");
+        String frame = SessionSocket.requestFrame("101", "chat.send", params, limit);
+        String exact = params.getString("text") + "a".repeat(limit - frame.getBytes(StandardCharsets.UTF_8).length);
+        params.put("text", exact);
+        if (SessionSocket.requestFrame("101", "chat.send", params, limit) == null
+                || SessionSocket.requestFrame("101", "chat.send", params, limit - 1) != null
+                || SessionSocket.requestFrame("101", "chat.send", params.put("text", exact + "a"), limit) != null)
+            throw new AssertionError("Incorrect encoded request byte boundary");
+        JSONObject image = SessionSocket.fields("text", "caption");
+        Attachment.prepare(image, new ByteArrayInputStream(new byte[384 * 1024]), "large.png", "image/png",
+                origin, token, key);
+        // The image alone fills the 512 KiB wire limit after base64. The other
+        // case is below that many UTF-16 characters but exceeds it in UTF-8.
+        for (JSONObject message : new JSONObject[]{image, SessionSocket.fields("text", "界".repeat(180_000))}) {
+            CompletableFuture<String> result = new CompletableFuture<>();
+            session.executor.execute(() -> session.socket.send(message, (v, error) -> result.complete(error)));
+            if (!"Message too large. Shorten the text or choose a smaller image.".equals(result.get(5, TimeUnit.SECONDS))
+                    || !session.disconnects.isEmpty())
+                throw new AssertionError("Oversized send did not fail locally on the existing socket");
+        }
+        System.out.println("Rejected oversized encoded image and multibyte text before sending.");
+    }
+
     private static JSONObject prepareWhileStopping(Probe session, URI origin, String token, String key)
             throws Exception {
         // The real HTTP request must consume the first bytes and wait for EOF
@@ -303,6 +339,7 @@ public final class SocketContract {
                     if (System.nanoTime() > deadline) throw new AssertionError("Expected one accepted turn and its command result");
                     Thread.sleep(50);
                 }
+                checkFrameLimit(second, origin, token, session);
                 String deniedRun = second.send(prepareWhileStopping(second, origin, token, session));
                 String deny = until(second.pending, rows -> rows.containsValue("printf android-denied"), 10).keySet().iterator().next();
                 second.decide(deny, false);

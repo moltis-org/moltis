@@ -311,7 +311,7 @@ public final class SessionsActivity extends Activity {
                 sending = false;
                 controls();
                 if (error != null) { status.setText(error); return; }
-                if (((JSONObject) value).optBoolean("rejected")) { status.setText("Message rejected"); return; }
+                if (!SessionSocket.accepted(value)) { status.setText("Message rejected"); return; }
                 composer.setText("");
                 selectedFile = null;
                 attach.setText("Attach file");

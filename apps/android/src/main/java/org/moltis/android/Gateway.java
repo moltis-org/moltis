@@ -49,6 +49,10 @@ final class Gateway {
     static JSONObject upload(URI server, String token, String session, String name, String mime, InputStream input)
             throws IOException, JSONException {
         String component = URLEncoder.encode(session, "UTF-8").replace("+", "%20");
+        // A document provider's display name is untrusted. The grant checks it
+        // again when chat.send references the uploaded file.
+        name = name.replace('/', '_').replace('\\', '_').replaceAll("\\p{Cc}", "_").trim();
+        if (name.isEmpty()) name = "Attachment";
         String filename = UUID.randomUUID() + "-" + name.replaceAll("[^a-zA-Z0-9._-]", "_");
         if (filename.length() > 180) filename = filename.substring(0, 180);
         URI endpoint = server.resolve("/api/sessions/" + component + "/upload");

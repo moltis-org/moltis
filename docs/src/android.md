@@ -11,7 +11,9 @@ On the Moltis host, create an API key for this device with the scopes `operator.
 
 To inspect a `moltis-pair:` invitation, choose **Preview pairing invitation** on **Servers** and paste the invitation into the masked field. The app displays the advertised host fingerprint, relay origins and UTC expiry locally. It clears the input after inspection and closes the preview when the app stops. Treat the invitation as a secret. The advertised fingerprint still needs verification through a live handshake. This build cannot enroll a device from an invitation. Use the HTTPS flow above to connect.
 
-Select a session or tap **New conversation**. The conversation shows the owning server and restores the last open server and session when the app restarts. **Attach file** opens the system document picker. PNG, JPEG, GIF and WebP images up to 1 MiB are sent as image content. Other files use the gateway's session upload endpoint with a 25 MiB limit.
+Select a session or tap **New conversation**. The conversation shows the owning server and restores the last open server and session when the app restarts. **Attach file** opens the system document picker. PNG, JPEG, GIF, WebP, HEIC and HEIF images are included in the message. The app reads up to 1 MiB per image. The encoded image, caption and request must also fit the gateway's WebSocket limit (512 KiB by default). If a message is too large or the gateway rejects it, the app keeps the draft and attachment so you can edit them.
+
+Other files use the selected session's upload endpoint with a 25 MiB limit. The app preserves Unicode in display names and replaces path separators and control characters with underscores.
 
 The open conversation receives token deltas over the authenticated `/ws/chat` socket. **Stop** targets that session. When a command requires a decision, the app shows its command text with **Allow once** and **Deny**. Only pending requests for the open session appear.
 

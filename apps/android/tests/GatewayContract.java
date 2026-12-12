@@ -52,6 +52,14 @@ public final class GatewayContract {
         if (uploaded.getLong("size_bytes") != document.length || !uploaded.getString("stored_filename").endsWith("notes.txt")
                 || !"notes.txt".equals(uploaded.getString("display_name")) || message.has("content"))
             throw new AssertionError("Wrong uploaded document metadata");
+        for (String separator : new String[]{"/", "\\", "\r", "\n"}) {
+            JSONObject named = Gateway.upload(server, token, "main", "résumé" + separator + "春.txt",
+                    "text/plain", new ByteArrayInputStream(new byte[]{1}));
+            if (!"résumé_春.txt".equals(named.getString("display_name"))
+                    || !(named.get("size_bytes") instanceof Number) || named.getLong("size_bytes") != 1
+                    || !named.getString("stored_filename").matches("[a-zA-Z0-9._-]+"))
+                throw new AssertionError("Unsafe or lossy document name");
+        }
         String gif = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
         JSONObject image = new JSONObject().put("text", "Caption");
         Attachment.prepare(image, new ByteArrayInputStream(Base64.getDecoder().decode(gif)),
@@ -60,6 +68,18 @@ public final class GatewayContract {
         if (!"Caption".equals(parts.getJSONObject(0).getString("text")) || image.has("_document_files")
                 || !("data:image/gif;base64," + gif).equals(parts.getJSONObject(1).getJSONObject("image_url").getString("url")))
             throw new AssertionError("Wrong inline image or caption");
+        for (String subtype : new String[]{"png", "jpeg", "webp", "gif", "heic", "heif", "svg+xml"}) {
+            String mime = "image/" + subtype;
+            JSONObject params = new JSONObject();
+            Attachment.prepare(params, new ByteArrayInputStream(new byte[]{1}), "file", mime, server, token, "main");
+            if ("svg+xml".equals(subtype)) {
+                if (params.has("content") || !params.has("_document_files"))
+                    throw new AssertionError("Unsupported inline type must use document upload");
+            } else if (!("data:" + mime + ";base64,AQ==").equals(params.getJSONArray("content")
+                    .getJSONObject(0).getJSONObject("image_url").getString("url"))) {
+                throw new AssertionError("Unexpected image encoding");
+            }
+        }
         try {
             Attachment.prepare(new JSONObject(), new ByteArrayInputStream(new byte[1024 * 1024 + 1]),
                     "large.png", "image/png", server, token, "main");

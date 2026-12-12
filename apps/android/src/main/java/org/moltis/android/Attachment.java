@@ -23,7 +23,7 @@ final class Attachment {
     }
 
     private static boolean inline(String mime) {
-        return mime != null && mime.matches("image/(png|jpeg|webp|gif)");
+        return mime != null && mime.matches("image/(png|jpeg|webp|gif|heic|heif)");
     }
 
     static void prepare(JSONObject params, ContentResolver resolver, Uri uri, URI server,
