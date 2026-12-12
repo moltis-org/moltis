@@ -11,9 +11,6 @@ use {
     serde_json::{Value, json},
 };
 
-#[cfg(feature = "ssh")]
-use moltis_client::ssh::SshTarget;
-
 use crate::{
     chat_view::tool_output_page,
     data_conv::{data_to_json, json_to_data},
@@ -24,7 +21,7 @@ use crate::{
         demo, http,
         state::{ConnectionPhase, ProviderState},
     },
-    servers::{LOCAL_ID, ServerKind, ServerProfile},
+    servers::{LOCAL_ID, ServerProfile},
     sessions::{MAIN_SESSION, new_session_key},
 };
 
@@ -423,84 +420,60 @@ impl MoltisProvider {
         }
     }
 
-    fn add_server(&mut self, host: &Handle, from: &str, msg: &Value) {
+    #[cfg(feature = "ssh")]
+    async fn add_ssh_server(&mut self, spec: &Value) -> anyhow::Result<()> {
+        let request: crate::servers::SshRequest = serde_json::from_value(spec.clone())?;
+        let path = crate::servers::ServerStore::default_path()
+            .ok_or_else(|| anyhow::anyhow!("Desktop config directory unavailable"))?;
+        let (store, profile) = request.connect(path, keychain::store_api_key).await?;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.store = store;
+        guard.reset_for_server_switch();
+        guard.active = Some(profile);
+        Ok(())
+    }
+
+    async fn add_server(&mut self, host: &Handle, from: &str, msg: &Value) {
         let reply_id = msg.get("id").cloned();
         let spec = msg.get("add_server").unwrap_or(msg);
+        let kind = spec.get("kind").and_then(Value::as_str).unwrap_or("direct");
+        let result = match kind {
+            #[cfg(feature = "ssh")]
+            "ssh" | "private_ssh" => self.add_ssh_server(spec).await,
+            "direct" => self.add_direct_server(spec),
+            other => Err(anyhow::anyhow!("unsupported server kind: {other}")),
+        };
+        match result {
+            Ok(()) => {
+                self.start_connection(host);
+                self.send_ok_reply(host, from, reply_id);
+            },
+            Err(error) => self.send_err_reply(host, from, reply_id, &error.to_string()),
+        }
+    }
+
+    fn add_direct_server(&mut self, spec: &Value) -> anyhow::Result<()> {
+        let url = spec
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        let endpoint = Endpoint::parse(url, TlsTrust::System)?;
         let name = spec
             .get("name")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let kind = spec.get("kind").and_then(Value::as_str).unwrap_or("direct");
-
-        let profile_res: anyhow::Result<ServerProfile> = (|| -> anyhow::Result<ServerProfile> {
-            match kind {
-                "direct" => {
-                    let url = spec
-                        .get("url")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .trim();
-                    let endpoint = Endpoint::parse(url, TlsTrust::System)?;
-                    let label = name.unwrap_or_else(|| endpoint.host()).to_string();
-                    Ok(ServerProfile::direct(label, endpoint))
-                },
-                #[cfg(feature = "ssh")]
-                "ssh" => {
-                    let destination = spec
-                        .get("destination")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string();
-                    let remote_port = spec
-                        .get("remote_port")
-                        .and_then(Value::as_u64)
-                        .and_then(|v| u16::try_from(v).ok())
-                        .unwrap_or(18789);
-                    let ssh_port = spec
-                        .get("ssh_port")
-                        .and_then(Value::as_u64)
-                        .and_then(|v| u16::try_from(v).ok());
-                    let tls = spec.get("tls").and_then(Value::as_bool).unwrap_or(true);
-                    let label = name.unwrap_or(&destination).to_string();
-                    Ok(ServerProfile {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        name: label,
-                        kind: ServerKind::Ssh {
-                            target: SshTarget {
-                                destination,
-                                remote_port,
-                                ssh_port,
-                                identity_file: None,
-                                tls,
-                            },
-                            tls: TlsTrust::System,
-                        },
-                    })
-                },
-                other => Err(anyhow::anyhow!("unsupported server kind: {other}")),
-            }
-        })();
-
-        match profile_res {
-            Ok(profile) => {
-                let id = profile.id.clone();
-                {
-                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.store.upsert(profile.clone());
-                    guard.store.set_last_used(&id);
-                    let _ = guard.store.save();
-                    guard.reset_for_server_switch();
-                    guard.active = Some(profile);
-                }
-                self.start_connection(host);
-                self.send_ok_reply(host, from, reply_id);
-            },
-            Err(error) => {
-                self.send_err_reply(host, from, reply_id, &error.to_string());
-            },
-        }
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| endpoint.host())
+            .to_owned();
+        let profile = ServerProfile::direct(name, endpoint);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.store.upsert(profile.clone());
+        guard.store.set_last_used(&profile.id);
+        let _ = guard.store.save();
+        guard.reset_for_server_switch();
+        guard.active = Some(profile);
+        Ok(())
     }
 
     fn remove_server(&mut self, host: &Handle, id: &str) {
@@ -1165,7 +1138,7 @@ impl AsyncNative for MoltisProvider {
             return;
         }
         if obj.contains_key("add_server") {
-            self.add_server(host, from, &msg);
+            self.add_server(host, from, &msg).await;
             return;
         }
         if let Some(id) = obj.get("remove_server").and_then(Value::as_str) {

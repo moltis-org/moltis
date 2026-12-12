@@ -95,6 +95,38 @@ sudo apt-get install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
   libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan-dev
 ```
 
+### Verifying SSH reconnect on macOS
+
+To test a staged app's daemon without launching its UI, run the following
+from the repository root with OpenSSH, `jq`, Python 3 and OpenSSL available.
+
+```bash
+scripts/check-ssh-handoff.sh "" "$PWD/apps/desktop/target/bundle/Moltis Desktop.app/Contents/MacOS/moltis"
+```
+
+The probe creates a loopback SSH server, a temporary gateway and a private
+profile registry. It interrupts profile creation, then restarts the daemon
+and reads the original labeled session through a fresh connection.
+
+To simulate a sleeping laptop, the probe then kills only the SSH forward
+while a chat task is running. Two temporary scripts are allowlisted for
+local execution in the disposable gateway configuration. The first waits
+for the connection to close. A one-shot schedule starts the second. Both
+must finish before the client reconnects. Two fresh connections check the
+original session, both command results, and a single completed scheduled
+run without resubmitting work. No model provider or guest is needed.
+
+The credential stays in memory. This checks the key handed to the
+credential store and the saved profile, without exercising macOS Keychain.
+
+The packaged app uses the default user keychain even with a temporary
+`HOME` or `MOLTIS_CONFIG_DIR`. To test that final step, use a separately
+approved disposable macOS login. Add a private gateway, label a session,
+quit Desktop, restart the gateway and reopen Desktop. Confirm the same
+profile and session reconnect without entering the key again. Remove the
+test profile and revoke its disposable key. Leave the keychain search list
+and default keychain unchanged.
+
 ## Connecting & Daemon Management
 
 On startup the app reconnects to the last server you used (or **This computer**
@@ -124,6 +156,12 @@ The **Servers** screen (`⌘⇧S`) manages:
 - **Saved servers**: Direct HTTPS or SSH-tunneled remote servers.
 - **Nearby**: LAN daemons advertising `_moltis._tcp` via Bonjour/mDNS.
 
+**Restart** and **Stop** appear in Servers only while All-in-One is connected
+to **This computer**. A saved SSH tunnel or direct connection to a forwarded
+`127.0.0.1` port stays remote across reconnects, even if you name it
+“This computer.” Select the built-in local profile to manage the service
+on this Mac.
+
 ### Direct (HTTPS)
 
 Enter `https://host:port`. Moltis daemons serve certificates from their own CA,
@@ -136,10 +174,17 @@ unencrypted over the network.
 
 ### SSH Tunnel
 
-Enter an SSH destination (`user@host` or an alias from `~/.ssh/config`) and the
-daemon's remote port. The app spawns your system `ssh` client (honouring your
-SSH config, agent, and hardware keys) with a local port forward to remote
-loopback and automatically reconnects with backoff if the tunnel drops.
+First verify the SSH host key fingerprint against a trusted source such as
+the host's console. Connect once in your terminal with the exact destination
+(`user@host` or a `~/.ssh/config` alias) to save the verified key. Desktop
+requires a trusted host key on every connection. If the key changes, confirm
+the new fingerprint with the host operator before updating your SSH trust.
+
+For a general gateway, choose **SSH Tunnel**, enter the destination and the
+daemon's remote port, and set **Remote TLS** to match the daemon. Desktop uses
+the system SSH client with your SSH config, agent and hardware keys. It
+forwards a local port to remote loopback and reconnects with backoff if the
+tunnel drops.
 
 ```admonish note
 Before a daemon's first-run setup is complete, loopback connections are trusted
@@ -147,10 +192,21 @@ without credentials. Because an SSH tunnel terminates on remote loopback, finish
 setup (set a password) on any daemon reachable over SSH.
 ```
 
+### Private gateway
+
 For the [private Docker service](deploy-vps.md#private-service-for-moltis-desktop-over-ssh),
-select **SSH Tunnel**, use remote port `13131` and set **Remote TLS** to **Off**.
-The SSH destination publishes HTTP at `127.0.0.1:13131`. For unattended restarts,
-configure the host's vault recovery-key file as described in the VPS guide.
+finish setup on the host first. Configure the host's vault recovery-key file
+for unattended restarts. In **Servers → Private gateway**, enter the verified
+SSH destination and a Moltis API key from that gateway. The default endpoint
+is HTTP at `127.0.0.1:13131` on the remote host, reached over SSH.
+
+Choose **Verify & Connect**. Desktop checks that anonymous access is denied
+and the key is accepted before saving it to the OS keychain. It never mints a
+new key during this step. If interrupted, repeat with the same destination,
+port and key. Desktop reuses the saved profile ID and display name. Different
+SSH aliases are separate destinations. If several old profiles already match,
+select the intended one in Servers instead.
+
 After an upgrade, reconnect with the existing saved profile. Its ID identifies the local keychain
 entry (`moltis-desktop://<profile-id>`). The remote gateway keeps its credential
 records, sessions and channel configuration in the `moltis-remote_state`

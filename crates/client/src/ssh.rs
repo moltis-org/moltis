@@ -1,8 +1,8 @@
 //! Reach a remote daemon through an SSH port forward.
 //!
 //! This runs the system `ssh` rather than an SSH crate on purpose: it honours
-//! the user's `~/.ssh/config`, agent, hardware keys and known-hosts exactly as
-//! their terminal does. `BatchMode` keeps it from prompting, since there is no
+//! the user's `~/.ssh/config`, agent, hardware keys and known-hosts. Every
+//! connection requires a trusted host key. `BatchMode` prevents prompts with no
 //! terminal to prompt on. The daemon keeps listening on its loopback address
 //! only; the tunnel lands there, and the client still presents its API key.
 
@@ -10,10 +10,11 @@ use std::{path::PathBuf, process::Stdio, time::Duration};
 
 use {
     serde::{Deserialize, Serialize},
-    tokio::{io::AsyncReadExt, net::TcpStream, process::Child},
+    tokio::{io::AsyncReadExt, process::Child},
 };
 
 use crate::{
+    auth::AuthClient,
     endpoint::Endpoint,
     error::{Error, Result},
     tls::TlsTrust,
@@ -43,7 +44,8 @@ fn default_true() -> bool {
 }
 
 impl SshTarget {
-    fn validate(&self) -> Result<()> {
+    /// Reject invalid options before spawning ssh or recording a profile.
+    pub fn validate(&self) -> Result<()> {
         let destination = self.destination.trim();
         // A leading dash would be parsed by ssh as an option.
         if destination.is_empty()
@@ -57,8 +59,10 @@ impl SshTarget {
                 self.destination
             )));
         }
-        if self.remote_port == 0 {
-            return Err(Error::InvalidUrl("remote port must not be 0".into()));
+        if self.remote_port == 0 || self.ssh_port == Some(0) {
+            return Err(Error::InvalidUrl(
+                "SSH and remote ports must not be 0".into(),
+            ));
         }
         Ok(())
     }
@@ -70,8 +74,30 @@ impl SshTarget {
             "-T",
             "-o",
             "BatchMode=yes",
+            // Recheck trust even if an alias permits new/changed keys or has
+            // an existing multiplexed session. Never edit the user's hosts.
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "UpdateHostKeys=no",
+            "-o",
+            "CheckHostIP=no",
+            "-o",
+            "VerifyHostKeyDNS=no",
+            "-o",
+            "ControlPath=none",
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "ForkAfterAuthentication=no",
             "-o",
             "ExitOnForwardFailure=yes",
+            // Confirm this child authenticated and set up its listener. A
+            // connect probe alone could race another process binding the port.
+            "-o",
+            "PermitLocalCommand=yes",
+            "-o",
+            "LocalCommand=echo moltis-ready",
             "-o",
             "ServerAliveInterval=15",
             "-o",
@@ -104,6 +130,43 @@ pub struct SshTunnel {
 }
 
 impl SshTunnel {
+    /// Verify a provisioned private service before handing its key to Desktop.
+    /// A loopback-only setup page or auth-disabled daemon may allow anonymous
+    /// requests, which is not evidence that the supplied key was accepted.
+    pub async fn verify_gateway(target: &SshTarget, key: &secrecy::SecretString) -> Result<()> {
+        let mut tunnel = Self::open(target).await?;
+        let auth = AuthClient::new(tunnel.endpoint(TlsTrust::System)?)?;
+        let initial = auth.status(None).await?;
+        if !initial.setup_complete
+            || initial.setup_required
+            || initial.auth_disabled
+            || initial.authenticated
+        {
+            return Err(Error::Unauthorized(
+                "Finish gateway setup and enable authentication before connecting.".into(),
+            ));
+        }
+        if !tunnel.is_alive() {
+            return Err(Error::Disconnected);
+        }
+        // A remote error body may echo request data. Do not send it to the UI.
+        let verified = auth
+            .status(Some(key))
+            .await
+            .map_err(|_| Error::Connect("Could not verify the Moltis API key over SSH.".into()))?;
+        tunnel.close().await;
+        if !verified.authenticated
+            || !verified.setup_complete
+            || verified.setup_required
+            || verified.auth_disabled
+        {
+            return Err(Error::Unauthorized(
+                "The gateway did not accept this API key.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Start `ssh` and wait until the forwarded port accepts connections.
     pub async fn open(target: &SshTarget) -> Result<Self> {
         Self::open_with_program(target, "ssh").await
@@ -115,39 +178,47 @@ impl SshTunnel {
         let mut child = tokio::process::Command::new(program)
             .args(target.args(local_port))
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| Error::Connect(format!("could not run {program}: {e}")))?;
 
-        let deadline = tokio::time::Instant::now() + OPEN_TIMEOUT;
-        loop {
-            if let Some(status) = child.try_wait()? {
-                let mut stderr = String::new();
-                if let Some(mut pipe) = child.stderr.take() {
-                    let _ = pipe.read_to_string(&mut stderr).await;
-                }
-                let detail = stderr.trim();
-                return Err(Error::Connect(if detail.is_empty() {
-                    format!("ssh to {} exited with {status}", target.destination)
-                } else {
-                    format!("ssh to {}: {detail}", target.destination)
-                }));
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::Connect("missing ssh stdout".into()))?;
+        let mut stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| Error::Connect("missing ssh stderr".into()))?;
+        // Keep draining diagnostics for the lifetime of the forward.
+        let diagnostics = tokio::spawn(async move {
+            let mut message = Vec::new();
+            let _ = (&mut stderr).take(8192).read_to_end(&mut message).await;
+            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+            message
+        });
+        tokio::time::timeout(OPEN_TIMEOUT, async {
+            const READY: &[u8] = b"moltis-ready\n";
+            let mut signal = [0; READY.len()];
+            if stdout.read_exact(&mut signal).await.is_err() || signal != READY {
+                let _ = child.kill().await;
+                let message = diagnostics.await.unwrap_or_default();
+                return Err(Error::Connect(format!(
+                    "ssh to {} failed: {}",
+                    target.destination,
+                    String::from_utf8_lossy(&message).trim()
+                )));
             }
-            if TcpStream::connect(("127.0.0.1", local_port)).await.is_ok() {
-                return Ok(Self {
-                    child,
-                    local_port,
-                    tls: target.tls,
-                });
-            }
-            if tokio::time::Instant::now() >= deadline {
-                let _ = child.start_kill();
-                return Err(Error::Timeout);
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+            Ok(Self {
+                child,
+                local_port,
+                tls: target.tls,
+            })
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
     }
 
     #[must_use]
@@ -158,12 +229,12 @@ impl SshTunnel {
     /// Endpoint of the forwarded daemon. The certificate is the remote one,
     /// issued for `localhost`, so `tls` is usually a pinned fingerprint.
     pub fn endpoint(&self, tls: TlsTrust) -> Result<Endpoint> {
-        let scheme = if self.tls {
-            "https"
+        let origin = if self.tls {
+            "https://localhost"
         } else {
-            "http"
+            "http://127.0.0.1"
         };
-        Endpoint::parse(&format!("{scheme}://localhost:{}", self.local_port), tls)
+        Endpoint::parse(&format!("{origin}:{}", self.local_port), tls)
     }
 
     /// Whether `ssh` is still running.
@@ -185,7 +256,10 @@ fn free_local_port() -> Result<u16> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::{
+        error::Error,
+        ssh::{SshTarget, SshTunnel},
+    };
 
     fn target(destination: &str) -> SshTarget {
         SshTarget {
@@ -204,6 +278,9 @@ mod tests {
         t.identity_file = Some("/k/id".into());
         let args = t.args(5000);
         assert!(args.contains(&"BatchMode=yes".to_string()));
+        assert!(args.contains(&"StrictHostKeyChecking=yes".to_string()));
+        assert!(args.contains(&"ControlPath=none".to_string()));
+        assert!(args.contains(&"UpdateHostKeys=no".to_string()));
         assert!(args.contains(&"127.0.0.1:5000:127.0.0.1:18789".to_string()));
         assert_eq!(&args[args.len() - 2..], ["--", "me@studio"]);
         let p = args.iter().position(|a| a == "-p").unwrap();
