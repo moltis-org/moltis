@@ -359,6 +359,7 @@ pub async fn graphql_handler(
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     identity: Option<Extension<AuthIdentity>>,
+    relay: Option<Extension<crate::relay::Operator>>,
     req: async_graphql_axum::GraphQLRequest,
 ) -> impl IntoResponse {
     if !state.gateway.is_graphql_enabled() {
@@ -377,6 +378,13 @@ pub async fn graphql_handler(
         Ok(auth) => auth,
         Err(resp) => return *resp,
     };
+
+    if relay.is_some() {
+        return async_graphql_axum::GraphQLResponse::from(
+            crate::relay::graphql::execute(state.gateway, req.into_inner()).await,
+        )
+        .into_response();
+    }
 
     async_graphql_axum::GraphQLResponse::from(
         state
