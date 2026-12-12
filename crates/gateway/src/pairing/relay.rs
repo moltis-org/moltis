@@ -9,6 +9,7 @@ use {
     moltis_auth::PendingApiKey,
     moltis_protocol::scopes,
     secrecy::{ExposeSecret, Secret},
+    sha2::{Digest, Sha256},
     sqlx::SqlitePool,
     tokio::sync::watch,
 };
@@ -77,6 +78,7 @@ pub struct RelayGrant {
     pub peer: RelayPeer,
     pub access: RelayAccess,
     pub api_key_id: i64,
+    pub grant_id: String,
 }
 
 /// Deliver both secrets over the confirmed channel. Drop on cancellation or
@@ -90,7 +92,22 @@ pub struct PendingRelayGrant {
     node: Secret<String>,
 }
 
+// A receipt is a correlation value, never an authentication credential.
+// Derive it from the per-issuance verifier without disclosing the verifier
+// or persisting additional secrets. This also covers existing grant rows.
+fn grant_id(token_hash: &str) -> String {
+    let digest = Sha256::new()
+        .chain_update(b"moltis/relay/grant/v1\0")
+        .chain_update(token_hash.as_bytes())
+        .finalize();
+    URL_SAFE_NO_PAD.encode(digest)
+}
+
 impl PendingRelayGrant {
+    pub fn grant_id(&self) -> String {
+        grant_id(&sha256_hex(self.node.expose_secret()))
+    }
+
     pub fn operator_key(&self) -> &Secret<String> {
         self.operator.secret()
     }
@@ -133,8 +150,9 @@ impl PairingStore {
     /// If the commit receipt is lost, use recover_relay_grant on reconnect.
     pub async fn activate_relay_grant(
         &self,
-        pending: PendingRelayGrant,
         acknowledged_peer: RelayPeer,
+        acknowledged_id: &str,
+        pending: PendingRelayGrant,
     ) -> Result<RelayGrant> {
         let PendingRelayGrant {
             peer,
@@ -144,7 +162,13 @@ impl PairingStore {
             operator,
             node,
         } = pending;
-        if peer != acknowledged_peer || issued.elapsed() >= Duration::from_secs(120) {
+        let token = node.expose_secret();
+        let hash = sha256_hex(token);
+        let grant_id = grant_id(&hash);
+        if peer != acknowledged_peer
+            || grant_id != acknowledged_id
+            || issued.elapsed() >= Duration::from_secs(120)
+        {
             return Err(Error::InvalidAcknowledgment);
         }
         let device_id = peer.device_id();
@@ -167,8 +191,6 @@ impl PairingStore {
         let api_key_id = operator
             .insert(&mut tx, &format!("Relay {device_id}"), Some(&scopes))
             .await?;
-        let token = node.expose_secret();
-        let hash = sha256_hex(token);
         sqlx::query(
             "INSERT INTO device_tokens (token_hash, token_prefix, device_id, scopes)
              SELECT ?, ?, ?, scopes FROM api_keys WHERE id = ?",
@@ -194,6 +216,7 @@ impl PairingStore {
         tx.commit().await?;
         self.notify_grant_change();
         Ok(RelayGrant {
+            grant_id,
             peer,
             access,
             api_key_id,
@@ -203,8 +226,8 @@ impl PairingStore {
     /// Restore the dial allowlist for this host only. Recovery never mints
     /// credentials or treats missing or malformed scopes as unrestricted.
     pub async fn relay_grants(&self, host_fingerprint: [u8; 32]) -> Result<Vec<RelayGrant>> {
-        let rows = sqlx::query_as::<_, (String, i64, Vec<u8>, Vec<u8>, String)>(
-            "SELECT g.device_id, g.api_key_id, g.peer_key, g.dial_key, a.scopes
+        let rows = sqlx::query_as::<_, (String, i64, Vec<u8>, Vec<u8>, String, String)>(
+            "SELECT g.device_id, g.api_key_id, g.peer_key, g.dial_key, a.scopes, g.token_hash
              FROM relay_grants g
              JOIN api_keys a ON a.id = g.api_key_id AND a.revoked_at IS NULL
              JOIN paired_devices d ON d.device_id = g.device_id AND d.status = 'active'
@@ -215,7 +238,7 @@ impl PairingStore {
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
-            .map(|(id, api_key_id, x, dial, scopes)| {
+            .map(|(id, api_key_id, x, dial, scopes, hash)| {
                 let peer = RelayPeer {
                     host_fingerprint,
                     x25519: x.try_into().map_err(|_| Error::InvalidGrant)?,
@@ -232,6 +255,7 @@ impl PairingStore {
                     .find(|access| access.scopes() == scopes)
                     .ok_or(Error::InvalidGrant)?;
                 Ok(RelayGrant {
+                    grant_id: grant_id(&hash),
                     peer,
                     access,
                     api_key_id,
@@ -251,17 +275,21 @@ impl PairingStore {
     pub async fn recover_relay_grant(
         &self,
         peer: RelayPeer,
+        expected_id: &str,
     ) -> Result<Option<(RelayGrant, RelayLease)>> {
         let changes = self.grant_changes.subscribe();
         let grants = self.relay_grants(peer.host_fingerprint).await?;
-        Ok(grants.into_iter().find(|g| g.peer == peer).map(|grant| {
-            let lease = RelayLease {
-                id: grant.api_key_id,
-                changes,
-                pool: self.pool.clone(),
-            };
-            (grant, lease)
-        }))
+        Ok(grants
+            .into_iter()
+            .find(|g| g.peer == peer && g.grant_id == expected_id)
+            .map(|grant| {
+                let lease = RelayLease {
+                    id: grant.api_key_id,
+                    changes,
+                    pool: self.pool.clone(),
+                };
+                (grant, lease)
+            }))
     }
 
     /// Subscribe before reading to avoid losing a revoke between verification
@@ -349,7 +377,9 @@ mod tests {
             .unwrap();
         pending.issued -= Duration::from_secs(120);
         assert!(matches!(
-            store.activate_relay_grant(pending, peer).await,
+            store
+                .activate_relay_grant(peer, &pending.grant_id(), pending)
+                .await,
             Err(Error::InvalidAcknowledgment)
         ));
         assert!(store.list_devices().await.unwrap().is_empty());

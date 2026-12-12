@@ -51,6 +51,7 @@ struct Host {
     keys: Keys,
     port: u16,
     approved: Option<Peer>,
+    authority: bool,
 }
 
 struct Peer {
@@ -72,6 +73,7 @@ struct Device {
     token: String,
     bearer: String,
     session: String,
+    grant_id: Option<String>,
 }
 
 impl Host {
@@ -144,14 +146,13 @@ impl Host {
         Ok(())
     }
 
-    async fn enroll(&mut self, local: bool) -> Result<Device> {
+    async fn enroll(&mut self, local: bool, keys: Keys) -> Result<Device> {
         let (secret, scan) = self.invite("fresh", 120).await?;
         let route = RouteId::from_bytes(serde_json::from_value(scan["route"].clone())?);
         let x = serde_json::from_value(scan["hostX25519"].clone())?;
         let fingerprint = serde_json::from_value(scan["hostFingerprint"].clone())?;
         let scanned = serde_json::from_value(scan["secret"].clone())?;
         let pairing = pairing_dial_key(&scanned);
-        let keys = Keys::generate()?;
         let dial = key()?;
         let (mut client, mut server) = self
             .tunnels(
@@ -190,12 +191,52 @@ impl Host {
         client.io.read_exact(&mut bytes).await?;
         let host = Identity::from_bytes(&bytes)?;
         ensure!(host.fingerprint() == fingerprint && host.x25519() == x);
-        let grant = control(json!({"op":"confirmed"})).await?.to_string();
+        let confirmed = if self.authority {
+            json!({
+                "op": "confirmed", "dial": public.as_slice(),
+                "otherHost": Keys::generate()?.identity().fingerprint(),
+            })
+        } else {
+            json!({"op":"confirmed"})
+        };
+        let grant = control(confirmed).await?.to_string();
         server.io.write_u16(u16::try_from(grant.len())?).await?;
         server.io.write_all(grant.as_bytes()).await?;
         let mut bytes = vec![0; usize::from(client.io.read_u16().await?)];
         client.io.read_exact(&mut bytes).await?;
         let received: Value = serde_json::from_slice(&bytes)?;
+        if self.authority {
+            // The receipt must come back through this exact pairing stream.
+            ensure!(
+                received["token"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("mdt_"))
+            );
+            ensure!(
+                received["bearer"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("mk_"))
+            );
+            let scopes = &received["scopes"];
+            ensure!(
+                scopes == &json!(["operator.read", "operator.write"])
+                    || scopes == &json!(["operator.read", "operator.write", "operator.approvals"])
+            );
+            let id = received["grantId"].as_str().context("missing grant ID")?;
+            ensure!(id.len() == 43);
+            client.io.write_all(id.as_bytes()).await?;
+            let mut receipt = [0; 43];
+            server.io.read_exact(&mut receipt).await?;
+            self.offline(&dial).await.context("before commit")?;
+            let committed = control(json!({"op":"ack", "peer":server.remote,
+                "grantId":std::str::from_utf8(&receipt)?}))
+            .await?;
+            let confirmed_id = committed["grantId"].as_str().context("uncommitted grant")?;
+            ensure!(confirmed_id.len() == receipt.len());
+            server.io.write_all(confirmed_id.as_bytes()).await?;
+            client.io.read_exact(&mut receipt).await?;
+            ensure!(id.as_bytes() == receipt, "wrong commit receipt");
+        }
         self.approved = Some(Peer {
             dial: public,
             x25519: peer,
@@ -210,6 +251,7 @@ impl Host {
             id: received["device"].as_str().context("device id")?.into(),
             token: received["token"].as_str().context("device token")?.into(),
             bearer: received["bearer"].as_str().context("operator key")?.into(),
+            grant_id: received["grantId"].as_str().map(str::to_owned),
             session: received["session"].as_str().context("session")?.into(),
         })
     }
@@ -393,11 +435,16 @@ pub(crate) async fn run(port: u16, endpoint: Endpoint, relay: Option<TestRelay>)
         keys: Keys::generate()?,
         port,
         approved: None,
+        authority: std::env::var_os("PROOF_GRANT_AUTHORITY").is_some(),
     };
+    if host.authority {
+        ensure!(relay.is_some(), "the grant test requires the local relay");
+        return exercise_authority(host).await;
+    }
     if relay.is_some() {
         host.check_expiry().await?;
     }
-    let device = host.enroll(relay.is_some()).await?;
+    let device = host.enroll(relay.is_some(), Keys::generate()?).await?;
     let (mut socket, mut connection_id) = host.reconnect(&device).await?;
     let _restarted = if let Some(local) = relay {
         let address = local.address();
@@ -476,4 +523,51 @@ pub(crate) async fn run(port: u16, endpoint: Endpoint, relay: Option<TestRelay>)
     }
     eprintln!("Live node closed, relay redial refused, node token and operator key rejected");
     Ok(())
+}
+
+// The parent owns a real PairingStore and gateway. Only this test executable
+// handles the Sheprd identity, confirmed channel and private control pipes.
+async fn exercise_authority(mut host: Host) -> Result<()> {
+    let mut keys = Keys::generate()?;
+    for _ in 0..2 {
+        let device = host.enroll(true, keys).await?;
+        let (mut initial, hello) = node(host.open(&device).await?, &device).await?;
+        ensure!(hello["ok"] == true, "initial node refused");
+        initial.close(None).await?;
+        host.approved = None;
+        ensure!(host.listener.set_dial_keys(vec![]).await? == Applied::Answered(Status::Ok));
+        host.offline(&device.dial).await?;
+
+        let restored = control(json!({"op":"recover","grantId":device.grant_id})).await?;
+        host.port = serde_json::from_value(restored["port"].clone())?;
+        let dial: Key = serde_json::from_value::<Vec<u8>>(restored["dial"].clone())?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("invalid restored dial key"))?;
+        let x25519 = serde_json::from_value(restored["peer"].clone())?;
+        host.approved = Some(Peer { dial, x25519 });
+        ensure!(host.listener.set_dial_keys(vec![dial]).await? == Applied::Answered(Status::Ok));
+
+        let (node_ws, hello) = node(host.open(&device).await?, &device).await?;
+        ensure!(hello["ok"] == true, "recovered node refused");
+        // Use the same grant handoff and TCP proxy as both mobile suites.
+        // The parent verifies both operator closes before releasing this wait.
+        let mut client = NativeClient::bind().await?;
+        client.wait(&mut host, &device, "restart").await?;
+        revoked(node_ws).await?;
+        host.approved = None;
+        ensure!(host.listener.set_dial_keys(vec![]).await? == Applied::Answered(Status::Ok));
+        host.offline(&device.dial).await?;
+        keys = device.keys;
+    }
+    Ok(())
+}
+
+async fn revoked(mut ws: WebSocketStream<DuplexStream>) -> Result<()> {
+    while let Some(frame) = ws.next().await {
+        if let Message::Close(Some(close)) = frame? {
+            ensure!(u16::from(close.code) == 4003 && close.reason == "device revoked");
+            return Ok(());
+        }
+    }
+    anyhow::bail!("missing authenticated close")
 }

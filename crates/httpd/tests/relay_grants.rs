@@ -1,6 +1,11 @@
 //! Real SQLite migrations and the production gateway router, with disposable identities.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "relay_grants/confirmed.rs"]
+mod confirmed;
+#[path = "relay_grants/upgrade.rs"]
+mod upgrade;
+
 use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 use {
@@ -44,14 +49,18 @@ struct Stores {
 }
 
 impl Stores {
-    async fn open(dir: &Path) -> Self {
-        let pool = SqlitePool::connect_with(
+    async fn pool(dir: &Path) -> SqlitePool {
+        SqlitePool::connect_with(
             SqliteConnectOptions::new()
                 .filename(dir.join("test.db"))
                 .create_if_missing(true),
         )
         .await
-        .unwrap();
+        .unwrap()
+    }
+
+    async fn open(dir: &Path) -> Self {
+        let pool = Self::pool(dir).await;
         moltis_gateway::run_migrations(&pool).await.unwrap();
         let pairing = Arc::new(PairingStore::new(pool.clone()));
         let auth = Arc::new(
@@ -149,7 +158,7 @@ async fn interrupted_enrollment_leaves_no_partial_grant_after_restart() {
         .unwrap();
     assert!(
         db.pairing
-            .activate_relay_grant(pending, other)
+            .activate_relay_grant(other, &pending.grant_id(), pending)
             .await
             .is_err()
     );
@@ -173,7 +182,7 @@ async fn interrupted_enrollment_leaves_no_partial_grant_after_restart() {
     .unwrap();
     assert!(
         db.pairing
-            .activate_relay_grant(pending, peer())
+            .activate_relay_grant(peer(), &pending.grant_id(), pending)
             .await
             .is_err()
     );
@@ -199,6 +208,16 @@ async fn interrupted_enrollment_leaves_no_partial_grant_after_restart() {
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 async fn connect(addr: SocketAddr, bearer: Option<&str>, auth: Value, accepted: bool) -> Socket {
+    connect_as(addr, bearer, auth, accepted, None).await
+}
+
+async fn connect_as(
+    addr: SocketAddr,
+    bearer: Option<&str>,
+    auth: Value,
+    accepted: bool,
+    mobile: Option<(&str, &[&str])>,
+) -> Socket {
     let (path, role) = if auth.get("deviceToken").is_some() {
         ("ws", "node")
     } else if bearer.is_none() {
@@ -212,12 +231,21 @@ async fn connect(addr: SocketAddr, bearer: Option<&str>, auth: Value, accepted: 
             .insert("Authorization", format!("Bearer {key}").parse().unwrap());
     }
     let (mut ws, _) = connect_async(req).await.unwrap();
-    let frame = json!({
+    let mut frame = json!({
         "type": "req", "id": "hello", "method": "connect",
         "params": {"minProtocol": 4, "maxProtocol": 4, "role": role,
             "client": {"id": peer().device_id(), "version": "1", "platform": "ios", "mode": role},
             "auth": auth}
     });
+    if let Some((platform, _)) = mobile {
+        frame["params"]["client"]["id"] = json!(platform);
+        frame["params"]["client"]["platform"] = json!(platform);
+        if platform == "ios" {
+            frame["params"]["client"]["displayName"] = json!("Test phone");
+            frame["params"]["client"]["instanceId"] = json!(uuid::Uuid::new_v4().to_string());
+            frame["params"]["locale"] = json!("en_US");
+        }
+    }
     ws.send(Message::Text(frame.to_string().into()))
         .await
         .unwrap();
@@ -229,6 +257,9 @@ async fn connect(addr: SocketAddr, bearer: Option<&str>, auth: Value, accepted: 
                 assert_eq!(frame["ok"], accepted, "unexpected {role} handshake");
                 if accepted {
                     assert_eq!(frame["payload"]["auth"]["role"], role);
+                    if let Some((_, scopes)) = mobile {
+                        assert_eq!(frame["payload"]["auth"]["scopes"], json!(scopes));
+                    }
                 }
                 return ws;
             }
@@ -250,15 +281,24 @@ async fn expect_revoked(mut ws: Socket) {
 
 #[tokio::test]
 async fn restart_and_revoke_live_grants_by_device_and_by_key() {
+    let home = tempfile::tempdir().unwrap();
+    moltis_config::set_config_dir(home.path().to_path_buf());
+    moltis_config::set_data_dir(home.path().to_path_buf());
     timeout(Duration::from_secs(30), lifecycle())
         .await
         .expect("gateway lifecycle timed out");
+    if let Some(probe) = std::env::var_os("MOLTIS_TEST_RELAY_PROBE") {
+        timeout(
+            Duration::from_secs(45),
+            confirmed::exercise(Path::new(&probe)),
+        )
+        .await
+        .expect("real relay grant exchange timed out");
+    }
 }
 
 async fn lifecycle() {
     let dir = tempfile::tempdir().unwrap();
-    moltis_config::set_config_dir(dir.path().to_path_buf());
-    moltis_config::set_data_dir(dir.path().to_path_buf());
     let mut db = Stores::open(dir.path()).await;
     db.auth
         .set_initial_password(&uuid::Uuid::new_v4().to_string())
@@ -287,9 +327,10 @@ async fn lifecycle() {
         let token = pending.device_token().clone();
         let key = key.expose_secret();
         let token = token.expose_secret();
+        let receipt = pending.grant_id();
         let grant = db
             .pairing
-            .activate_relay_grant(pending, peer())
+            .activate_relay_grant(peer(), &pending.grant_id(), pending)
             .await
             .unwrap();
         assert_ne!(last_id, Some(grant.api_key_id));
@@ -344,14 +385,14 @@ async fn lifecycle() {
         assert!(
             reopened
                 .pairing
-                .recover_relay_grant(wrong_dial)
+                .recover_relay_grant(wrong_dial, &receipt)
                 .await
                 .unwrap()
                 .is_none()
         );
         let (recovered, lease) = reopened
             .pairing
-            .recover_relay_grant(peer())
+            .recover_relay_grant(peer(), &receipt)
             .await
             .unwrap()
             .unwrap();
@@ -452,7 +493,7 @@ async fn lifecycle() {
         assert!(
             reopened
                 .pairing
-                .activate_relay_grant(stale, peer())
+                .activate_relay_grant(peer(), &stale.grant_id(), stale)
                 .await
                 .is_err()
         );
@@ -514,12 +555,12 @@ async fn external_key_deletion_invalidates_old_lease_even_after_reenrollment() {
     let token = pending.device_token().clone();
     let grant = db
         .pairing
-        .activate_relay_grant(pending, peer())
+        .activate_relay_grant(peer(), &pending.grant_id(), pending)
         .await
         .unwrap();
     let (_, lease) = db
         .pairing
-        .recover_relay_grant(peer())
+        .recover_relay_grant(peer(), &grant.grant_id)
         .await
         .unwrap()
         .unwrap();
@@ -541,10 +582,18 @@ async fn external_key_deletion_invalidates_old_lease_even_after_reenrollment() {
         .unwrap();
     let fresh = other
         .pairing
-        .activate_relay_grant(pending, peer())
+        .activate_relay_grant(peer(), &pending.grant_id(), pending)
         .await
         .unwrap();
     assert_ne!(grant.api_key_id, fresh.api_key_id);
+    assert_ne!(grant.grant_id, fresh.grant_id);
+    assert!(
+        db.pairing
+            .recover_relay_grant(peer(), &grant.grant_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     timeout(Duration::from_secs(3), lease.revoked())
         .await
         .unwrap()

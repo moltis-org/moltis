@@ -19,7 +19,30 @@ This mode needs no model. The default runs the upstream WebSocket relay on loopb
 4. The test restarts the local relay when applicable, then restarts the gateway with its original data. Each time it requires a new node connection ID and the original session in GraphQL. It also opens `/ws/chat` as the operator.
 5. The launcher revokes the device token and deletes the associated operator key. The listener removes the device's dial key. Both live sockets must close within five seconds and redial must return `Offline`. Direct checks against the disposable gateway verify that it rejects both credentials independently of the relay.
 
-The test process owns the listener, peer mapping and host identity across restarts. Moltis persists its own device and key records. Production host key storage, coordinated revocation in the daemon and native confirmation screens remain separate work.
+The launcher above owns the listener, peer mapping and host identity across restarts. It exercises the existing node and API key endpoints. To test the daemon's grant authority, use the separate mode below.
+
+### Confirmed peer against the daemon grant authority
+
+Build the probe from this revision. The earlier Watch proof-v5 binary lacks the encrypted receipt exchange. The grant test uses only a local Sheprd relay, private subprocess pipes and the gateway's existing WebSocket routes. Use an absolute path to a trusted executable.
+
+```sh
+export SHEPRD_CHECKOUT=/path/to/sheprd
+build=$(mktemp -d)
+export MOLTIS_TEST_RELAY_PROBE="$build/target/release/moltis-relay-proof"
+python3 -B - "$build" <<'PY'
+import os, pathlib, sys
+sys.path.insert(0, "scripts/relay-smoke")
+from run import build_probe
+build_probe(pathlib.Path(os.environ["SHEPRD_CHECKOUT"]), pathlib.Path(sys.argv[1]))
+PY
+cargo test -j2 -p moltis-httpd --test relay_grants -- --nocapture
+```
+
+Look for `Confirmed Sheprd grant ACK` in the test output. Without the environment variable, the standard gateway tests still cover restart, interrupted writes, credential reset and migration from the pre-grant schema.
+
+The probe sends the verified host fingerprint, remote X25519 key and compressed dial key to the test process. After confirmation the client receives both pending secrets and acknowledges the grant ID inside the pairing stream. The daemon rejects an independent host and a mismatched receipt. The test reopens SQLite, replaces the gateway server, restores only the enrolled peer, then uses the mobile proxy with both clients' protocol-v4 connect shapes. The node and both operators must receive authenticated close code 4003 before the listener withdraws the dial key. The second round reuses the client identity with a fresh invitation, dial key and grant ID.
+
+These operator requests exercise the protocol used by the native apps. Native UI, secure credential storage and the production listener require separate acceptance runs.
 
 ### Native confirmation and transcript recovery
 

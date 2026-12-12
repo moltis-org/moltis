@@ -168,10 +168,16 @@ dial public key to a node token and an operator API key. The operator has
 The operator sends its bearer at the `/ws/chat` upgrade or uses
 `auth.api_key` in the `/ws` connect frame.
 
-Both credentials remain inactive until the peer acknowledges receipt on the
-authenticated channel within 120 seconds. After a restart the transport can
-recover the grant for the same verified peer without reissuing credentials.
-It must recheck the host pin before sending a bearer.
+The pending credentials include an opaque `grantId` (32 bytes encoded as 43
+unpadded base64url characters). The peer stores the credentials securely,
+acknowledges this ID on the same authenticated channel within 120 seconds,
+and waits for the matching commit receipt before use. The ID alone cannot
+authenticate a connection.
+
+After a restart or a lost commit receipt, the transport can recover the
+same grant without reissuing credentials. It must verify the host pin, peer
+and dial key, grant ID and access before sending a bearer. Fresh enrollment
+replaces the ID even when the peer keys are unchanged.
 
 Revoking the device with `device.token.revoke` or deleting the linked API key
 revokes both credentials and removes the grant. Active gateway WebSockets
