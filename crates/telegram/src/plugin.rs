@@ -391,7 +391,7 @@ mod tests {
             cancel,
             message_log: None,
             event_sink: None,
-            otp: std::sync::Mutex::new(OtpState::new(300)),
+            otp: Mutex::new(OtpState::new(300)),
         }
     }
 
@@ -418,10 +418,17 @@ mod tests {
     #[tokio::test]
     async fn start_check_refreshes_cached_probe_and_resets_on_stop() {
         let mut plugin = TelegramPlugin::new();
-        plugin.accounts.write().unwrap().insert(
-            "test".into(),
-            test_account_state(&plugin.accounts, CancellationToken::new()),
-        );
+        let account = test_account_state(&plugin.accounts, CancellationToken::new());
+        let crate::otp::OtpInitResult::Created(code) =
+            account.otp.lock().unwrap().initiate("42", None, None)
+        else {
+            panic!("expected a new sender challenge");
+        };
+        plugin
+            .accounts
+            .write()
+            .unwrap()
+            .insert("test".into(), account);
         let check = Arc::new(Mutex::new(StartCheck::default()));
         plugin
             .start_checks
@@ -451,7 +458,17 @@ mod tests {
         let after = plugin.probe("test").await.unwrap().extra.unwrap();
         assert_eq!(after["received_start"], parameter);
         assert_ne!(after["start_parameter"], parameter);
-        assert!(plugin.pending_otp_challenges("test").is_empty());
+        // A Start receipt confirms routing without approving the sender.
+        let pending = plugin.pending_otp_challenges("test");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].peer_id, "42");
+        assert!(pending[0].code == code);
+        assert!(
+            plugin.accounts.read().unwrap()["test"]
+                .config
+                .allowlist
+                .is_empty()
+        );
         plugin.stop_account("test").await.unwrap();
         assert!(!plugin.start_checks.contains_key("test"));
         let stopped = plugin.probe("test").await.unwrap();

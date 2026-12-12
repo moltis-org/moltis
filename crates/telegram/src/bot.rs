@@ -94,7 +94,7 @@ pub(crate) async fn start_polling_with_check(
         cancel: cancel.clone(),
         message_log,
         event_sink,
-        otp: std::sync::Mutex::new(crate::otp::OtpState::new(otp_cooldown)),
+        otp: Mutex::new(crate::otp::OtpState::new(otp_cooldown)),
     };
 
     {
