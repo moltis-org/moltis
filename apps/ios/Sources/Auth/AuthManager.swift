@@ -344,7 +344,7 @@ final class AuthManager: ObservableObject {
         let apiKey = try await createApiKey(baseURL: baseURL, sessionCookie: sessionCookie)
 
         // 3. Save the server
-        let server = ServerConnection(name: serverName, url: serverURL)
+        let server = savedServer(name: serverName, url: baseURL)
         server.saveApiKey(apiKey)
         upsertAndActivate(server)
 
@@ -370,7 +370,7 @@ final class AuthManager: ObservableObject {
         let apiKey = try await createApiKey(baseURL: baseURL, sessionCookie: sessionCookie)
 
         // 3. Save the server.
-        let server = ServerConnection(name: serverName, url: serverURL)
+        let server = savedServer(name: serverName, url: baseURL)
         server.saveApiKey(apiKey)
         upsertAndActivate(server)
 
@@ -401,7 +401,7 @@ final class AuthManager: ObservableObject {
             throw AuthError.invalidCredentials
         }
 
-        let server = ServerConnection(name: serverName, url: serverURL)
+        let server = savedServer(name: serverName, url: baseURL)
         server.saveApiKey(apiKey)
         upsertAndActivate(server)
 
@@ -445,6 +445,8 @@ final class AuthManager: ObservableObject {
 
     /// Remove a saved server and its API key.
     func removeServer(_ server: ServerConnection) {
+        SessionNotifications.clear(serverID: server.id)
+        SavedSessionSelection(serverID: server.id).remove()
         server.deleteApiKey()
         servers.removeAll { $0.id == server.id }
         if activeServer?.id == server.id {
@@ -461,9 +463,17 @@ final class AuthManager: ObservableObject {
 
     // MARK: - Private helpers
 
+    private func savedServer(name: String, url: URL) -> ServerConnection {
+        if var saved = servers.first(where: { ServerConnection.normalizedURL($0.url) == url }) {
+            saved.name = name
+            return saved
+        }
+        return ServerConnection(name: name, url: url)
+    }
+
     private func upsertAndActivate(_ server: ServerConnection) {
         var serverToPersist = server
-        if let idx = servers.firstIndex(where: { $0.url == server.url }) {
+        if let idx = servers.firstIndex(where: { $0.id == server.id }) {
             if serverToPersist.emoji == nil {
                 serverToPersist.emoji = servers[idx].emoji
             }
@@ -658,7 +668,7 @@ final class AuthManager: ObservableObject {
 
         let body: [String: Any] = [
             "label": "Moltis iOS (\(UIDevice.current.name))",
-            "scopes": ["operator.read", "operator.write"]
+            "scopes": ["operator.read", "operator.write", "operator.approvals"]
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 

@@ -6,7 +6,10 @@ on:
     branches: [main]
     paths:
       - "apps/desktop/**"
+      - "apps/virtual-mac/**"
+      - "apps/guest-capacity/**"
       - "scripts/package-desktop-*.sh"
+      - "scripts/*-desktop-dmg.sh"
       - "crates/client/**"
       - "crates/protocol/**"
       - "crates/config/**"
@@ -14,7 +17,10 @@ on:
   pull_request:
     paths:
       - "apps/desktop/**"
+      - "apps/virtual-mac/**"
+      - "apps/guest-capacity/**"
       - "scripts/package-desktop-*.sh"
+      - "scripts/*-desktop-dmg.sh"
       - "crates/client/**"
       - "crates/protocol/**"
       - "crates/config/**"
@@ -52,6 +58,10 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
           persist-credentials: false
+
+      - name: Test drag-to-Applications disk image
+        if: runner.os == 'macOS'
+        run: ./scripts/test-desktop-dmg.sh
 
       # gpui's X11/Wayland backends, keyboard handling, fonts and Vulkan.
       - name: Install Linux dependencies

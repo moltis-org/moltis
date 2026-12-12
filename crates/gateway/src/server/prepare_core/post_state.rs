@@ -1349,6 +1349,8 @@ pub(super) async fn complete_startup(
         }
 
         let live_chat = Arc::new(chat_service);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        state.guest_chat.get_or_init(|| Arc::downgrade(&live_chat));
         let inner_chat: Arc<dyn moltis_service_traits::ChatService> = live_chat.clone();
         let chat_with_external_agents = Arc::new(ExternalAgentChatService::new(
             inner_chat,

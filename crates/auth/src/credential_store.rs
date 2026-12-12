@@ -18,6 +18,7 @@ mod types;
 mod util;
 
 pub use {
+    api_keys::PendingApiKey,
     legacy::{AuthMode, AuthResult, ResolvedAuth, authorize_connect, resolve_auth},
     types::{
         ApiKeyEntry, ApiKeyVerification, AuthIdentity, AuthMethod, EnvVarEntry, PasskeyEntry,

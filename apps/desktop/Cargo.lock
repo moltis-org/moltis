@@ -4968,11 +4968,13 @@ name = "moltis-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "futures",
  "gethostname",
  "keyring",
  "moltis-client",
  "moltis-config",
+ "moltis-desktop-cloud",
  "moltis-protocol",
  "moonframe",
  "rcgen",
@@ -4985,6 +4987,22 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "moltis-desktop-cloud"
+version = "0.1.0"
+dependencies = [
+ "moltis-metrics",
+ "reqwest",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "uuid",

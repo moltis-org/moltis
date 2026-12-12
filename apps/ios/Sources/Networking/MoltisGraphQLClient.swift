@@ -10,7 +10,12 @@ actor MoltisGraphQLClient {
     private var server: ServerConnection?
     private var apolloClient: ApolloClient?
 
-    func configure(server: ServerConnection) {
+    func clear() {
+        apolloClient = nil
+        server = nil
+    }
+
+    func configure(server: ServerConnection, httpClient: URLSession) {
         self.server = server
 
         guard let apiKey = server.apiKey else {
@@ -20,7 +25,7 @@ actor MoltisGraphQLClient {
 
         let store = ApolloStore(cache: InMemoryNormalizedCache())
         let transport = RequestChainNetworkTransport(
-            urlSession: URLSession(configuration: .default),
+            urlSession: httpClient,
             interceptorProvider: DefaultInterceptorProvider.shared,
             store: store,
             endpointURL: server.graphqlURL,
@@ -57,7 +62,7 @@ actor MoltisGraphQLClient {
             if let errors = response.errors, !errors.isEmpty {
                 let joined = errors.compactMap(\.message).joined(separator: " | ")
                 logger.error(
-                    "GraphQL resolver error op=\(operationName, privacy: .public) messages=\(joined, privacy: .public)"
+                    "GraphQL resolver error op=\(operationName, privacy: .public) messages=\(joined)"
                 )
                 throw AuthError.serverError(
                     0,
@@ -73,7 +78,7 @@ actor MoltisGraphQLClient {
             return data
         } catch {
             logger.error(
-                "GraphQL request failed op=\(operationName, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
+                "GraphQL request failed op=\(operationName, privacy: .public) error=\(error.localizedDescription)"
             )
             throw error
         }
@@ -98,7 +103,7 @@ actor MoltisGraphQLClient {
             if let errors = response.errors, !errors.isEmpty {
                 let joined = errors.compactMap(\.message).joined(separator: " | ")
                 logger.error(
-                    "GraphQL resolver error op=\(operationName, privacy: .public) messages=\(joined, privacy: .public)"
+                    "GraphQL resolver error op=\(operationName, privacy: .public) messages=\(joined)"
                 )
                 throw AuthError.serverError(
                     0,
@@ -114,7 +119,7 @@ actor MoltisGraphQLClient {
             return data
         } catch {
             logger.error(
-                "GraphQL mutation failed op=\(operationName, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
+                "GraphQL mutation failed op=\(operationName, privacy: .public) error=\(error.localizedDescription)"
             )
             throw error
         }
@@ -147,19 +152,19 @@ actor MoltisGraphQLClient {
         }
     }
 
-    private func mapSession(_ s: MoltisAPI.SessionFields) -> GQLSession {
-        let key = s.key ?? ""
+    private func mapSession(_ entry: MoltisAPI.SessionFields) -> GQLSession {
+        let key = entry.key ?? ""
         return GQLSession(
-            id: s.id ?? key,
+            id: entry.id ?? key,
             key: key,
-            label: s.label,
-            model: s.model,
-            preview: s.preview,
-            createdAt: s.createdAt,
-            updatedAt: s.updatedAt,
-            messageCount: s.messageCount,
-            lastSeenMessageCount: s.lastSeenMessageCount,
-            archived: s.archived
+            label: entry.label,
+            model: entry.model,
+            preview: entry.preview,
+            createdAt: entry.createdAt,
+            updatedAt: entry.updatedAt,
+            messageCount: entry.messageCount,
+            lastSeenMessageCount: entry.lastSeenMessageCount,
+            archived: entry.archived
         )
     }
 

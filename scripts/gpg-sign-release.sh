@@ -130,6 +130,7 @@ gh release download "$VERSION" \
   --pattern 'moltis*.AppImage' \
   --pattern 'moltis*.snap' \
   --pattern 'moltis*.tar.gz' \
+  --pattern 'moltis*.dmg' \
   --pattern 'moltis*.zip' \
   --pattern 'moltis*.exe' \
   --pattern 'moltis*.cdx.json' \
@@ -141,7 +142,7 @@ while IFS= read -r -d '' f; do
 done < <(find "$WORK_DIR" -maxdepth 1 -type f \
   \( -name 'moltis*.deb' -o -name 'moltis*.rpm' -o -name 'moltis*.pkg.tar.zst' \
      -o -name 'moltis*.AppImage' -o -name 'moltis*.snap' -o -name 'moltis*.tar.gz' \
-     -o -name 'moltis*.zip' -o -name 'moltis*.exe' \
+     -o -name 'moltis*.dmg' -o -name 'moltis*.zip' -o -name 'moltis*.exe' \
      -o -name 'moltis*.cdx.json' -o -name 'moltis*.spdx.json' \) \
   -print0 | sort -z)
 

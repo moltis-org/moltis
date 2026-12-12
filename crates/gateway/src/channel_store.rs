@@ -2,12 +2,12 @@ use {async_trait::async_trait, sqlx::SqlitePool};
 
 use moltis_channels::{
     Error as ChannelError, Result as ChannelResult,
-    plugin::ChannelType,
     store::{ChannelStore, StoredChannel},
 };
 
 #[cfg(feature = "vault")]
 use {
+    moltis_channels::ChannelType,
     moltis_secret_store::{
         decrypt_secret_fields, encrypt_secret_fields, has_encrypted_secret_fields,
         has_plaintext_secret_fields,

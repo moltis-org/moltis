@@ -129,9 +129,12 @@ pub struct ProviderState {
     pub daemon_version: Option<String>,
     pub reinstall: bool,
     pub outdated: Option<(String, String)>,
+    pub guest: crate::provider::guest::Guest,
     pub sessions: Sessions,
     pub transcripts: TranscriptCache,
-    pub models: Vec<ModelEntry>,
+    /// None until the first successful model listing for this server.
+    pub models: Option<Vec<ModelEntry>>,
+    pub model_revision: u64,
     pub active_model: Option<String>,
     pub contexts: HashMap<String, ContextTokenUsage>,
     pub identity: Option<AgentIdentity>,
@@ -142,6 +145,7 @@ pub struct ProviderState {
     pub seq: u64,
     pub generation: u64,
     pub data_epoch: u64,
+    pub(crate) cloud_tickets: crate::provider::cloud::Tickets,
     pub toast: Option<String>,
 }
 
@@ -170,9 +174,11 @@ impl ProviderState {
             daemon_version: None,
             reinstall: false,
             outdated: None,
+            guest: Default::default(),
             sessions: Sessions::default(),
             transcripts: TranscriptCache::default(),
-            models: Vec::new(),
+            models: None,
+            model_revision: 0,
             active_model: None,
             contexts: HashMap::new(),
             identity: None,
@@ -183,12 +189,24 @@ impl ProviderState {
             seq: 0,
             generation: 0,
             data_epoch: 0,
+            cloud_tickets: Default::default(),
             toast: None,
         }
     }
 
+    pub fn apply_models(&mut self, revision: u64, models: Vec<ModelEntry>) {
+        if self.model_revision != revision {
+            return;
+        }
+        if self.active_model.is_none() {
+            self.active_model = crate::models::default_model_id(&models);
+        }
+        self.models = Some(models);
+    }
+
     pub fn invalidate_data(&mut self) {
         self.data_epoch += 1;
+        self.cloud_tickets = Default::default();
         self.transcripts.invalidate();
     }
 
@@ -209,9 +227,10 @@ impl ProviderState {
         self.daemon_version = None;
         self.reinstall = false;
         self.outdated = None;
+        self.guest = Default::default();
         self.sessions = Sessions::default();
         self.transcripts = TranscriptCache::default();
-        self.models.clear();
+        self.models = None;
         self.active_model = None;
         self.contexts.clear();
         self.identity = None;
@@ -246,7 +265,8 @@ impl ProviderState {
 
     /// Build the JSON snapshot published to Luau as `app.moltis`.
     #[must_use]
-    pub fn snapshot(&self) -> Value {
+    pub fn snapshot(&mut self) -> Value {
+        let guest = crate::provider::guest::snapshot(self);
         let connected = self.is_connected();
         let reconnecting = matches!(self.phase, ConnectionPhase::Reconnecting { .. });
         let today = today_start_ms();
@@ -293,7 +313,7 @@ impl ProviderState {
             connected,
             reconnecting,
             transcript: self.transcripts.get(&selected_key),
-            models: &self.models,
+            models: self.models.as_deref().unwrap_or_default(),
             active_model: self.active_model.as_deref(),
             context: self.contexts.get(&selected_key).copied(),
             identity: self.identity.as_ref(),
@@ -396,6 +416,7 @@ impl ProviderState {
         json!({
             "mode": self.mode.as_str(),
             "generation": self.generation,
+            "data_epoch": self.data_epoch,
             "demo": self.demo,
             "allows_local": self.mode.allows_local_daemon(),
             "supports_ssh": cfg!(feature = "ssh"),
@@ -411,6 +432,7 @@ impl ProviderState {
             "reinstall": self.reinstall,
             "web_url": web_url,
             "identity": identity_json,
+            "guest": guest,
             "sessions": sessions,
             "selected_session": selected_key,
             "selected_session_info": selected_session_info,

@@ -12,6 +12,7 @@ pub const MAIN_SESSION: &str = "main";
 pub struct Sessions {
     entries: Vec<SessionEntry>,
     selected: Option<String>,
+    revision: u64,
 }
 
 impl Sessions {
@@ -44,12 +45,17 @@ impl Sessions {
             .as_deref()
             .is_some_and(|key| self.entries.iter().any(|entry| entry.key == key));
         if !keep {
-            self.selected = Some(
-                self.entries
-                    .first()
-                    .map_or_else(|| MAIN_SESSION.to_string(), |entry| entry.key.clone()),
-            );
+            let key = self
+                .entries
+                .first()
+                .map_or_else(|| MAIN_SESSION.to_string(), |entry| entry.key.clone());
+            self.select(&key);
         }
+    }
+
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Select `key`; returns whether the selection changed.
@@ -57,6 +63,7 @@ impl Sessions {
         if self.selected.as_deref() == Some(key) {
             return false;
         }
+        self.revision += 1;
         self.selected = Some(key.to_string());
         true
     }
@@ -173,6 +180,22 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use {super::*, moltis_protocol::chat_event::ChatFinal};
+
+    #[test]
+    fn selection_revision_covers_switch_back_and_implicit_replacement() {
+        let mut sessions = Sessions::default();
+        sessions.replace(vec![entry("a", 2), entry("b", 1)]);
+        let original = sessions.revision();
+        sessions.replace(vec![entry("b", 3), entry("a", 2)]);
+        assert_eq!(sessions.revision(), original);
+        assert!(sessions.select("b"));
+        assert!(sessions.select("a"));
+        assert_ne!(sessions.revision(), original);
+        let current = sessions.revision();
+        sessions.replace(vec![entry("b", 3)]);
+        assert_eq!(sessions.selected(), Some("b"));
+        assert_ne!(sessions.revision(), current);
+    }
 
     #[test]
     fn recency_splits_at_midnight() {

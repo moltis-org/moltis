@@ -70,6 +70,18 @@ Channels can be configured in two places:
 
 The web UI does not write channel settings back into `moltis.toml`. It includes an advanced JSON config editor so channel-specific settings remain reachable even when a dedicated form field has not been added yet.
 
+Teams checks the app ID and password fields before stopping a running account.
+For edits that require a restart, Moltis tries to restore the previous live
+account from its saved configuration if startup or saving fails. If recovery
+also fails, the error reports both failures. Check the saved credentials and
+channel status before trying again.
+
+Use **Edit** to change a saved account. Adding a duplicate account ID for the
+same channel leaves its credentials unchanged. Sender approvals and revocations
+take effect only after the gateway saves the change. If the gateway stops an
+account but cannot delete its saved configuration, retry removal before
+restarting the gateway to prevent the account from starting again.
+
 The channel picker itself is controlled by `[channels].offered` in
 `moltis.toml`. If you edit that list by hand, reload the page so the web UI
 re-reads the current picker options.
@@ -86,6 +98,11 @@ E2EE keys from an access token alone. See [Matrix](./matrix.md) for the full
 setup, ownership, verification, and troubleshooting flow.
 
 `moltis.toml` and the web UI are both loaded at startup. If the same `(channel_type, account_id)` exists in both, the `moltis.toml` entry wins.
+
+Editing a running file-configured account or changing its sender access saves
+the full updated account, including credentials, to the channel database.
+The gateway leaves the file untouched. To keep those changes after a restart,
+update the matching file entry or remove it to use the saved database account.
 
 Manual file configuration looks like this:
 

@@ -11,8 +11,8 @@ use {
     serde_json::{Value, json},
 };
 
-#[cfg(feature = "ssh")]
-use moltis_client::ssh::SshTarget;
+#[cfg(feature = "local-daemon")]
+use crate::provider::action_target::Service;
 
 use crate::{
     chat_view::tool_output_page,
@@ -20,11 +20,12 @@ use crate::{
     keychain,
     mode::AppMode,
     provider::{
+        action_target::Target,
         connection::{self, ConnectionTask, RuntimeCtx},
         demo, http,
         state::{ConnectionPhase, ProviderState},
     },
-    servers::{LOCAL_ID, ServerKind, ServerProfile},
+    servers::{LOCAL_ID, ServerProfile},
     sessions::{MAIN_SESSION, new_session_key},
 };
 
@@ -38,24 +39,22 @@ const FULL_DESKTOP_SCOPES: &[&str] = &[
 
 /// Native async Moonframe provider for Moltis (`app.moltis`, `provider:moltis`).
 pub struct MoltisProvider {
-    #[cfg(feature = "local-daemon")]
-    mode: AppMode,
     state: Arc<Mutex<ProviderState>>,
     client: Arc<Mutex<Option<moltis_client::ManagedClient>>>,
     demo: Arc<Mutex<demo::DemoBackend>>,
     task: Option<ConnectionTask>,
+    guest_serial: Arc<tokio::sync::Semaphore>,
 }
 
 impl MoltisProvider {
     #[must_use]
     pub fn new(mode: AppMode) -> Self {
         Self {
-            #[cfg(feature = "local-daemon")]
-            mode,
             state: Arc::new(Mutex::new(ProviderState::new(mode))),
             client: Arc::new(Mutex::new(None)),
             demo: Arc::new(Mutex::new(demo::DemoBackend::new())),
             task: None,
+            guest_serial: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 
@@ -98,7 +97,7 @@ impl MoltisProvider {
 
     fn publish(&self, host: &Handle) {
         let snapshot = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.snapshot()
         };
         host.publish_json(&snapshot);
@@ -193,14 +192,12 @@ impl MoltisProvider {
                     return;
                 },
                 "models" => {
-                    if let Some(client) = self.ctx(host).live_client()
-                        && let Ok(models) = client.models_list().await
-                    {
-                        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.models = models;
-                        drop(guard);
-                        self.publish(host);
-                    }
+                    let generation = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .generation;
+                    self.ctx(host).refresh_models(generation);
                     self.send_ok_reply(host, from, reply_id);
                     return;
                 },
@@ -389,8 +386,8 @@ impl MoltisProvider {
         }
     }
 
-    fn select_server(&mut self, host: &Handle, id: &str) {
-        let chosen = {
+    fn select_server(&mut self, host: &Handle, id: &str) -> anyhow::Result<()> {
+        {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let found = if id == LOCAL_ID {
                 #[cfg(feature = "local-daemon")]
@@ -408,122 +405,96 @@ impl MoltisProvider {
             } else {
                 guard.store.get(id).cloned()
             };
-            if let Some(profile) = found {
-                guard.store.set_last_used(&profile.id);
-                let _ = guard.store.save();
-                guard.reset_for_server_switch();
-                guard.active = Some(profile.clone());
-                Some(profile)
-            } else {
-                None
-            }
-        };
-        if chosen.is_some() {
-            self.start_connection(host);
+            let profile = found.ok_or_else(|| anyhow::anyhow!("Server is no longer available."))?;
+            guard.store.select(&profile.id)?;
+            guard.demo = false;
+            guard.reset_for_server_switch();
+            guard.active = Some(profile);
         }
+        self.start_connection(host);
+        Ok(())
     }
 
-    fn add_server(&mut self, host: &Handle, from: &str, msg: &Value) {
+    #[cfg(feature = "ssh")]
+    async fn add_ssh_server(&mut self, spec: &Value) -> anyhow::Result<()> {
+        let request: crate::servers::SshRequest = serde_json::from_value(spec.clone())?;
+        let path = crate::servers::ServerStore::default_path()
+            .ok_or_else(|| anyhow::anyhow!("Desktop config directory unavailable"))?;
+        let handoff = request.connect(path, keychain::store_api_key).await?;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let profile = handoff.apply(&mut guard.store)?;
+        guard.reset_for_server_switch();
+        guard.active = Some(profile);
+        Ok(())
+    }
+
+    async fn add_server(&mut self, host: &Handle, from: &str, msg: &Value) {
         let reply_id = msg.get("id").cloned();
         let spec = msg.get("add_server").unwrap_or(msg);
-        let name = spec
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
         let kind = spec.get("kind").and_then(Value::as_str).unwrap_or("direct");
-
-        let profile_res: anyhow::Result<ServerProfile> = (|| -> anyhow::Result<ServerProfile> {
-            match kind {
-                "direct" => {
-                    let url = spec
-                        .get("url")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .trim();
-                    let endpoint = Endpoint::parse(url, TlsTrust::System)?;
-                    let label = name.unwrap_or_else(|| endpoint.host()).to_string();
-                    Ok(ServerProfile::direct(label, endpoint))
-                },
-                #[cfg(feature = "ssh")]
-                "ssh" => {
-                    let destination = spec
-                        .get("destination")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string();
-                    let remote_port = spec
-                        .get("remote_port")
-                        .and_then(Value::as_u64)
-                        .and_then(|v| u16::try_from(v).ok())
-                        .unwrap_or(18789);
-                    let ssh_port = spec
-                        .get("ssh_port")
-                        .and_then(Value::as_u64)
-                        .and_then(|v| u16::try_from(v).ok());
-                    let tls = spec.get("tls").and_then(Value::as_bool).unwrap_or(true);
-                    let label = name.unwrap_or(&destination).to_string();
-                    Ok(ServerProfile {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        name: label,
-                        kind: ServerKind::Ssh {
-                            target: SshTarget {
-                                destination,
-                                remote_port,
-                                ssh_port,
-                                identity_file: None,
-                                tls,
-                            },
-                            tls: TlsTrust::System,
-                        },
-                    })
-                },
-                other => Err(anyhow::anyhow!("unsupported server kind: {other}")),
-            }
-        })();
-
-        match profile_res {
-            Ok(profile) => {
-                let id = profile.id.clone();
-                {
-                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.store.upsert(profile.clone());
-                    guard.store.set_last_used(&id);
-                    let _ = guard.store.save();
-                    guard.reset_for_server_switch();
-                    guard.active = Some(profile);
-                }
+        let result = match kind {
+            #[cfg(feature = "ssh")]
+            "ssh" | "private_ssh" => self.add_ssh_server(spec).await,
+            "direct" => self.add_direct_server(spec),
+            other => Err(anyhow::anyhow!("unsupported server kind: {other}")),
+        };
+        match result {
+            Ok(()) => {
                 self.start_connection(host);
                 self.send_ok_reply(host, from, reply_id);
             },
             Err(error) => {
+                self.publish(host);
                 self.send_err_reply(host, from, reply_id, &error.to_string());
             },
         }
     }
 
-    fn remove_server(&mut self, host: &Handle, id: &str) {
-        let was_active = {
+    fn add_direct_server(&mut self, spec: &Value) -> anyhow::Result<()> {
+        let url = spec
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        let endpoint = Endpoint::parse(url, TlsTrust::System)?;
+        let name = spec
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| endpoint.host())
+            .to_owned();
+        let profile = ServerProfile::direct(name, endpoint);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.store.add_and_select(&profile)?;
+        guard.reset_for_server_switch();
+        guard.active = Some(profile);
+        Ok(())
+    }
+
+    fn remove_server(&mut self, host: &Handle, id: &str) -> anyhow::Result<()> {
+        let (was_active, profile) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(profile) = guard.store.get(id).cloned() {
-                let _ = keychain::delete_api_key(&profile);
-            }
-            guard.store.remove(id);
-            let _ = guard.store.save();
+            let profile = guard
+                .store
+                .get(id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("Server is no longer available."))?;
+            guard.store.remove(&profile)?;
             let was_active = guard.active.as_ref().is_some_and(|p| p.id == id);
             if was_active {
                 guard.reset_for_server_switch();
                 guard.active = None;
                 guard.phase = ConnectionPhase::Onboarding;
             }
-            was_active
+            (was_active, profile)
         };
+        let deletion = keychain::delete_api_key(&profile);
         if was_active {
             self.start_connection(host);
-        } else {
-            self.publish(host);
         }
+        deletion
+            .map_err(|_| anyhow::anyhow!("Server removed, but its saved key could not be deleted."))
     }
 
     fn trust_certificate(
@@ -538,20 +509,40 @@ impl MoltisProvider {
             if !guard.certificate_prompt_matches(server_id, generation, fingerprint) {
                 return;
             }
-            if let Some(profile) = guard.active.as_mut().filter(|p| p.id == server_id) {
-                profile.set_tls(TlsTrust::Fingerprint {
-                    sha256: moltis_client::tls::normalize_fingerprint(fingerprint),
-                });
-                let cloned = profile.clone();
-                guard.store.upsert(cloned);
-                let _ = guard.store.save();
-                true
-            } else {
-                false
+            let Some(profile) = guard.active.clone().filter(|p| p.id == server_id) else {
+                return;
+            };
+            match guard.store.trust(&profile, TlsTrust::Fingerprint {
+                sha256: moltis_client::tls::normalize_fingerprint(fingerprint),
+            }) {
+                Ok(updated) => {
+                    guard.active = Some(updated);
+                    true
+                },
+                Err(error) => {
+                    guard.phase = ConnectionPhase::Failed {
+                        reason: error.to_string(),
+                    };
+                    false
+                },
             }
         };
         if updated {
             self.start_connection(host);
+        } else {
+            self.publish(host);
+        }
+    }
+
+    fn action_target(state: &ProviderState) -> Target<'_> {
+        Target {
+            server: if state.demo {
+                Some(demo::DEMO_SERVER_ID)
+            } else {
+                state.active.as_ref().map(|profile| profile.id.as_str())
+            },
+            generation: state.generation,
+            demo: state.demo,
         }
     }
 
@@ -644,10 +635,25 @@ impl MoltisProvider {
     }
 
     #[cfg(feature = "local-daemon")]
-    async fn handle_local_daemon_action(&mut self, host: &Handle, action: &str) {
-        if !self.mode.allows_local_daemon() {
+    async fn handle_local_daemon_action(
+        &mut self,
+        host: &Handle,
+        message: &serde_json::Map<String, Value>,
+    ) {
+        let current_action = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.mode.allows_local_daemon() {
+                return;
+            }
+            Self::action_target(&state).service(
+                message,
+                state.active.as_ref().is_some_and(ServerProfile::is_local),
+                matches!(state.phase, ConnectionPhase::Onboarding),
+            )
+        };
+        let Some(action) = current_action else {
             return;
-        }
+        };
         let Some(moltis) = connection::find_moltis_binary() else {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.phase = ConnectionPhase::LocalNotRunning {
@@ -672,19 +678,23 @@ impl MoltisProvider {
         }
         self.publish(host);
 
-        let action_owned = action.to_string();
-        let outcome = tokio::task::spawn_blocking(move || match action_owned.as_str() {
-            "install" => crate::local_daemon::install_service(&moltis),
-            "restart" => crate::local_daemon::restart_service(&moltis),
-            "stop" => crate::local_daemon::stop_service(&moltis),
-            _ => crate::local_daemon::start_installed_service(&moltis)
+        let outcome = tokio::task::spawn_blocking(move || match action {
+            Service::Install => crate::local_daemon::install_service(&moltis),
+            Service::Restart => crate::local_daemon::restart_service(&moltis),
+            Service::Stop => crate::local_daemon::stop_service(&moltis),
+            Service::Start => crate::local_daemon::start_installed_service(&moltis)
                 .or_else(|_| crate::local_daemon::install_service(&moltis)),
         })
         .await;
 
+        if !Self::action_target(&self.state.lock().unwrap_or_else(|e| e.into_inner()))
+            .matches(message)
+        {
+            return;
+        }
         match outcome {
             Ok(Ok(())) => {
-                if action == "stop" {
+                if action == Service::Stop {
                     self.task = None;
                     if let Some(client) =
                         self.client.lock().unwrap_or_else(|e| e.into_inner()).take()
@@ -711,8 +721,14 @@ impl MoltisProvider {
                     guard.local_starting_until =
                         Some(std::time::Instant::now() + connection::LOCAL_START_TIMEOUT);
                     if let Some(local) = ServerProfile::local() {
-                        guard.store.set_last_used(LOCAL_ID);
-                        let _ = guard.store.save();
+                        if let Err(error) = guard.store.select(LOCAL_ID) {
+                            guard.phase = ConnectionPhase::Failed {
+                                reason: error.to_string(),
+                            };
+                            drop(guard);
+                            self.publish(host);
+                            return;
+                        }
                         guard.active = Some(local);
                     }
                     guard.reinstall = false;
@@ -806,6 +822,15 @@ impl MoltisProvider {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        if method.starts_with("guest.") || method == "sessions.switch" {
+            self.send_err_reply(
+                host,
+                from,
+                Some(reply_id),
+                "Use the session-bound guest controls",
+            );
+            return;
+        }
         let mut params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
         if method == "projects.upsert"
             && let Some(project) = params.as_object_mut()
@@ -870,7 +895,27 @@ impl MoltisProvider {
                 }
             }
         }
-        if self.is_demo() {
+        // Validate the target under the same lock used to capture the client.
+        // A deferred settings message must never follow the active profile.
+        let state = Arc::clone(&self.state);
+        let (generation, epoch, demo, client) = {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if from == "providers"
+                && (!guard.is_connected()
+                    || !msg.as_object().is_some_and(|obj| {
+                        Self::action_target(&guard).provider(obj, guard.data_epoch)
+                    }))
+            {
+                return;
+            }
+            (
+                guard.generation,
+                guard.data_epoch,
+                guard.demo,
+                self.ctx(host).live_client(),
+            )
+        };
+        if demo {
             let result = {
                 let mut demo = self.demo.lock().unwrap_or_else(|e| e.into_inner());
                 demo.handle_rpc(&self.state, &method, &params)
@@ -885,21 +930,19 @@ impl MoltisProvider {
             host.send(from, json_to_data(&payload));
             return;
         }
-        let state = Arc::clone(&self.state);
-        let (generation, client) = {
-            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                guard.generation,
-                self.client
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone(),
-            )
-        };
         let host = host.clone();
         let origin = host.origin();
         let to = from.to_string();
         tokio::spawn(async move {
+            if to == "providers" {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.generation != generation
+                    || guard.data_epoch != epoch
+                    || !guard.is_connected()
+                {
+                    return;
+                }
+            }
             let payload = match client {
                 Some(client) => match client.call(&method, params).await {
                     Ok(data) => json!({ "reply": reply_id, "ok": true, "data": data }),
@@ -914,7 +957,7 @@ impl MoltisProvider {
                 }),
             };
             let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.generation == generation {
+            if guard.generation == generation && (to != "providers" || guard.data_epoch == epoch) {
                 host.send_to_origin(origin, &to, json_to_data(&payload));
             }
         });
@@ -1067,6 +1110,16 @@ impl AsyncNative for MoltisProvider {
             return;
         };
 
+        if let Some(command) = obj.get("guest") {
+            if from == "chat" {
+                crate::provider::guest::receive(
+                    self.ctx(host),
+                    command.clone(),
+                    Arc::clone(&self.guest_serial),
+                );
+            }
+            return;
+        }
         // 1. Agent-chat component messages
         if obj.contains_key("prompt") {
             self.handle_prompt(host, from, &msg).await;
@@ -1088,6 +1141,17 @@ impl AsyncNative for MoltisProvider {
                 .generation
                 != expected
         {
+            return;
+        }
+        if from == "providers" && obj.get("refresh_models") == Some(&Value::Bool(true)) {
+            let generation = {
+                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !Self::action_target(&guard).provider(obj, guard.data_epoch) {
+                    return;
+                }
+                guard.generation
+            };
+            self.ctx(host).refresh_models(generation);
             return;
         }
         if obj.contains_key("answer") && obj.contains_key("permission") {
@@ -1151,21 +1215,33 @@ impl AsyncNative for MoltisProvider {
             self.exit_demo(host);
             return;
         }
-        if let Some(id) = obj.get("select_server").and_then(Value::as_str) {
+        let mutation = if let Some(id) = obj.get("select_server").and_then(Value::as_str) {
             if id == demo::DEMO_SERVER_ID {
                 self.enter_demo(host);
+                Some(Ok(()))
             } else {
-                self.state.lock().unwrap_or_else(|e| e.into_inner()).demo = false;
-                self.select_server(host, id);
+                Some(self.select_server(host, id))
+            }
+        } else {
+            obj.get("remove_server")
+                .and_then(Value::as_str)
+                .map(|id| self.remove_server(host, id))
+        };
+        if let Some(result) = mutation {
+            self.publish(host);
+            let reply_id = obj.get("id").cloned();
+            match result {
+                Ok(()) => self.send_ok_reply(host, from, reply_id),
+                Err(error) => self.send_err_reply(host, from, reply_id, &error.to_string()),
             }
             return;
         }
-        if obj.contains_key("add_server") {
-            self.add_server(host, from, &msg);
+        if let Some(request) = obj.get("cloud_review") {
+            crate::provider::cloud::dispatch(host, from, request.clone(), Arc::clone(&self.state));
             return;
         }
-        if let Some(id) = obj.get("remove_server").and_then(Value::as_str) {
-            self.remove_server(host, id);
+        if obj.contains_key("add_server") {
+            self.add_server(host, from, &msg).await;
             return;
         }
         if let Some(fp) = obj.get("trust_certificate").and_then(Value::as_str) {
@@ -1177,12 +1253,21 @@ impl AsyncNative for MoltisProvider {
             }
             return;
         }
-        if let Some(password) = obj.get("login_password").and_then(Value::as_str) {
-            self.login_password(host, password).await;
-            return;
-        }
-        if let Some(key) = obj.get("login_api_key").and_then(Value::as_str) {
-            self.login_api_key(host, key);
+        if obj.contains_key("login_password") || obj.contains_key("login_api_key") {
+            {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if from != "chat"
+                    || !matches!(state.phase, ConnectionPhase::NeedsLogin { busy: false, .. })
+                    || !Self::action_target(&state).login(obj)
+                {
+                    return;
+                }
+            }
+            if let Some(password) = obj.get("login_password").and_then(Value::as_str) {
+                self.login_password(host, password).await;
+            } else if let Some(key) = obj.get("login_api_key").and_then(Value::as_str) {
+                self.login_api_key(host, key);
+            }
             return;
         }
         if obj.get("sign_out").and_then(Value::as_bool) == Some(true) {
@@ -1199,23 +1284,9 @@ impl AsyncNative for MoltisProvider {
         }
 
         #[cfg(feature = "local-daemon")]
-        {
-            if obj.get("install_local_daemon").and_then(Value::as_bool) == Some(true) {
-                self.handle_local_daemon_action(host, "install").await;
-                return;
-            }
-            if obj.get("start_local_daemon").and_then(Value::as_bool) == Some(true) {
-                self.handle_local_daemon_action(host, "start").await;
-                return;
-            }
-            if obj.get("restart_local_daemon").and_then(Value::as_bool) == Some(true) {
-                self.handle_local_daemon_action(host, "restart").await;
-                return;
-            }
-            if obj.get("stop_local_daemon").and_then(Value::as_bool) == Some(true) {
-                self.handle_local_daemon_action(host, "stop").await;
-                return;
-            }
+        if obj.keys().any(|key| key.ends_with("_local_daemon")) {
+            self.handle_local_daemon_action(host, obj).await;
+            return;
         }
 
         #[cfg(feature = "mdns")]

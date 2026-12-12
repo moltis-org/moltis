@@ -9,11 +9,98 @@ enum MoltisProtocol {
     static let handshakeTimeoutMs = 10_000
 }
 
+// MARK: - Connection state
+
+enum ConnectionState: Sendable, Equatable {
+    case disconnected
+    case connecting
+    case reconnecting(attempt: Int, nextRetryIn: TimeInterval)
+    case connected
+    case error(String)
+    case revoked
+
+    var canRetry: Bool {
+        switch self {
+        case .disconnected, .reconnecting, .error: return true
+        case .connecting, .connected, .revoked: return false
+        }
+    }
+
+    func afterLoss(closeCode: Int, autoReconnect: Bool, attempts: Int, message: String) -> Self {
+        // Only an accepted operator hello authenticates a close on this socket.
+        if self == .revoked || (self == .connected && closeCode == 4003) { return .revoked }
+        guard autoReconnect else { return .error(message) }
+        let delay = min(pow(1.5, Double(attempts)), 5.0)
+        return .reconnecting(attempt: attempts + 1, nextRetryIn: delay)
+    }
+
+    var isConnected: Bool {
+        if case .connected = self { return true }
+        return false
+    }
+
+    var isDisconnected: Bool {
+        if case .disconnected = self { return true }
+        return false
+    }
+
+    var statusText: String {
+        switch self {
+        case .disconnected: return "Disconnected"
+        case .connecting: return "Connecting..."
+        case .reconnecting(let attempt, let nextRetryIn):
+            let seconds = max(1, Int(nextRetryIn.rounded(.up)))
+            return "Server unavailable. Retrying in \(seconds)s (attempt \(attempt))..."
+        case .connected: return "Connected"
+        case .revoked: return "Device access revoked"
+        case .error(let msg): return "Error: \(msg)"
+        }
+    }
+}
+
 // MARK: - Frame types
 
 enum RPCFrameType: String {
     case res
     case event
+}
+
+// Encode params directly. An intermediate JSONSerialization object bridges
+// numeric 0 and 1 to NSNumber, where a Bool cast can change their wire type.
+struct RPCRequest<Params: Encodable>: Encodable {
+    let type = "req"
+    let id = UUID().uuidString
+    let method: String
+    let params: Params?
+
+    func encoded(maxPayload: Int?) throws -> String {
+        let data = try JSONEncoder().encode(self)
+        guard data.count <= (maxPayload ?? MoltisProtocol.maxPayloadBytes) else {
+            throw URLError(.dataLengthExceedsMaximum)
+        }
+        guard let text = String(data: data, encoding: .utf8) else { throw URLError(.cannotDecodeContentData) }
+        return text
+    }
+}
+
+enum ChatSendReceipt: Equatable {
+    case started(String)
+    case queued
+    case rejected
+
+    init(_ response: RPCResponse) {
+        // The RPC itself can succeed even when a MessageReceived hook blocks the turn.
+        guard response.ok == true, let payload = response.payload?.value as? [String: Any],
+              payload["ok"] as? Bool != false, payload["rejected"] as? Bool != true else {
+            self = .rejected
+            return
+        }
+        if let runID = payload["runId"] as? String, !runID.isEmpty {
+            self = .started(runID)
+        } else {
+            self = payload["queued"] as? Bool == true ? .queued : .rejected
+        }
+    }
 }
 
 struct RPCResponse: Decodable {
@@ -54,6 +141,18 @@ struct RPCError: Decodable {
 
 // MARK: - Hello-OK payload
 
+enum RelayAccess: Equatable, Sendable {
+    case chat
+    case chatAndApprovals
+
+    func matches(_ auth: HelloOkPayload.AuthInfo?) -> Bool {
+        guard auth?.role == "operator", let scopes = auth?.scopes else { return false }
+        var expected: Set<String> = ["operator.read", "operator.write"]
+        if self == .chatAndApprovals { expected.insert("operator.approvals") }
+        return scopes.count == expected.count && Set(scopes) == expected
+    }
+}
+
 struct HelloOkPayload: Decodable {
     let type: String?
     let `protocol`: Int?
@@ -72,11 +171,19 @@ struct HelloOkPayload: Decodable {
     struct Features: Decodable {
         let methods: [String]?
         let events: [String]?
+
+        var canChangeModel: Bool { methods?.contains("sessions.patch") == true }
+        var canDeleteSession: Bool { methods?.contains("sessions.delete") == true }
     }
 
     struct AuthInfo: Decodable {
         let role: String?
         let scopes: [String]?
+
+        var permitsApprovals: Bool {
+            guard role == "operator", let scopes else { return false }
+            return scopes.contains("operator.approvals") || scopes.contains("operator.admin")
+        }
     }
 
     struct PolicyInfo: Decodable {

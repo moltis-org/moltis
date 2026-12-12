@@ -536,6 +536,8 @@ mod channels;
 mod connectors;
 mod core;
 mod feedback;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod guest;
 mod heartbeat_patch;
 mod instrumentation;
 mod modes;
@@ -548,6 +550,8 @@ mod voicecall;
 pub(super) fn register(reg: &mut MethodRegistry) {
     agents::register(reg);
     modes::register(reg);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    guest::register(reg);
     sessions::register(reg);
     channels::register(reg);
     #[cfg(feature = "connectors")]

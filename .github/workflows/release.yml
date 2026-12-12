@@ -1280,6 +1280,7 @@ jobs:
       - name: Build and sign the app bundle (universal)
         env:
           MOLTIS_VERSION: ${{ steps.version.outputs.version }}
+          DESKTOP_APP_ONLY: "1"
           DESKTOP_UNIVERSAL: "1"
           DESKTOP_DAEMON_FEATURES: portable,embedded-assets,embedded-wasm
         run: |
@@ -1287,8 +1288,10 @@ jobs:
             export DESKTOP_SIGN_IDENTITY="Developer ID Application"
           fi
           ./scripts/package-desktop-macos.sh "$PWD/desktop-bundle"
-          lipo -info "desktop-bundle/Moltis Desktop.app/Contents/MacOS/moltis-desktop"
-          lipo -info "desktop-bundle/Moltis Desktop.app/Contents/MacOS/moltis"
+          for arch in arm64 x86_64; do
+            lipo "desktop-bundle/Moltis Desktop.app/Contents/MacOS/moltis-desktop" -verify_arch "$arch"
+            lipo "desktop-bundle/Moltis Desktop.app/Contents/MacOS/moltis" -verify_arch "$arch"
+          done
 
       - name: Package app
         env:
@@ -1297,7 +1300,7 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent "desktop-bundle/Moltis Desktop.app" \
             "moltis-desktop-${VERSION}-macos.app.zip"
 
-      - name: Notarize app
+      - name: Notarize and staple app
         if: ${{ env.RELEASE_DRY_RUN != 'true' }}
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -1307,17 +1310,46 @@ jobs:
         run: |
           ARCHIVE="moltis-desktop-${VERSION}-macos.app.zip"
           bash scripts/notarize-macos.sh "$ARCHIVE"
-
-          # Staple the ticket to the bundle and re-package it.
           xcrun stapler staple "desktop-bundle/Moltis Desktop.app"
+          xcrun stapler validate "desktop-bundle/Moltis Desktop.app"
           rm "$ARCHIVE"
           ditto -c -k --sequesterRsrc --keepParent "desktop-bundle/Moltis Desktop.app" "$ARCHIVE"
+
+      - name: Create disk image
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [[ "$RELEASE_DRY_RUN" != "true" ]]; then
+            export DESKTOP_SIGN_IDENTITY="Developer ID Application"
+          fi
+          ./scripts/package-desktop-dmg.sh "desktop-bundle/Moltis Desktop.app" "moltis-desktop-${VERSION}-macos.dmg"
+
+      - name: Verify development disk image
+        if: ${{ env.RELEASE_DRY_RUN == 'true' }}
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: ./scripts/verify-desktop-dmg.sh "moltis-desktop-${VERSION}-macos.dmg"
+
+      - name: Notarize, staple and assess distribution disk image
+        if: ${{ env.RELEASE_DRY_RUN != 'true' }}
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          DMG="moltis-desktop-${VERSION}-macos.dmg"
+          bash scripts/notarize-macos.sh "$DMG"
+          xcrun stapler staple "$DMG"
+          ./scripts/verify-desktop-dmg.sh "$DMG" --gatekeeper
 
       - name: Sign with Sigstore and generate checksums
         if: ${{ env.RELEASE_DRY_RUN != 'true' }}
         uses: ./.github/actions/sign-artifacts
         with:
-          files: moltis-desktop-${{ steps.version.outputs.version }}-macos.app.zip
+          files: >-
+            moltis-desktop-${{ steps.version.outputs.version }}-macos.app.zip
+            moltis-desktop-${{ steps.version.outputs.version }}-macos.dmg
 
       - name: Upload app artifact
         if: ${{ env.RELEASE_DRY_RUN != 'true' }}
@@ -1330,6 +1362,8 @@ jobs:
             moltis-desktop-*.app.zip.sha512
             moltis-desktop-*.app.zip.sig
             moltis-desktop-*.app.zip.crt
+            moltis-desktop-*.dmg
+            moltis-desktop-*.dmg.*
 
       - name: Clean up keychain
         if: always()
@@ -1810,7 +1844,7 @@ jobs:
           find artifacts -type f \( \
             -name 'moltis*.deb' -o -name 'moltis*.rpm' -o -name 'moltis*.pkg.tar.zst' \
             -o -name 'moltis*.AppImage' -o -name 'moltis*.snap' -o -name 'moltis*.tar.gz' \
-            -o -name 'moltis*.zip' -o -name 'moltis*.exe' \
+            -o -name 'moltis*.dmg' -o -name 'moltis*.zip' -o -name 'moltis*.exe' \
             -o -name 'moltis*.sha256' -o -name 'moltis*.sha512' \
             -o -name 'moltis*.sig' -o -name 'moltis*.crt' \
           \) -exec cp {} release-files/ \;
@@ -1835,6 +1869,7 @@ jobs:
             release-files/*.pkg.tar.zst
             release-files/*.AppImage
             release-files/*.snap
+            release-files/*.dmg
             release-files/*.zip
             release-files/*.exe
 

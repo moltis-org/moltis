@@ -1,6 +1,9 @@
 //! Live approval service and broadcaster for the gateway.
 
-use std::{borrow::Cow, sync::Arc};
+use std::{
+    borrow::Cow,
+    sync::{Arc, Weak},
+};
 
 use {
     async_trait::async_trait,
@@ -10,6 +13,7 @@ use {
 
 use {
     moltis_channels::ChannelReplyTarget,
+    moltis_protocol::{EventFrame, scopes},
     moltis_sessions::metadata::SessionEntry,
     moltis_tools::{
         approval::{ApprovalDecision, ApprovalManager},
@@ -26,11 +30,58 @@ use crate::{
 /// Live approval service backed by an `ApprovalManager`.
 pub struct LiveExecApprovalService {
     manager: Arc<ApprovalManager>,
+    gateway: Weak<tokio::sync::OnceCell<Arc<GatewayState>>>,
 }
 
 impl LiveExecApprovalService {
     pub fn new(manager: Arc<ApprovalManager>) -> Self {
-        Self { manager }
+        Self {
+            manager,
+            gateway: Weak::new(),
+        }
+    }
+
+    pub fn with_gateway(mut self, state: &Arc<tokio::sync::OnceCell<Arc<GatewayState>>>) -> Self {
+        self.gateway = Arc::downgrade(state);
+        self
+    }
+
+    // This is a relay refresh hint, not a global event. Keep it off GraphQL
+    // and ordinary sockets. The relay writer rechecks session eligibility.
+    async fn notify_resolved(&self, id: &str, session: &str) {
+        let Some(gateway) = self.gateway.upgrade() else {
+            return;
+        };
+        let Some(state) = gateway.get() else {
+            return;
+        };
+        let event = "exec.approval.resolved";
+        let registry = state.client_registry.read().await;
+        let mut recipients = registry
+            .relay_operators
+            .keys()
+            .filter_map(|conn| registry.clients.get(conn))
+            .filter(|client| {
+                client.session_filter.as_deref() == Some(session)
+                    && client.has_scope(scopes::APPROVALS)
+                    && client.is_subscribed_to(event)
+            })
+            .peekable();
+        if recipients.peek().is_none() {
+            return;
+        }
+        let frame = EventFrame::new(
+            event,
+            serde_json::json!({
+                "sessionKey": session, "requestId": id,
+            }),
+            state.next_seq(),
+        );
+        if let Ok(json) = serde_json::to_string(&frame) {
+            for client in recipients {
+                client.send(&json);
+            }
+        }
     }
 }
 
@@ -93,7 +144,18 @@ impl ExecApprovalService for LiveExecApprovalService {
         let command = params.get("command").and_then(|v| v.as_str());
 
         info!(id, ?decision, "resolving approval request");
+        // Derive the audience from the pending request, never the caller.
+        let session = self
+            .manager
+            .pending_requests()
+            .await
+            .into_iter()
+            .find(|request| request.id == id)
+            .and_then(|request| request.session_key);
         self.manager.resolve(id, decision, command).await;
+        if let Some(session) = session {
+            self.notify_resolved(id, &session).await;
+        }
 
         Ok(serde_json::json!({ "ok": true }))
     }

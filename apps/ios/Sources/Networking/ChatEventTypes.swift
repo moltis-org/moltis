@@ -25,6 +25,7 @@ enum ChatEventState: String, Decodable {
 // MARK: - Chat event payload
 
 struct ChatEventPayload: Decodable {
+    var requestId: String?
     let state: ChatEventState?
     let sessionKey: String?
     let runId: String?

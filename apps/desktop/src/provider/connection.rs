@@ -64,10 +64,39 @@ pub struct RuntimeCtx {
 impl RuntimeCtx {
     pub fn publish(&self) {
         let snapshot = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.snapshot()
         };
         self.host.publish_json(&snapshot);
+    }
+
+    // Ignore late replies from older refreshes, including the initial models.list.
+    pub fn refresh_models(&self, generation: u64) {
+        let (epoch, revision) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.generation != generation || !guard.is_connected() || guard.demo {
+                return;
+            }
+            guard.model_revision += 1;
+            (guard.data_epoch, guard.model_revision)
+        };
+        let Some(client) = self.live_client() else {
+            return;
+        };
+        let ctx = self.clone();
+        tokio::spawn(async move {
+            let Ok(models) = client.models_list().await else {
+                return;
+            };
+            {
+                let mut guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.generation != generation || guard.data_epoch != epoch {
+                    return;
+                }
+                guard.apply_models(revision, models);
+            }
+            ctx.publish();
+        });
     }
 
     pub fn live_client(&self) -> Option<ManagedClient> {
@@ -418,6 +447,7 @@ async fn handle_update(
                 }
                 guard.phase = ConnectionPhase::Connected;
                 guard.connected_once = true;
+                guard.guest = crate::provider::guest::Guest::connected(&hello);
                 #[cfg(feature = "local-daemon")]
                 {
                     guard.local_starting_until = None;
@@ -456,6 +486,14 @@ async fn handle_update(
             kind,
             retry_in,
         } => {
+            {
+                let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.generation != generation {
+                    return LoopAction::Stop;
+                }
+                state.guest = Default::default();
+            }
+            ctx.publish();
             if kind == FailureKind::Tls {
                 // Reload local CA if the local daemon wrote one after initial discovery.
                 #[cfg(feature = "local-daemon")]
@@ -614,6 +652,8 @@ async fn handle_update(
                     .to_string();
                 (key, guard.data_epoch)
             };
+            // Invalidate pending provider forms before the asynchronous reload.
+            ctx.publish();
             let ctx_clone = ctx.clone();
             let client_clone = client.clone();
             tokio::spawn(async move {
@@ -728,6 +768,11 @@ async fn fetch_initial_state(
     data_epoch: u64,
     local_running_version: Option<String>,
 ) {
+    let revision = ctx
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .model_revision;
     let (sessions_res, models_res, identity_res) = tokio::join!(
         client.sessions_list(),
         client.models_list(),
@@ -743,10 +788,7 @@ async fn fetch_initial_state(
             guard.sessions.replace(entries);
         }
         if let Ok(models) = models_res {
-            if guard.active_model.is_none() {
-                guard.active_model = crate::models::default_model_id(&models);
-            }
-            guard.models = models;
+            guard.apply_models(revision, models);
         }
         if let Ok(identity) = identity_res {
             guard.identity = Some(identity);
@@ -961,20 +1003,7 @@ fn handle_event(ctx: &RuntimeCtx, client: &ManagedClient, generation: u64, frame
                 ctx.publish();
             }
         },
-        events::MODELS_UPDATED => {
-            let ctx_clone = ctx.clone();
-            let client_clone = client.clone();
-            tokio::spawn(async move {
-                if let Ok(models) = client_clone.models_list().await {
-                    let mut guard = ctx_clone.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.generation == generation {
-                        guard.models = models;
-                    }
-                    drop(guard);
-                    ctx_clone.publish();
-                }
-            });
-        },
+        events::MODELS_UPDATED => ctx.refresh_models(generation),
         _ => {},
     }
 }

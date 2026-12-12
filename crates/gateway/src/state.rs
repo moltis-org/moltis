@@ -252,12 +252,20 @@ pub struct DiscoveredHookInfo {
 
 // ── Client registry (separate lock for WS client operations) ────────────────
 
+/// Attachments are usable only by the grant that uploaded them while
+/// this connection had the destination selected.
+pub struct RelaySelection {
+    pub key_id: i64,
+    pub uploads: VecDeque<(String, String)>,
+}
+
 /// Client connection tracking, split from GatewayInner to avoid lock contention.
 /// broadcast() only needs this read lock — no longer contends with node/config/session writes.
 #[derive(Default)]
 pub struct ClientRegistryInner {
     pub clients: HashMap<String, ConnectedClient>,
     pub active_sessions: HashMap<String, String>,
+    pub relay_operators: HashMap<String, RelaySelection>,
     pub active_projects: HashMap<String, String>,
 }
 
@@ -266,6 +274,7 @@ impl ClientRegistryInner {
         Self {
             clients: HashMap::new(),
             active_sessions: HashMap::new(),
+            relay_operators: HashMap::new(),
             active_projects: HashMap::new(),
         }
     }
@@ -278,6 +287,7 @@ impl ClientRegistryInner {
 
     pub fn remove_client(&mut self, conn_id: &str) -> (Option<ConnectedClient>, usize) {
         self.active_sessions.remove(conn_id);
+        self.relay_operators.remove(conn_id);
         self.active_projects.remove(conn_id);
         let removed = self.clients.remove(conn_id);
         (removed, self.clients.len())
@@ -510,6 +520,10 @@ pub struct GatewayState {
     pub skill_usage_store: std::sync::OnceLock<moltis_skills::usage::SkillUsageStore>,
 
     // ── Chat override (set once, read frequently) ─��───────────────────────
+    /// The native runner accepts non-serializable turn grants. External agent
+    /// backends cannot enforce this registry boundary.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) guest_chat: std::sync::OnceLock<std::sync::Weak<moltis_chat::LiveChatService>>,
     /// Late-bound chat service override. Uses `std::sync::RwLock` (non-async)
     /// so `chat()` never awaits the `inner` tokio lock.
     pub chat_override: std::sync::RwLock<Option<Arc<dyn crate::services::ChatService>>>,
@@ -649,6 +663,8 @@ impl GatewayState {
             webhook_rate_limiter: moltis_webhooks::rate_limit::WebhookRateLimiter::default(),
             webhook_worker_tx: std::sync::OnceLock::new(),
             skill_usage_store: std::sync::OnceLock::new(),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            guest_chat: std::sync::OnceLock::new(),
             chat_override: std::sync::RwLock::new(None),
             tts_phrase_counter: AtomicUsize::new(0),
             node_count: Arc::new(AtomicUsize::new(0)),
@@ -1116,7 +1132,7 @@ impl GatewayState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use {
@@ -1138,7 +1154,7 @@ mod tests {
         )
     }
 
-    fn mock_client(conn_id: &str) -> (ConnectedClient, mpsc::Receiver<String>) {
+    pub(crate) fn mock_client(conn_id: &str) -> (ConnectedClient, mpsc::Receiver<String>) {
         let (tx, rx) = mpsc::channel(512);
         let client = ConnectedClient {
             conn_id: conn_id.to_string(),

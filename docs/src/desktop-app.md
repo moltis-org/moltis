@@ -32,14 +32,11 @@ You can also preview Remote Assistant mode at runtime with
 
 ### macOS
 
-Each release attaches a signed, notarized universal app bundle:
-
-- `Moltis Desktop.app` (All-in-One) — includes the `moltis` daemon binary.
-  Unzip it, move it to **Applications**, and open it. On first launch, the app
-  offers to install the bundled daemon as a `launchd` background service and
-  connects automatically.
-- `Moltis Remote.app` (Remote Assistant) — lightweight remote-only client with
-  no local daemon.
+Open the signed, notarized `moltis-desktop-<version>-macos.dmg`. Drag
+**Moltis Desktop** onto **Applications**, eject the image, and open the app
+from Applications. The universal app includes the daemon and offers to install
+it as a per-user background service on first launch. The same app is also
+available as a ZIP.
 
 ### Linux
 
@@ -74,7 +71,7 @@ just desktop-lint
 just desktop-test
 
 # Package bundles
-just desktop-package-macos        # All-in-One: apps/desktop/target/bundle/Moltis Desktop.app
+just desktop-package-macos        # All-in-One app and DMG in apps/desktop/target/bundle/
 just desktop-package-remote-macos # Remote:     apps/desktop/target/bundle/Moltis Remote.app
 just desktop-package-linux        # All-in-One: apps/desktop/target/bundle/moltis-desktop-*.AppImage
 just desktop-package-remote-linux # Remote:     apps/desktop/target/bundle/moltis-remote-*.AppImage
@@ -95,21 +92,60 @@ sudo apt-get install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
   libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan-dev
 ```
 
+### Verifying SSH reconnect on macOS
+
+To test a staged app's daemon without launching its UI, run the following
+from the repository root with OpenSSH, `jq`, Python 3 and OpenSSL available.
+
+```bash
+scripts/check-ssh-handoff.sh "" "$PWD/apps/desktop/target/bundle/Moltis Desktop.app/Contents/MacOS/moltis"
+```
+
+The probe creates a loopback SSH server, a temporary gateway and a private
+profile registry. It interrupts profile creation, then restarts the daemon
+and reads the original labeled session through a fresh connection.
+
+To simulate a sleeping laptop, the probe then kills only the SSH forward
+while a chat task is running. Two temporary scripts are allowlisted for
+local execution in the disposable gateway configuration. The first waits
+for the connection to close. A one-shot schedule starts the second. Both
+must finish before the client reconnects. Two fresh connections check the
+original session, both command results, and a single completed scheduled
+run without resubmitting work. No model provider or guest is needed.
+
+The credential stays in memory. This checks the key handed to the
+credential store and the saved profile, without exercising macOS Keychain.
+
+The packaged app uses the default user keychain even with a temporary
+`HOME` or `MOLTIS_CONFIG_DIR`. To test that final step, use a separately
+approved disposable macOS login. Add a private gateway, label a session,
+quit Desktop, restart the gateway and reopen Desktop. Confirm the same
+profile and session reconnect without entering the key again. Remove the
+test profile and revoke its disposable key. Leave the keychain search list
+and default keychain unchanged.
+
 ## Connecting & Daemon Management
 
 On startup the app reconnects to the last server you used (or **This computer**
 in All-in-One mode, reading `moltis.toml` and honouring `MOLTIS_CONFIG_DIR`).
 
-In All-in-One mode, if no local daemon is running yet, the app prompts **Where
-should Moltis run?**:
+On a fresh All-in-One installation, choose **Use this Mac** (**Use this
+computer** on other platforms). Moltis starts the local service in the
+background. Closing the app leaves the service running. To stop it, use
+**Servers → Stop Daemon** or `moltis service stop`.
 
-- **Start / Install Local Daemon** installs `moltis` as a user background
-  service (`launchd` on macOS, `systemd --user` or portable supervisor on Linux)
-  and connects as soon as it is ready. Closing the app leaves the daemon
-  running; use **Servers → Stop Daemon** (or `moltis service stop`) to stop it
-  explicitly.
-- **Connect to a Remote Server** opens **Servers** (`⌘⇧S`) without installing
-  anything locally.
+If startup is interrupted, reopen the app. If a connection error appears,
+choose **Retry** to check for a running service. If the service is still
+offline, choose **Use this Mac** to start it again.
+
+When the local service has no models, choose **Set up a model** in chat to
+open **Settings → LLMs & Models**. Configure a provider or a local model and
+return to chat. Saving a provider refreshes the model picker automatically.
+The key field clears on submission, cancellation or a server change. If a
+save fails, re-enter the key before trying again.
+
+To use another machine instead, choose **Connect to Remote Server** to open
+**Servers** (`⌘⇧S`) without installing a local service.
 
 When a locally installed daemon is already configured, the app restarts it via
 `moltis service restart` (preserving Homebrew or cargo installations) and only
@@ -124,6 +160,12 @@ The **Servers** screen (`⌘⇧S`) manages:
 - **Saved servers**: Direct HTTPS or SSH-tunneled remote servers.
 - **Nearby**: LAN daemons advertising `_moltis._tcp` via Bonjour/mDNS.
 
+**Restart** and **Stop** appear in Servers only while All-in-One is connected
+to **This computer**. A saved SSH tunnel or direct connection to a forwarded
+`127.0.0.1` port stays remote across reconnects, even if you name it
+“This computer.” Select the built-in local profile to manage the service
+on this Mac.
+
 ### Direct (HTTPS)
 
 Enter `https://host:port`. Moltis daemons serve certificates from their own CA,
@@ -136,16 +178,85 @@ unencrypted over the network.
 
 ### SSH Tunnel
 
-Enter an SSH destination (`user@host` or an alias from `~/.ssh/config`) and the
-daemon's remote port. The app spawns your system `ssh` client (honouring your
-SSH config, agent, and hardware keys) with a local port forward to remote
-loopback and automatically reconnects with backoff if the tunnel drops.
+First verify the SSH host key fingerprint against a trusted source such as
+the host's console. Connect once in your terminal with the exact destination
+(`user@host` or a `~/.ssh/config` alias) to save the verified key. Desktop
+requires a trusted host key on every connection. If the key changes, confirm
+the new fingerprint with the host operator before updating your SSH trust.
+
+For a general gateway, choose **SSH Tunnel**, enter the destination and the
+daemon's remote port, and set **Remote TLS** to match the daemon. Desktop uses
+the system SSH client with your SSH config, agent and hardware keys. It
+forwards a local port to remote loopback and reconnects with backoff if the
+tunnel drops.
 
 ```admonish note
 Before a daemon's first-run setup is complete, loopback connections are trusted
 without credentials. Because an SSH tunnel terminates on remote loopback, finish
 setup (set a password) on any daemon reachable over SSH.
 ```
+
+### Private gateway
+
+For the [private Docker service](deploy-vps.md#private-service-for-moltis-desktop-over-ssh),
+finish setup on the host first. Configure the host's vault recovery-key file
+for unattended restarts. In **Servers → Private gateway**, enter the verified
+SSH destination and a Moltis API key from that gateway. The default endpoint
+is HTTP at `127.0.0.1:13131` on the remote host, reached over SSH.
+
+Choose **Verify & Connect**. Desktop checks that anonymous access is denied
+and the key is accepted before saving it to the OS keychain. It never mints a
+new key during this step. If interrupted, repeat with the same destination,
+port and key. Desktop reuses the saved profile ID and display name. Different
+SSH aliases are separate destinations. If several old profiles already match,
+select the intended one in Servers instead.
+
+If another window is saving a server, wait for it to finish and try again.
+If the selection changed in another window, review the refreshed list before
+retrying. An interrupted key save keeps the reserved profile and leaves the
+previous selection in place.
+
+After an upgrade, reconnect with the existing saved profile. Its ID identifies the local keychain
+entry (`moltis-desktop://<profile-id>`). The remote gateway keeps its credential
+records, sessions and channel configuration in the `moltis-remote_state`
+volume. A conversation is identified by its session key on that server.
+
+### Review DigitalOcean compute costs
+
+Open **Servers → DigitalOcean deployment review**. Enter a DigitalOcean
+read token with `account:read`, `sizes:read` and `regions:read`, then choose a
+region and size slug. Desktop checks the owner, regional availability and
+hourly and monthly USD base rates. Additional usage and taxes can change the
+bill. This screen cannot order a Droplet.
+
+The saved estimate is shared across windows on this computer. Desktop writes
+the account or team identifier, estimate and deployment UUID to
+`<config_dir>/desktop/digitalocean/review.json`. The existing-host connection
+has its own server profile ID. Desktop never saves the read token in the
+review or sends it to a Moltis server.
+
+Reopen a review to see the historical price. Discard the estimate and look it
+up again for a current price or a different owner. Older estimates without an
+owner remain viewable. Discard leaves a revision marker so a late lookup in
+another window cannot restore the discarded estimate. Cancelling a lookup,
+leaving Servers, closing Settings, switching servers or reconnecting clears
+the token and closes the review.
+Reopen it to see what was saved before the change.
+
+If the saved record indicates a creation request may already have been sent,
+Desktop keeps its original ID and disables discard. Choose **Check for existing
+Droplet** with a token for the original DigitalOcean team or account with
+`account:read`, `droplet:read` and `tag:read`. Desktop saves the Droplet ID
+only when exactly one Droplet has the tag `moltis-<deployment_id>` and matches
+the reviewed size and region. Even when a saved ID is visible, checking it
+requires a fresh owner and resource match. A successful check confirms the
+Droplet in the open review. Starting another check, closing the review,
+switching servers or reconnecting clears that confirmation. Reopening the
+review shows the saved ID only. A conflicting result cannot replace the
+saved ID. If nothing is visible yet, check again later.
+If the results conflict, inspect that tag in DigitalOcean before proceeding.
+Recovery never retries creation. Keep the saved record until the outcome is
+known.
 
 ## Signing In
 
@@ -155,6 +266,128 @@ key (`operator.read`, `operator.write`, `operator.approvals`, `operator.admin`)
 labelled `Moltis Desktop (<hostname>)`, saves it in your OS keychain, and
 discards the password. You can revoke keys at any time under **Settings →
 Security** or sign out from the **Servers** page.
+
+## Watching a virtual Mac
+
+With an admin connection to a gateway that supports session-bound guest
+controls, select a chat and choose **Watch**. The panel checks the selected
+session's guest and refreshes its screen every few seconds while running.
+Screen capture requires the guest agent and Screen Recording permission
+inside the virtual Mac. **Refresh** checks again after a failure. **Close
+Watch** stops observation without changing who has control.
+
+You can continue chatting throughout setup. Opening Watch only checks
+status. Each lifecycle action requires a separate click.
+
+- **Install** uses a compatible macOS restore image (IPSW) already on the
+  guest host. Watch shows progress and offers **Cancel installation** once
+  the installer is active. Closing Watch leaves installation running.
+- **Start** boots the installed guest. Both Install and Start require a
+  current disk space check from the host. Start does not require an IPSW.
+- **Stop** asks macOS to shut down normally. Wait for the stopped status
+  before starting again. Watch never forces a power-off.
+
+If the virtual Mac helper is unavailable, install or update it on the host.
+If an input goes unacknowledged, Watch keeps the display available and blocks
+further control. Stop and start the virtual Mac before resuming.
+
+If the host cannot verify a prerequisite, Watch explains what to check.
+Use **Refresh** after resolving it. If an installation is interrupted,
+check the status and choose **Install** to try again. A completed
+installation stays available for **Start**. Watch never retries a
+lifecycle action automatically.
+
+Use **Take control** to pause agent input and **Return control** to let the
+agent resume. These buttons transfer ownership. They do not send host
+keystrokes or pointer events. Changing chats or servers, or reconnecting,
+closes the panel. Open Watch again for the new connection.
+
+On the local Mac, when you have control and the guest booted with the
+diagnostic installer attached, **Open setup console** opens a separate
+private window. Complete setup and grant permissions inside the guest.
+While that window is open, Watch hides the screen and handback is blocked.
+Close the console, confirm the updated status, then return control.
+
+The desktop calls `sessions.switch` on the same admin WebSocket used for
+guest requests. Each request also carries `expectedSession`. The setup
+console is available only through the local signed helper. Older gateways
+that reject the session guard must be upgraded.
+
+### Give the model one guest turn
+
+In a private, idle Moltis chat, open **Watch** and wait for the running
+virtual Mac's screen. When the agent has control and the gateway supports
+`guest.send`, choose **Use guest for this turn**. Review the screen first.
+The model can receive screenshots and use the virtual Mac's keyboard and
+pointer during this turn. Keep secrets out of the prompt and off the screen.
+
+Both Screen Recording and Accessibility must be enabled inside the guest.
+If the permissions check fails before dispatch, Watch keeps the draft in
+this chat. Restore permissions and choose **Check permissions**. You must
+still choose **Send guest turn** to send it.
+
+Write the task in the separate field and choose **Send guest turn** or
+**Cancel**. The ordinary chat composer stays available and never grants
+guest access. Changing the chat, server, connection or guest control clears
+the guest draft. The desktop rechecks the private chat, agent permissions
+and control generation before sending. It never retries or redirects the
+task to the host. If delivery is uncertain, check the conversation first.
+Refresh Watch to authorize another turn.
+
+## Connect a messaging channel
+
+Open **Settings → Channels**. Check the server name and address. **Choose server**
+opens the connection manager. After connecting, return to Channels and choose
+**Add to** beside the destination name. Switching servers discards the draft.
+The selected gateway stores web- and desktop-managed channels in its own
+`data_dir()/moltis.db`. Enter the account ID first. Desktop masks credentials
+and Advanced JSON (paste JSON on one line). Changing the account ID or
+channel, opening **Choose server**, switching to another desktop workspace,
+closing Settings, cancelling, or submitting the form clears both. Closing
+Settings also closes the sender drawer. Reopen **Senders & OTP** to fetch
+current codes. Switching focus to another app, resizing Settings, or refreshing
+the model list preserves your draft. If a save fails, re-enter the private
+values before retrying.
+
+For Telegram, open **BotFather**, send `/newbot` (or use your existing bot),
+then return to the same Moltis form and paste the token. Save the channel and
+check the bot username reported by Telegram. An active Telegram account ID
+or bot token cannot be added again on the same gateway. Use **Edit** to
+change the existing account.
+
+Choose **Message @username**, press **Start** in Telegram and refresh
+Channels. A compatible gateway reports **Start received** on the selected
+server when its bot receives the matching private message. The link uses
+a single-use [Telegram Start parameter](https://core.telegram.org/bots/features#deep-linking)
+that expires after five minutes or when that account stops. Refresh Channels
+and open a new link if the check expires. Older gateways open the bot chat
+directly, so send a DM there.
+
+The receipt confirms inbound delivery only. With the default allowlist, open **Senders & OTP** for
+that account and reply to the bot with the pending code. Send another message
+and check that the configured model replies in Telegram.
+
+Use **Refresh senders** to check for a new code. If you switch accounts or
+servers, the drawer ignores late replies and clicks from the previous list.
+**Approve** adds the sender to the selected account’s allowlist as a guest.
+
+If you operate a Telegram manager bot, **Use my manager bot** opens Telegram’s
+managed-bot creation screen with that username. The manager can retrieve the
+child bot’s token. Return to Moltis manually and enter the **child** token.
+Telegram delivers the [creation event](https://core.telegram.org/bots/api#managedbotupdated)
+to the manager. The [creation link](https://core.telegram.org/api/links#managed-bot-creation-request-links)
+has no callback to Moltis. Verify the manager in Telegram and keep its token
+on the manager host. The Start receipt cannot establish manager ownership.
+
+The desktop link opens the chosen provider’s form when the gateway offers it.
+Older gateways may ask you to select the provider again. For WhatsApp, start
+pairing in that form and scan the QR code
+from **Linked Devices**. Matrix supports a homeserver access token or browser
+sign-in through the wizard on compatible homeservers. The wizard also provides
+Discord installation, Slack Events API and Teams webhook setup. Your browser
+may ask you to sign in to the selected server. If sign-in opens chat, click
+the wizard button in Desktop again. After setup, return to Channels and
+refresh to check the connection status.
 
 ## Desktop windows
 
@@ -223,6 +456,22 @@ authenticated HTTP REST (`/api/*`), projecting session transcripts, models, and
 command approvals into Moonframe's reactive state tree. UI pages live as hot-
 reloadable Luau mods in `apps/desktop/app/mods/` and reusable components in
 `apps/desktop/app/components/`.
+
+### Virtual Mac session control (developer preview)
+
+Before installation, stage a compatible Apple restore image as `<data_dir>/virtual-mac/restore.ipsw` on the guest host. The signed helper checks this local file with Virtualization.framework and reports `restoreReady` in `guest.status`. Status works before the first boot. Missing or unsupported media keeps Install disabled. No download occurs.
+
+For a new Mac, plan for 32 GiB of additional guest storage and 10 GiB of temporary extraction space. An installed Mac needs an estimated 4 GiB of additional space to start. These are estimates for sparse disk growth. Existing restore media is already included in used space. Check `diskReadiness.ready` before either action. The supervisor checks available space again while reserving the guest.
+
+If `guest.status` reports `waitReason=helperUnavailable`, check that the running gateway and its signed helper belong to the same current desktop bundle. For `diskCapacityUnknown`, check storage access on the host. If `inputUncertain=true`, a previous input may have reached the guest. Keep watching, stop the guest and restart it before attempting another turn or control transfer. Never replay the input automatically.
+
+On Apple silicon, the gateway can start a separately signed virtual Mac helper for the current session. Every gateway `guest.*` request requires `expectedSession` matching the selected key. A reconnecting client selects the same session and calls `guest.status` to recover its boot ID, lease and input owner. Taking control rotates the input generation. Returning control keeps the guest running with the same apps and tabs. Browser and native-app input require an available agent inside the guest. [Helper build and RPC reference](https://github.com/moltis-org/moltis/tree/main/apps/virtual-mac)
+
+After guest setup, an administrator can authorize one native chat turn on the active WebSocket with `guest.send`. Send `{"expectedSession":"work","generation":"<current UUID>","message":"Open Preview inside this Mac"}` using the generation from `guest.status`. The agent needs both guest permissions and control of the running Mac. Keep the private session selected. This turn exposes only the policy-filtered `virtual_mac` tool. Choose a vision-capable model to receive guest screenshots and keep sensitive content out of the guest. Text-only models receive a notice to stop.
+
+A busy session rejects the request. Take control to interrupt the agent. An input already in progress finishes before the transfer. Returning control invalidates the previous grant. Refresh status and explicitly start a new turn to continue. Never replay a failed input automatically.
+
+For first login, use the [local setup console and guest installer](https://github.com/moltis-org/moltis/tree/main/apps/virtual-mac#first-login-and-guest-only-permissions) in a developer bundle with the agent disk. Take control before opening the console. Inside the guest, complete Setup Assistant, install Moltis Guest Agent from the read-only disk and grant it Accessibility and Screen Recording there. Keep the host's permissions unchanged. Closing the console leaves human control in place until you explicitly return it. This preview provides the local setup command and session RPCs. Desktop Watch controls are still pending.
 
 ## Troubleshooting
 

@@ -5,6 +5,7 @@ pub mod instrumentation;
 mod non_streaming;
 pub mod retry;
 mod streaming;
+mod tool_messages;
 pub mod tool_result;
 
 #[cfg(test)]

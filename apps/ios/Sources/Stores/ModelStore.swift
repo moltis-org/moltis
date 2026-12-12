@@ -4,26 +4,16 @@ import os
 @MainActor
 final class ModelStore: ObservableObject {
     @Published var models: [ModelInfo] = []
-    @Published var selectedModelId: String? {
-        didSet {
-            if let id = selectedModelId {
-                UserDefaults.standard.set(id, forKey: selectedModelKey)
-            }
-        }
-    }
+    @Published private(set) var selectedModelId: String?
     @Published var isLoading = false
 
-    /// Set by the presenting view before showing the picker so `selectModel` knows
-    /// which session to patch.
-    var currentSessionKey: String = "main"
+    private var currentSessionKey: String = "main"
 
     private weak var connectionStore: ConnectionStore?
     private let logger = Logger(subsystem: "org.moltis.ios", category: "models")
-    private let selectedModelKey = "selected_model_id"
 
     init(connectionStore: ConnectionStore) {
         self.connectionStore = connectionStore
-        self.selectedModelId = UserDefaults.standard.string(forKey: selectedModelKey)
     }
 
     // MARK: - Load models
@@ -47,7 +37,7 @@ final class ModelStore: ObservableObject {
                 )
             } else {
                 logger.info(
-                    "Loaded \(resolvedModels.count) models from \(providerCount) providers (raw=\(gqlModels.count), dropped=\(droppedCount))"
+                    "Loaded \(resolvedModels.count) models from \(providerCount) providers (dropped=\(droppedCount))"
                 )
             }
         } catch {
@@ -55,17 +45,23 @@ final class ModelStore: ObservableObject {
         }
     }
 
+    func restoreSession(key: String, model: String?) {
+        currentSessionKey = key
+        selectedModelId = model
+    }
+
     // MARK: - Set model
 
     func selectModel(id: String) async {
-        selectedModelId = id
-        guard let wsClient = connectionStore?.wsClient else { return }
+        let key = currentSessionKey
+        guard let connectionStore, connectionStore.canChangeModel else { return }
         do {
             let params: [String: AnyCodable] = [
-                "key": AnyCodable(currentSessionKey),
-                "model": AnyCodable(id),
+                "key": AnyCodable(key),
+                "model": AnyCodable(id)
             ]
-            _ = try await wsClient.send(method: "sessions.patch", params: params)
+            _ = try await connectionStore.wsClient.send(method: "sessions.patch", params: params)
+            if currentSessionKey == key { selectedModelId = id }
         } catch {
             logger.error("Failed to set model: \(error.localizedDescription)")
         }

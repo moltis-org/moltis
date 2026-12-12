@@ -7,11 +7,16 @@ type State = {
 	last_tray_key: string,
 }
 
+local function can_restart(m: any): boolean
+	return m ~= nil and m.allows_local == true and not m.demo and m.active_server ~= nil
+		and m.active_server.is_local == true
+end
+
 local function status_item_msg(m: any): any
 	local connected = m and m.connected == true
 	local server_name = (m and m.active_server and m.active_server.name) or "No Server"
 	local approvals = (m and m.approvals_count) or 0
-	local is_local = m and m.active_server and m.active_server.is_local == true
+	local is_local = can_restart(m)
 	local status_label = if connected then `Connected · {server_name}` else `Disconnected · {server_name}`
 
 	local items: { any } = {
@@ -31,7 +36,11 @@ local function status_item_msg(m: any): any
 	table.insert(items, { label = "Settings…", to = "shell", msg = { page = "settings" } })
 	if is_local then
 		table.insert(items, "-")
-		table.insert(items, { label = "Restart Background Daemon", to = "tray", msg = "restart_daemon" })
+		table.insert(items, {
+			label = "Restart Background Daemon",
+			to = "tray",
+			msg = { restart_local_daemon = true, generation = m.generation, server_id = m.active_server.id },
+		})
 	end
 
 	return {
@@ -59,9 +68,11 @@ return mod {
 				{ to = "shell", msg = { page = "chat" } },
 				{ to = "provider:moltis", msg = { new_session = true } },
 			}
-		elseif msg == "restart_daemon" then
+		elseif type(msg) == "table" and msg.restart_local_daemon then
 			return state, {
-				{ to = "provider:moltis", msg = { restart_local_daemon = true } },
+				{ to = "provider:moltis", msg = {
+					restart_local_daemon = true, server_id = msg.server_id, generation = msg.generation,
+				} },
 			}
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
 			local m = msg.value
@@ -77,8 +88,8 @@ return mod {
 			end
 			local connected = m and m.connected == true
 			local server_name = (m and m.active_server and m.active_server.name) or ""
-			local is_local = m and m.active_server and m.active_server.is_local == true
-			local tray_key = `{tostring(connected)}:{server_name}:{approvals}:{tostring(is_local)}`
+			local is_local = can_restart(m)
+			local tray_key = `{tostring(connected)}:{server_name}:{approvals}:{tostring(is_local)}:{tostring(m and m.generation)}`
 			if tray_key ~= state.last_tray_key then
 				state.last_tray_key = tray_key
 				table.insert(sends, {

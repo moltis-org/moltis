@@ -420,6 +420,7 @@ desktop-remote-build:
 
 # Run the desktop app's Rust tests (both All-in-One and Remote Assistant).
 desktop-test:
+    cd apps/desktop && cargo test -p moltis-desktop-cloud
     cd apps/desktop && cargo test --bin moltis-desktop
     cd apps/desktop && cargo test --no-default-features --features remote --bin moltis-desktop
 

@@ -13,7 +13,6 @@ use {
 use crate::{
     endpoint::Endpoint,
     error::{Error, Result},
-    tls::client_config,
 };
 
 /// Name of the daemon's session cookie.
@@ -58,15 +57,8 @@ pub struct AuthClient {
 
 impl AuthClient {
     pub fn new(endpoint: Endpoint) -> Result<Self> {
-        let mut builder = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(20))
-            .redirect(reqwest::redirect::Policy::none());
-        if endpoint.is_tls() {
-            let config = client_config(&endpoint.tls)?;
-            builder = builder.tls_backend_preconfigured((*config).clone());
-        }
         Ok(Self {
-            http: builder.build()?,
+            http: endpoint.http_client(std::time::Duration::from_secs(20))?,
             endpoint,
         })
     }

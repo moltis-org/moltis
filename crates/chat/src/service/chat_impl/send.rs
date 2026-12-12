@@ -49,13 +49,15 @@ use {
 };
 
 impl LiveChatService {
-    #[tracing::instrument(skip(self, params), fields(session_id))]
+    #[tracing::instrument(skip(self, params, mode), fields(session_id))]
     pub(super) async fn send_impl(
         &self,
         mut params: Value,
         completion: Option<oneshot::Sender<ServiceResult>>,
-        queue_if_busy: bool,
+        mode: Admission,
     ) -> ServiceResult {
+        let isolated = matches!(mode, Admission::Isolated(_));
+        let queue_if_busy = matches!(mode, Admission::QueueIfBusy);
         let SendParams {
             history_limits,
             mut text,
@@ -67,7 +69,7 @@ impl LiveChatService {
             request_tool_policy,
             ephemeral,
             stream_only,
-        } = parse(&params, self.has_tools_sync())?;
+        } = parse(&params, isolated || self.has_tools_sync())?;
 
         // Resolve session key from explicit overrides, public request params, or connection context.
         let session_key = self.resolve_session_key_from_params(&params).await;
@@ -99,8 +101,12 @@ impl LiveChatService {
         if !private_context {
             public_context::mark_public_channel(&mut params);
         }
+        let scoped = mode.isolated_registry(
+            private_context && !channel_bound_web,
+            explicit_shell_command.is_some(),
+        )?;
         let request_tool_registry = tool_policy::resolve_request_tool_registry(
-            &self.tool_registry,
+            scoped.as_ref().unwrap_or(&self.tool_registry),
             request_tool_policy.as_ref(),
             request_tool_audience,
         )
@@ -185,28 +191,20 @@ impl LiveChatService {
             self.admit_turn(&session_key, queued_params, queued_replay)
                 .await
         } else {
+            let busy = if explicit_shell_command.is_some() {
+                "shell commands cannot be queued; retry when the active run finishes"
+            } else {
+                "session already has an active turn"
+            };
             let session_sem = self.session_semaphore(&session_key).await;
             let queues = self.message_queue.write().await;
             if queues
                 .get(&session_key)
                 .is_some_and(|queue| queue.draining || !queue.messages.is_empty())
             {
-                return Err(if explicit_shell_command.is_some() {
-                    "shell commands cannot be queued; retry when the active run finishes".into()
-                } else {
-                    "session already has an active turn".into()
-                });
+                return Err(busy.into());
             }
-            let permit = match session_sem.try_acquire_owned() {
-                Ok(permit) => permit,
-                Err(_) => {
-                    return Err(if explicit_shell_command.is_some() {
-                        "shell commands cannot be queued; retry when the active run finishes".into()
-                    } else {
-                        "session already has an active turn".into()
-                    });
-                },
-            };
+            let permit = session_sem.try_acquire_owned().map_err(|_| busy)?;
             drop(queues);
             TurnAdmission::Acquired(permit)
         };
@@ -544,6 +542,13 @@ impl LiveChatService {
             }
         };
         let provider = match provider_result {
+            Ok(provider)
+                if isolated && matches!(effective_tool_mode(&*provider), ToolMode::Off) =>
+            {
+                self.finish_unstarted_turn(&run_id, &session_key, permit, queued_replay)
+                    .await;
+                return Err("selected provider has tools disabled".into());
+            },
             Ok(provider) => provider,
             Err(error) => {
                 self.finish_unstarted_turn(&run_id, &session_key, permit, queued_replay)
@@ -586,7 +591,7 @@ impl LiveChatService {
         }
 
         // Resolve project context plus optional command-generated context.
-        let (project_context, working_dir) = if private_context {
+        let (project_context, working_dir) = if private_context && !isolated {
             self.resolve_turn_context(&session_key, conn_id.as_deref())
                 .await
         } else {
@@ -881,26 +886,17 @@ impl LiveChatService {
         let active_partial_assistant = Arc::clone(&self.active_partial_assistant);
         let active_reply_medium = Arc::clone(&self.active_reply_medium);
         let run_id_clone = run_id.clone();
-        let overlay = self
-            .session_tool_overlays
-            .read()
-            .await
-            .get(&session_key)
-            .cloned();
-        let tool_registry = if let Some(overlay) = overlay {
-            let mut combined = self.tool_registry.read().await.clone_allowed_by(|_| true);
-            let overlay = overlay.read().await;
-            combined.extend_from(&overlay);
-            let combined = Arc::new(tokio::sync::RwLock::new(combined));
-            tool_policy::resolve_request_tool_registry(
-                &combined,
-                request_tool_policy.as_ref(),
-                request_tool_audience,
-            )
-            .await
-        } else {
-            Arc::clone(&request_tool_registry)
-        };
+        let tool_registry =
+            if !isolated && let Some(combined) = self.registry_with_overlay(&session_key).await {
+                tool_policy::resolve_request_tool_registry(
+                    &combined,
+                    request_tool_policy.as_ref(),
+                    request_tool_audience,
+                )
+                .await
+            } else {
+                request_tool_registry
+            };
         let hook_registry = self.hook_registry.clone();
 
         // Log if tool mode is active but the provider doesn't support tools.
@@ -1234,6 +1230,7 @@ impl LiveChatService {
                         sender_name,
                         Some(tool_controls),
                         private_context,
+                        !isolated,
                     )
                     .await
                 }
