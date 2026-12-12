@@ -51,6 +51,8 @@ bash apps/guest-capacity/Smoke/prepare.sh "$BUNDLE" "$LEASES" "$PROBE"
 
 The separate `admit` check briefly reserves capacity and releases it on exit. A later boot must pass admission again. This test uses 2 vCPUs, 2 GiB guest RAM, 16 GiB host memory headroom and 8 MiB estimated incremental disk growth for offline inventory. These values apply only to the probe.
 
+On a combined checkout, run `bash apps/guest-capacity/Smoke/test-handoff.sh --compile-only` to compile and link the handoff probe against the Mac supervisor without a guest bundle or capacity reservation.
+
 For a stopped, exclusively available test bundle, exercise the adapter without starting a VM. The second command should exit nonzero with `noCompatibleGuest`. The third requires macOS 14 and a combined checkout containing the Mac supervisor and its version of the lease store. It signs a separate test executable and uses a private test ledger to check that each helper refuses a session held by the other.
 
 ```sh

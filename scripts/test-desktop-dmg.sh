@@ -21,6 +21,7 @@ codesign --force --sign - "$app/Contents/MacOS/moltis"
 DESKTOP_SIGN_IDENTITY="" "$scripts/package-desktop-vm-helper.sh" "$app"
 codesign --force --sign - "$app"
 if [[ "$(uname -m)" == arm64 && "$(sw_vers -productVersion | cut -d. -f1)" -ge 14 ]]; then
+  bash "$scripts/../apps/guest-capacity/Smoke/test-handoff.sh" --compile-only
   python3 "$scripts/../apps/virtual-mac/test_supervisor.py" "$app/Contents/MacOS/moltis-virtual-mac"
 fi
 DESKTOP_SIGN_IDENTITY='' "$scripts/package-desktop-dmg.sh" "$app" "$image"
