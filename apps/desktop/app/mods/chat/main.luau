@@ -8,7 +8,19 @@
 local agent_chat = use "agent-chat"
 local dropdown = use "dropdown"
 
+type GuestTurn = {
+	token: string,
+	binding: any,
+	revision: number,
+	generation: string,
+	boot: string,
+}
+
 type State = {
+	guest_turn: GuestTurn?,
+	guest_draft: string?,
+	guest_editor: number,
+	consumed_turn: string?,
 	generation: number?,
 	server_id: string?,
 	password: string,
@@ -378,7 +390,68 @@ local lifecycle_labels = {
 	cancelInstall = "Cancel installation",
 }
 
-local function guest_panel(guest: any): any
+-- Watch owns a separate, single-use editor. Its text never reaches agent-chat.
+local function guest_target(m: any): GuestTurn?
+	local g = m and m.guest
+	local b = g and g.binding
+	local status = g and g.status
+	if not b or not status or not m.connected or m.demo or not g.open or g.pending
+		or not g.turn_token or not g.control or status.setupOpen ~= false or status.owner ~= "agent"
+		or status.phase ~= "running" or not status.generation or not status.bootID
+		or not m.active_server or b.profile ~= m.active_server.id
+		or b.server ~= m.generation or b.session ~= m.selected_session then
+		return nil
+	end
+	return {
+		token = g.turn_token, binding = b, revision = g.revision,
+		generation = status.generation, boot = status.bootID,
+	}
+end
+
+local function same_turn(a: GuestTurn?, b: GuestTurn?): boolean
+	if not a or not b then return false end
+	return a.token == b.token and a.revision == b.revision and a.generation == b.generation
+		and a.boot == b.boot and a.binding.connection == b.binding.connection
+		and a.binding.server == b.binding.server and a.binding.profile == b.binding.profile
+		and a.binding.session == b.binding.session and a.binding.selection == b.binding.selection
+		and a.binding.epoch == b.binding.epoch
+end
+
+local function turn_editor(state: State, turn: GuestTurn): any
+	local text = state.guest_draft
+	if text == nil then
+		return ui.button {
+			"Use guest for this turn", variant = "outline", small = true, to = "chat",
+			msg = { open_guest_turn = turn.token, editor = state.guest_editor },
+		}
+	end
+	return ui.column {
+		gap = "small",
+		ui.text {
+			"Sending this turn lets the model receive screenshots of the virtual Mac and use its keyboard and pointer. Check the screen for sensitive information first.",
+			size = "small", wrap = true,
+		},
+		ui.input {
+			placeholder = "What should Moltis do in this virtual Mac?",
+			value = if text == "" then "" else nil,
+			change = { edit_guest_turn = turn.token, editor = state.guest_editor },
+		},
+		ui.row {
+			gap = "small", wrap = true,
+			ui.button {
+				"Send guest turn", variant = "primary", small = true,
+				disabled = not string.find(text, "%S"), to = "chat",
+				msg = { send_guest_turn = turn.token, editor = state.guest_editor },
+			},
+			ui.button {
+				"Cancel", variant = "ghost", small = true, to = "chat",
+				msg = { cancel_guest_turn = turn.token, editor = state.guest_editor },
+			},
+		},
+	}
+end
+
+local function guest_panel(state: State, guest: any): any
 	local status = guest.status
 	local running = status and status.phase == "running"
 	local human = running and status.owner == "human"
@@ -450,7 +523,13 @@ local function guest_panel(guest: any): any
 		},
 		not guest.pending and lifecycle and lifecycle.hint and ui.text { lifecycle.hint, size = "small", wrap = true },
 		guest.error and ui.text { guest.error, size = "small", wrap = true },
-		running and not private and guest.frame and ui.image { src = guest.frame, height = 260, fit = "contain" },
+		running and not private and guest.frame and ui.image {
+			src = guest.frame, height = if state.guest_draft ~= nil then 140 else 260, fit = "contain",
+		},
+		guest.turn_sent and not guest.pending and ui.text {
+			"Guest turn sent. Refresh Watch to authorize another turn.", size = "small", wrap = true,
+		},
+		state.guest_turn and turn_editor(state, state.guest_turn),
 	}
 end
 
@@ -653,6 +732,7 @@ end
 
 local function initial_state(): State
 	return {
+		guest_editor = 0,
 		password = "",
 		api_key = "",
 		auth_tab = "password",
@@ -698,12 +778,21 @@ return mod {
 		if type(msg) == "table" and msg.topic == "provider/moltis" then
 			local server_id = msg.value and msg.value.active_server and msg.value.active_server.id
 			if msg.value and (state.generation ~= msg.value.generation or state.server_id ~= server_id) then
+				local next_editor = state.guest_editor + 1
 				state = initial_state()
+				state.guest_editor = next_editor
 				state.generation = msg.value.generation
 				state.server_id = server_id
 				if not msg.value.connected then return state end
 			end
 			local m = msg.value
+			local target = guest_target(m)
+			if target and target.token == state.consumed_turn then target = nil end
+			if (state.guest_turn or target) and not same_turn(state.guest_turn, target) then
+				state.guest_draft = nil
+				state.guest_editor += 1
+			end
+			state.guest_turn = target
 			if not m or not m.phase or m.phase.kind ~= "needs_login" then
 				state.password = ""
 				state.api_key = ""
@@ -718,6 +807,30 @@ return mod {
 				return state, { { to = "provider:moltis", msg = { rpc = "agents.list", params = {}, id = "chat-agents" } } }
 			elseif m and not m.connected then
 				state.agents_loaded = false
+			end
+		elseif type(msg) == "table" and msg.editor ~= nil then
+			local turn = state.guest_turn
+			if not turn or msg.editor ~= state.guest_editor then return state end
+			if msg.open_guest_turn == turn.token and state.guest_draft == nil then
+				state.guest_editor += 1
+				state.guest_draft = ""
+			elseif state.guest_draft ~= nil then
+				if msg.edit_guest_turn == turn.token and type(msg.value) == "string" then
+					state.guest_draft = msg.value
+				elseif msg.cancel_guest_turn == turn.token then
+					state.guest_editor += 1
+					state.guest_draft = nil
+				elseif msg.send_guest_turn == turn.token and string.find(state.guest_draft, "%S") then
+					local message = state.guest_draft
+					state.guest_editor += 1
+					state.guest_draft = nil
+					state.guest_turn = nil
+					state.consumed_turn = turn.token
+					return state, { { to = "provider:moltis", msg = { guest = {
+						action = "send", revision = turn.revision, generation = turn.generation,
+						binding = turn.binding, turn = { token = turn.token, message = message },
+					} } } }
+				end
 			end
 		elseif type(msg) == "table" and msg.reply == "chat-agents" then
 			if msg.ok and type(msg.data) == "table" then
@@ -984,7 +1097,7 @@ return mod {
 				},
 			},
 			session_header(state, m),
-			m.guest and m.guest.open and guest_panel(m.guest),
+			m.guest and m.guest.open and guest_panel(state, m.guest),
 			ui.row {
 				grow = true,
 				gap = "none",

@@ -1,7 +1,7 @@
 use {
     moonframe::moonframe_core::{
-        Acting, Action, AppLayer, Command, Data, Platform, Request, Roots, StatusEntry, StatusItem,
-        ViewAct, WindowRequest, WindowState, Workspace,
+        Acting, Action, AppLayer, Command, Data, Input, Platform, Request, Roots, StatusEntry,
+        StatusItem, ViewAct, WindowRequest, WindowState, Workspace,
     },
     std::{path::Path, process::Command as Process},
 };
@@ -909,6 +909,184 @@ fn guest_lifecycle_keeps_chat_open_and_emits_only_displayed_actions()
         assert!(tree(&ws)?.lines().contains(label));
         assert!(click(&ws, "Close Watch").is_ok());
         assert!(click(&ws, "Stop").is_err());
+    }
+    Ok(())
+}
+
+fn watch_target() -> Data {
+    Data::map([
+        ("connected", true.into()),
+        ("generation", Data::Integer(2)),
+        ("active_server", Data::map([("id", "first".into())])),
+        ("selected_session", "alpha".into()),
+        ("chat_instance_id", "qa".into()),
+        (
+            "guest",
+            Data::map([
+                ("open", true.into()),
+                ("control", true.into()),
+                ("turn_token", "watch-once".into()),
+                ("revision", Data::Integer(9)),
+                ("binding", guest_binding()),
+                (
+                    "status",
+                    Data::map([
+                        ("setupOpen", false.into()),
+                        ("owner", "agent".into()),
+                        ("phase", "running".into()),
+                        ("generation", "lease".into()),
+                        ("bootID", "boot".into()),
+                    ]),
+                ),
+            ]),
+        ),
+    ])
+}
+
+fn guest_edit(ws: &Workspace, text: &str) -> Result<Data, String> {
+    let tree = ws.view_tree("chat", &|_| true, &|_, _| None)?;
+    for field in tree.nodes.iter().filter(|field| field.role == "textbox") {
+        if let Acting::Fill {
+            change: Some(change),
+            text,
+            ..
+        } = ws.view_act(
+            "chat",
+            &|_| true,
+            &field.reference,
+            &ViewAct::Fill(text.into()),
+        )? && change.get("edit_guest_turn").is_some()
+        {
+            return Ok(Input::message_at(&change, &text, text.len()));
+        }
+    }
+    Err(format!("missing guest turn editor in {}", tree.lines()))
+}
+
+fn open_guest_turn(ws: &mut Workspace) -> Result<(), String> {
+    let (to, open) = click(ws, "Use guest for this turn")?;
+    assert_eq!(to, "chat");
+    ws.send("chat", &to, open);
+    let tree = ws.view_tree("chat", &|_| true, &|_, _| None)?;
+    assert!(tree.lines().contains("screenshots of the virtual Mac"));
+    assert!(
+        tree.nodes
+            .iter()
+            .filter(|n| n.role == "textbox" && !n.disabled)
+            .count()
+            >= 2
+    );
+    assert!(click(ws, "Send guest turn").is_err());
+    Ok(())
+}
+
+#[test]
+fn guest_turn_is_explicit_one_shot_and_never_routes_to_ordinary_chat()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut ws = desktop()?;
+    ws.set_host("moltis", watch_target());
+    ws.take_outbox();
+    open_guest_turn(&mut ws)?;
+    let blank = guest_edit(&ws, "  ")?;
+    ws.send("chat", "chat", blank);
+    assert!(click(&ws, "Send guest turn").is_err());
+    let edit = guest_edit(&ws, "dummy task")?;
+    ws.send("chat", "chat", edit.clone());
+    let (to, send) = click(&ws, "Send guest turn")?;
+    assert_eq!(to, "chat");
+    let (_, cancel) = click(&ws, "Cancel")?;
+    ws.send("chat", "chat", cancel);
+    open_guest_turn(&mut ws)?;
+    ws.send("chat", "chat", edit);
+    ws.send("chat", &to, send);
+    assert!(click(&ws, "Send guest turn").is_err());
+    let edit = guest_edit(&ws, "new dummy task")?;
+    ws.send("chat", "chat", edit.clone());
+    ws.set_host("moltis", watch_target());
+    let (_, send) = click(&ws, "Send guest turn")?;
+    assert!(!format!("{send:?}").contains("dummy"));
+    assert!(ws.take_outbox().is_empty());
+    ws.send("chat", "chat", send.clone());
+    ws.set_host("moltis", watch_target());
+    ws.send("chat", "chat", edit);
+    ws.send("chat", "chat", send);
+    assert_eq!(ws.take_outbox(), vec![(
+        "moltis".into(),
+        "chat".into(),
+        Data::map([(
+            "guest",
+            Data::map([
+                ("action", "send".into()),
+                ("binding", guest_binding()),
+                ("generation", "lease".into()),
+                ("revision", Data::Integer(9)),
+                (
+                    "turn",
+                    Data::map([
+                        ("token", "watch-once".into()),
+                        ("message", "new dummy task".into())
+                    ])
+                ),
+            ])
+        )])
+    )]);
+    assert!(click(&ws, "Use guest for this turn").is_err());
+    Ok(())
+}
+
+#[test]
+fn guest_turn_drops_delayed_edit_and_submit_on_each_target_change()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut ws = desktop()?;
+    ws.set_host("moltis", watch_target());
+    for (path, value) in [
+        ("active_server.id", "remote".into()),
+        ("generation", Data::Integer(3)),
+        ("selected_session", "beta".into()),
+        ("connected", false.into()),
+        ("guest.binding.connection", "reconnect".into()),
+        ("guest.binding.epoch", Data::Integer(5)),
+        ("guest.binding.selection", Data::Integer(5)),
+        ("guest.revision", Data::Integer(10)),
+        ("guest.turn_token", Data::Nil),
+        ("guest.open", false.into()),
+        ("guest.pending", true.into()),
+        ("guest.status.generation", "new".into()),
+        ("guest.status.bootID", "replacement".into()),
+        ("guest.status.owner", "human".into()),
+        ("guest.status.setupOpen", true.into()),
+        ("guest.status.setupOpen", Data::Nil),
+    ] {
+        open_guest_turn(&mut ws)?;
+        let edit = guest_edit(&ws, "discard-me")?;
+        ws.send("chat", "chat", edit.clone());
+        let (_, send) = click(&ws, "Send guest turn")?;
+        let mut changed = watch_target();
+        let mut part = &mut changed;
+        for key in path.split('.') {
+            let Data::Map(map) = part else {
+                panic!("expected map: {path}")
+            };
+            part = map.entry(key.to_owned()).or_default();
+        }
+        *part = value;
+        ws.set_host("moltis", changed);
+        assert!(
+            guest_edit(&ws, "probe").is_err(),
+            "old editor retained for {path}"
+        );
+        ws.set_host("moltis", watch_target());
+        ws.take_outbox();
+        open_guest_turn(&mut ws)?;
+        ws.send("chat", "chat", edit);
+        ws.send("chat", "chat", send);
+        assert!(ws.take_outbox().is_empty(), "delayed submission for {path}");
+        assert!(
+            click(&ws, "Send guest turn").is_err(),
+            "old draft for {path}"
+        );
+        let (_, cancel) = click(&ws, "Cancel")?;
+        ws.send("chat", "chat", cancel);
     }
     Ok(())
 }
