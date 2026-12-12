@@ -49,7 +49,7 @@ def serve(args, env, path, cwd, health):
                 proc.kill()
 
 
-def run(probe, model, hosted, moltis, inference):
+def run(probe, model, hosted, moltis, inference, client):
     with tempfile.TemporaryDirectory(prefix="moltis-relay-state-") as tmp:
         root = pathlib.Path(tmp)
         env = {
@@ -180,7 +180,40 @@ deny = ["*"]
             )
             if hosted:
                 test_env["PROOF_HOSTED"] = "1"
-            subprocess.run([probe], env=test_env, cwd=root, check=True)
+            if not client:
+                subprocess.run([probe], env=test_env, cwd=root, check=True)
+                return
+            test_env["PROOF_EXTERNAL_CLIENT"] = "1"
+            with subprocess.Popen(
+                [probe],
+                env=test_env,
+                cwd=root,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+            ) as fixture:
+                try:
+                    for line in fixture.stdout:
+                        if not line.startswith("{"):
+                            print(line, end="", flush=True)
+                            continue
+                        port = json.loads(line)["port"]
+                        runner_env = dict(
+                            os.environ,
+                            TEST_RUNNER_MOLTIS_TEST_PORT=str(port),
+                            TEST_RUNNER_MOLTIS_TEST_TOKEN=key,
+                            TEST_RUNNER_MOLTIS_TEST_SESSION=session_key,
+                        )
+                        subprocess.run(client, env=runner_env, check=True, timeout=120)
+                        break
+                    else:
+                        raise RuntimeError(
+                            "Relay fixture exited before the client could connect"
+                        )
+                finally:
+                    fixture.stdin.close()
+                if fixture.wait(timeout=5):
+                    raise RuntimeError("Relay fixture failed")
 
 
 def main():
@@ -201,6 +234,11 @@ def main():
     )
     parser.add_argument(
         "--hosted", action="store_true", help="Use the hosted San Francisco relay"
+    )
+    parser.add_argument(
+        "--client",
+        nargs=argparse.REMAINDER,
+        help="Run a simulator test command against the verified relay proxy (last option)",
     )
     args = parser.parse_args()
     moltis = shutil.which(args.moltis)
@@ -246,6 +284,7 @@ def main():
             args.hosted,
             str(pathlib.Path(moltis).resolve()),
             inference,
+            args.client,
         )
 
 

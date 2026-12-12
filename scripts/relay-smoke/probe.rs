@@ -13,7 +13,8 @@ use {
     std::{env, net::Ipv4Addr, sync::Arc, time::Duration},
     tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpStream,
+        net::{TcpListener, TcpStream},
+        task::JoinSet,
     },
     tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest},
 };
@@ -26,7 +27,7 @@ fn key() -> Result<SigningKey> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(100), run()).await?
+    tokio::time::timeout(Duration::from_secs(240), run()).await?
 }
 
 async fn run() -> Result<()> {
@@ -43,8 +44,8 @@ async fn run() -> Result<()> {
         None => Endpoint::parse("https://sfo3.relay.sheprd.org")?,
     };
     let host = Arc::new(Keys::generate()?);
-    let phone = Keys::generate()?;
-    let dial = key()?;
+    let phone = Arc::new(Keys::generate()?);
+    let dial = Arc::new(key()?);
     let mut listener = Listener::spawn(ListenerConfig::new(endpoint.clone(), key()?));
     listener
         .status()
@@ -73,16 +74,32 @@ async fn run() -> Result<()> {
             });
         }
     });
-    let open = || async {
-        let session = client_ws::dial(&endpoint, &route, &dial).await?;
-        let identity = host.identity();
-        let (init, first) = Initiator::session(&phone, &identity, route.as_bytes())?;
-        Ok::<_, anyhow::Error>(
-            stream::connect(session, init, &first, identity.x25519())
-                .await?
-                .io,
-        )
-    };
+    let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let address = proxy.local_addr()?;
+    let identity = host.identity();
+    tokio::spawn(async move {
+        let mut sessions = JoinSet::new();
+        loop {
+            tokio::select! {
+                Some(_) = sessions.join_next(), if !sessions.is_empty() => {}
+                accepted = proxy.accept(), if sessions.len() < 4 => {
+                    let Ok((mut local, _)) = accepted else { break };
+                    let dial = Arc::clone(&dial);
+                    let phone = Arc::clone(&phone);
+                    let endpoint = endpoint.clone();
+                    let identity = identity.clone();
+                    sessions.spawn(async move {
+                        let session = client_ws::dial(&endpoint, &route, &dial).await?;
+                        let (init, first) = Initiator::session(&phone, &identity, route.as_bytes())?;
+                        let mut tunnel = stream::connect(session, init, &first, identity.x25519()).await?;
+                        tokio::io::copy_bidirectional(&mut local, &mut tunnel.io).await?;
+                        Ok::<_, anyhow::Error>(())
+                    });
+                }
+            }
+        }
+    });
+    let open = || TcpStream::connect(address);
     let query = json!({"query":"{ sessions { list { key } } }"}).to_string();
     for authenticated in [false, true] {
         let mut io = open().await?;
@@ -197,6 +214,11 @@ async fn run() -> Result<()> {
                 "stream belongs to another turn"
             );
             println!("Received streamed reply and final event for the queried session");
+            if env::var_os("PROOF_EXTERNAL_CLIENT").is_some() {
+                println!("{}", json!({"port": address.port()}));
+                // The launcher owns stdin. Closing it releases the relay listener and sockets.
+                let _ = tokio::io::stdin().read_u8().await;
+            }
             return Ok(());
         }
     }
