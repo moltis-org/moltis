@@ -300,10 +300,10 @@ mod tests {
     };
 
     #[test]
-    fn relative_data_dir_is_resolved_before_the_helper_changes_directory() {
+    fn relative_data_dir_resolves_before_helper_chdir() -> Result<(), moltis_protocol::ErrorShape> {
         use crate::methods::services::guest::{absolute_data, profile_command};
 
-        let data = absolute_data(Path::new("./missing guest root")).unwrap();
+        let data = absolute_data(Path::new("./missing guest root"))?;
         assert!(data.is_absolute());
         let dir = guest_dir(&data, "selected");
         let cmd = profile_command(Path::new("/helper"), &data, &dir, "selected");
@@ -314,6 +314,7 @@ mod tests {
         assert!(cmd.as_std().get_envs().any(|(name, value)| {
             name == "MOLTIS_GUEST_DATA_DIR" && value == Some(data.as_os_str())
         }));
+        Ok(())
     }
 
     #[tokio::test]
