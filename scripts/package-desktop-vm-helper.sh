@@ -9,8 +9,11 @@ if ! lipo "$macos/moltis-desktop" -verify_arch arm64; then
   exit 0
 fi
 helper="$macos/moltis-virtual-mac"
-xcrun swiftc -target arm64-apple-macos14 -O -warnings-as-errors \
-  "$root"/apps/virtual-mac/*.swift -o "$helper"
+build_args=(-c release --arch arm64 --jobs 2 --package-path "$root/apps/virtual-mac")
+swift build "${build_args[@]}" --product moltis-virtual-mac -Xswiftc -warnings-as-errors
+bin_dir="$(swift build "${build_args[@]}" --show-bin-path)"
+# Sign the copy inside the bundle, keeping SwiftPM's cached product reusable.
+install -m 755 "$bin_dir/moltis-virtual-mac" "$helper"
 sign_args=(--force --options runtime --sign "${DESKTOP_SIGN_IDENTITY:--}")
 if [[ -n "${DESKTOP_SIGN_IDENTITY:-}" ]]; then
   sign_args+=(--timestamp)

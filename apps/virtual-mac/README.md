@@ -5,9 +5,10 @@ On Apple silicon, `moltis-virtual-mac` owns one Virtualization.framework machine
 ## Build and exercise the helper
 
 ```sh
-xcrun swiftc -target arm64-apple-macos14 -O -warnings-as-errors apps/virtual-mac/*.swift -o "$TMPDIR/moltis-virtual-mac"
-codesign --force --sign - --options runtime --entitlements apps/virtual-mac/helper.entitlements "$TMPDIR/moltis-virtual-mac"
-python3 apps/virtual-mac/test_supervisor.py "$TMPDIR/moltis-virtual-mac"
+swift build -c release --arch arm64 --package-path apps/virtual-mac --product moltis-virtual-mac
+helper="$(swift build -c release --arch arm64 --package-path apps/virtual-mac --show-bin-path)/moltis-virtual-mac"
+codesign --force --sign - --options runtime --entitlements apps/virtual-mac/helper.entitlements "$helper"
+python3 apps/virtual-mac/test_supervisor.py "$helper"
 ```
 
 The All-in-One DMG includes the arm64 helper on Apple silicon (macOS 14 or later). Universal bundles carry the same arm64 helper. Intel-only and Remote Assistant bundles omit it. Local-mode packaging places the helper at `Contents/MacOS/moltis-virtual-mac` and signs it before sealing the app. The virtualization entitlement belongs on the helper. The test uses independent short-lived clients, an invalid restore image, and a private temporary directory.
