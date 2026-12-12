@@ -186,6 +186,9 @@ if [[ -f "$APP/Contents/MacOS/moltis" ]]; then
   codesign "${sign_args[@]}" --entitlements "$DAEMON_ENTITLEMENTS" \
     "$APP/Contents/MacOS/moltis"
 fi
+if [[ -n "$daemon" ]]; then
+  "$ROOT/scripts/package-desktop-vm-helper.sh" "$APP"
+fi
 codesign "${sign_args[@]}" "$APP"
 codesign --verify --strict --deep "$APP"
 

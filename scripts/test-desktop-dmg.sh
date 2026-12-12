@@ -18,9 +18,25 @@ PLIST
 printf 'int main(void) { return 0; }\n' | xcrun clang -x c - -o "$app/Contents/MacOS/moltis-desktop"
 cp "$app/Contents/MacOS/moltis-desktop" "$app/Contents/MacOS/moltis"
 codesign --force --sign - "$app/Contents/MacOS/moltis"
+DESKTOP_SIGN_IDENTITY="" "$scripts/package-desktop-vm-helper.sh" "$app"
 codesign --force --sign - "$app"
+if [[ "$(uname -m)" == arm64 && "$(sw_vers -productVersion | cut -d. -f1)" -ge 14 ]]; then
+  python3 "$scripts/../apps/virtual-mac/test_supervisor.py" "$app/Contents/MacOS/moltis-virtual-mac"
+fi
 DESKTOP_SIGN_IDENTITY='' "$scripts/package-desktop-dmg.sh" "$app" "$image"
 "$scripts/verify-desktop-dmg.sh" "$image"
+
+# A valid outer signature alone does not give the supervisor permission to use VZ.
+helper="$app/Contents/MacOS/moltis-virtual-mac"
+if [[ -f "$helper" ]]; then
+  codesign --force --options runtime --sign - "$helper"
+  codesign --force --sign - "$app"
+  DESKTOP_SIGN_IDENTITY="" "$scripts/package-desktop-dmg.sh" "$app" "$work/no-entitlements.dmg"
+  if "$scripts/verify-desktop-dmg.sh" "$work/no-entitlements.dmg"; then
+    echo "accepted virtual Mac helper without virtualization entitlement" >&2
+    exit 1
+  fi
+fi
 
 printf x >> "$app/Contents/MacOS/moltis"
 if "$scripts/package-desktop-dmg.sh" "$app" "$work/tampered.dmg"; then
