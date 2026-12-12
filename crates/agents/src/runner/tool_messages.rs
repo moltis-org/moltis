@@ -3,7 +3,10 @@
 use crate::{
     model::{ChatMessage, ContentPart, ToolCall, UserContent},
     multimodal::{MAX_IMAGE_URL_BYTES, parse_data_uri},
-    runner::sanitize_tool_result,
+    runner::{
+        helpers::{AgentRunError, fit_guest_frame},
+        sanitize_tool_result,
+    },
     tool_registry::ToolSource,
 };
 
@@ -58,12 +61,16 @@ impl ToolMessages {
         text
     }
 
-    pub(super) fn append_to(&mut self, messages: &mut Vec<ChatMessage>) {
+    pub(super) fn append_to(
+        &mut self,
+        messages: &mut Vec<ChatMessage>,
+        history_len: usize,
+    ) -> Result<(), AgentRunError> {
         // Tool messages must remain contiguous and text-only for providers
         // that accept images only in user content.
         messages.append(&mut self.replies);
         let Some((id, data)) = self.screenshot.take() else {
-            return;
+            return Ok(());
         };
 
         // Hooks can reorder history. Match only this run's previous attachment,
@@ -88,6 +95,7 @@ impl ToolMessages {
                 data,
             },
         ]));
+        fit_guest_frame(messages, history_len)
     }
 }
 
@@ -100,7 +108,7 @@ mod tests {
             runner::{
                 helpers::{
                     bound_history_images, enforce_tool_result_context_budget,
-                    estimate_message_tokens,
+                    estimate_message_tokens, unchanged_image_prefix,
                 },
                 tool_messages::ToolMessages,
             },
@@ -122,7 +130,7 @@ mod tests {
     }
 
     #[test]
-    fn guest_screenshot_follows_all_tool_replies_in_provider_request() {
+    fn guest_screenshot_follows_all_tool_replies_in_provider_request() -> anyhow::Result<()> {
         let mut batch = ToolMessages::new(true, 1024);
         let mut shot = json!({"result":{"width":1,"height":1,"image":PNG}});
         let text = batch.push(&screenshot(), Some(ToolSource::Builtin), true, &mut shot);
@@ -139,7 +147,7 @@ mod tests {
             &mut json!({"error":"busy"}),
         );
         let mut messages = Vec::new();
-        batch.append_to(&mut messages);
+        batch.append_to(&mut messages, 0)?;
         assert_eq!(messages.len(), 3);
         let first = messages[0].to_openai_value();
         assert_eq!(first["tool_call_id"], "shot");
@@ -148,6 +156,7 @@ mod tests {
         let followup = messages[2].to_openai_value();
         assert_eq!(followup["role"], "user");
         assert_eq!(followup["content"][1]["image_url"]["url"], PNG);
+        Ok(())
     }
 
     #[test]
@@ -161,7 +170,7 @@ mod tests {
         let mut result = json!({"result":{"image":uri}});
         batch.push(&screenshot(), Some(ToolSource::Builtin), true, &mut result);
         let mut messages = Vec::new();
-        batch.append_to(&mut messages);
+        batch.append_to(&mut messages, 0)?;
         for ratio in [0, 80] {
             enforce_tool_result_context_budget(&mut messages, &[], 128_000, ratio, 90)?;
         }
@@ -240,20 +249,151 @@ mod tests {
         Ok(())
     }
 
+    fn image_count(message: &ChatMessage) -> usize {
+        let ChatMessage::User {
+            content: UserContent::Multimodal(parts),
+            ..
+        } = message
+        else {
+            return 0;
+        };
+        parts
+            .iter()
+            .filter(|part| matches!(part, ContentPart::Image { .. }))
+            .count()
+    }
+
+    fn with_guest_frame(
+        mut messages: Vec<ChatMessage>,
+        current: UserContent,
+    ) -> anyhow::Result<Vec<ChatMessage>> {
+        bound_history_images(&mut messages, &current)?;
+        let history_len = messages.len();
+        messages.push(ChatMessage::User {
+            name: None,
+            content: current,
+        });
+        enforce_tool_result_context_budget(&mut messages, &[], 128_000, 80, 90)?;
+        let mut batch = ToolMessages::new(true, 1024);
+        batch.push(
+            &screenshot(),
+            Some(ToolSource::Builtin),
+            true,
+            &mut json!({"result":{"image":PNG}}),
+        );
+        batch.append_to(&mut messages, history_len)?;
+        enforce_tool_result_context_budget(&mut messages, &[], 128_000, 80, 90)?;
+        Ok(messages)
+    }
+
     #[test]
-    fn oversized_post_hook_guest_image_cannot_reach_provider_or_trace() {
+    fn rewritten_prompt_cannot_make_current_media_evictable() {
+        let original = vec![
+            ChatMessage::system("prompt"),
+            ChatMessage::user_multimodal(vec![image_with_url_size(100)]),
+            ChatMessage::user_multimodal(vec![image_with_url_size(200)]),
+        ];
+        let mut rewritten = original.clone();
+        rewritten[0] = ChatMessage::system("modified");
+        assert_eq!(unchanged_image_prefix(&original, &rewritten), 3);
+        rewritten.swap(1, 2);
+        assert_eq!(unchanged_image_prefix(&original, &rewritten), 1);
+    }
+
+    #[test]
+    fn guest_frame_displaces_oldest_image_at_attachment_limit() -> anyhow::Result<()> {
+        let history = vec![
+            ChatMessage::user_multimodal(vec![
+                ContentPart::Text("keep".into()),
+                image_with_url_size(100),
+            ]),
+            ChatMessage::user_multimodal(vec![image_with_url_size(100); 15]),
+        ];
+        let messages = with_guest_frame(history, UserContent::text("check screen"))?;
+        assert_eq!(messages[0].to_openai_value()["content"][0]["text"], "keep");
+        assert_eq!(messages.iter().map(image_count).collect::<Vec<_>>(), [
+            0, 15, 0, 0, 1
+        ]);
+        assert_eq!(
+            messages[4].to_openai_value()["content"][1]["image_url"]["url"],
+            PNG
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn guest_frame_and_current_input_displace_history_at_byte_limit() -> anyhow::Result<()> {
+        let history = vec![ChatMessage::user_multimodal(vec![image_with_url_size(
+            MAX_IMAGE_URL_BYTES,
+        )])];
+        let current = UserContent::Multimodal(vec![image_with_url_size(MAX_IMAGE_URL_BYTES)]);
+        let messages = with_guest_frame(history, current)?;
+        assert_eq!(messages.iter().map(image_count).collect::<Vec<_>>(), [
+            0, 1, 0, 1
+        ]);
+        assert_eq!(
+            messages[3].to_openai_value()["content"][1]["image_url"]["url"],
+            PNG
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn guest_frame_cannot_evict_current_input_or_exceed_limits() {
+        for current in [vec![image_with_url_size(100); 16], vec![
+            image_with_url_size(
+                MAX_IMAGE_URL_BYTES
+            );
+            2
+        ]] {
+            let result = with_guest_frame(Vec::new(), UserContent::Multimodal(current));
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn tool_batch_without_guest_frame_retains_full_history() -> anyhow::Result<()> {
+        let mut messages = vec![ChatMessage::user_multimodal(vec![
+            image_with_url_size(
+                1024 * 1024
+            );
+            16
+        ])];
+        bound_history_images(&mut messages, &UserContent::text("plain turn"))?;
+        let mut batch = ToolMessages::new(true, 1024);
+        let call = ToolCall {
+            name: "other".into(),
+            ..screenshot()
+        };
+        batch.push(
+            &call,
+            Some(ToolSource::Builtin),
+            true,
+            &mut json!({"result":{"image":PNG}}),
+        );
+        batch.append_to(&mut messages, 1)?;
+        enforce_tool_result_context_budget(&mut messages, &[], 128_000, 80, 90)?;
+        assert_eq!(image_count(&messages[0]), 16);
+        assert_eq!(messages.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_post_hook_guest_image_cannot_reach_provider_or_trace() -> anyhow::Result<()> {
         let mut batch = ToolMessages::new(true, 1024);
         let mut output = json!({"result":{"image":format!("data:image/png;base64,{}", "A".repeat(MAX_IMAGE_URL_BYTES))}});
         let text = batch.push(&screenshot(), Some(ToolSource::Builtin), true, &mut output);
         let mut messages = Vec::new();
-        batch.append_to(&mut messages);
+        batch.append_to(&mut messages, 0)?;
         assert!(!text.contains("base64"));
         assert!(!output.to_string().contains("base64"));
         assert_eq!(messages.len(), 1);
+        Ok(())
     }
 
     #[test]
-    fn only_latest_guest_frame_survives_across_batches_and_user_media_is_preserved() {
+    fn only_latest_guest_frame_survives_across_batches_and_user_media_is_preserved()
+    -> anyhow::Result<()> {
         let mut batch = ToolMessages::new(true, 1024);
         let user = ChatMessage::user_multimodal(vec![
             ContentPart::Text("User attachment".into()),
@@ -275,7 +415,7 @@ mod tests {
                 &mut json!({"result":{"image":PNG}}),
             );
             if id != "second" {
-                batch.append_to(&mut messages);
+                batch.append_to(&mut messages, 0)?;
             }
         }
         assert_eq!(messages.len(), 5);
@@ -290,10 +430,11 @@ mod tests {
                 .is_some_and(|text| text.contains("third"))
         );
         assert_eq!(latest["content"][1]["image_url"]["url"], PNG);
+        Ok(())
     }
 
     #[test]
-    fn guest_images_require_vision_success_and_unredacted_builtin_output() {
+    fn guest_images_require_vision_success_and_unredacted_builtin_output() -> anyhow::Result<()> {
         for (vision, source, success, mut output) in [
             (
                 false,
@@ -329,9 +470,10 @@ mod tests {
                 assert!(!text.contains("base64"));
             }
             let mut messages = Vec::new();
-            batch.append_to(&mut messages);
+            batch.append_to(&mut messages, 0)?;
             assert_eq!(messages.len(), 1);
             assert_eq!(messages[0].to_openai_value()["role"], "tool");
         }
+        Ok(())
     }
 }
