@@ -27,13 +27,15 @@ import okhttp3.WebSocketListener;
  * All public operations and listener callbacks run on the owning event loop. */
 final class SessionSocket {
     private static final int DEFAULT_MAX_PAYLOAD = 512 * 1024;
+    private static final int MAX_SWITCH_EVENTS = 128;
+    private static final int MAX_SWITCH_CHARS = 512 * 1024;
     interface Loop {
         void execute(Runnable action);
         void later(Runnable action, long delayMillis);
     }
     interface Listener {
         void ready();
-        void history(String text);
+        void history(String text, boolean truncated, int dropped);
         void chat(JSONObject event);
         void approvals(Map<String, String> commands);
         void error(String message);
@@ -47,6 +49,11 @@ final class SessionSocket {
     private final Map<String, Reply> pending = new LinkedHashMap<>();
     private final Map<String, String> approvals = new LinkedHashMap<>();
     private final Set<String> resolving = new HashSet<>();
+    // A switch snapshot can already be stale when it reaches the socket.
+    // Bound the backlog per dial. On overflow recover from persisted history.
+    private final ArrayList<JSONObject> switchingChat = new ArrayList<>();
+    private int switchingChars;
+    private boolean switchOverflow;
     private int sequence, approvalRevision, historyRevision;
     private int maxPayload = DEFAULT_MAX_PAYLOAD;
     private boolean authenticated, approvalScope, ready, closed;
@@ -147,7 +154,9 @@ final class SessionSocket {
                     end("Gateway returned a different session", false, false);
                     return;
                 }
-                listener.history(Gateway.transcript(selected.getJSONArray("history")));
+                int dropped = Math.max(0, selected.optInt("historyDroppedCount"));
+                listener.history(Gateway.transcript(selected.getJSONArray("history")),
+                        dropped > 0 || selected.optBoolean("historyTruncated"), dropped);
                 retryDelayMillis = 1000;
                 ready = true;
                 Request check = new Request.Builder().url(origin.resolve("/api/rpc").toString())
@@ -156,6 +165,15 @@ final class SessionSocket {
                                 MediaType.get("application/json"))).build();
                 scheduleCredentialCheck(http, check, ws);
                 listener.ready();
+                // Some restricted gateways omit both truncation fields. Their
+                // selected-session chat.history is still authoritative.
+                boolean reload = switchOverflow
+                        || (!selected.has("historyTruncated") && !selected.has("historyDroppedCount"));
+                for (JSONObject event : switchingChat) {
+                    if (showChat(event)) reload = true;
+                }
+                clearSwitch();
+                if (reload) refreshHistory();
                 refreshApprovals();
             });
         });
@@ -178,17 +196,14 @@ final class SessionSocket {
                 reply.receive(frame.opt("payload"), failure);
                 return;
             }
-            if (!ready || !"event".equals(frame.optString("type"))) return;
+            if (!authenticated || !"event".equals(frame.optString("type"))) return;
             JSONObject event = frame.optJSONObject("payload");
             if (event == null) return;
             switch (frame.optString("event")) {
                 case "chat":
                     if (!key.equals(event.optString("sessionKey"))) return;
-                    listener.chat(event);
-                    switch (event.optString("state")) {
-                        case "final": case "aborted": case "error": case "user_message": case "session_cleared":
-                            refreshHistory();
-                    }
+                    if (!ready) queueChat(event, text.length());
+                    else if (showChat(event)) refreshHistory();
                     break;
                 case "exec.approval.requested": case "exec.approval.resolved":
                     if (event.isNull("sessionKey") || key.equals(event.optString("sessionKey"))) refreshApprovals();
@@ -199,12 +214,39 @@ final class SessionSocket {
         }
     }
 
-    private void refreshHistory() {
+    private void queueChat(JSONObject event, int chars) {
+        if (switchOverflow) return;
+        if (switchingChat.size() >= MAX_SWITCH_EVENTS || chars > MAX_SWITCH_CHARS - switchingChars) {
+            switchingChat.clear();
+            switchOverflow = true;
+            return;
+        }
+        switchingChars += chars;
+        switchingChat.add(event);
+    }
+
+    private void clearSwitch() {
+        switchingChat.clear();
+        switchingChars = 0;
+        switchOverflow = false;
+    }
+
+    private boolean showChat(JSONObject event) {
+        listener.chat(event);
+        return switch (event.optString("state")) {
+            case "final", "aborted", "error", "user_message", "session_cleared" -> true;
+            default -> false;
+        };
+    }
+
+    void refreshHistory() {
+        if (!ready) return;
         int revision = ++historyRevision;
         rpc("chat.history", fields("sessionKey", key), (value, error) -> {
             if (revision != historyRevision) return;
-            if (error == null) listener.history(Gateway.transcript((JSONArray) value));
-            else listener.error(error);
+            if (error != null) listener.error(error);
+            else if (value instanceof JSONArray rows) listener.history(Gateway.transcript(rows), false, 0);
+            else listener.error("Unexpected history response");
         });
     }
 
@@ -318,6 +360,7 @@ final class SessionSocket {
         historyRevision++;
         approvalRevision++;
         pending.clear();
+        clearSwitch();
         approvals.clear();
         authenticated = false;
         approvalScope = false;

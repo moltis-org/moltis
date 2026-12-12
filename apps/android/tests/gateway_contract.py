@@ -74,6 +74,11 @@ with tempfile.TemporaryDirectory(prefix="moltis-android-test-") as temp, ExitSta
     sessions = root / "data" / "sessions"
     sessions.mkdir(parents=True)
     (sessions / "main.jsonl").write_text(json.dumps({"role": "user", "content": "Android contract fixture"}) + "\n")
+    # Over the 2 MiB switch budget. The gateway retains the newest 120 rows.
+    with (sessions / "android-long.jsonl").open("w") as history:
+        for index in range(124):
+            row = {"role": "user", "content": f"row-{index:03d} " + "x" * 17_400}
+            print(json.dumps(row), file=history)
     config = root / "config"
     config.mkdir()
     contents = '[tools.exec]\napproval_mode = "always"\n[tools.exec.sandbox]\nmode = "off"\n'

@@ -15,6 +15,8 @@ Select a session or tap **New conversation**. The conversation shows the owning 
 
 Other files use the selected session's upload endpoint with a 25 MiB limit. The app preserves Unicode in display names and replaces path separators and control characters with underscores.
 
+When the gateway sends only the newest part of a conversation, a button above the transcript shows how many earlier messages were omitted, if the count is available. Tap it to load the full history for that session. Android applies replies received during reconnect after the gateway confirms the selected session.
+
 The open conversation receives token deltas over the authenticated `/ws/chat` socket. **Stop** targets that session. When a command requires a decision, the app shows its command text with **Allow once** and **Deny**. Only pending requests for the open session appear.
 
 On the **Sessions** screen, enable **Notify about replies and approvals while connected** for each server you want alerts from. Allow notifications when Android asks. Each server keeps one alert, with no command or message text. Tap it to reopen that server and conversation. Android asks before discarding a draft from another conversation. While connected, the app dismisses an approval alert when another client resolves the request. Replacing a key resets that server's opt-in. The connection closes when the app stops. Previously delivered notifications can still reopen the app. Background push delivery is pending.

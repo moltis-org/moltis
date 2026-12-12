@@ -43,7 +43,7 @@ public final class SessionsActivity extends Activity {
     private boolean visible, connected, sending;
     private ScreenOwner pendingResult;
     private String liveRun;
-    private Button stop;
+    private Button stop, earlier;
     private TextView live;
     private LinearLayout approvals;
     private SessionSocket socket;
@@ -262,6 +262,13 @@ public final class SessionsActivity extends Activity {
         label(page, address());
         button(page, "All sessions", this::list);
         LinearLayout messages = scrolling();
+        earlier = button(messages, "", () -> {
+            if (connected && socket != null) {
+                earlier.setEnabled(false);
+                socket.refreshHistory();
+            }
+        });
+        earlier.setVisibility(View.GONE);
         history = label(messages, "");
         live = label(messages, "");
         approvals = new LinearLayout(this);
@@ -289,6 +296,7 @@ public final class SessionsActivity extends Activity {
     private void controls() {
         send.setEnabled(connected && !sending);
         stop.setEnabled(connected);
+        earlier.setEnabled(connected);
         composer.setEnabled(!sending);
         attach.setEnabled(!sending);
     }
@@ -338,7 +346,14 @@ public final class SessionsActivity extends Activity {
                     controls();
                     status.setText("");
                 }
-                public void history(String text) { history.setText(text); }
+                public void history(String text, boolean truncated, int dropped) {
+                    history.setText(text);
+                    earlier.setVisibility(truncated ? View.VISIBLE : View.GONE);
+                    if (truncated) {
+                        earlier.setText(dropped == 0 ? "Load earlier messages"
+                                : "Load " + dropped + (dropped == 1 ? " earlier message" : " earlier messages"));
+                    }
+                }
                 public void approvals(Map<String, String> commands) {
                     approvals.removeAllViews();
                     if (commands.isEmpty()) alerts.clearApproval(serverId, session);
@@ -353,7 +368,10 @@ public final class SessionsActivity extends Activity {
                     });
                 }
                 public void chat(JSONObject event) { showChat(event); }
-                public void error(String message) { status.setText(message); }
+                public void error(String message) {
+                    earlier.setEnabled(connected);
+                    status.setText(message);
+                }
                 public void disconnected(String message, boolean unauthorized, boolean retry) {
                     generation++;
                     connected = sending = false;

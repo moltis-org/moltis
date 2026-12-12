@@ -16,6 +16,8 @@ import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
+import okhttp3.WebSocket;
+import okhttp3.WebSocketListener;
 
 /** Exercises the app's WebSocket client with independent, real gateway connections. */
 public final class SocketContract {
@@ -29,20 +31,32 @@ public final class SocketContract {
         final SessionSocket socket;
         final BlockingQueue<Boolean> bindings = new LinkedBlockingQueue<>();
         volatile String history;
+        volatile boolean truncated;
+        volatile int dropped;
         volatile Throwable failure;
         final CompletableFuture<Boolean> revoked = new CompletableFuture<>();
 
         Probe(OkHttpClient http, URI origin, String token, String key) throws Exception {
+            this(http, origin, token, key, true);
+        }
+
+        Probe(OkHttpClient http, URI origin, String token, String key, boolean awaitReady) throws Exception {
             socket = new SessionSocket(key, new SessionSocket.Loop() {
                 public void execute(Runnable task) { if (!executor.isShutdown()) executor.execute(task); }
                 public void later(Runnable task, long ms) { executor.schedule(task, ms, TimeUnit.MILLISECONDS); }
             }, this);
             executor.submit(() -> socket.connect(http, origin, token)).get();
+            if (!awaitReady) return;
             try { ready.get(10, TimeUnit.SECONDS); }
             catch (Exception e) { close(); throw e; }
         }
         public void ready() { bindings.add(true); ready.complete(null); }
-        public void history(String text) { history = text; transcripts.add(text); }
+        public void history(String text, boolean partial, int count) {
+            truncated = partial;
+            dropped = count;
+            history = text;
+            transcripts.add(text);
+        }
         public void approvals(Map<String, String> requests) { pending.add(requests); }
         public void chat(JSONObject event) { events.add(event); }
         public void error(String message) { failure = new AssertionError(message); }
@@ -303,11 +317,105 @@ public final class SocketContract {
         }
     }
 
+    // Only change delivery order. Both the old snapshot and the intervening
+    // turn come from the running gateway on the reader's own socket.
+    private static final class DelayedSwitch extends OkHttpClient implements AutoCloseable {
+        final CompletableFuture<Void> captured = new CompletableFuture<>();
+        final CompletableFuture<Runnable> release = new CompletableFuture<>();
+
+        @Override public void close() {
+            dispatcher().executorService().shutdownNow();
+            connectionPool().evictAll();
+        }
+
+        @Override public WebSocket newWebSocket(Request request, WebSocketListener target) {
+            return super.newWebSocket(request, new WebSocketListener() {
+                private String snapshot;
+                @Override public void onOpen(WebSocket ws, Response response) { target.onOpen(ws, response); }
+                @Override public void onClosing(WebSocket ws, int code, String reason) { target.onClosing(ws, code, reason); }
+                @Override public void onFailure(WebSocket ws, Throwable error, Response response) {
+                    target.onFailure(ws, error, response);
+                }
+                @Override public void onMessage(WebSocket ws, String text) {
+                    try {
+                        JSONObject frame = new JSONObject(text);
+                        JSONObject payload = frame.optJSONObject("payload");
+                        if (payload != null && payload.has("entry") && payload.has("history")) {
+                            snapshot = text;
+                            captured.complete(null);
+                            return;
+                        }
+                        target.onMessage(ws, text);
+                        if (snapshot != null && "chat".equals(frame.optString("event"))
+                                && payload != null && "final".equals(payload.optString("state"))) {
+                            release.complete(() -> target.onMessage(ws, snapshot));
+                        }
+                    } catch (org.json.JSONException e) {
+                        release.completeExceptionally(e);
+                    }
+                }
+            });
+        }
+    }
+
+    private static void checkSwitchRace(OkHttpClient http, URI origin, String token, String limited) throws Exception {
+        String key = "android-switch";
+        try (var delayed = new DelayedSwitch(); var abandoned = new DelayedSwitch();
+             Probe writer = new Probe(http, origin, token, key);
+             Probe reader = new Probe(delayed, origin, limited, key, false);
+             Probe old = new Probe(abandoned, origin, limited, key, false)) {
+            delayed.captured.get(5, TimeUnit.SECONDS);
+            abandoned.captured.get(5, TimeUnit.SECONDS);
+            String command = "printf switch-race";
+            String run = writer.send("/sh " + command);
+            var approvals = until(writer.pending, rows -> rows.containsValue(command), 10);
+            writer.decide(approvals.keySet().iterator().next(), false);
+            Runnable release = delayed.release.get(10, TimeUnit.SECONDS);
+            Runnable stale = abandoned.release.get(10, TimeUnit.SECONDS);
+            old.executor.submit(old.socket::close).get();
+            stale.run();
+            for (Probe waiting : new Probe[]{reader, old}) {
+                // Drain the listener callbacks already posted to each socket's loop.
+                waiting.executor.submit(() -> {}).get();
+                if (!waiting.events.isEmpty() || waiting.ready.isDone() || !waiting.transcripts.isEmpty())
+                    throw new AssertionError("Unverified or abandoned selection displayed a turn");
+            }
+            release.run();
+            reader.ready.get(5, TimeUnit.SECONDS);
+            if (reader.truncated || reader.dropped != 0)
+                throw new AssertionError("Complete switch marked as truncated");
+            until(reader.events, e -> run.equals(e.optString("runId")) && "tool_call_end".equals(e.optString("state")), 5);
+            until(reader.events, e -> run.equals(e.optString("runId")) && "final".equals(e.optString("state")), 5);
+            String restored = until(reader.transcripts, text -> text.contains(command), 5);
+            if (restored.indexOf(command) != restored.lastIndexOf(command))
+                throw new AssertionError("Duplicated the recovered turn");
+            System.out.println("Recovered the selected turn when its final event preceded the switch reply.");
+        }
+    }
+
     private static void local(OkHttpClient http, String[] args) throws Exception {
         URI origin = URI.create(args[0]);
         BufferedReader input = new BufferedReader(new InputStreamReader(System.in));
         String token = input.readLine();
         String limited = input.readLine();
+        try (Probe large = new Probe(http, origin, limited, "android-long")) {
+            if (large.history.contains("row-000 ") || !large.history.startsWith("You\nrow-004 ")
+                    || !large.history.contains("row-123 "))
+                throw new AssertionError("Expected a trimmed switch snapshot");
+            if (!large.truncated || large.dropped != 4)
+                throw new AssertionError("Missing notice for four omitted messages");
+            large.executor.submit(large.socket::refreshHistory).get();
+            String all = until(large.transcripts, text -> text.startsWith("You\nrow-000 "), 10);
+            String[] rows = all.split("\\n\\n");
+            if (large.truncated || large.dropped != 0 || rows.length != 124 || !large.disconnects.isEmpty())
+                throw new AssertionError("Full history did not replace the trimmed snapshot");
+            for (int i = 0; i < rows.length; i++) {
+                if (!rows[i].startsWith(String.format(java.util.Locale.ROOT, "You\nrow-%03d ", i)))
+                    throw new AssertionError("Duplicate or out-of-order message at " + i);
+            }
+            System.out.println("Loaded four omitted messages on the same socket and cleared the notice.");
+        }
+        checkSwitchRace(http, origin, token, limited);
         String session = "android-approval";
         String command = "printf android-session-test";
         try (Probe other = new Probe(http, origin, token, "other");
