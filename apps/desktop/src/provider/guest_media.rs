@@ -101,22 +101,27 @@ fn decode(_: &Path, _: &str) -> Result<Frame> {
 }
 
 #[cfg(all(target_os = "macos", feature = "local-daemon"))]
+fn session_dir(data: &Path, session: &str) -> Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+
+    // The helper changes its working directory before opening the session socket.
+    Ok(std::path::absolute(data)?
+        .join("virtual-mac")
+        .join(format!("{:x}", Sha256::digest(session.as_bytes()))))
+}
+
+#[cfg(all(target_os = "macos", feature = "local-daemon"))]
 pub async fn setup(
     session: &str,
     generation: &str,
     current: impl FnOnce() -> bool + Send + 'static,
 ) -> Result<()> {
-    use {
-        sha2::{Digest, Sha256},
-        std::{
-            io::Write,
-            process::{Command, Stdio},
-        },
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
     };
     let helper = std::env::current_exe()?.with_file_name("moltis-virtual-mac");
-    let dir = moltis_config::data_dir()
-        .join("virtual-mac")
-        .join(format!("{:x}", Sha256::digest(session.as_bytes())));
+    let dir = session_dir(&moltis_config::data_dir(), session)?;
     let request = serde_json::to_vec(
         &serde_json::json!({"session":session,"action":"setup","generation":generation}),
     )?;
@@ -160,6 +165,23 @@ pub async fn setup(_: &str, _: &str, _: impl FnOnce() -> bool + Send + 'static) 
 #[cfg(all(test, unix))]
 mod tests {
     use {crate::provider::guest_media::decode, std::os::unix::fs::PermissionsExt};
+    #[cfg(all(target_os = "macos", feature = "local-daemon"))]
+    #[test]
+    fn setup_matches_gateway_for_relative_and_absolute_data() -> anyhow::Result<()> {
+        use {crate::provider::guest_media::session_dir, std::path::Path};
+        let root = Path::new("relative");
+        let absolute = std::path::absolute(root)?;
+        let path = session_dir(root, "abc")?;
+        assert_eq!(path, session_dir(&absolute, "abc")?);
+        assert_eq!(
+            path,
+            absolute.join(
+                "virtual-mac/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            )
+        );
+        Ok(())
+    }
+
     #[test]
     fn only_private_png_frames_survive_until_drop() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
