@@ -147,6 +147,16 @@ without credentials. Because an SSH tunnel terminates on remote loopback, finish
 setup (set a password) on any daemon reachable over SSH.
 ```
 
+### Review DigitalOcean compute costs
+
+In **Servers → DigitalOcean deployment review**, open the cost review, enter a
+DigitalOcean read token with `sizes:read` and `regions:read`, and choose a
+region and size slug. Desktop checks the current regional availability and
+shows the provider's hourly and monthly USD base rates. The estimate excludes
+additional usage and taxes. Desktop saves the estimate and deployment ID on
+this computer. Reopen the cost review to recover it after restart, or discard
+it to fetch a fresh quote. This step does not order a Droplet.
+
 ## Signing In
 
 When a daemon requires authentication, sign in with its password or paste an

@@ -4973,6 +4973,7 @@ dependencies = [
  "keyring",
  "moltis-client",
  "moltis-config",
+ "moltis-desktop-cloud",
  "moltis-protocol",
  "moonframe",
  "rcgen",
@@ -4987,6 +4988,19 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "moltis-desktop-cloud"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "reqwest",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "tempfile",
  "uuid",
 ]
 

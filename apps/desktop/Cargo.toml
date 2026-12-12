@@ -10,7 +10,7 @@
 # Its own Cargo workspace (and lockfile) so Moonframe/GPUI's dependency tree
 # (including rusqlite's libsqlite3-sys) stays isolated from the main workspace.
 [workspace]
-members  = ["."]
+members  = [".", "cloud"]
 resolver = "2"
 
 [workspace.lints.rust]
@@ -47,43 +47,45 @@ keyring     = "3"
 # https://github.com/moonframehq/moonframe; to hack on both locally, add:
 #   [patch."https://github.com/moonframehq/moonframe"]
 #   moonframe = { path = "/path/to/moonframe/crates/moonframe" }
-moltis-client      = { default-features = false, path = "../../crates/client" }
-moltis-config      = { path = "../../crates/config" }
-moltis-protocol    = { path = "../../crates/protocol" }
-moonframe          = { default-features = false, features = ["diagram", "dock", "markdown", "prose", "status-item", "tokio", "updates"], git = "https://github.com/moonframehq/moonframe", rev = "97be218773cb35e0d574e526e3bb65a67ccb2b41" }
-rcgen              = "0.13"
-reqwest            = { default-features = false, features = ["json", "rustls"], version = "0.13" }
-rustls             = { features = ["ring"], version = "0.23" }
-secrecy            = { features = ["serde"], version = "0.8" }
-serde              = { features = ["derive"], version = "1" }
-serde_json         = "1"
-sha2               = "0.10"
-tempfile           = "3"
-thiserror          = "2"
-time               = { features = ["formatting", "local-offset", "macros"], version = "0.3" }
-tokio              = { features = ["macros", "rt-multi-thread", "sync", "time"], version = "1" }
-tracing            = "0.1"
-tracing-subscriber = { features = ["env-filter", "fmt"], version = "0.3" }
-uuid               = { features = ["v4"], version = "1" }
+moltis-client        = { default-features = false, path = "../../crates/client" }
+moltis-config        = { path = "../../crates/config" }
+moltis-desktop-cloud = { path = "cloud" }
+moltis-protocol      = { path = "../../crates/protocol" }
+moonframe            = { default-features = false, features = ["diagram", "dock", "markdown", "prose", "status-item", "tokio", "updates"], git = "https://github.com/moonframehq/moonframe", rev = "97be218773cb35e0d574e526e3bb65a67ccb2b41" }
+rcgen                = "0.13"
+reqwest              = { default-features = false, features = ["json", "rustls"], version = "0.13" }
+rustls               = { features = ["ring"], version = "0.23" }
+secrecy              = { features = ["serde"], version = "0.8" }
+serde                = { features = ["derive"], version = "1" }
+serde_json           = "1"
+sha2                 = "0.10"
+tempfile             = "3"
+thiserror            = "2"
+time                 = { features = ["formatting", "local-offset", "macros"], version = "0.3" }
+tokio                = { features = ["macros", "rt-multi-thread", "sync", "time"], version = "1" }
+tracing              = "0.1"
+tracing-subscriber   = { features = ["env-filter", "fmt"], version = "0.3" }
+uuid                 = { features = ["v4"], version = "1" }
 
 [dependencies]
-anyhow          = { workspace = true }
-futures         = { workspace = true }
-gethostname     = { workspace = true }
-moltis-client   = { workspace = true }
-moltis-config   = { workspace = true }
-moltis-protocol = { workspace = true }
-moonframe       = { workspace = true }
-reqwest         = { workspace = true }
-secrecy         = { workspace = true }
-serde           = { workspace = true }
-serde_json      = { workspace = true }
-sha2            = { workspace = true }
-thiserror       = { workspace = true }
-time            = { workspace = true }
-tokio           = { workspace = true }
-tracing         = { optional = true, workspace = true }
-uuid            = { workspace = true }
+anyhow               = { workspace = true }
+futures              = { workspace = true }
+gethostname          = { workspace = true }
+moltis-client        = { workspace = true }
+moltis-config        = { workspace = true }
+moltis-desktop-cloud = { workspace = true }
+moltis-protocol      = { workspace = true }
+moonframe            = { workspace = true }
+reqwest              = { workspace = true }
+secrecy              = { workspace = true }
+serde                = { workspace = true }
+serde_json           = { workspace = true }
+sha2                 = { workspace = true }
+thiserror            = { workspace = true }
+time                 = { workspace = true }
+tokio                = { workspace = true }
+tracing              = { optional = true, workspace = true }
+uuid                 = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { features = ["apple-native"], workspace = true }
