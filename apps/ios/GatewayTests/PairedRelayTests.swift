@@ -7,8 +7,25 @@ import XCTest
 @MainActor
 final class PairedRelayTests: XCTestCase {
     private let env = ProcessInfo.processInfo.environment
+    private let controller = URLSession(configuration: .ephemeral, delegate: RejectRedirect(), delegateQueue: nil)
 
-    fileprivate enum Fixture { case restricted, packagedOperator }
+    fileprivate enum Fixture {
+        case restricted, packagedOperator
+
+        func accepts(_ mode: String?) -> Bool {
+            switch self {
+            case .restricted: return mode == "scoped"
+            case .packagedOperator: return mode == "local" || mode == "hosted"
+            }
+        }
+    }
+
+    func testEnrollmentRequiresExplicitFixtureMode() {
+        for mode in [nil, "", "unknown", "local", "hosted", "scoped"] {
+            XCTAssertEqual(Fixture.restricted.accepts(mode), mode == "scoped")
+            XCTAssertEqual(Fixture.packagedOperator.accepts(mode), mode == "local" || mode == "hosted")
+        }
+    }
 
     func testConfirmedGrantApprovalReconnectAndRevocation() async throws {
         try await exercise(.restricted)
@@ -22,7 +39,8 @@ final class PairedRelayTests: XCTestCase {
         #if !targetEnvironment(simulator)
         throw URLError(.unsupportedURL)
         #endif
-        guard (env["MOLTIS_TEST_RELAY"] == "scoped") == (fixture == .restricted) else {
+        defer { controller.invalidateAndCancel() }
+        guard fixture.accepts(env["MOLTIS_TEST_RELAY"]) else {
             return XCTFail("Unexpected relay fixture for this test")
         }
         let grant = try await confirm()
@@ -205,14 +223,14 @@ private extension PairedRelayTests {
         }
         var request = try controlRequest("confirm")
         request.httpBody = Data(code.utf8)
-        let (body, response) = try await URLSession.shared.data(for: request)
+        let (body, response) = try await controller.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
         let grant = try JSONDecoder().decode(Grant.self, from: body)
         guard grant.hostFingerprint == env["MOLTIS_TEST_HOST_FINGERPRINT"],
               grant.hostFingerprint.utf8.count == 43, !grant.session.isEmpty, !grant.token.isEmpty else {
             throw URLError(.cannotParseResponse)
         }
-        let (_, replay) = try await URLSession.shared.data(for: request)
+        let (_, replay) = try await controller.data(for: request)
         guard (replay as? HTTPURLResponse)?.statusCode == 409 else { throw URLError(.badServerResponse) }
         return grant
     }
@@ -231,7 +249,7 @@ private extension PairedRelayTests {
         XCTAssertNil(connection.approvals.errorMessage)
         XCTAssertTrue(connection.approvals.requests.isEmpty)
 
-        let (_, premature) = try await URLSession.shared.data(for: controlRequest("approved"))
+        let (_, premature) = try await controller.data(for: controlRequest("approved"))
         XCTAssertEqual((premature as? HTTPURLResponse)?.statusCode, 409)
         try await control("approval")
         try await resolveApproval(connection, route: route, command: "Review test attachment")
@@ -302,7 +320,7 @@ private extension PairedRelayTests {
     }
 
     func control(_ operation: String) async throws {
-        let (_, response) = try await URLSession.shared.data(for: controlRequest(operation))
+        let (_, response) = try await controller.data(for: controlRequest(operation))
         guard (response as? HTTPURLResponse)?.statusCode == 204 else { throw URLError(.badServerResponse) }
     }
 

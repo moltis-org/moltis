@@ -13,36 +13,25 @@ final class LiveActivityManager {
     /// Minimum interval between Live Activity updates (Apple recommends >= 1s).
     private let debounceInterval: TimeInterval = 1.0
 
-    private var stepHistory: [String] = []
+    private var stepHistory: [MoltisActivityAttributes.Step] = []
     private var currentStepNumber = 0
 
     // MARK: - Start
 
-    func startActivity(agentName: String, userMessage: String) {
+    func startActivity() {
+        dismiss()
         guard ActivityAuthorizationInfo().areActivitiesEnabled else {
             logger.debug("Live Activities not enabled")
             return
         }
 
-        // End any existing activity
-        dismiss()
-
-        let attributes = MoltisActivityAttributes(
-            agentName: agentName,
-            userMessage: String(userMessage.prefix(100))
-        )
-
         let initialState = MoltisActivityAttributes.ContentState(
-            currentStep: "Starting...",
-            currentStepIcon: "sparkles",
-            stepStartDate: Date(),
-            stepNumber: 0,
-            tokensGenerated: 0
+            currentStep: .starting, stepStartDate: Date(), stepNumber: 0
         )
 
         do {
             let activity = try Activity.request(
-                attributes: attributes,
+                attributes: MoltisActivityAttributes(),
                 content: .init(state: initialState, staleDate: nil),
                 pushType: nil
             )
@@ -57,7 +46,7 @@ final class LiveActivityManager {
 
     // MARK: - Update step
 
-    func updateStep(label: String, icon: String, stepNumber: Int) {
+    func updateStep(_ step: MoltisActivityAttributes.Step, stepNumber: Int) {
         guard currentActivity != nil else { return }
 
         currentStepNumber = stepNumber
@@ -67,18 +56,17 @@ final class LiveActivityManager {
         let secondPreviousStep = stepHistory.count >= 2
             ? stepHistory[stepHistory.count - 2] : nil
 
-        if label != stepHistory.last {
-            stepHistory.append(label)
+        if step != stepHistory.last {
+            if stepHistory.count == 2 { stepHistory.removeFirst() }
+            stepHistory.append(step)
         }
 
         let state = MoltisActivityAttributes.ContentState(
-            currentStep: label,
-            currentStepIcon: icon,
+            currentStep: step,
             previousStep: previousStep,
             secondPreviousStep: secondPreviousStep,
             stepStartDate: Date(),
-            stepNumber: stepNumber,
-            tokensGenerated: 0
+            stepNumber: stepNumber
         )
 
         debouncedUpdate(state)
@@ -92,19 +80,14 @@ final class LiveActivityManager {
         debounceTask?.cancel()
         debounceTask = nil
 
-        let finalStep = success ? "Complete" : "Error"
-        let finalIcon = success ? "checkmark.circle" : "exclamationmark.triangle"
-
+        pendingUpdate = nil
         let finalState = MoltisActivityAttributes.ContentState(
-            currentStep: finalStep,
-            currentStepIcon: finalIcon,
+            currentStep: success ? .complete : .failed,
             previousStep: stepHistory.last,
             secondPreviousStep: stepHistory.count >= 2
                 ? stepHistory[stepHistory.count - 2] : nil,
             stepStartDate: Date(),
-            stepEndDate: Date(),
-            stepNumber: currentStepNumber + 1,
-            tokensGenerated: 0
+            stepNumber: currentStepNumber + 1
         )
 
         Task {

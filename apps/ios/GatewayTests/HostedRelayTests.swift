@@ -19,14 +19,18 @@ actor RelayChatEvents {
 @MainActor
 final class HostedRelayTests: XCTestCase {
     func testSeededSessionStreamsOverRelay() async throws {
+        #if !targetEnvironment(simulator)
+        throw URLError(.unsupportedURL)
+        #endif
         let env = ProcessInfo.processInfo.environment
         let port = try XCTUnwrap(env["MOLTIS_TEST_PORT"].flatMap(UInt16.init))
         let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)"))
         let key = try XCTUnwrap(env["MOLTIS_TEST_SESSION"])
         let server = ServerConnection(name: "Hosted test relay", url: url)
         let selection = SavedSessionSelection(serverID: server.id)
+        let token = try XCTUnwrap(env["MOLTIS_TEST_TOKEN"])
+        guard server.saveApiKey(token) else { return XCTFail("Disposable simulator credential was not saved") }
         selection.save(key)
-        XCTAssertTrue(server.saveApiKey(try XCTUnwrap(env["MOLTIS_TEST_TOKEN"])))
         defer {
             selection.remove()
             server.deleteApiKey()

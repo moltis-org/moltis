@@ -50,6 +50,25 @@ final class PairingInvitationTests: XCTestCase {
         XCTAssertThrowsError(try parse(["expiresAt": "2027-01-15T09:01:00+01:00"]))
     }
 
+    func testExpiryMustBeOneCompleteUTCInstant() throws {
+        for malformed in [
+            "2027-01-15T08:01:00ZjunkZ", "2027-01-15T08:01:00-08:00Z",
+            "2027-01-15T08:01:00.123Z+00:00", "2027-02-31T08:01:00Z"
+        ] {
+            XCTAssertThrowsError(try parse(["expiresAt": malformed]))
+        }
+        let instant = try parse(["expiresAt": "2027-01-15T08:01:00Z"])
+        XCTAssertEqual(instant.expiresAt.timeIntervalSince(now), 60)
+    }
+
+    func testRelayPreviewRejectsEscapedAuthorityDelimitersAndEmptyPorts() throws {
+        for host in ["a%40b", "a%2Fb", "a%00b", "a%23b", "a%3Ab", "relay.example:", "relay.example:/"] {
+            XCTAssertThrowsError(try parse(["relays": ["https://" + host]]))
+        }
+        let origins = ["https://relay.example:8443", "https://[::1]:8443/"]
+        XCTAssertEqual(try parse(["relays": origins]).relays.map(\.absoluteString), origins)
+    }
+
     func testRejectsMalformedExpiredAndUnknownInvitations() {
         for fields: [String: Any] in [
             ["v": 2], ["secret": "bad"], ["route": binary + "="], ["hostFingerprint": "x"],

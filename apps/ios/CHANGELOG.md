@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Keep prompt text and tool arguments off the Lock Screen and Dynamic Island. Reject ambiguous relay addresses and malformed invitation expiry times.
+
 - Stop automatic and manual retries after a confirmed device revocation. Keep retry available after a network drop.
 
 ### Added

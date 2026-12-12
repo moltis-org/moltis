@@ -49,7 +49,7 @@ final class ChatStore: ObservableObject {
             ) ?? ["text": AnyCodable(text), "sessionKey": AnyCodable(key)]
             guard revision == selectionRevision else { return }
             if liveActivitiesEnabled {
-                liveActivityManager.startActivity(agentName: connectionStore.agentName ?? "Moltis", userMessage: text)
+                liveActivityManager.startActivity()
             }
             let response = try await connectionStore.wsClient.send(method: "chat.send", params: params)
             acknowledgeSend(response, submitted: submitted, file: file, revision: revision)
@@ -177,17 +177,15 @@ extension ChatStore {
         switch state {
         case .thinking:
             beginReply(payload)
-            liveActivityManager.updateStep(label: "Thinking...", icon: "brain.head.profile", stepNumber: 1)
+            liveActivityManager.updateStep(.thinking, stepNumber: 1)
         case .thinkingText:
             currentThinkingText = payload.text
-            liveActivityManager.updateStep(label: "Reasoning...", icon: "brain", stepNumber: 1)
+            liveActivityManager.updateStep(.reasoning, stepNumber: 1)
         case .toolCallStart:
             guard let id = payload.toolCallId, let name = payload.name else { return }
             let tool = ToolCallInfo.from(toolCallId: id, name: name, input: payload.input?.value)
             activeToolCalls.append(tool)
-            liveActivityManager.updateStep(
-                label: tool.displayLabel, icon: tool.icon, stepNumber: activeToolCalls.count + 1
-            )
+            liveActivityManager.updateStep(.tool, stepNumber: activeToolCalls.count + 1)
         case .toolCallEnd:
             activeToolCalls.removeAll { $0.id == payload.toolCallId }
         case .notice:
@@ -195,7 +193,7 @@ extension ChatStore {
                 messages.append(ChatMessage(role: .system, text: "\(title): \(message)"))
             }
         case .retrying:
-            liveActivityManager.updateStep(label: "Retrying...", icon: "arrow.clockwise", stepNumber: 1)
+            liveActivityManager.updateStep(.retrying, stepNumber: 1)
         default:
             break
         }
@@ -211,9 +209,7 @@ extension ChatStore {
         beginReply(payload)
         guard let index = replyIndex else { return }
         if messages[index].text.isEmpty {
-            liveActivityManager.updateStep(
-                label: "Writing response...", icon: "text.cursor", stepNumber: activeToolCalls.count + 2
-            )
+            liveActivityManager.updateStep(.writing, stepNumber: activeToolCalls.count + 2)
         }
         messages[index].text += text
         syncSessionPreview(sessionKey: payload.sessionKey, message: messages[index])

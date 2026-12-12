@@ -57,9 +57,13 @@ Each document upload gets a fresh storage name. Small PNG, JPEG, GIF, WebP, HEIC
 
 For approval testing, have the host create a pending command in the selected session. A scoped request or resolution signal contains only the session key and request ID. The app refreshes the pending list to obtain the command. The older proof-v5 test uses an ordinary key and a slash command. Restricted grants disallow that command, so the older test cannot establish restricted approval delivery.
 
+## Lock Screen privacy
+
+Live Activities display fixed progress labels and timing. Prompt text, agent names, tool arguments and file names stay out of the ActivityKit payload. Switching sessions, disconnecting from a server or disabling Live Activities dismisses the active turn.
+
 ## Physical enrollment boundary
 
-The production invitation view currently validates a preview. A physical run requires an authenticated mobile transport and desktop listener. The test controller and its loopback endpoint are confined to simulator acceptance. Both hosted and local reports record physical cellular coverage as untested.
+The production invitation view validates a preview. It accepts HTTPS relay origins and a single UTC expiry ending in `Z` or `+00:00`. It discards the enrollment secret after decoding. A physical run requires an authenticated mobile transport and desktop listener. The test controller and its loopback endpoint are confined to simulator acceptance. Both hosted and local reports record physical cellular coverage as untested.
 
 After comparing the handshake code and confirming on the host, store the pending node and operator credentials in Keychain before acknowledging the issuance on that same verified stream. The host requires the acknowledgment in less than 120 seconds. Wait for commit before using either credential. On a lost receipt, reconnect to the pinned peer and check the same issuance, host fingerprint, peer X25519 key, compressed dial key and access. The agreed `grantId` is an opaque 32-byte value encoded as unpadded base64url. The initial grant authority at `c291719af` lacks this pre-commit identifier. The follow-up at `116bb2113` implements it for the internal authority and a separate test probe. The Watch proof-v5 fixture cannot deliver it.
 

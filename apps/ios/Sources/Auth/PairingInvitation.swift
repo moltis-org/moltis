@@ -32,7 +32,8 @@ struct PairingInvitation: Identifiable {
         else { throw Failure.invalid }
 
         relays = try envelope.relays.map { raw in
-            guard let parts = URLComponents(string: raw), parts.scheme?.lowercased() == "https",
+            guard !raw.contains("%"), !raw.hasSuffix(":"), !raw.hasSuffix(":/"),
+                  let parts = URLComponents(string: raw), parts.scheme?.lowercased() == "https",
                   let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil,
                   parts.percentEncodedPath.isEmpty || parts.percentEncodedPath == "/",
                   parts.query == nil, parts.fragment == nil,
@@ -40,12 +41,7 @@ struct PairingInvitation: Identifiable {
                   let url = parts.url else { throw Failure.invalid }
             return url
         }
-        let timestamp = ISO8601DateFormatter()
-        timestamp.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let fractional = timestamp.date(from: envelope.expiresAt)
-        timestamp.formatOptions = [.withInternetDateTime]
-        guard envelope.expiresAt.hasSuffix("Z") || envelope.expiresAt.hasSuffix("+00:00"),
-              let expiry = fractional ?? timestamp.date(from: envelope.expiresAt) else { throw Failure.invalid }
+        let expiry = try Self.parseExpiry(envelope.expiresAt)
         guard expiry > now else { throw Failure.expired }
         expiresAt = expiry
         hostFingerprint = fingerprint
@@ -53,6 +49,20 @@ struct PairingInvitation: Identifiable {
 
     func requireValid(at date: Date) throws {
         guard expiresAt > date else { throw Failure.expired }
+    }
+
+    // ISO8601DateFormatter accepts a valid prefix even when another offset follows it.
+    private static func parseExpiry(_ value: String) throws -> Date {
+        let utc = #/([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\.[0-9]{1,9})?(?:Z|\+00:00)/#
+        guard let match = value.wholeMatch(of: utc) else { throw Failure.invalid }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        guard let date = formatter.date(from: String(match.1)) else { throw Failure.invalid }
+        guard let fraction = match.2 else { return date }
+        guard let seconds = Double(fraction) else { throw Failure.invalid }
+        return date.addingTimeInterval(seconds)
     }
 
     private static func decode(_ value: String) -> Data? {
