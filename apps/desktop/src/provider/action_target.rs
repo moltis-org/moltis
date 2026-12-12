@@ -18,10 +18,11 @@ impl Target<'_> {
             }
     }
 
-    pub(super) fn provider(&self, message: &Map<String, Value>) -> bool {
+    pub(super) fn provider(&self, message: &Map<String, Value>, epoch: u64) -> bool {
         self.server.is_some_and(|id| {
             !id.is_empty() && message.get("server_id").and_then(Value::as_str) == Some(id)
         }) && message.get("expected_generation").and_then(Value::as_u64) == Some(self.generation)
+            && message.get("expected_epoch").and_then(Value::as_u64) == Some(epoch)
     }
 
     pub(super) fn login(&self, message: &Map<String, Value>) -> bool {
@@ -80,39 +81,41 @@ mod tests {
             "providers.local.status",
             "providers.local.models",
         ] {
-            let msg = json!({"rpc":method,"expected_generation":2,"server_id":"a"});
+            let msg =
+                json!({"rpc":method,"expected_generation":2,"expected_epoch":7,"server_id":"a"});
             let msg = msg.as_object().context("provider request")?;
             let target = Target {
                 server: Some("a"),
                 generation: 2,
                 demo: false,
             };
-            assert!(target.provider(msg));
+            assert!(target.provider(msg, 7));
+            assert!(!target.provider(msg, 8));
             assert!(
                 !Target {
                     server: Some("b"),
                     ..target
                 }
-                .provider(msg)
+                .provider(msg, 7)
             );
             assert!(
                 !Target {
                     generation: 4,
                     ..target
                 }
-                .provider(msg)
+                .provider(msg, 7)
             );
             assert!(
                 !Target {
                     server: None,
                     ..target
                 }
-                .provider(msg)
+                .provider(msg, 7)
             );
-            for field in ["server_id", "expected_generation"] {
+            for field in ["server_id", "expected_generation", "expected_epoch"] {
                 let mut unbound = msg.clone();
                 unbound.remove(field);
-                assert!(!target.provider(&unbound));
+                assert!(!target.provider(&unbound, 7));
             }
         }
         Ok(())

@@ -917,9 +917,9 @@ impl MoltisProvider {
             let guard = state.lock().unwrap_or_else(|e| e.into_inner());
             if from == "providers"
                 && (!guard.is_connected()
-                    || !msg
-                        .as_object()
-                        .is_some_and(|obj| Self::action_target(&guard).provider(obj)))
+                    || !msg.as_object().is_some_and(|obj| {
+                        Self::action_target(&guard).provider(obj, guard.data_epoch)
+                    }))
             {
                 return;
             }
@@ -1161,7 +1161,7 @@ impl AsyncNative for MoltisProvider {
         if from == "providers" && obj.get("refresh_models") == Some(&Value::Bool(true)) {
             let generation = {
                 let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if !Self::action_target(&guard).provider(obj) {
+                if !Self::action_target(&guard).provider(obj, guard.data_epoch) {
                     return;
                 }
                 guard.generation
