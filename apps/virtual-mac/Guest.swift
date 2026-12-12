@@ -14,10 +14,6 @@ struct GuestBundle {
     private func file(_ name: String) -> URL { folder.appendingPathComponent(name) }
 
     func prepare(for requirements: VZMacOSConfigurationRequirements, resources: Resources) throws {
-        guard resources.cpus >= requirements.minimumSupportedCPUCount,
-              resources.memory >= requirements.minimumSupportedMemorySize else {
-            throw HelperError("Restore image requires at least \(requirements.minimumSupportedCPUCount) CPUs and \(requirements.minimumSupportedMemorySize) bytes of RAM")
-        }
         let fm = FileManager.default
         try fm.createDirectory(at: folder, withIntermediateDirectories: false)
         let model = requirements.hardwareModel

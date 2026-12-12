@@ -48,9 +48,18 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
     private var inputUncertain = false
 
     func dispatch(_ command: String, reply: @escaping (Data) -> Void) {
-        guard let request = try? JSONDecoder().decode(SessionCommand.self, from: Data(command.utf8)),
-              ["agentInput", "humanInput", "observe"].contains(request.action) else {
-            reply(handle(command))
+        let decoded = try? JSONDecoder().decode(SessionCommand.self, from: Data(command.utf8))
+        let action = decoded?.action ?? command
+        if action == "install", idle, !installed,
+           (decoded?.session == session.id || (!session.managed && decoded == nil)) {
+            ValidatedRestore.inspect(restoreImage, resources: resources) { result in
+                reply(self.handle(action, request: decoded, restore: result))
+            }
+            return
+        }
+        guard let request = decoded,
+              ["agentInput", "humanInput", "observe"].contains(action) else {
+            reply(handle(action, request: decoded))
             return
         }
         do {
@@ -85,31 +94,27 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
         (try? JSONEncoder().encode(["requestError": error.localizedDescription])) ?? Data()
     }
 
-    private func handle(_ command: String) -> Data {
+    private func handle(_ action: String, request: SessionCommand?,
+                        restore: Result<ValidatedRestore, HelperError>? = nil) -> Data {
         var requestError: String?
         var waitReason: String?
-        let request = try? JSONDecoder().decode(SessionCommand.self, from: Data(command.utf8))
         do {
             if session.managed || request != nil {
                 guard request?.session == session.id else {
                     return Data(#"{"requestError":"Guest belongs to a different session"}"#.utf8)
                 }
             }
-            switch request?.action ?? command {
+            switch action {
             case "status": break
             case "install":
                 guard !installed else { throw HelperError("Guest already installed") }
-                guard let restoreImage else { throw HelperError("Supply a local IPSW when starting the helper") }
                 try requireIdle()
+                guard let restore else { throw HelperError("Missing restore validation") }
+                let media = try restore.get()
                 try session.reserve()
                 phase = .installing
                 failure = nil
-                VZMacOSRestoreImage.load(from: restoreImage) { result in
-                    DispatchQueue.main.async {
-                        do { try self.install(try result.get(), from: restoreImage) }
-                        catch { self.fail(error) }
-                    }
-                }
+                do { try install(media) } catch { fail(error) }
             case "cancelInstall":
                 guard phase == .installing, let installer else { throw HelperError("No active restore to cancel") }
                 installer.progress.cancel()
@@ -183,24 +188,24 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
         catch { return Data(#"{"requestError":"Unable to encode supervisor state"}"#.utf8) }
     }
 
+    private var idle: Bool { [.stopped, .failed, .waitingForMacSlot].contains(phase) }
+
     private func requireIdle() throws {
-        guard [.stopped, .failed, .waitingForMacSlot].contains(phase) else {
+        guard idle else {
             throw HelperError("Guest is \(phase.rawValue)")
         }
     }
 
-    private func install(_ image: VZMacOSRestoreImage, from url: URL) throws {
-        guard let requirements = image.mostFeaturefulSupportedConfiguration else {
-            throw HelperError("Restore image is incompatible with this host")
-        }
+    private func install(_ media: ValidatedRestore) throws {
+        guard media.unchanged else { throw HelperError("Restore image changed during admission") }
         let fm = FileManager.default
         // The final directory only appears after a successful install. A retry
         // can discard the previous incomplete installation without touching it.
         if fm.fileExists(atPath: staging.folder.path) { try fm.removeItem(at: staging.folder) }
-        try staging.prepare(for: requirements, resources: resources)
+        try staging.prepare(for: media.requirements, resources: resources)
         let machine = try staging.machine(resources: resources)
         vm = machine
-        let installer = VZMacOSInstaller(virtualMachine: machine, restoringFromImageAt: url)
+        let installer = VZMacOSInstaller(virtualMachine: machine, restoringFromImageAt: media.url)
         self.installer = installer
         installer.install { result in
             self.installer = nil
