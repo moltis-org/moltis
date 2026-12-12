@@ -366,28 +366,49 @@ local function guest_action(guest: any, action: string): any
 	return { guest = {
 		action = action,
 		binding = guest.binding,
+		revision = guest.revision,
 		generation = guest.status and guest.status.generation,
 	} }
 end
+
+local lifecycle_labels = {
+	install = "Install",
+	start = "Start",
+	stop = "Stop",
+	cancelInstall = "Cancel installation",
+}
 
 local function guest_panel(guest: any): any
 	local status = guest.status
 	local running = status and status.phase == "running"
 	local human = running and status.owner == "human"
 	local private = running and status.setupOpen
-	local control = running and not private and status.generation and status.bootID and not guest.pending
+	local control = guest.control and running and not private and not guest.pending
+	local lifecycle = guest.lifecycle
+	local action = lifecycle and lifecycle.action
+	local button = action and lifecycle_labels[action]
 	local label = "Watch unavailable"
 	if guest.pending then
 		label = "Checking this session’s virtual Mac…"
 	elseif private then
 		label = "Setup is private. Close the console to resume Watch."
 	elseif running then
-		label = if human then "You have control" else "Moltis has control"
+		label = if not guest.control then "Virtual Mac is running" elseif human then "You have control" else "Moltis has control"
 	elseif status and status.phase == "stopped" then
 		label = if status.installed then "Virtual Mac is stopped" else "No virtual Mac installed for this session"
-	elseif status then
-		label = "Virtual Mac · " .. status.phase
-
+	elseif status and status.phase == "installing" then
+		label = if guest.cancelling then "Cancelling installation…" else "Installing macOS…"
+		if type(status.installationProgress) == "number" then
+			label ..= string.format(" %d%%", math.floor(math.clamp(status.installationProgress, 0, 1) * 100))
+		end
+	elseif status and status.phase == "starting" then
+		label = "Starting virtual Mac…"
+	elseif status and status.phase == "stopping" then
+		label = "Stopping virtual Mac…"
+	elseif status and status.phase == "waitingForMacSlot" then
+		label = "Waiting for a virtual Mac slot"
+	elseif status and status.phase == "failed" then
+		label = if status.installed then "Virtual Mac stopped unexpectedly" else "Installation did not finish"
 	end
 
 	return ui.column {
@@ -413,6 +434,11 @@ local function guest_panel(guest: any): any
 				"Return control", small = true, variant = "primary",
 				to = "provider:moltis", msg = guest_action(guest, "return"),
 			},
+			button and not guest.pending and not guest.cancelling and not private and ui.button {
+				button, small = true,
+				variant = if action == "install" or action == "start" then "primary" else "outline",
+				to = "provider:moltis", msg = guest_action(guest, action),
+			},
 			not guest.pending and ui.button {
 				"Refresh", small = true, variant = "ghost",
 				to = "provider:moltis", msg = guest_action(guest, "watch"),
@@ -422,6 +448,7 @@ local function guest_panel(guest: any): any
 				to = "provider:moltis", msg = guest_action(guest, "close"),
 			},
 		},
+		not guest.pending and lifecycle and lifecycle.hint and ui.text { lifecycle.hint, size = "small", wrap = true },
 		guest.error and ui.text { guest.error, size = "small", wrap = true },
 		running and not private and guest.frame and ui.image { src = guest.frame, height = 260, fit = "contain" },
 	}
