@@ -385,7 +385,22 @@ impl ChannelService for LiveChannelService {
             .get("config")
             .cloned()
             .ok_or_else(|| "missing 'config'".to_string())?;
+        info!(
+            account_id,
+            channel_type = channel_type.as_str(),
+            "updating channel account"
+        );
         let ct = channel_type.as_str();
+        if channel_type != ChannelType::Whatsapp {
+            self.registry
+                .replace_account(channel_type, account_id, self.store.as_ref(), |existing| {
+                    merge_channel_config(existing, config)
+                })
+                .await
+                .map_err(ServiceError::message)?;
+            return Ok(serde_json::json!({"updated": account_id, "type": ct}));
+        }
+
         let existing = self
             .store
             .get(ct, account_id)
@@ -397,57 +412,32 @@ impl ChannelService for LiveChannelService {
             .unwrap_or_else(unix_now);
         let config = merge_channel_config(existing.map(|stored| stored.config), config);
 
-        info!(
-            account_id,
-            channel_type = channel_type.as_str(),
-            "updating channel account"
-        );
         let mut live_update_warning = None;
-        match channel_type {
-            ChannelType::Whatsapp => {
-                // WhatsApp keeps a persistent sled DB lock while running; for
-                // policy/config-only changes, apply hot updates in-place to
-                // avoid stop/start lock races.
-                //
-                // Only suppress UnknownAccount (account not running) — config
-                // validation errors (SerdeJson, InvalidInput) must fail the
-                // request so we don't persist bad config to the store.
-                match self
-                    .registry
-                    .update_account_config(account_id, config.clone())
-                    .await
-                {
-                    Ok(()) => {},
-                    Err(moltis_channels::Error::UnknownAccount { .. }) => {
-                        warn!(
-                            account_id,
-                            channel_type = ct,
-                            "WhatsApp account not running; config will apply on next start"
-                        );
-                        live_update_warning =
-                            Some("config saved to store but live session was not updated");
-                    },
-                    Err(e) => {
-                        error!(error = %e, account_id, channel_type = ct, "invalid config");
-                        return Err(e.to_string().into());
-                    },
-                }
+        // WhatsApp keeps a persistent sled DB lock while running; for
+        // policy/config-only changes, apply hot updates in-place to
+        // avoid stop/start lock races.
+        //
+        // Only suppress UnknownAccount (account not running) — config
+        // validation errors (SerdeJson, InvalidInput) must fail the
+        // request so we don't persist bad config to the store.
+        match self
+            .registry
+            .update_account_config(channel_type, account_id, config.clone())
+            .await
+        {
+            Ok(()) => {},
+            Err(moltis_channels::Error::UnknownAccount { .. }) => {
+                warn!(
+                    account_id,
+                    channel_type = ct,
+                    "WhatsApp account not running; config will apply on next start"
+                );
+                live_update_warning =
+                    Some("config saved to store but live session was not updated");
             },
-            _ => {
-                self.registry
-                    .stop_account(ct, account_id)
-                    .await
-                    .map_err(|e| {
-                        error!(error = %e, account_id, channel_type = ct, "failed to stop account");
-                        e.to_string()
-                    })?;
-                self.registry
-                    .start_account(ct, account_id, config.clone())
-                    .await
-                    .map_err(|e| {
-                        error!(error = %e, account_id, channel_type = ct, "failed to start account");
-                        e.to_string()
-                    })?;
+            Err(e) => {
+                error!(error = %e, account_id, channel_type = ct, "invalid config");
+                return Err(e.to_string().into());
             },
         }
 
@@ -761,7 +751,7 @@ impl ChannelService for LiveChannelService {
 
         if let Err(e) = self
             .registry
-            .update_account_config(account_id, config)
+            .update_account_config(channel_type, account_id, config)
             .await
         {
             warn!(error = %e, account_id, channel_type = channel_type.as_str(), "failed to hot-update config");
@@ -833,7 +823,7 @@ impl ChannelService for LiveChannelService {
 
         if let Err(e) = self
             .registry
-            .update_account_config(account_id, config)
+            .update_account_config(channel_type, account_id, config)
             .await
         {
             warn!(error = %e, account_id, channel_type = channel_type.as_str(), "failed to hot-update config");
@@ -981,13 +971,14 @@ impl ChannelService for LiveChannelService {
 #[allow(clippy::expect_used)]
 #[cfg(test)]
 mod tests {
-    use {
-        super::{
-            ApprovalRole, grant_operator, merge_channel_config, otp_pending_payload,
-            parse_approval_role, sender_allowlist_key,
-        },
-        moltis_channels::ChannelType,
-        serde_json::json,
+    #[cfg(feature = "msteams")]
+    mod edits;
+
+    use {moltis_channels::ChannelType, serde_json::json};
+
+    use crate::channel::{
+        ApprovalRole, grant_operator, merge_channel_config, otp_pending_payload,
+        parse_approval_role, sender_allowlist_key,
     };
 
     #[test]

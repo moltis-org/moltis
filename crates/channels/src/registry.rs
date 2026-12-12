@@ -9,12 +9,14 @@ use {
     tracing::{instrument, warn},
 };
 
-use {
-    super::plugin::{
-        ChannelDescriptor, ChannelOutbound, ChannelPlugin, ChannelStreamOutbound, ChannelType,
-        InteractiveMessage, StreamReceiver, ThreadMessage,
+use crate::{
+    Error, Result,
+    config_view::ChannelConfigView,
+    plugin::{
+        ChannelDescriptor, ChannelHealthSnapshot, ChannelOutbound, ChannelPlugin,
+        ChannelStreamOutbound, ChannelType, InteractiveMessage, StreamReceiver, ThreadMessage,
     },
-    crate::{Error, Result, config_view::ChannelConfigView, plugin::ChannelHealthSnapshot},
+    store::{ChannelStore, StoredChannel},
 };
 
 use moltis_common::types::ReplyPayload;
@@ -88,29 +90,117 @@ impl ChannelRegistry {
             .get(channel_type)
             .ok_or_else(|| Error::invalid_input(format!("unknown channel type: {channel_type}")))?;
 
-        // Check for duplicate account_id across all channel types.
+        let mut p = plugin.write().await;
+        self.check_binding(channel_type, account_id)?;
+        p.start_account(account_id, config).await?;
+        self.index_account(account_id, channel_type);
+        Ok(())
+    }
+
+    fn check_binding(&self, channel_type: &str, account_id: &str) -> Result<()> {
+        if let Some(existing_ct) = self.resolve_channel_type(account_id)
+            && existing_ct != channel_type
         {
-            let index = self.account_index.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing_ct) = index.get(account_id)
-                && existing_ct != channel_type
+            return Err(Error::invalid_input(format!(
+                "account_id '{account_id}' already registered under channel type '{existing_ct}'"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Serialize the read, replacement and persistence under the plugin's lifecycle lock.
+    /// Only a previously live account may be restarted on failure. Status snapshots
+    /// contain redacted secrets, so recovery must use the original stored config.
+    #[instrument(skip_all, fields(channel_type = channel_type.as_str(), account_id))]
+    pub async fn replace_account(
+        &self,
+        channel_type: ChannelType,
+        account_id: &str,
+        store: &dyn ChannelStore,
+        edit: impl FnOnce(Option<serde_json::Value>) -> serde_json::Value + Send,
+    ) -> Result<()> {
+        let ct = channel_type.as_str();
+        let plugin = self
+            .get(ct)
+            .ok_or_else(|| Error::invalid_input(format!("unknown channel type: {ct}")))?;
+        let mut plugin = plugin.write().await;
+        self.check_binding(ct, account_id)?;
+        let stored = store.get(ct, account_id).await?;
+        let config = edit(stored.as_ref().map(|row| row.config.clone()));
+        plugin.validate_account_config(&config)?;
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let created_at = stored.as_ref().map_or(now, |row| row.created_at);
+        let previous = if plugin.has_account(account_id) {
+            let row = stored.ok_or_else(|| {
+                Error::unavailable(
+                    "cannot safely replace a running account without its saved configuration",
+                )
+            })?;
+            Self::stop_for_edit(&mut *plugin, account_id).await?;
+            Some(row.config)
+        } else {
+            None
+        };
+
+        let result = match plugin.start_account(account_id, config.clone()).await {
+            Ok(()) => {
+                store
+                    .upsert(StoredChannel {
+                        account_id: account_id.to_owned(),
+                        channel_type: ct.to_owned(),
+                        config,
+                        created_at,
+                        updated_at: now,
+                    })
+                    .await
+            },
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            // A failed start can leave partial state. Never run two pollers or
+            // start the old account when the new one could not be stopped.
+            if plugin.has_account(account_id)
+                && let Err(stop) = Self::stop_for_edit(&mut *plugin, account_id).await
             {
-                return Err(Error::invalid_input(format!(
-                    "account_id '{account_id}' already registered under channel type '{existing_ct}'"
+                return Err(Error::unavailable(format!(
+                    "channel edit failed ({error}); rollback could not stop replacement: {stop}"
                 )));
             }
+            if let Some(previous) = previous {
+                if let Err(restore) =
+                    Self::restore_account(&mut *plugin, account_id, previous).await
+                {
+                    self.remove_binding(ct, account_id);
+                    return Err(Error::unavailable(format!(
+                        "channel edit failed ({error}); rollback failed: {restore}"
+                    )));
+                }
+                self.index_account(account_id, ct);
+            }
+            return Err(error);
         }
+        self.index_account(account_id, ct);
+        Ok(())
+    }
 
-        {
-            let mut p = plugin.write().await;
-            p.start_account(account_id, config).await?;
+    async fn stop_for_edit(plugin: &mut dyn ChannelPlugin, account_id: &str) -> Result<()> {
+        plugin.stop_account(account_id).await?;
+        if plugin.has_account(account_id) {
+            return Err(Error::unavailable(
+                "channel account is still active after stop",
+            ));
         }
+        Ok(())
+    }
 
-        {
-            let mut index = self
-                .account_index
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            index.insert(account_id.to_string(), channel_type.to_string());
+    async fn restore_account(
+        plugin: &mut dyn ChannelPlugin,
+        account_id: &str,
+        previous: serde_json::Value,
+    ) -> Result<()> {
+        plugin.start_account(account_id, previous).await?;
+        if !plugin.has_account(account_id) {
+            return Err(Error::unavailable("restored account is inactive"));
         }
         Ok(())
     }
@@ -123,19 +213,20 @@ impl ChannelRegistry {
             .get(channel_type)
             .ok_or_else(|| Error::invalid_input(format!("unknown channel type: {channel_type}")))?;
 
-        {
-            let mut p = plugin.write().await;
-            p.stop_account(account_id).await?;
-        }
+        let mut p = plugin.write().await;
+        p.stop_account(account_id).await?;
+        self.remove_binding(channel_type, account_id);
+        Ok(())
+    }
 
-        {
-            let mut index = self
-                .account_index
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+    fn remove_binding(&self, channel_type: &str, account_id: &str) {
+        let mut index = self
+            .account_index
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if index.get(account_id).is_some_and(|ct| ct == channel_type) {
             index.remove(account_id);
         }
-        Ok(())
     }
 
     /// Register an account in the index without starting it.
@@ -299,19 +390,25 @@ impl ChannelRegistry {
         plugin.read().await.shared_thread_context().is_some()
     }
 
-    /// Update account config via the registry.
+    /// Hot updates must target the same channel as the stored configuration.
     pub async fn update_account_config(
         &self,
+        channel_type: ChannelType,
         account_id: &str,
         config: serde_json::Value,
     ) -> Result<()> {
-        let channel_type = self
+        let registered = self
             .resolve_channel_type(account_id)
             .ok_or_else(|| Error::unknown_account(account_id))?;
+        if registered != channel_type.as_str() {
+            return Err(Error::invalid_input(
+                "account belongs to a different channel",
+            ));
+        }
         let plugin = self
             .plugins
-            .get(&channel_type)
-            .ok_or_else(|| Error::invalid_input(format!("unknown channel type: {channel_type}")))?;
+            .get(&registered)
+            .ok_or_else(|| Error::invalid_input(format!("unknown channel type: {registered}")))?;
         let p = plugin.read().await;
         p.update_account_config(account_id, config).await
     }

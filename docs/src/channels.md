@@ -70,6 +70,12 @@ Channels can be configured in two places:
 
 The web UI does not write channel settings back into `moltis.toml`. It includes an advanced JSON config editor so channel-specific settings remain reachable even when a dedicated form field has not been added yet.
 
+Teams checks the app ID and password fields before stopping a running account.
+For edits that require a restart, Moltis tries to restore the previous live
+account from its saved configuration if startup or saving fails. If recovery
+also fails, the error reports both failures. Check the saved credentials and
+channel status before trying again.
+
 The channel picker itself is controlled by `[channels].offered` in
 `moltis.toml`. If you edit that list by hand, reload the page so the web UI
 re-reads the current picker options.
