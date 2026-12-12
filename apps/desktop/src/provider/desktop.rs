@@ -557,7 +557,11 @@ impl MoltisProvider {
 
     fn action_target(state: &ProviderState) -> Target<'_> {
         Target {
-            server: state.active.as_ref().map(|profile| profile.id.as_str()),
+            server: if state.demo {
+                Some(demo::DEMO_SERVER_ID)
+            } else {
+                state.active.as_ref().map(|profile| profile.id.as_str())
+            },
             generation: state.generation,
             demo: state.demo,
         }
@@ -906,7 +910,27 @@ impl MoltisProvider {
                 }
             }
         }
-        if self.is_demo() {
+        // Validate the target under the same lock used to capture the client.
+        // A deferred settings message must never follow the active profile.
+        let state = Arc::clone(&self.state);
+        let (generation, epoch, demo, client) = {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if from == "providers"
+                && (!guard.is_connected()
+                    || !msg
+                        .as_object()
+                        .is_some_and(|obj| Self::action_target(&guard).provider(obj)))
+            {
+                return;
+            }
+            (
+                guard.generation,
+                guard.data_epoch,
+                guard.demo,
+                self.ctx(host).live_client(),
+            )
+        };
+        if demo {
             let result = {
                 let mut demo = self.demo.lock().unwrap_or_else(|e| e.into_inner());
                 demo.handle_rpc(&self.state, &method, &params)
@@ -921,21 +945,19 @@ impl MoltisProvider {
             host.send(from, json_to_data(&payload));
             return;
         }
-        let state = Arc::clone(&self.state);
-        let (generation, client) = {
-            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                guard.generation,
-                self.client
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone(),
-            )
-        };
         let host = host.clone();
         let origin = host.origin();
         let to = from.to_string();
         tokio::spawn(async move {
+            if to == "providers" {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.generation != generation
+                    || guard.data_epoch != epoch
+                    || !guard.is_connected()
+                {
+                    return;
+                }
+            }
             let payload = match client {
                 Some(client) => match client.call(&method, params).await {
                     Ok(data) => json!({ "reply": reply_id, "ok": true, "data": data }),
@@ -950,7 +972,7 @@ impl MoltisProvider {
                 }),
             };
             let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.generation == generation {
+            if guard.generation == generation && (to != "providers" || guard.data_epoch == epoch) {
                 host.send_to_origin(origin, &to, json_to_data(&payload));
             }
         });
@@ -1137,9 +1159,14 @@ impl AsyncNative for MoltisProvider {
             return;
         }
         if from == "providers" && obj.get("refresh_models") == Some(&Value::Bool(true)) {
-            if let Some(generation) = obj.get("expected_generation").and_then(Value::as_u64) {
-                self.ctx(host).refresh_models(generation);
-            }
+            let generation = {
+                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !Self::action_target(&guard).provider(obj) {
+                    return;
+                }
+                guard.generation
+            };
+            self.ctx(host).refresh_models(generation);
             return;
         }
         if obj.contains_key("answer") && obj.contains_key("permission") {

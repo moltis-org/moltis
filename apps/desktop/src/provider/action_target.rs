@@ -18,6 +18,12 @@ impl Target<'_> {
             }
     }
 
+    pub(super) fn provider(&self, message: &Map<String, Value>) -> bool {
+        self.server.is_some_and(|id| {
+            !id.is_empty() && message.get("server_id").and_then(Value::as_str) == Some(id)
+        }) && message.get("expected_generation").and_then(Value::as_u64) == Some(self.generation)
+    }
+
     pub(super) fn login(&self, message: &Map<String, Value>) -> bool {
         self.server.is_some() && self.matches(message)
     }
@@ -63,6 +69,54 @@ pub(super) enum Service {
 #[cfg(test)]
 mod tests {
     use {crate::provider::action_target::Target, anyhow::Context, serde_json::json};
+
+    #[test]
+    fn provider_dispatch_requires_the_original_server_and_generation() -> anyhow::Result<()> {
+        for method in [
+            "providers.save_key",
+            "providers.add_custom",
+            "providers.available",
+            "models.list_all",
+            "providers.local.status",
+            "providers.local.models",
+        ] {
+            let msg = json!({"rpc":method,"expected_generation":2,"server_id":"a"});
+            let msg = msg.as_object().context("provider request")?;
+            let target = Target {
+                server: Some("a"),
+                generation: 2,
+                demo: false,
+            };
+            assert!(target.provider(msg));
+            assert!(
+                !Target {
+                    server: Some("b"),
+                    ..target
+                }
+                .provider(msg)
+            );
+            assert!(
+                !Target {
+                    generation: 4,
+                    ..target
+                }
+                .provider(msg)
+            );
+            assert!(
+                !Target {
+                    server: None,
+                    ..target
+                }
+                .provider(msg)
+            );
+            for field in ["server_id", "expected_generation"] {
+                let mut unbound = msg.clone();
+                unbound.remove(field);
+                assert!(!target.provider(&unbound));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn queued_login_cannot_follow_a_different_profile() -> anyhow::Result<()> {

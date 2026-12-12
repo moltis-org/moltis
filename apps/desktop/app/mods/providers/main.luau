@@ -2,10 +2,12 @@
 -- custom OpenAI-compatible endpoints, enable/disable & test models in the
 -- catalog, auto-detect supported models, and browse local llama.cpp models.
 
-local secret_field = use "secret-field"
-
 type State = {
 	generation: number?,
+	server_id: string?,
+	editor: number,
+	sequence: number,
+	pending: { [string]: number },
 	tab: string,
 	loading: boolean,
 	providers: { any },
@@ -34,27 +36,48 @@ type State = {
 	error: string?,
 }
 
-local function rpc(method: string, params: any, id: string): any
-	return { to = "provider:moltis", msg = { rpc = method, params = params, id = id } }
+local function rpc(state: State, method: string, params: any, name: string): any
+	state.sequence += 1
+	state.pending[name] = state.sequence
+	return { to = "provider:moltis", msg = {
+		rpc = method, params = params, server_id = state.server_id, expected_generation = state.generation,
+		id = { name = name, sequence = state.sequence, generation = state.generation, server_id = state.server_id },
+	} }
 end
 
-local function load_all(): { any }
+local function load_all(state: State): { any }
+	state.loading = true
 	return {
-		rpc("providers.available", {}, "pr-avail"),
-		rpc("models.list_all", {}, "pr-models"),
-		rpc("providers.local.status", {}, "pr-local-status"),
-		rpc("providers.local.models", {}, "pr-local-models"),
+		rpc(state, "providers.available", {}, "pr-avail"),
+		rpc(state, "models.list_all", {}, "pr-models"),
+		rpc(state, "providers.local.status", {}, "pr-local-status"),
+		rpc(state, "providers.local.models", {}, "pr-local-models"),
 	}
+end
+
+local function clear_form(state: State)
+	state.editor += 1
+	state.pending["pr-saved"] = nil
+	state.saving = false
+	state.config_provider = nil
+	state.show_custom = false
+	state.form_api_key = ""
+	state.form_base_url = ""
+	state.form_model = ""
+	state.custom_key = ""
+	state.custom_name = ""
+	state.custom_url = ""
+	state.custom_model = ""
 end
 
 -- Settings loads the full catalog. Chat needs the enabled models from
 -- models.list as well, even when the gateway emits no models.updated event.
 local function reload_catalog(state: State): { any }
-	local requests = load_all()
+	local requests = load_all(state)
 	if state.generation ~= nil then
 		table.insert(requests, {
 			to = "provider:moltis",
-			msg = { refresh_models = true, expected_generation = state.generation },
+			msg = { refresh_models = true, server_id = state.server_id, expected_generation = state.generation },
 		})
 	end
 	return requests
@@ -63,6 +86,9 @@ end
 local function initial_state(): State
 	return {
 		tab = "providers",
+		editor = 0,
+		sequence = 0,
+		pending = {},
 		loading = false,
 		providers = {},
 		models = {},
@@ -95,55 +121,75 @@ return mod {
 	init = initial_state,
 
 	update = function(state: State, msg: any)
-		if msg == "load" then
-			state.loading = true
-			state.error = nil
-			return state, load_all()
-		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
-			if msg.value and state.generation ~= msg.value.generation then
+		if type(msg) == "table" and msg.topic == "provider/moltis" then
+			local m = msg.value
+			local server = m and m.connected and m.active_server and m.active_server.id or nil
+			local generation = m and m.generation
+			if server ~= state.server_id or generation ~= state.generation then
+				local previous = state
 				state = initial_state()
-				state.generation = msg.value.generation
-				if not msg.value.connected then return state end
+				state.editor = previous.editor + 1
+				state.sequence = previous.sequence
+				state.server_id = server
+				state.generation = generation
+				if server and generation ~= nil then return state, load_all(state) end
 			end
-			if msg.value and msg.value.connected and #state.providers == 0 and not state.loading then
-				state.loading = true
-				return state, load_all()
-			end
-		elseif type(msg) == "table" and msg.tab then
+			return state
+		end
+		if not state.server_id or state.generation == nil then return state end
+		if msg == "load" then
+			state.error = nil
+			return state, load_all(state)
+		end
+		if type(msg) ~= "table" then return state end
+		local target = msg.reply or msg
+		if type(target) ~= "table" or target.generation ~= state.generation
+			or target.server_id ~= state.server_id then return state end
+		if msg.reply then
+			if not target.name or not target.sequence or state.pending[target.name] ~= target.sequence then return state end
+			state.pending[target.name] = nil
+			msg = { reply = target.name, data = msg.data, ok = msg.ok, error = msg.error }
+		elseif msg.editor ~= state.editor then
+			return state
+		end
+
+		if msg.tab then
+			clear_form(state)
 			state.tab = msg.tab
 			state.notice = nil
 			state.error = nil
-		elseif type(msg) == "table" and msg.open_config then
+		elseif msg.open_config then
+			clear_form(state)
 			state.config_provider = msg.open_config
-			state.form_api_key = ""
-			state.form_base_url = ""
-			state.form_model = ""
-			state.show_custom = false
-		elseif msg == "close-config" then
-			state.config_provider = nil
-		elseif msg == "toggle-custom" then
-			state.show_custom = not state.show_custom
-			state.config_provider = nil
-		elseif type(msg) == "table" and msg.msg == "form-key" then
+		elseif msg.msg == "close-config" then
+			clear_form(state)
+		elseif msg.msg == "toggle-custom" then
+			local show = not state.show_custom
+			clear_form(state)
+			state.show_custom = show
+		elseif msg.msg == "load" then
+			return state, load_all(state)
+		elseif msg.msg == "form-key" then
 			state.form_api_key = msg.value or ""
-		elseif type(msg) == "table" and msg.msg == "form-url" then
+		elseif msg.msg == "form-url" then
 			state.form_base_url = msg.value or ""
-		elseif type(msg) == "table" and msg.msg == "form-model" then
+		elseif msg.msg == "form-model" then
 			state.form_model = msg.value or ""
-		elseif type(msg) == "table" and msg.msg == "custom-name" then
+		elseif msg.msg == "custom-name" then
 			state.custom_name = msg.value or ""
-		elseif type(msg) == "table" and msg.msg == "custom-url" then
+		elseif msg.msg == "custom-url" then
 			state.custom_url = msg.value or ""
-		elseif type(msg) == "table" and msg.msg == "custom-key" then
+		elseif msg.msg == "custom-key" then
 			state.custom_key = msg.value or ""
-		elseif type(msg) == "table" and msg.msg == "custom-model" then
+		elseif msg.msg == "custom-model" then
 			state.custom_model = msg.value or ""
-		elseif type(msg) == "table" and msg.msg == "model-filter" then
+		elseif msg.msg == "model-filter" then
 			state.model_filter = msg.value or ""
-		elseif type(msg) == "table" and msg.msg == "hf-query" then
+		elseif msg.msg == "hf-query" then
 			state.hf_query = msg.value or ""
-		elseif msg == "save-key" and state.config_provider then
+		elseif msg.msg == "save-key" and state.config_provider and not state.saving then
 			state.saving = true
+			state.editor += 1
 			state.error = nil
 			local payload: { [string]: any } = {
 				provider = state.config_provider,
@@ -155,71 +201,73 @@ return mod {
 			if state.form_model ~= "" then
 				payload.model = state.form_model
 			end
-			return state, { rpc("providers.save_key", payload, "pr-saved") }
-		elseif msg == "save-custom" then
+			state.form_api_key = ""
+			return state, { rpc(state, "providers.save_key", payload, "pr-saved") }
+		elseif msg.msg == "save-custom" and state.show_custom and not state.saving then
 			if state.custom_name == "" or state.custom_url == "" then
 				state.error = "Provider name and base URL are required"
 				return state
 			end
 			state.saving = true
+			state.editor += 1
 			state.error = nil
+			local key = state.custom_key
+			state.custom_key = ""
 			return state, {
-				rpc("providers.add_custom", {
+				rpc(state, "providers.add_custom", {
 					name = state.custom_name,
 					baseUrl = state.custom_url,
-					apiKey = if state.custom_key ~= "" then state.custom_key else nil,
+					apiKey = if key ~= "" then key else nil,
 					model = if state.custom_model ~= "" then state.custom_model else nil,
 				}, "pr-saved"),
 			}
-		elseif type(msg) == "table" and msg.remove_key then
-			return state, { rpc("providers.remove_key", { provider = msg.remove_key }, "pr-mutated") }
-		elseif type(msg) == "table" and msg.start_oauth then
-			return state, { rpc("providers.oauth.start", { provider = msg.start_oauth }, "pr-oauth") }
-		elseif type(msg) == "table" and msg.toggle_model then
+		elseif msg.remove_key then
+			return state, { rpc(state, "providers.remove_key", { provider = msg.remove_key }, "pr-mutated") }
+		elseif msg.start_oauth then
+			return state, { rpc(state, "providers.oauth.start", { provider = msg.start_oauth }, "pr-oauth") }
+		elseif msg.toggle_model then
 			local method = if msg.disabled then "models.enable" else "models.disable"
-			return state, { rpc(method, { modelId = msg.toggle_model }, "pr-mutated") }
-		elseif type(msg) == "table" and msg.test_model then
+			return state, { rpc(state, method, { modelId = msg.toggle_model }, "pr-mutated") }
+		elseif msg.test_model then
 			state.notice = `Testing {msg.test_model}…`
-			return state, { rpc("models.test", { modelId = msg.test_model }, "pr-test") }
-		elseif msg == "detect-models" then
+			return state, { rpc(state, "models.test", { modelId = msg.test_model }, "pr-test") }
+		elseif msg.msg == "detect-models" then
 			state.detecting = true
-			return state, { rpc("models.detect_supported", {}, "pr-detected") }
-		elseif msg == "hf-search" or (type(msg) == "table" and msg.msg == "hf-search") then
+			return state, { rpc(state, "models.detect_supported", {}, "pr-detected") }
+		elseif msg.msg == "hf-search" then
 			if state.hf_query ~= "" then
 				state.hf_searching = true
-				return state, { rpc("providers.local.search_hf", { query = state.hf_query }, "pr-hf") }
+				return state, { rpc(state, "providers.local.search_hf", { query = state.hf_query }, "pr-hf") }
 			end
-		elseif type(msg) == "table" and msg.reply == "pr-avail" then
+		elseif msg.reply == "pr-avail" then
 			state.loading = false
 			if msg.ok and type(msg.data) == "table" then
 				state.providers = msg.data.providers or msg.data
 			elseif not msg.ok then
 				state.error = msg.error or "Failed to load providers"
 			end
-		elseif type(msg) == "table" and msg.reply == "pr-models" then
+		elseif msg.reply == "pr-models" then
 			if msg.ok and type(msg.data) == "table" then
 				state.models = msg.data.models or msg.data
 			end
-		elseif type(msg) == "table" and msg.reply == "pr-local-status" then
+		elseif msg.reply == "pr-local-status" then
 			if msg.ok then
 				state.local_status = msg.data
 			end
-		elseif type(msg) == "table" and msg.reply == "pr-local-models" then
+		elseif msg.reply == "pr-local-models" then
 			if msg.ok and type(msg.data) == "table" then
 				state.local_models = msg.data.models or msg.data
 			end
-		elseif type(msg) == "table" and msg.reply == "pr-saved" then
+		elseif msg.reply == "pr-saved" then
 			state.saving = false
 			if msg.ok then
-				state.config_provider = nil
-				state.show_custom = false
-				state.form_api_key = ""
+				clear_form(state)
 				state.notice = "Provider configuration saved"
 				return state, reload_catalog(state)
 			else
 				state.error = msg.error or "Failed to save provider"
 			end
-		elseif type(msg) == "table" and msg.reply == "pr-oauth" then
+		elseif msg.reply == "pr-oauth" then
 			if msg.ok and type(msg.data) == "table" then
 				if msg.data.alreadyAuthenticated then
 					state.notice = "Already signed in"
@@ -234,13 +282,13 @@ return mod {
 			else
 				state.error = msg.error or "Could not start OAuth"
 			end
-		elseif type(msg) == "table" and msg.reply == "pr-test" then
+		elseif msg.reply == "pr-test" then
 			if msg.ok then
 				state.notice = "Model test succeeded"
 			else
 				state.error = msg.error or "Model test failed"
 			end
-		elseif type(msg) == "table" and msg.reply == "pr-detected" then
+		elseif msg.reply == "pr-detected" then
 			state.detecting = false
 			if msg.ok then
 				state.notice = "Model detection completed"
@@ -248,14 +296,14 @@ return mod {
 			else
 				state.error = msg.error or "Detection failed"
 			end
-		elseif type(msg) == "table" and msg.reply == "pr-hf" then
+		elseif msg.reply == "pr-hf" then
 			state.hf_searching = false
 			if msg.ok and type(msg.data) == "table" then
 				state.hf_results = msg.data.models or msg.data.results or msg.data
 			else
 				state.error = msg.error or "HuggingFace search failed"
 			end
-		elseif type(msg) == "table" and msg.reply == "pr-mutated" then
+		elseif msg.reply == "pr-mutated" then
 			if msg.ok then
 				state.notice = "Updated providers & models"
 				return state, reload_catalog(state)
@@ -277,6 +325,13 @@ return mod {
 			}
 		end
 
+		local function action(value: any): any
+			local message = if type(value) == "string" then { msg = value } else value
+			message.server_id = state.server_id
+			message.generation = state.generation
+			message.editor = state.editor
+			return message
+		end
 		local provider_cards: { any } = {}
 		for _, p in state.providers do
 			local name = p.name or p.id or ""
@@ -305,9 +360,9 @@ return mod {
 					},
 					p.defaultBaseUrl and ui.text { p.defaultBaseUrl, size = "small", tone = "muted", truncate = true },
 				},
-				auth_type == "oauth" and ui.button { "Sign in (OAuth)", icon = "external-link", small = true, variant = "outline", msg = { start_oauth = name } },
-				ui.button { if configured then "Update Key" else "Configure", small = true, variant = if configured then "outline" else "primary", msg = { open_config = name } },
-				configured and ui.button { icon = "trash-2", small = true, variant = "ghost", tooltip = "Remove credentials", msg = { remove_key = name } },
+				auth_type == "oauth" and ui.button { "Sign in (OAuth)", icon = "external-link", small = true, variant = "outline", msg = action({ start_oauth = name }) },
+				ui.button { if configured then "Update Key" else "Configure", small = true, variant = if configured then "outline" else "primary", msg = action({ open_config = name }) },
+				configured and ui.button { icon = "trash-2", small = true, variant = "ghost", tooltip = "Remove credentials", msg = action({ remove_key = name }) },
 			})
 		end
 
@@ -338,8 +393,8 @@ return mod {
 						},
 						ui.text { id, size = "small", tone = "muted" },
 					},
-					ui.button { "Test", small = true, variant = "ghost", msg = { test_model = id } },
-					ui.button { if disabled then "Enable" else "Disable", small = true, variant = if disabled then "primary" else "outline", msg = { toggle_model = id, disabled = disabled } },
+					ui.button { "Test", small = true, variant = "ghost", msg = action({ test_model = id }) },
+					ui.button { if disabled then "Enable" else "Disable", small = true, variant = if disabled then "primary" else "outline", msg = action({ toggle_model = id, disabled = disabled }) },
 				})
 			end
 		end
@@ -388,37 +443,37 @@ return mod {
 					ui.text { "LLMs & Models", size = "title", weight = "semibold" },
 					ui.text { "Manage API keys, OAuth providers, custom endpoints, model catalog, and local models.", size = "small", tone = "muted" },
 				},
-				ui.button { "Custom Provider", icon = "plus", variant = "outline", msg = "toggle-custom" },
+				ui.button { "Custom Provider", icon = "plus", variant = "outline", msg = action("toggle-custom") },
 				ui.button {
 					if state.detecting then "Detecting…" else "Detect Models",
 					icon = "sparkles",
 					variant = "outline",
 					disabled = state.detecting,
-					msg = "detect-models",
+					msg = action("detect-models"),
 				},
-				ui.button { icon = "rotate-cw", variant = "outline", tooltip = "Refresh", msg = "load" },
+				ui.button { icon = "rotate-cw", variant = "outline", tooltip = "Refresh", msg = action("load") },
 			},
 			ui.row {
 				gap = "small",
-				ui.button { `Providers ({#state.providers})`, small = true, variant = if state.tab == "providers" then "primary" else "outline", msg = { tab = "providers" } },
-				ui.button { `Models ({#state.models})`, small = true, variant = if state.tab == "models" then "primary" else "outline", msg = { tab = "models" } },
-				ui.button { `Local Models ({#state.local_models})`, small = true, variant = if state.tab == "local" then "primary" else "outline", msg = { tab = "local" } },
+				ui.button { `Providers ({#state.providers})`, small = true, variant = if state.tab == "providers" then "primary" else "outline", msg = action({ tab = "providers" }) },
+				ui.button { `Models ({#state.models})`, small = true, variant = if state.tab == "models" then "primary" else "outline", msg = action({ tab = "models" }) },
+				ui.button { `Local Models ({#state.local_models})`, small = true, variant = if state.tab == "local" then "primary" else "outline", msg = action({ tab = "local" }) },
 			},
 			state.notice and ui.row { class = "notice-ok", ui.text { state.notice, size = "small" } },
 			state.error and ui.row { class = "error-box", ui.text { state.error, size = "small", wrap = true } },
 			state.config_provider and ui.column {
 				class = "page-form",
 				ui.text { `Configure Provider: {state.config_provider}`, weight = "semibold" },
-				secret_field { id = "pr-key", value = state.form_api_key, placeholder = "API key (stored securely in provider_keys.json)", change = "form-key" },
+				ui.input { secret = true, disabled = state.saving, value = if state.form_api_key == "" then "" else nil, placeholder = "API key (stored securely in provider_keys.json)", change = action("form-key") },
 				ui.row {
 					gap = "small",
-					ui.input { id = "pr-url", value = state.form_base_url, placeholder = "Base URL override (optional)", change = "form-url", grow = true },
-					ui.input { id = "pr-model", value = state.form_model, placeholder = "Default model (optional)", change = "form-model", width = 220 },
+					ui.input { id = "pr-url", value = state.form_base_url, placeholder = "Base URL override (optional)", change = action("form-url"), grow = true },
+					ui.input { id = "pr-model", value = state.form_model, placeholder = "Default model (optional)", change = action("form-model"), width = 220 },
 				},
 				ui.row {
 					gap = "small",
-					ui.button { if state.saving then "Saving…" else "Save Key", icon = "check", variant = "primary", disabled = state.saving, msg = "save-key" },
-					ui.button { "Cancel", variant = "outline", msg = "close-config" },
+					ui.button { if state.saving then "Saving…" else "Save Key", icon = "check", variant = "primary", disabled = state.saving, msg = action("save-key") },
+					ui.button { "Cancel", variant = "outline", msg = action("close-config") },
 				},
 			},
 			state.show_custom and ui.column {
@@ -426,24 +481,24 @@ return mod {
 				ui.text { "Add Custom OpenAI-Compatible Provider", weight = "semibold" },
 				ui.row {
 					gap = "small",
-					ui.input { id = "pr-cname", value = state.custom_name, placeholder = "Provider name (e.g. my-vllm)", change = "custom-name", width = 200 },
-					ui.input { id = "pr-curl", value = state.custom_url, placeholder = "https://api.example.com/v1", change = "custom-url", grow = true },
+					ui.input { id = "pr-cname", value = state.custom_name, placeholder = "Provider name (e.g. my-vllm)", change = action("custom-name"), width = 200 },
+					ui.input { id = "pr-curl", value = state.custom_url, placeholder = "https://api.example.com/v1", change = action("custom-url"), grow = true },
 				},
 				ui.row {
 					gap = "small",
-					secret_field { id = "pr-ckey", value = state.custom_key, placeholder = "API key (optional)", change = "custom-key" },
-					ui.input { id = "pr-cmodel", value = state.custom_model, placeholder = "Default model ID", change = "custom-model", width = 220 },
+					ui.input { secret = true, disabled = state.saving, value = if state.custom_key == "" then "" else nil, placeholder = "API key (optional)", change = action("custom-key") },
+					ui.input { id = "pr-cmodel", value = state.custom_model, placeholder = "Default model ID", change = action("custom-model"), width = 220 },
 				},
 				ui.row {
 					gap = "small",
-					ui.button { if state.saving then "Adding…" else "Add Provider", icon = "plus", variant = "primary", disabled = state.saving, msg = "save-custom" },
-					ui.button { "Cancel", variant = "outline", msg = "toggle-custom" },
+					ui.button { if state.saving then "Adding…" else "Add Provider", icon = "plus", variant = "primary", disabled = state.saving, msg = action("save-custom") },
+					ui.button { "Cancel", variant = "outline", msg = action("toggle-custom") },
 				},
 			},
 			state.tab == "providers" and (#provider_cards > 0 and ui.column { gap = "small", table.unpack(provider_cards) } or ui.text { if state.loading then "Loading providers…" else "No providers available.", size = "small", tone = "muted" }),
 			state.tab == "models" and ui.column {
 				gap = "small",
-				ui.input { id = "pr-mfilter", value = state.model_filter, placeholder = "Filter models by name or provider…", change = "model-filter" },
+				ui.input { id = "pr-mfilter", value = state.model_filter, placeholder = "Filter models by name or provider…", change = action("model-filter") },
 				#model_cards > 0 and ui.column { gap = "small", table.unpack(model_cards) }
 					or ui.text { "No matching models.", size = "small", tone = "muted" },
 			},
@@ -451,8 +506,8 @@ return mod {
 				gap = "normal",
 				ui.row {
 					gap = "small",
-					ui.input { id = "pr-hf-q", value = state.hf_query, placeholder = "Search HuggingFace GGUF models…", change = "hf-query", submit = "hf-search", grow = true },
-					ui.button { if state.hf_searching then "Searching…" else "Search HF", icon = "search", variant = "primary", disabled = state.hf_searching, msg = "hf-search" },
+					ui.input { id = "pr-hf-q", value = state.hf_query, placeholder = "Search HuggingFace GGUF models…", change = action("hf-query"), submit = action("hf-search"), grow = true },
+					ui.button { if state.hf_searching then "Searching…" else "Search HF", icon = "search", variant = "primary", disabled = state.hf_searching, msg = action("hf-search") },
 				},
 				#hf_cards > 0 and ui.column { gap = "small", ui.text { "HuggingFace Results", weight = "semibold" }, table.unpack(hf_cards) },
 				#local_cards > 0 and ui.column { gap = "small", ui.text { "Local Models", weight = "semibold" }, table.unpack(local_cards) }

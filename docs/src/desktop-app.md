@@ -108,7 +108,9 @@ offline, choose **Use this Mac** to start it again.
 
 When the local service has no models, choose **Set up a model** in chat to
 open **Settings → LLMs & Models**. Configure a provider or a local model and
-return to chat. You can come back to this step after relaunching the app.
+return to chat. Saving a provider refreshes the model picker automatically.
+The key field clears on submission, cancellation or a server change. If a
+save fails, re-enter the key before trying again.
 
 To use another machine instead, choose **Connect to Remote Server** to open
 **Servers** (`⌘⇧S`) without installing a local service.
