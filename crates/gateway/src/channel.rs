@@ -8,7 +8,7 @@ use {
 
 use {
     moltis_channels::{
-        ChannelOutbound, ChannelType,
+        ChannelOutbound, ChannelType, Error as ChannelError,
         message_log::MessageLog,
         plugin::ChannelHealthSnapshot,
         registry::ChannelRegistry,
@@ -307,27 +307,16 @@ impl ChannelService for LiveChannelService {
             "adding channel account"
         );
         self.registry
-            .start_account(channel_type.as_str(), account_id, config.clone())
-            .await
-            .map_err(|e| {
-                error!(error = %e, account_id, channel_type = channel_type.as_str(), "failed to start account");
-                e.to_string()
-            })?;
-
-        let now = unix_now();
-        if let Err(e) = self
-            .store
-            .upsert(StoredChannel {
-                account_id: account_id.to_string(),
-                channel_type: channel_type.to_string(),
-                config,
-                created_at: now,
-                updated_at: now,
+            .replace_account(channel_type, account_id, self.store.as_ref(), |existing| {
+                if existing.is_some() {
+                    return Err(ChannelError::invalid_input(
+                        "account already exists; edit it instead",
+                    ));
+                }
+                Ok(config)
             })
             .await
-        {
-            warn!(error = %e, account_id, "failed to persist channel");
-        }
+            .map_err(ServiceError::message)?;
 
         Ok(serde_json::json!({
             "added": account_id,
@@ -351,16 +340,9 @@ impl ChannelService for LiveChannelService {
             "removing channel account"
         );
         self.registry
-            .stop_account(channel_type.as_str(), account_id)
+            .remove_account(channel_type, account_id, self.store.as_ref())
             .await
-            .map_err(|e| {
-                error!(error = %e, account_id, channel_type = channel_type.as_str(), "failed to stop account");
-                e.to_string()
-            })?;
-
-        if let Err(e) = self.store.delete(channel_type.as_str(), account_id).await {
-            warn!(error = %e, account_id, "failed to delete channel from store");
-        }
+            .map_err(ServiceError::message)?;
 
         Ok(serde_json::json!({
             "removed": account_id,
@@ -391,77 +373,23 @@ impl ChannelService for LiveChannelService {
             "updating channel account"
         );
         let ct = channel_type.as_str();
-        if channel_type != ChannelType::Whatsapp {
-            self.registry
-                .replace_account(channel_type, account_id, self.store.as_ref(), |existing| {
-                    merge_channel_config(existing, config)
-                })
+        let mut result = serde_json::json!({"updated": account_id, "type": ct});
+        let edit = |existing| Ok(merge_channel_config(existing, config));
+        if channel_type == ChannelType::Whatsapp {
+            // WhatsApp holds a persistent sled lock. Update its policy in place.
+            let live = self
+                .registry
+                .update_account_config(channel_type, account_id, self.store.as_ref(), edit)
                 .await
                 .map_err(ServiceError::message)?;
-            return Ok(serde_json::json!({"updated": account_id, "type": ct}));
-        }
-
-        let existing = self
-            .store
-            .get(ct, account_id)
-            .await
-            .map_err(|e| e.to_string())?;
-        let created_at = existing
-            .as_ref()
-            .map(|stored| stored.created_at)
-            .unwrap_or_else(unix_now);
-        let config = merge_channel_config(existing.map(|stored| stored.config), config);
-
-        let mut live_update_warning = None;
-        // WhatsApp keeps a persistent sled DB lock while running; for
-        // policy/config-only changes, apply hot updates in-place to
-        // avoid stop/start lock races.
-        //
-        // Only suppress UnknownAccount (account not running) — config
-        // validation errors (SerdeJson, InvalidInput) must fail the
-        // request so we don't persist bad config to the store.
-        match self
-            .registry
-            .update_account_config(channel_type, account_id, config.clone())
-            .await
-        {
-            Ok(()) => {},
-            Err(moltis_channels::Error::UnknownAccount { .. }) => {
-                warn!(
-                    account_id,
-                    channel_type = ct,
-                    "WhatsApp account not running; config will apply on next start"
-                );
-                live_update_warning =
-                    Some("config saved to store but live session was not updated");
-            },
-            Err(e) => {
-                error!(error = %e, account_id, channel_type = ct, "invalid config");
-                return Err(e.to_string().into());
-            },
-        }
-
-        let now = unix_now();
-        if let Err(e) = self
-            .store
-            .upsert(StoredChannel {
-                account_id: account_id.to_string(),
-                channel_type: channel_type.to_string(),
-                config,
-                created_at,
-                updated_at: now,
-            })
-            .await
-        {
-            warn!(error = %e, account_id, "failed to persist channel update");
-        }
-
-        let mut result = serde_json::json!({
-            "updated": account_id,
-            "type": channel_type.to_string()
-        });
-        if let Some(warning) = live_update_warning {
-            result["warning"] = Value::String(warning.to_string());
+            if !live {
+                result["warning"] = "config saved to store but live session was not updated".into();
+            }
+        } else {
+            self.registry
+                .replace_account(channel_type, account_id, self.store.as_ref(), edit)
+                .await
+                .map_err(ServiceError::message)?;
         }
         Ok(result)
     }
@@ -676,85 +604,50 @@ impl ChannelService for LiveChannelService {
             .resolve_channel_type(&params, account_id, ChannelType::Telegram)
             .await?;
 
-        let stored = self
-            .store
-            .get(channel_type.as_str(), account_id)
-            .await
-            .map_err(ServiceError::message)?
-            .ok_or_else(|| {
-                format!(
-                    "channel '{}' ({}) not found in store",
-                    account_id,
-                    channel_type.as_str()
-                )
-            })?;
-
-        let mut config = stored.config.clone();
-        let allowlist_key = sender_allowlist_key(channel_type);
-        let allowlist = config
-            .as_object_mut()
-            .ok_or_else(|| "config is not an object".to_string())?
-            .entry(allowlist_key)
-            .or_insert_with(|| serde_json::json!([]));
-        let arr = allowlist
-            .as_array_mut()
-            .ok_or_else(|| format!("{allowlist_key} is not an array"))?;
-
-        let id_lower = identifier.to_lowercase();
-        if !arr
-            .iter()
-            .any(|v| v.as_str().is_some_and(|s| s.to_lowercase() == id_lower))
-        {
-            arr.push(serde_json::json!(identifier));
-        }
-        if let Some(obj) = config.as_object_mut() {
-            obj.insert("dm_policy".into(), serde_json::json!("allowlist"));
-        }
-
-        // Operator entries must be the exact platform sender ID. `identifier`
-        // may be a username (allowlists match those), which would be accepted
-        // here and then never match at authorization time — privilege that
-        // silently does nothing is worse than an error.
         let role = parse_approval_role(&params);
-        if role == ApprovalRole::Operator {
-            let peer_id = params
-                .get("peer_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|peer_id| !peer_id.is_empty())
-                .ok_or_else(|| {
-                    "approving as operator requires 'peer_id' (the exact platform sender ID)"
-                        .to_string()
-                })?;
-            grant_operator(&mut config, peer_id)?;
+        let operator =
+            if role == ApprovalRole::Operator {
+                Some(params.get("peer_id").and_then(Value::as_str).map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or("approving as operator requires 'peer_id' (the exact platform sender ID)")?)
+            } else {
+                None
+            };
+        self.registry
+            .update_account_config(channel_type, account_id, self.store.as_ref(), |stored| {
+                let mut config = stored.ok_or_else(|| ChannelError::unknown_account(account_id))?;
+                let obj = config
+                    .as_object_mut()
+                    .ok_or_else(|| ChannelError::invalid_input("config is not an object"))?;
+                let key = sender_allowlist_key(channel_type);
+                let allowlist = obj
+                    .entry(key)
+                    .or_insert_with(|| serde_json::json!([]))
+                    .as_array_mut()
+                    .ok_or_else(|| ChannelError::invalid_input(format!("{key} is not an array")))?;
+                let id_lower = identifier.to_lowercase();
+                if !allowlist
+                    .iter()
+                    .any(|v| v.as_str().is_some_and(|s| s.to_lowercase() == id_lower))
+                {
+                    allowlist.push(serde_json::json!(identifier));
+                }
+                obj.insert("dm_policy".into(), serde_json::json!("allowlist"));
+                // Operators must be bound to the exact platform ID, never a username.
+                if let Some(peer_id) = operator {
+                    grant_operator(&mut config, peer_id).map_err(ChannelError::invalid_input)?;
+                }
+                Ok(config)
+            })
+            .await
+            .map_err(ServiceError::message)?;
+        if let Some(peer_id) = operator {
             warn!(
                 account_id,
                 peer_id,
                 channel_type = channel_type.as_str(),
                 "sender granted operator privilege (host command access)"
             );
-        }
-
-        if let Err(e) = self
-            .store
-            .upsert(StoredChannel {
-                account_id: account_id.to_string(),
-                channel_type: channel_type.to_string(),
-                config: config.clone(),
-                created_at: stored.created_at,
-                updated_at: unix_now(),
-            })
-            .await
-        {
-            warn!(error = %e, account_id, "failed to persist sender approval");
-        }
-
-        if let Err(e) = self
-            .registry
-            .update_account_config(channel_type, account_id, config)
-            .await
-        {
-            warn!(error = %e, account_id, channel_type = channel_type.as_str(), "failed to hot-update config");
         }
 
         info!(
@@ -783,51 +676,21 @@ impl ChannelService for LiveChannelService {
             .resolve_channel_type(&params, account_id, ChannelType::Telegram)
             .await?;
 
-        let stored = self
-            .store
-            .get(channel_type.as_str(), account_id)
-            .await
-            .map_err(ServiceError::message)?
-            .ok_or_else(|| {
-                format!(
-                    "channel '{}' ({}) not found in store",
-                    account_id,
-                    channel_type.as_str()
-                )
-            })?;
-
-        let mut config = stored.config.clone();
-        let allowlist_key = sender_allowlist_key(channel_type);
-        if let Some(arr) = config
-            .as_object_mut()
-            .and_then(|o| o.get_mut(allowlist_key))
-            .and_then(|v| v.as_array_mut())
-        {
-            let id_lower = identifier.to_lowercase();
-            arr.retain(|v| v.as_str().is_none_or(|s| s.to_lowercase() != id_lower));
-        }
-
-        if let Err(e) = self
-            .store
-            .upsert(StoredChannel {
-                account_id: account_id.to_string(),
-                channel_type: channel_type.to_string(),
-                config: config.clone(),
-                created_at: stored.created_at,
-                updated_at: unix_now(),
+        self.registry
+            .update_account_config(channel_type, account_id, self.store.as_ref(), |stored| {
+                let mut config = stored.ok_or_else(|| ChannelError::unknown_account(account_id))?;
+                let key = sender_allowlist_key(channel_type);
+                if let Some(value) = config.get_mut(key) {
+                    let arr = value.as_array_mut().ok_or_else(|| {
+                        ChannelError::invalid_input(format!("{key} is not an array"))
+                    })?;
+                    let id_lower = identifier.to_lowercase();
+                    arr.retain(|v| v.as_str().is_none_or(|s| s.to_lowercase() != id_lower));
+                }
+                Ok(config)
             })
             .await
-        {
-            warn!(error = %e, account_id, "failed to persist sender denial");
-        }
-
-        if let Err(e) = self
-            .registry
-            .update_account_config(channel_type, account_id, config)
-            .await
-        {
-            warn!(error = %e, account_id, channel_type = channel_type.as_str(), "failed to hot-update config");
-        }
+            .map_err(ServiceError::message)?;
 
         info!(
             account_id,

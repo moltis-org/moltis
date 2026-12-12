@@ -117,7 +117,7 @@ impl ChannelRegistry {
         channel_type: ChannelType,
         account_id: &str,
         store: &dyn ChannelStore,
-        edit: impl FnOnce(Option<serde_json::Value>) -> serde_json::Value + Send,
+        edit: impl FnOnce(Option<serde_json::Value>) -> Result<serde_json::Value> + Send,
     ) -> Result<()> {
         let ct = channel_type.as_str();
         let plugin = self
@@ -126,7 +126,7 @@ impl ChannelRegistry {
         let mut plugin = plugin.write().await;
         self.check_binding(ct, account_id)?;
         let stored = store.get(ct, account_id).await?;
-        let config = edit(stored.as_ref().map(|row| row.config.clone()));
+        let config = edit(stored.as_ref().map(|row| row.config.clone()))?;
         plugin.validate_account_config(&config)?;
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let created_at = stored.as_ref().map_or(now, |row| row.created_at);
@@ -208,6 +208,27 @@ impl ChannelRegistry {
     /// Stop an account and remove it from the index.
     #[instrument(skip(self), fields(channel_type, account_id))]
     pub async fn stop_account(&self, channel_type: &str, account_id: &str) -> Result<()> {
+        self.stop(channel_type, account_id, None).await
+    }
+
+    /// Keep the lifecycle lock through deletion. Otherwise a concurrent sender
+    /// edit can write the old credentials back after removal.
+    pub async fn remove_account(
+        &self,
+        channel_type: ChannelType,
+        account_id: &str,
+        store: &dyn ChannelStore,
+    ) -> Result<()> {
+        self.stop(channel_type.as_str(), account_id, Some(store))
+            .await
+    }
+
+    async fn stop(
+        &self,
+        channel_type: &str,
+        account_id: &str,
+        store: Option<&dyn ChannelStore>,
+    ) -> Result<()> {
         let plugin = self
             .plugins
             .get(channel_type)
@@ -216,6 +237,16 @@ impl ChannelRegistry {
         let mut p = plugin.write().await;
         p.stop_account(account_id).await?;
         self.remove_binding(channel_type, account_id);
+        if let Some(store) = store {
+            store
+                .delete(channel_type, account_id)
+                .await
+                .map_err(|error| {
+                    Error::unavailable(format!(
+                        "channel stopped but saved configuration could not be removed: {error}"
+                    ))
+                })?;
+        }
         Ok(())
     }
 
@@ -390,27 +421,61 @@ impl ChannelRegistry {
         plugin.read().await.shared_thread_context().is_some()
     }
 
-    /// Hot updates must target the same channel as the stored configuration.
+    /// Serialize access changes with restarts so a stale sender edit cannot
+    /// overwrite a rotated credential. Never grant access before the store
+    /// accepts the change. Returns false for a stored, inactive account.
     pub async fn update_account_config(
         &self,
         channel_type: ChannelType,
         account_id: &str,
-        config: serde_json::Value,
-    ) -> Result<()> {
-        let registered = self
+        store: &dyn ChannelStore,
+        edit: impl FnOnce(Option<serde_json::Value>) -> Result<serde_json::Value> + Send,
+    ) -> Result<bool> {
+        let ct = channel_type.as_str();
+        let plugin = match self.get(ct) {
+            Some(lock) => Some(lock.write().await),
+            None => None,
+        };
+        if self
             .resolve_channel_type(account_id)
-            .ok_or_else(|| Error::unknown_account(account_id))?;
-        if registered != channel_type.as_str() {
+            .is_some_and(|registered| registered != ct)
+        {
             return Err(Error::invalid_input(
                 "account belongs to a different channel",
             ));
         }
-        let plugin = self
-            .plugins
-            .get(&registered)
-            .ok_or_else(|| Error::invalid_input(format!("unknown channel type: {registered}")))?;
-        let p = plugin.read().await;
-        p.update_account_config(account_id, config).await
+        let previous = store.get(ct, account_id).await?;
+        let config = edit(previous.as_ref().map(|row| row.config.clone()))?;
+        let live = plugin.as_deref().filter(|p| p.has_account(account_id));
+        if let Some(p) = live {
+            p.validate_account_config(&config)?;
+        }
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        store
+            .upsert(StoredChannel {
+                account_id: account_id.to_owned(),
+                channel_type: ct.to_owned(),
+                config: config.clone(),
+                created_at: previous.as_ref().map_or(now, |row| row.created_at),
+                updated_at: now,
+            })
+            .await?;
+        let Some(p) = live else {
+            return Ok(false);
+        };
+        if let Err(error) = p.update_account_config(account_id, config).await {
+            let rollback = match previous {
+                Some(row) => store.upsert(row).await,
+                None => store.delete(ct, account_id).await,
+            };
+            if let Err(restore) = rollback {
+                return Err(Error::unavailable(format!(
+                    "live channel update failed ({error}); storage rollback failed: {restore}"
+                )));
+            }
+            return Err(error);
+        }
+        Ok(true)
     }
 
     /// Retry deferred account setup for a running account.

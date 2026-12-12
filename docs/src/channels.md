@@ -76,6 +76,12 @@ account from its saved configuration if startup or saving fails. If recovery
 also fails, the error reports both failures. Check the saved credentials and
 channel status before trying again.
 
+Use **Edit** to change a saved account. Adding a duplicate account ID for the
+same channel leaves its credentials unchanged. Sender approvals and revocations
+take effect only after the gateway saves the change. If the gateway stops an
+account but cannot delete its saved configuration, retry removal before
+restarting the gateway to prevent the account from starting again.
+
 The channel picker itself is controlled by `[channels].offered` in
 `moltis.toml`. If you edit that list by hand, reload the page so the web UI
 re-reads the current picker options.

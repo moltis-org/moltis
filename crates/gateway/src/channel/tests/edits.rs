@@ -212,6 +212,133 @@ async fn failed_save_restores_only_previously_live_accounts() -> anyhow::Result<
 }
 
 #[tokio::test]
+async fn failed_sender_writes_preserve_live_access_and_credentials() -> anyhow::Result<()> {
+    let f = Fixture::new().await?;
+    f.reject_writes().await?;
+    let denied = f
+        .service
+        .sender_deny(json!({
+            "type": "msteams", "account_id": "target", "identifier": "peer"
+        }))
+        .await;
+    let approved = f
+        .service
+        .sender_approve(json!({
+            "type": "msteams", "account_id": "other", "identifier": "peer",
+            "role": "operator", "peer_id": "peer"
+        }))
+        .await;
+    f.check("target", &f.password, false).await?;
+    for result in [denied, approved] {
+        let err = result.expect_err("refused write");
+        assert!(err.to_string().contains("edit rejected by SQLite"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_add_leaves_no_live_or_stored_account() -> anyhow::Result<()> {
+    let f = Fixture::new().await?;
+    f.reject_writes().await?;
+    let result = f
+        .service
+        .add(json!({
+            "type": "msteams", "account_id": "unsaved",
+            "config": {"app_id": "unsaved", "app_password": f.password}
+        }))
+        .await;
+    assert!(result.is_err());
+    assert!(f.registry.resolve_channel_type("unsaved").is_none());
+    assert!(!f.teams.read().await.has_account("unsaved"));
+    assert!(f.store.get("msteams", "unsaved").await?.is_none());
+    f.check("target", &f.password, false).await
+}
+
+#[tokio::test]
+async fn duplicate_add_cannot_replace_a_saved_password() -> anyhow::Result<()> {
+    let f = Fixture::new().await?;
+    let result = f
+        .service
+        .add(json!({
+            "type": "msteams", "account_id": "target",
+            "config": {"app_id": "replacement", "app_password": f.other}
+        }))
+        .await;
+    assert!(result.is_err());
+    f.check("target", &f.password, false).await
+}
+
+#[tokio::test]
+async fn offline_sender_edit_preserves_credentials_without_starting_the_account()
+-> anyhow::Result<()> {
+    let f = Fixture::new().await?;
+    f.registry.stop_account("msteams", "target").await?;
+    f.service
+        .sender_deny(json!({
+            "type": "msteams", "account_id": "target", "identifier": "peer"
+        }))
+        .await?;
+    let saved = f.store.get("msteams", "target").await?.expect("stored");
+    assert!(saved.config["app_password"] == f.password);
+    assert_eq!(saved.config["allowlist"], json!([]));
+    assert!(!f.teams.read().await.has_account("target"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_delete_does_not_report_removal_of_stored_credentials() -> anyhow::Result<()> {
+    let f = Fixture::new().await?;
+    sqlx::query(
+        "CREATE TRIGGER reject_delete BEFORE DELETE ON channels
+         BEGIN SELECT RAISE(ABORT, 'delete refused by SQLite'); END",
+    )
+    .execute(&f.pool)
+    .await?;
+    let result = f
+        .service
+        .remove(json!({"type":"msteams","account_id":"target"}))
+        .await;
+    let err = result.expect_err("delete failed");
+    assert!(
+        err.to_string()
+            .contains("saved configuration could not be removed")
+    );
+    assert!(!err.to_string().contains(&f.password));
+    assert!(f.store.get("msteams", "target").await?.is_some());
+    assert!(f.teams.read().await.has_account("other"));
+    sqlx::query("DROP TRIGGER reject_delete")
+        .execute(&f.pool)
+        .await?;
+    f.service
+        .remove(json!({"type":"msteams","account_id":"target"}))
+        .await?;
+    assert!(f.store.get("msteams", "target").await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn sender_change_during_rotation_preserves_both_updates() -> anyhow::Result<()> {
+    let f = Fixture::new().await?;
+    let replacement = uuid::Uuid::new_v4().to_string();
+    let (update, denial) = tokio::join!(
+        f.service.update(edit("rotated", &replacement)),
+        f.service
+            .sender_deny(json!({"type":"msteams","account_id":"target","identifier":"peer"}))
+    );
+    update?;
+    denial?;
+    let saved = f.store.get("msteams", "target").await?.expect("stored");
+    assert!(saved.config["app_password"] == replacement);
+    assert_eq!(saved.config["allowlist"], json!([]));
+    let live = f
+        .service
+        .senders_list(json!({"account_id":"target"}))
+        .await?;
+    assert_eq!(live["senders"][0]["allowed"], false);
+    Ok(())
+}
+
+#[tokio::test]
 async fn failed_restore_reports_both_errors_and_clears_route() -> anyhow::Result<()> {
     let f = Fixture::new().await?;
     // The running account predates a damaged row. The replacement is valid
