@@ -27,7 +27,9 @@ struct SessionCommand: Codable {
 final class GuestSession {
     let id: String
     let managed: Bool
-    private let candidate: GuestCandidate
+    private let root: URL
+    private let memory: UInt64
+    var request: GuestRequest { GuestRequest(sessionID: id, requiresMac: true, requiredCapabilities: []) }
     private let store: GuestLeaseStore
     private(set) var lease: GuestLease?
     private(set) var owner = ControlOwner.agent
@@ -37,7 +39,8 @@ final class GuestSession {
         let env = ProcessInfo.processInfo.environment
         managed = env["MOLTIS_GUEST_SESSION"] != nil
         id = env["MOLTIS_GUEST_SESSION"] ?? root.path
-        candidate = GuestCandidate(guestID: root.path, os: .macOS, capabilities: [], memoryBytes: memory)
+        self.root = root
+        self.memory = memory
         let defaultData = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".moltis")
         let data = env["MOLTIS_GUEST_DATA_DIR"].map { URL(fileURLWithPath: $0) } ?? defaultData
         let headroom = UInt64(env["MOLTIS_GUEST_HEADROOM_MIB"] ?? "2048")
@@ -47,8 +50,13 @@ final class GuestSession {
         store = try GuestLeaseStore(directory: data.appendingPathComponent("guest-capacity"), headroomBytes: headroom << 20)
     }
 
-    func reserve() throws {
-        let request = GuestRequest(sessionID: id, requiresMac: true, requiredCapabilities: [])
+    func readiness(for operation: GuestOperation) throws -> GuestDiskReadiness {
+        try store.preflight(operation.plan(root: root))
+    }
+
+    func reserve(_ operation: GuestOperation) throws {
+        let candidate = GuestCandidate(guestID: root.path, os: .macOS, capabilities: [],
+                                       memoryBytes: memory, disk: try operation.plan(root: root))
         lease = try store.reserve(request, candidates: [candidate]) { running in
             // Apple launches an XPC process per VZ VM. As in Sheprd, count
             // all such processes conservatively when the guest OS is unknown.

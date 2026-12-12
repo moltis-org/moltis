@@ -201,9 +201,21 @@ async fn control(
         input: None,
     };
     if matches!(action, Action::Status) && supervisor_absent(&dir).await? {
-        return Ok(
-            json!({"phase":"stopped", "installed":tokio::fs::try_exists(dir.join("guest")).await?}),
-        );
+        let probe = stopped_status(helper, data, &dir, session).await;
+        // A concurrent launch may have taken ownership during IPSW validation.
+        // In that case only the running supervisor can report current state.
+        if supervisor_absent(&dir).await? {
+            return Ok(match probe {
+                Ok(status) => status,
+                Err(_) => json!({
+                    "phase":"stopped",
+                    "installed":tokio::fs::try_exists(dir.join("guest")).await?,
+                    "restoreReady":false,
+                    "waitReason":"diskCapacityUnknown",
+                    "requestError":"The signed virtual Mac helper could not verify installation prerequisites."
+                }),
+            });
+        }
     }
     verify_helper(helper).await?;
     if matches!(action, Action::Install | Action::Boot)
@@ -238,21 +250,54 @@ async fn verify_helper(helper: &Path) -> Result<()> {
     Ok(())
 }
 
+enum Mode {
+    Preflight,
+    Serve,
+}
+
+// The gateway selects all paths, the lease store and the resource profile.
+// No client-supplied restore URL, disk estimate or readiness flag is accepted.
+fn profile_command(mode: Mode, helper: &Path, data: &Path, dir: &Path, session: &str) -> Command {
+    let mut command = Command::new(helper);
+    command
+        .arg(match mode {
+            Mode::Preflight => "preflight",
+            Mode::Serve => "serve",
+        })
+        .arg(dir)
+        .args(["4", "8192", "64"])
+        .arg(data.join("virtual-mac").join("restore.ipsw"))
+        .env_clear()
+        .env("MOLTIS_GUEST_SESSION", session)
+        .env("MOLTIS_GUEST_DATA_DIR", data)
+        .stdin(Stdio::null());
+    command
+}
+
+async fn stopped_status(helper: &Path, data: &Path, dir: &Path, session: &str) -> Result<Value> {
+    verify_helper(helper).await?;
+    let mut command = profile_command(Mode::Preflight, helper, data, dir, session);
+    let output =
+        time::timeout(Duration::from_secs(15), command.kill_on_drop(true).output()).await??;
+    ensure!(output.status.success(), "Virtual Mac preflight failed");
+    let status: Value = serde_json::from_slice(&output.stdout)?;
+    ensure!(
+        status["phase"] == "stopped"
+            && status["restoreReady"].is_boolean()
+            && status["installed"].is_boolean()
+            && status["supervisorID"].is_null(),
+        "Invalid virtual Mac preflight response"
+    );
+    Ok(status)
+}
+
 async fn start(helper: &Path, data: &Path, dir: &Path, status: &Request<'_>) -> Result<()> {
     tokio::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(dir)
         .await?;
-    let mut child = Command::new(helper)
-        .arg("serve")
-        .arg(dir)
-        .args(["4", "8192", "64"])
-        .arg(data.join("virtual-mac").join("restore.ipsw"))
-        .env_clear()
-        .env("MOLTIS_GUEST_SESSION", status.session)
-        .env("MOLTIS_GUEST_DATA_DIR", data)
-        .stdin(Stdio::null())
+    let mut child = profile_command(Mode::Serve, helper, data, dir, status.session)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -387,10 +432,79 @@ mod tests {
             },
         )
         .await?;
-        assert_eq!(
-            status,
-            serde_json::json!({"phase":"stopped","installed":true})
-        );
+        assert_eq!(status["phase"], "stopped");
+        assert_eq!(status["installed"], true);
+        assert_eq!(status["restoreReady"], false);
+        assert_eq!(status["waitReason"], "diskCapacityUnknown");
+        assert!(status.get("diskReadiness").is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn signed_preflight_reports_both_profiles_without_supervisor() -> anyhow::Result<()> {
+        use {anyhow::ensure, tokio::process::Command};
+
+        let data = tempfile::tempdir()?;
+        let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/virtual-mac");
+        let build = Command::new("swift")
+            .current_dir(&package)
+            .args([
+                "build",
+                "-c",
+                "release",
+                "--arch",
+                "arm64",
+                "--jobs",
+                "1",
+                "--product",
+                "moltis-virtual-mac",
+            ])
+            .status()
+            .await?;
+        ensure!(build.success(), "build preflight helper");
+        // Only sign a disposable copy, leaving any packaged binary untouched.
+        let helper = data.path().join("moltis-virtual-mac");
+        tokio::fs::copy(package.join(".build/release/moltis-virtual-mac"), &helper).await?;
+        let signed = Command::new("/usr/bin/codesign")
+            .args([
+                "--force",
+                "--sign",
+                "-",
+                "--options",
+                "runtime",
+                "--entitlements",
+            ])
+            .arg(package.join("helper.entitlements"))
+            .arg(&helper)
+            .status()
+            .await?;
+        ensure!(signed.success(), "sign preflight helper");
+        let dir = guest_dir(data.path(), "selected");
+        let status = async || {
+            control(&helper, data.path(), "selected", Action::Status, Params {
+                expected_session: "selected".into(),
+                generation: None,
+                input: None,
+            })
+            .await
+        };
+        let install = status().await?;
+        assert_eq!(install["installed"], false);
+        assert_eq!(install["restoreReady"], false);
+        assert_eq!(install["diskReadiness"]["guestBytes"], 32_u64 << 30);
+        assert!(install.get("supervisorID").is_none());
+        assert!(!dir.exists());
+        tokio::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir.join("guest"))
+            .await?;
+        let boot = status().await?;
+        assert_eq!(boot["installed"], true);
+        assert_eq!(boot["diskReadiness"]["requiredBytes"], 4_u64 << 30);
+        assert!(boot.get("supervisorID").is_none());
+        assert!(!dir.join("supervisor.lock").exists());
+        assert!(!dir.join("supervisor.sock").exists());
         Ok(())
     }
 
@@ -419,6 +533,9 @@ mod tests {
         assert_eq!(one.parent(), Some(data.join("virtual-mac").as_path()));
         assert_ne!(one, guest_dir(data, "second"));
         for input in [
+            r#"{"expectedSession":"one","restoreReady":true}"#,
+            r#"{"expectedSession":"one","diskReadiness":{"ready":true}}"#,
+            r#"{"expectedSession":"one","restoreImage":"remote"}"#,
             r#"{"expectedSession":"one","_session_key":"second"}"#,
             r#"{"expectedSession":"one","input":{"op":"exec"}}"#,
         ] {

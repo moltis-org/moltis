@@ -34,6 +34,24 @@ Use a second process for each operation. The numbers above describe a test alloc
 
 Standalone CLI clients can send a command name. Daemon-managed helpers accept a session-bound JSON command over the private Unix socket. The client closes its write side and reads one UTF-8 JSON reply to EOF. The supervisor locks the directory for its lifetime. The final `guest/` directory exists after successful installation. A running VM owns its virtio socket and guest display devices. A status reattachment confirms runtime identity. The active lease and control generation survive client disconnects. During takeover the command loop waits for the preceding guest action to finish, then advances the generation. Old queued input is refused after handback. If a sent input loses its acknowledgement, the supervisor requires a guest restart before allowing further input or transfer.
 
+## Installation and boot preflight
+
+Use the same data directory, profile and session as the gateway. This one-shot command checks prerequisites without creating a guest directory, taking a lease, listening on a socket or opening a display.
+
+```sh
+MOLTIS_GUEST_DATA_DIR="$data_dir" MOLTIS_GUEST_SESSION="$session" \
+  "$helper" preflight "$guest_dir" 4 8192 64 "$data_dir/virtual-mac/restore.ipsw"
+```
+
+A stopped gateway session uses this signed command until a supervisor owns the directory. The reply omits `supervisorID`. Idle supervisors refresh the same fields on every `status` request and keep their identity. Treat absent readiness fields as unavailable.
+
+- **Install** requires `installed=false`, `restoreReady=true` and `diskReadiness.ready=true`. The helper checks a readable, local, regular IPSW, rejects symlinks, loads the image with Virtualization.framework and checks host hardware and guest CPU and memory requirements. It repeats validation on install. `restoreError` describes missing or incompatible media. Final restore verification belongs to Apple's installer.
+- **Boot** requires `installed=true` and `diskReadiness.ready=true`. The helper skips the IPSW check for installed guests.
+- **Disk** reports the limiting volume after live reservations. A new installation budgets 32 GiB of physical guest growth and 10 GiB for the system temporary directory. A boot budgets 4 GiB of growth. The staged IPSW adds zero incremental bytes. These estimates include margin over observed builds and do not cap future writes. The 64 GiB logical disk stays sparse. A second check under the admission lock can still refuse an action with `disk` or `diskCapacityUnknown`.
+- **Lifecycle** clients should include the latest generation for `shutdown`, `poweroff` and `cancelInstall`. The helper rejects a supplied generation after a lease change or control transfer.
+
+Run `swift test --package-path apps/guest-capacity --jobs 1` and `swift test --package-path apps/virtual-mac --jobs 1 --filter PrerequisiteTests` for capacity and reservation checks.
+
 ## Gateway session RPC
 
 An authenticated operator with admin scope selects a session with `sessions.switch`. Each `guest.*` request derives its session from that connection and **requires** `expectedSession` with the exact key displayed when the action was initiated. For example, select `{"key":"work"}` and send `guest.status` with `{"expectedSession":"work"}`. A mismatch or missing key fails before helper access. Refresh on selection changes. Do not replay an input on the new session. Local helper RPCs use their own `session` field. The daemon resolves its sibling `moltis-virtual-mac`, checks its signature and virtualization entitlement, and stores this session's bundle under `<data_dir>/virtual-mac/<SHA256(session key)>/guest`. A local compatible restore image may be pre-staged at `<data_dir>/virtual-mac/restore.ipsw`. Installation is a separate explicit request. The alpha launch profile reserves four CPUs and 8 GiB RAM, with a 64 GiB logical disk.
