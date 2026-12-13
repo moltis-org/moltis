@@ -110,8 +110,12 @@ so both share the same channel. Events:
 | Kind      | Trigger                                    |
 |-----------|--------------------------------------------|
 | `created` | `sessions.resolve` (new), `sessions.fork`, bridge `moltis_create_session` |
-| `patched` | `sessions.patch`                           |
+| `patched` | `sessions.patch`, `sessions.organize`, bridge `moltis_organize_session` |
 | `deleted` | `sessions.delete`                          |
+
+The Swift app uses `moltis_list_projects` and `moltis_create_project` for its
+project menu. The bridge and gateway use the same database. The project ID
+and pin are returned with each chat.
 
 Swift receives events via `moltis_set_session_event_callback` — each event is a
 JSON object `{"kind":"created","sessionKey":"..."}` dispatched to

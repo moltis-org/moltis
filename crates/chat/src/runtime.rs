@@ -84,13 +84,10 @@ pub trait ChatRuntime: Send + Sync {
     /// Record a run error (for `send_sync` to retrieve).
     async fn set_run_error(&self, run_id: &str, error: String);
 
-    // ── Connection → session/project mapping ─────────────────────────────
+    // ── Connection → session mapping ─────────────────────────────
 
     /// Resolve the active session key for a connection.
     async fn active_session_key(&self, conn_id: &str) -> Option<String>;
-
-    /// Resolve the active project id for a connection.
-    async fn active_project_id(&self, conn_id: &str) -> Option<String>;
 
     // ── Immutable accessors ──────────────────────────────────────────────
 

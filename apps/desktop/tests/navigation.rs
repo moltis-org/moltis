@@ -225,23 +225,6 @@ fn management_pages_share_a_window_while_chat_stays_mounted()
     );
     workspace.take_outbox();
     workspace.send(
-        "chat",
-        "chat",
-        Data::map([("set_session_agent", "writer".into())]),
-    );
-    let outbox = workspace.take_outbox();
-    let (_, _, request) = outbox
-        .iter()
-        .find(|(_, _, msg)| msg.get("rpc").and_then(Data::as_str) == Some("agents.set_session"))
-        .ok_or("agent switch did not send RPC")?;
-    assert_eq!(
-        request
-            .get("params")
-            .and_then(|params| params.get("session_key"))
-            .and_then(Data::as_str),
-        Some("agent:work")
-    );
-    workspace.send(
         "hooks",
         "hooks",
         Data::map([(
@@ -1258,3 +1241,103 @@ fn leaving_servers_dismisses_the_review_but_resize_keeps_it()
     }
     Ok(())
 }
+
+#[path = "support/onboarding.rs"]
+mod onboarding;
+
+#[test]
+fn native_onboarding_distinguishes_existing_credentials_and_required_setup()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut ws = desktop()?;
+    for complete in [true, false] {
+        ws.set_host(
+            "moltis",
+            Data::map([
+                (
+                    "active_server",
+                    Data::map([("id", "local".into()), ("is_local", true.into())]),
+                ),
+                (
+                    "phase",
+                    Data::map([
+                        ("kind", "needs_login".into()),
+                        ("reason", "401 Unauthorized".into()),
+                        (
+                            "status",
+                            Data::map([
+                                ("setup_required", Data::Bool(!complete)),
+                                ("setup_complete", complete.into()),
+                                ("has_password", complete.into()),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]),
+        );
+        let view = ws.view_tree("shell", &|_| true, &|_, _| None)?;
+        assert!(!view.owners.contains("sidebar"));
+        assert!(!view.lines().contains("401"));
+        assert_eq!(view.lines().contains("Welcome back to Moltis"), complete);
+        assert_eq!(view.lines().contains("Finish server setup"), !complete);
+        assert_eq!(view.nodes.iter().any(|n| n.role == "textbox"), complete);
+    }
+    Ok(())
+}
+
+#[test]
+fn native_onboarding_offers_a_separate_assistant_before_local_sign_in()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut ws = desktop()?;
+    ws.set_host(
+        "moltis",
+        Data::map([
+            ("generation", Data::Integer(12)),
+            ("can_start_desktop", true.into()),
+            (
+                "active_server",
+                Data::map([("id", "local".into()), ("is_local", true.into())]),
+            ),
+            (
+                "phase",
+                Data::map([
+                    ("kind", "needs_login".into()),
+                    (
+                        "status",
+                        Data::map([
+                            ("setup_complete", true.into()),
+                            ("has_password", true.into()),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]),
+    );
+    let view = |ws: &Workspace| ws.view_tree("shell", &|_| true, &|_, _| None);
+    let first = view(&ws)?;
+    assert!(first.lines().contains("Welcome to Moltis"));
+    assert!(!first.nodes.iter().any(|n| n.role == "textbox"));
+    assert_eq!(
+        click(&ws, "Set up a new assistant")?,
+        (
+            "provider:moltis".into(),
+            Data::map([
+                ("select_server", "desktop-local".into()),
+                ("server_id", "local".into()),
+                ("generation", Data::Integer(12))
+            ])
+        )
+    );
+    let (to, msg) = click(&ws, "Use existing Moltis")?;
+    ws.send("chat", &to, msg);
+    assert!(view(&ws)?.nodes.iter().any(|n| n.role == "textbox"));
+    let (to, msg) = click(&ws, "Back")?;
+    ws.send("chat", &to, msg);
+    assert_eq!(view(&ws)?, first);
+    Ok(())
+}
+
+#[path = "support/sidebar.rs"]
+mod sidebar;
+
+#[path = "support/replies.rs"]
+mod replies;

@@ -21,6 +21,7 @@ pub(crate) struct BridgeState {
     pub registry: RwLock<ProviderRegistry>,
     pub session_store: SessionStore,
     pub session_metadata: SqliteSessionMetadata,
+    pub projects: moltis_gateway::project::LiveProjectService,
     pub credential_store: Arc<moltis_gateway::auth::CredentialStore>,
     pub sandbox_default_image_override: RwLock<Option<String>>,
 }
@@ -123,6 +124,9 @@ impl BridgeState {
             registry: RwLock::new(registry),
             session_store,
             session_metadata,
+            projects: moltis_gateway::project::LiveProjectService::new(Arc::new(
+                moltis_projects::SqliteProjectStore::new(db_pool),
+            )),
             credential_store,
             sandbox_default_image_override: RwLock::new(None),
         }

@@ -16,7 +16,7 @@ local PAGES: { { id: string, label: string, icon: string, shortcut: string?, gro
 	{ id = "page:terminal", label = "Terminal", icon = "terminal", shortcut = "⌘6", group = "Workspace", keywords = "shell bash zsh" },
 	{ id = "page:channels", label = "Channels", icon = "radio", shortcut = "⌘7", group = "Integrations", keywords = "telegram discord slack matrix whatsapp signal nostr otp" },
 	{ id = "page:crons", label = "Crons & Heartbeat", icon = "clock", shortcut = "⌘8", group = "Integrations", keywords = "schedule timer jobs" },
-	{ id = "page:providers", label = "LLMs & Models", icon = "layers", shortcut = "⌘9", group = "Integrations", keywords = "openai anthropic gemini ollama api key" },
+	{ id = "page:providers", label = "AI Providers", icon = "layers", shortcut = "⌘9", group = "Integrations", keywords = "llm openai anthropic gemini ollama api key" },
 	{ id = "page:connectors", label = "Connectors", icon = "cable", group = "Integrations", keywords = "caldav gmail himalaya sync" },
 	{ id = "page:webhooks", label = "Webhooks", icon = "webhook", group = "Integrations", keywords = "http ingest hmac" },
 	{ id = "page:hooks", label = "Lifecycle Hooks", icon = "wrench", group = "Integrations", keywords = "before tool call" },

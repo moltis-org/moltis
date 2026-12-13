@@ -8,6 +8,22 @@ use serde::Deserialize;
 
 use crate::services::ServiceError;
 
+/// The write-scoped organization method cannot edit sandbox or channel policy.
+#[derive(Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OrganizeParams {
+    pub key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        alias = "project_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project_id: Option<Option<String>>,
+}
+
 /// Params for `session.patch`.
 ///
 /// All fields except `key` are optional — only provided fields are updated.
@@ -26,6 +42,7 @@ pub struct PatchParams {
     pub model: Option<String>,
     #[serde(default)]
     pub archived: Option<bool>,
+    pub pinned: Option<bool>,
     #[serde(default, deserialize_with = "double_option", alias = "project_id")]
     pub project_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option", alias = "worktree_branch")]

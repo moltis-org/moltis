@@ -11,7 +11,7 @@ local NAV_ITEMS: { { id: string, label: string, icon: string } } = {
 
 local INTEGRATIONS_NAV: { { id: string, label: string, icon: string } } = {
 	{ id = "channels", label = "Channels", icon = "radio" },
-	{ id = "providers", label = "LLMs & Models", icon = "layers" },
+	{ id = "providers", label = "AI Providers", icon = "layers" },
 	{ id = "crons", label = "Crons & Heartbeat", icon = "clock" },
 	{ id = "connectors", label = "Connectors", icon = "cable" },
 	{ id = "webhooks", label = "Webhooks", icon = "webhook" },
@@ -71,6 +71,9 @@ return mod {
 					state.page = page
 					if page ~= "servers" then
 						table.insert(effects, { to = page, msg = "load" })
+						if page == "projects" and msg.create then
+							table.insert(effects, { to = page, msg = "new-project" })
+						end
 					end
 					return state, effects
 				end

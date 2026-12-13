@@ -15,11 +15,31 @@ query FetchSessions {
   sessions {
     list {
       ...SessionFields
+      pinned
+      projectId
     }
   }
 }
 
 query SearchSessions($query: String!) {
+  sessions {
+    search(query: $query) {
+      ...SessionFields
+      pinned
+      projectId
+    }
+  }
+}
+
+query FetchLegacySessions {
+  sessions {
+    list {
+      ...SessionFields
+    }
+  }
+}
+
+query SearchLegacySessions($query: String!) {
   sessions {
     search(query: $query) {
       ...SessionFields

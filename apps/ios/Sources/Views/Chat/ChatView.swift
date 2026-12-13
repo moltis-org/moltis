@@ -13,6 +13,8 @@ struct ChatView: View {
 
     @FocusState private var isInputFocused: Bool
     @State private var isSessionDrawerOpen = false
+    @State private var projectTarget: String?
+    @State private var projectName = ""
     @State private var sessionSearchText = ""
     @State private var searchDebounceTask: Task<Void, Never>?
     @State private var showModelPicker = false
@@ -173,17 +175,6 @@ extension ChatView {
         }
     }
 
-    @ViewBuilder
-    private func sessionActions(_ session: ChatSession) -> some View {
-        if connectionStore.canDeleteSession {
-            Button(role: .destructive) {
-                Task { await sessionStore.deleteSession(key: session.key) }
-            } label: {
-                Label("Delete", systemImage: "trash")
-            }
-        }
-    }
-
     private var sessionsDrawer: some View {
         VStack(spacing: 0) {
             HStack {
@@ -264,12 +255,15 @@ extension ChatView {
                         } label: {
                             SessionRow(
                                 session: session,
-                                isActive: session.key == chatStore.currentSessionKey
+                                isActive: session.key == chatStore.currentSessionKey,
+                                project: session.projectId.flatMap { sessionStore.projects[$0] }
                             )
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .contextMenu { sessionActions(session) }
+                        .contextMenu {
+                            SessionActions(session: session) { projectTarget = session.key }
+                        }
                     }
                 }
                 .padding(.horizontal, 8)
@@ -280,6 +274,19 @@ extension ChatView {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(.regularMaterial)
         .shadow(color: .black.opacity(0.2), radius: 20, x: 0, y: 8)
+        .alert("New project", isPresented: Binding(
+            get: { projectTarget != nil }, set: { if !$0 { projectTarget = nil } }
+        ), presenting: projectTarget) { key in
+            TextField("Project name", text: $projectName)
+            Button("Cancel", role: .cancel) { projectName = "" }
+            Button("Create and move") {
+                Task { [projectName] in await sessionStore.organize(key, newProject: projectName) }
+                projectName = ""
+            }.disabled(projectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .alert("Could not update chat", isPresented: Binding(
+            get: { sessionStore.organizationError != nil }, set: { if !$0 { sessionStore.organizationError = nil } }
+        )) { Button("OK") {} } message: { Text(sessionStore.organizationError ?? "") }
         .onAppear {
             Task { await sessionStore.loadSessions() }
         }

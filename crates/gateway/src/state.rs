@@ -266,7 +266,6 @@ pub struct ClientRegistryInner {
     pub clients: HashMap<String, ConnectedClient>,
     pub active_sessions: HashMap<String, String>,
     pub relay_operators: HashMap<String, RelaySelection>,
-    pub active_projects: HashMap<String, String>,
 }
 
 impl ClientRegistryInner {
@@ -275,7 +274,6 @@ impl ClientRegistryInner {
             clients: HashMap::new(),
             active_sessions: HashMap::new(),
             relay_operators: HashMap::new(),
-            active_projects: HashMap::new(),
         }
     }
 
@@ -288,7 +286,6 @@ impl ClientRegistryInner {
     pub fn remove_client(&mut self, conn_id: &str) -> (Option<ConnectedClient>, usize) {
         self.active_sessions.remove(conn_id);
         self.relay_operators.remove(conn_id);
-        self.active_projects.remove(conn_id);
         let removed = self.clients.remove(conn_id);
         (removed, self.clients.len())
     }
@@ -1110,7 +1107,6 @@ impl GatewayState {
             // Drain all client state.
             registry.clients.clear();
             registry.active_sessions.clear();
-            registry.active_projects.clear();
         }
 
         // 2) Acquire inner write lock: clear nodes.
@@ -1231,15 +1227,12 @@ pub(crate) mod tests {
         state.register_client(c1).await;
         state.register_client(c2).await;
 
-        // Set up some active_sessions / active_projects entries.
+        // Set up some active_sessions entries.
         {
             let mut registry = state.client_registry.write().await;
             registry
                 .active_sessions
                 .insert("conn-1".into(), "session-a".into());
-            registry
-                .active_projects
-                .insert("conn-2".into(), "project-b".into());
         }
 
         assert_eq!(state.client_count().await, 2);
@@ -1249,11 +1242,10 @@ pub(crate) mod tests {
         // All clients are removed.
         assert_eq!(state.client_count().await, 0);
 
-        // active_sessions and active_projects are cleared.
+        // active_sessions are cleared.
         {
             let registry = state.client_registry.read().await;
             assert!(registry.active_sessions.is_empty());
-            assert!(registry.active_projects.is_empty());
         }
 
         // Both receivers got the event frame before the channel closed.

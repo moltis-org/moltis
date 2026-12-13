@@ -38,7 +38,13 @@ impl ProjectService for LiveProjectService {
     }
 
     async fn upsert(&self, params: Value) -> ServiceResult {
-        let project: moltis_projects::Project = serde_json::from_value(params)?;
+        let mut project = serde_json::from_value::<moltis_projects::Project>(params)?.normalized();
+        if project.label.is_empty() {
+            return Err("project name is required".into());
+        }
+        if project.id.trim().is_empty() {
+            project.id = uuid::Uuid::new_v4().to_string();
+        }
         self.store
             .upsert(project.clone())
             .await
@@ -102,8 +108,13 @@ impl ProjectService for LiveProjectService {
             .map_err(ServiceError::message)?
             .ok_or_else(|| format!("project '{id}' not found"))?;
 
-        let context_files =
-            load_context_files(&project.directory).map_err(ServiceError::message)?;
+        let context_files = project
+            .directory
+            .as_deref()
+            .map(load_context_files)
+            .transpose()
+            .map_err(ServiceError::message)?
+            .unwrap_or_default();
         let entries: Vec<Value> = context_files
             .iter()
             .map(|cf| {

@@ -120,6 +120,7 @@ const connectOpts: ConnectOptions = {
 				"node.pair.resolved",
 				"node.invoke.request",
 				"session",
+				"projects.changed",
 				"update.available",
 				"hooks.status",
 				"push.subscriptions",

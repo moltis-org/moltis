@@ -18,8 +18,8 @@ impl LiveSessionService {
             && let Some(ref project_id) = entry.project_id
             && let Some(ref project_store) = self.project_store
             && let Ok(Some(project)) = project_store.get(project_id).await
+            && let Some(project_dir) = project.directory.as_deref()
         {
-            let project_dir = &project.directory;
             let wt_dir = project_dir.join(".moltis-worktrees").join(key);
 
             // Safety checks unless force is set.
@@ -259,16 +259,23 @@ impl LiveSessionService {
         let enriched: Vec<Value> = {
             let mut out = Vec::with_capacity(results.len());
             for r in results {
-                let (label, archived) = match self.metadata.get(&r.session_key).await {
-                    Some(entry) => (entry.label, entry.archived),
-                    None => (None, false),
-                };
+                let (label, archived, pinned, project_id) =
+                    match self.metadata.get(&r.session_key).await {
+                        Some(entry) => {
+                            (entry.label, entry.archived, entry.pinned, entry.project_id)
+                        },
+                        None => (None, false, false, None),
+                    };
                 if archived && !include_archived {
                     continue;
                 }
                 out.push(serde_json::json!({
                     "sessionKey": r.session_key,
+                    "key": r.session_key,
+                    "preview": r.snippet,
                     "snippet": r.snippet,
+                    "pinned": pinned,
+                    "projectId": project_id,
                     "role": r.role,
                     "messageIndex": r.message_index,
                     "label": label,

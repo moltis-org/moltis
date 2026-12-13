@@ -30,7 +30,7 @@ local MENUS: { { title: string, items: { any } } } = {
 			"-",
 			{ label = "Channels", msg = { page = "channels" }, shortcut = "secondary-7" },
 			{ label = "Crons & Heartbeat", msg = { page = "crons" }, shortcut = "secondary-8" },
-			{ label = "LLM Providers", msg = { page = "providers" }, shortcut = "secondary-9" },
+			{ label = "AI Providers", msg = { page = "providers" }, shortcut = "secondary-9" },
 			{ label = "Connectors", msg = { page = "connectors" } },
 			{ label = "Webhooks", msg = { page = "webhooks" } },
 			{ label = "Hooks", msg = { page = "hooks" } },
@@ -53,8 +53,8 @@ local MENUS: { { title: string, items: { any } } } = {
 	{
 		title = "View",
 		items = {
-			{ label = "Toggle Sidebar", msg = "toggle-sidebar", shortcut = "secondary-b" },
 			{ label = "Toggle Dark Mode", command = "toggle-theme", shortcut = "secondary-shift-l" },
+			{ label = "Toggle Sidebar", msg = "toggle-sidebar", shortcut = "secondary-b" },
 		},
 	},
 	{
@@ -68,7 +68,22 @@ local MENUS: { { title: string, items: { any } } } = {
 
 type State = {
 	sidebar: boolean,
+	before_welcome: { width: number, height: number }?,
 }
+
+local function setup_window(state: State, m: any, phase: string?): any
+	-- Reconnecting to an installed service can briefly report local_not_running.
+	if not phase or phase == "connecting" or phase == "reconnecting" or m.phase.starting or m.phase.busy then
+		return nil
+	end
+	local welcome = (phase == "needs_login" and m.can_start_desktop)
+		or ((phase == "onboarding" or phase == "local_not_running") and m.allows_local and not m.demo
+			and not m.phase.error and m.phase.can_install ~= false)
+	if not welcome and not state.before_welcome then return nil end
+	return ui.row { height = 0, shrink = false,
+		ui.view { name = "setup-window", props = if welcome then { welcome = true } else { restore = state.before_welcome } },
+	}
+end
 
 return mod {
 	window = {
@@ -87,11 +102,15 @@ return mod {
 	menus = MENUS,
 
 	init = function(previous: State?)
-		return { sidebar = previous == nil or previous.sidebar ~= false }
+		return { sidebar = previous == nil or previous.sidebar ~= false, before_welcome = previous and previous.before_welcome }
 	end,
 
 	update = function(state: State, msg: any)
-		if msg == "toggle-sidebar" then
+		if type(msg) == "table" and msg.before_welcome then
+			state.before_welcome = state.before_welcome or msg.before_welcome
+		elseif type(msg) == "table" and msg.restored_window then
+			state.before_welcome = nil
+		elseif msg == "toggle-sidebar" then
 			state.sidebar = not state.sidebar
 		elseif msg == "new-chat" then
 			return state, {
@@ -114,21 +133,37 @@ return mod {
 			elseif msg.page == "terminal" then
 				return state, { LEAVE_CHANNELS, LEAVE_SERVERS, { to = "app:window", msg = { open = "terminal" } } }
 			end
-			return state, { { to = "app:window", msg = { open = "settings-window", send = { page = msg.page } } } }
+			return state, { { to = "app:window", msg = { open = "settings-window", send = { page = msg.page, create = msg.create } } } }
 		end
 	end,
 
-	view = function(state: State)
+	view = function(state: State, app: any)
+		local m = app.moltis
+		local phase = m and m.phase and m.phase.kind
+		local sizing = app.window.platform == "macos" and setup_window(state, m, phase)
+		if m and (m.local_setup or phase == "onboarding" or phase == "local_not_running" or phase == "needs_login"
+			or (phase == "connecting" and m.active_server and m.active_server.is_local)) then
+			return ui.column {
+				grow = true,
+				gap = "none",
+				sizing,
+				not m.local_setup and ui.row { height = 36, shrink = false, drag = true,
+					style = { background = if m.can_start_desktop or phase == "local_not_running" or phase == "onboarding" then "setup-bg" else nil } },
+				ui.mount(if m.local_setup then "onboarding" else "chat"),
+				ui.mount "tray",
+			}
+		end
 		return ui.column {
 			grow = true,
 			gap = "none",
-			ui.row { height = 36, shrink = false, gap = "none", ui.mount "titlebar" },
+			sizing,
+			not state.sidebar and ui.row { height = 36, shrink = false, gap = "none", ui.mount "titlebar" },
 			ui.hsplit {
 				id = "workspace",
 				divider = false,
 				ui.pane {
-					size = 264,
-					min = 210,
+					size = 288,
+					min = 248,
 					max = 400,
 					fixed = true,
 					visible = state.sidebar,

@@ -103,7 +103,7 @@ mod tests {
         Project {
             id: id.to_string(),
             label: id.to_string(),
-            directory: PathBuf::from(format!("/tmp/{id}")),
+            directory: Some(PathBuf::from(format!("/tmp/{id}"))),
             system_prompt: None,
             auto_worktree: false,
             setup_command: None,

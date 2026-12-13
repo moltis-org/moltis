@@ -369,9 +369,7 @@ impl LiveChatService {
                 .and_then(|v| v.as_str())
                 .map(String::from);
             let conn_id_for_tool = conn_id.clone();
-            let (_, working_dir) = self
-                .resolve_turn_context(&session_key, conn_id.as_deref())
-                .await;
+            let (_, working_dir) = self.resolve_turn_context(&session_key).await;
             let working_dir = working_dir.map(|directory| directory.display().to_string());
 
             let (start_run, run_registered) = tokio::sync::oneshot::channel();
@@ -592,8 +590,7 @@ impl LiveChatService {
 
         // Resolve project context plus optional command-generated context.
         let (project_context, working_dir) = if private_context && !isolated {
-            self.resolve_turn_context(&session_key, conn_id.as_deref())
-                .await
+            self.resolve_turn_context(&session_key).await
         } else {
             (None, None)
         };

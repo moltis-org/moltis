@@ -1027,3 +1027,48 @@ fn test_agent_id_serde_compat() {
     assert!(meta.get("main").unwrap().agent_id.is_none());
     assert!(meta.get("main").unwrap().mode_id.is_none());
 }
+
+#[tokio::test]
+async fn pins_survive_reload_and_leave_activity_unchanged() {
+    let pool = sqlite_pool().await;
+    let meta = SqliteSessionMetadata::new(pool.clone());
+    meta.upsert("main", None).await.unwrap();
+    let original = meta.upsert("chat", None).await.unwrap();
+    meta.organize("chat", Some(true), None).await.unwrap();
+    meta.organize("chat", Some(true), None).await.unwrap();
+    let other = SqliteSessionMetadata::new(pool);
+    let chat = &other.list().await[0];
+    assert_eq!(chat.key, "chat");
+    assert!(chat.pinned);
+    assert_eq!(chat.version, original.version + 1);
+    assert_eq!(chat.updated_at, original.updated_at);
+    other.organize("chat", Some(false), None).await.unwrap();
+    assert_eq!(meta.list().await[0].key, "main");
+    assert!(!meta.get("chat").await.unwrap().pinned);
+}
+
+#[tokio::test]
+async fn project_and_pin_changes_are_atomic() {
+    let pool = sqlite_pool().await;
+    sqlx::query("INSERT INTO projects(id) VALUES ('one')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let meta = SqliteSessionMetadata::new(pool);
+    meta.upsert("main", None).await.unwrap();
+    meta.organize("main", Some(true), Some(Some("one".into())))
+        .await
+        .unwrap();
+    assert!(
+        meta.organize("main", Some(false), Some(Some("missing".into())))
+            .await
+            .is_err()
+    );
+    let item = meta.get("main").await.unwrap();
+    assert!(item.pinned);
+    assert_eq!(item.project_id.as_deref(), Some("one"));
+    meta.organize("main", None, Some(None)).await.unwrap();
+    let item = meta.get("main").await.unwrap();
+    assert!(item.pinned);
+    assert_eq!(item.project_id, None);
+}

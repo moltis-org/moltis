@@ -38,6 +38,8 @@ impl ModelFamily {
 /// Runtime context for the host process running the current agent turn.
 #[derive(Debug, Clone, Default)]
 pub struct PromptHostRuntimeContext {
+    /// Enabled per request by a client with inline reply controls.
+    pub rich_replies: bool,
     pub host: Option<String>,
     pub os: Option<String>,
     pub arch: Option<String>,

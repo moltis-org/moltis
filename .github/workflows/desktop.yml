@@ -89,7 +89,7 @@ jobs:
 
       - name: Format
         working-directory: apps/desktop
-        run: cargo +${{ env.NIGHTLY_TOOLCHAIN }} fmt -- --check
+        run: cargo +${{ env.NIGHTLY_TOOLCHAIN }} fmt --all -- --check
 
       # The GPUI asset loader uses a fork of reqwest only on WebAssembly.
       # Its cross-target lockfile entries must stay out of native TLS builds.
@@ -106,13 +106,13 @@ jobs:
       - name: Clippy
         working-directory: apps/desktop
         run: |
-          cargo clippy --locked --all-targets -- -D warnings -A deprecated
+          cargo clippy --locked --workspace --all-targets -- -D warnings -A deprecated
           cargo clippy --locked --all-targets --no-default-features --features remote -- -D warnings -A deprecated
 
       - name: Test
         working-directory: apps/desktop
         run: |
-          cargo test --locked
+          cargo test --locked --workspace
           cargo test --locked --no-default-features --features remote
 
       - name: Client crate tests

@@ -9,7 +9,7 @@ extension MoltisAPI {
     static let operationName: String = "SearchSessions"
     static let operationDocument: ApolloAPI.OperationDocument = .init(
       definition: .init(
-        #"query SearchSessions($query: String!) { sessions { __typename search(query: $query) { __typename ...SessionFields } } }"#,
+        #"query SearchSessions($query: String!) { sessions { __typename search(query: $query) { __typename ...SessionFields pinned projectId } } }"#,
         fragments: [SessionFields.self]
       ))
 
@@ -65,6 +65,8 @@ extension MoltisAPI {
           static var __parentType: any ApolloAPI.ParentType { MoltisAPI.Objects.SessionEntry }
           static var __selections: [ApolloAPI.Selection] { [
             .field("__typename", String.self),
+            .field("pinned", Bool?.self),
+            .field("projectId", String?.self),
             .fragment(SessionFields.self),
           ] }
           static var __fulfilledFragments: [any ApolloAPI.SelectionSet.Type] { [
@@ -72,6 +74,8 @@ extension MoltisAPI {
             SessionFields.self
           ] }
 
+          var pinned: Bool? { __data["pinned"] }
+          var projectId: String? { __data["projectId"] }
           var id: String? { __data["id"] }
           var key: String? { __data["key"] }
           var label: String? { __data["label"] }

@@ -229,6 +229,7 @@ const WRITE_METHODS: &[&str] = &[
     "channels.senders.approve",
     "channels.senders.deny",
     "sessions.switch",
+    "sessions.organize",
     "sessions.fork",
     "sessions.voice.generate",
     "sessions.clear_all",

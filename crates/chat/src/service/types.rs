@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     future::Future,
-    path::{Path, PathBuf},
+    path::PathBuf,
     pin::Pin,
     sync::Arc,
     task::Poll,
@@ -801,28 +801,17 @@ impl LiveChatService {
     /// directory for a session.
     ///
     /// The working directory is the session worktree when present, otherwise
-    /// the bound project directory; it is `None` when no project is bound. It
+    /// the bound project directory; it is `None` without a linked directory. It
     /// is used to run the configured `context_command` in the expected place.
     pub(in crate::service) async fn resolve_project_context(
         &self,
         session_key: &str,
-        conn_id: Option<&str>,
     ) -> (Option<String>, Option<PathBuf>) {
-        let project_id = if let Some(cid) = conn_id {
-            self.state.active_project_id(cid).await
-        } else {
-            None
-        };
-        // Also check session metadata for project binding (async path).
-        let project_id = match project_id {
-            Some(pid) => Some(pid),
-            None => self
-                .session_metadata
-                .get(session_key)
-                .await
-                .and_then(|e| e.project_id),
-        };
-
+        let project_id = self
+            .session_metadata
+            .get(session_key)
+            .await
+            .and_then(|entry| entry.project_id);
         let Some(pid) = project_id else {
             return (None, None);
         };
@@ -834,18 +823,23 @@ impl LiveChatService {
         else {
             return (None, None);
         };
-        let Some(dir) = val.get("directory").and_then(|v| v.as_str()) else {
+        let Ok(project) = serde_json::from_value::<moltis_projects::Project>(val) else {
             return (None, None);
         };
-        let files = match moltis_projects::context::load_context_files(Path::new(dir)) {
+        let Some(dir) = project.directory.as_deref() else {
+            let context = moltis_projects::ProjectContext {
+                project,
+                context_files: Vec::new(),
+                worktree_dir: None,
+            };
+            return (Some(context.to_prompt_section()), None);
+        };
+        let files = match moltis_projects::context::load_context_files(dir) {
             Ok(f) => f,
             Err(e) => {
                 warn!("failed to load project context: {e}");
                 return (None, None);
             },
-        };
-        let Ok(project) = serde_json::from_value::<moltis_projects::Project>(val.clone()) else {
-            return (None, None);
         };
         let worktree_dir = self
             .session_metadata
@@ -853,7 +847,7 @@ impl LiveChatService {
             .await
             .and_then(|e| e.worktree_branch)
             .and_then(|_| {
-                let wt_path = Path::new(dir).join(".moltis-worktrees").join(session_key);
+                let wt_path = dir.join(".moltis-worktrees").join(session_key);
                 if wt_path.exists() {
                     Some(wt_path)
                 } else {
@@ -875,10 +869,8 @@ impl LiveChatService {
     pub(in crate::service) async fn resolve_turn_context(
         &self,
         session_key: &str,
-        conn_id: Option<&str>,
     ) -> (Option<String>, Option<PathBuf>) {
-        let (project_context, working_dir) =
-            self.resolve_project_context(session_key, conn_id).await;
+        let (project_context, working_dir) = self.resolve_project_context(session_key).await;
         let command_context = moltis_common::context_command::run_context_command(
             self.config.chat.context_command.as_deref(),
             working_dir.as_deref(),

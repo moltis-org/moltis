@@ -128,7 +128,10 @@ impl AppleContainerSandbox {
             return None;
         }
         let gateway = self.detect_host_gateway(container_name).await;
-        Some(apple_container_trusted_proxy_prefix(&gateway))
+        Some(apple_container_trusted_proxy_prefix(
+            &gateway,
+            self.config.trusted_proxy_port,
+        ))
     }
 
     fn image(&self) -> &str {

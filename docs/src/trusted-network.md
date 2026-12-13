@@ -80,7 +80,8 @@ The `trusted_domains` list supports three pattern types:
 ## How the proxy works
 
 When `network = "trusted"`, the gateway starts an HTTP CONNECT proxy on
-`127.0.0.1:18791` at startup. Sandbox containers are configured to route
+port `18791`. If that port is in use, the operating system assigns a free port
+so each gateway enforces its own network policy. Sandbox containers route
 traffic through this proxy via `HTTP_PROXY` / `HTTPS_PROXY` environment
 variables.
 
@@ -212,7 +213,7 @@ denied domains — add them to the allowlist only if they are legitimate.
 ## Troubleshooting
 
 **Proxy not starting**: Check the gateway startup log for
-`trusted-network proxy started on port 18791`. If missing, verify
+`trusted-network proxy started` and the selected proxy URL. If missing, verify
 `network = "trusted"` is set in `moltis.toml`.
 
 **Connections timing out**: Some tools don't respect `HTTP_PROXY`. Verify

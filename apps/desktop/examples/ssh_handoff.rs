@@ -250,6 +250,7 @@ async fn suspend(
     ));
     let turn = connection
         .chat_send(&ChatSendParams {
+            rich_replies: false,
             text: format!("/sh {root}/inflight"),
             session_key: Some(session.to_owned()),
             model: None,

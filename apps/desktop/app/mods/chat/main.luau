@@ -1,12 +1,12 @@
 -- Main Chat workspace: renders the active Moltis session with Moonframe's
 -- `agent-chat` component (ACP-style folded tool groups, thinking disclosures,
 -- streaming markdown, exec approval cards, model picker, context usage), a
--- rich session header (rename, agent switcher, branch/fork, compact, clear,
+-- rich session header (rename, branch/fork, compact, clear,
 -- share, raw prompt/context inspector, delete), and native Onboarding /
 -- Local Daemon / TLS TOFU / Sign-in flows.
 
 local agent_chat = use "agent-chat"
-local dropdown = use "dropdown"
+local menu = use "menu"
 
 type GuestTurn = {
 	token: string,
@@ -28,13 +28,16 @@ type State = {
 	password: string,
 	api_key: string,
 	auth_tab: string,
+	use_existing: boolean,
 	-- Session header controls
+	options: boolean?,
+	project_labels: { [string]: any }?,
 	renaming: boolean,
 	rename_draft: string,
 	confirm_delete: boolean,
-	agent_menu_open: boolean,
 	agents: { any },
 	agents_loaded: boolean,
+	default_agent: string,
 	-- Context / raw prompt inspector drawer
 	inspector_open: boolean,
 	inspector_tab: string,
@@ -57,20 +60,43 @@ local function service_action(m: any, action: string): any
 	}
 end
 
+local function welcome(title: string, detail: string, starting: boolean, actions: any, problem: string?): any
+	return ui.column {
+		grow = true, align = "center", justify = "center", gap = "none", style = { background = "setup-bg" },
+		ui.image { src = "../onboarding/art/identity.png", width = 608, height = 144, fit = "contain" },
+		ui.column { width = 480, align = "center", style = { gap = 14, padding = { 6, 0, 34, 0 } },
+			ui.text { title, weight = "semibold", style = { font_size = 30, color = "setup-ink" } },
+			ui.text { detail, wrap = true, style = { font_size = 15, color = "setup-muted" } },
+			if starting then ui.icon { name = "loader-circle", spin = true, size = "large", style = { color = "setup-accent" } } else actions,
+			problem and ui.text { problem, wrap = true, style = { color = "setup-error" } },
+		},
+	}
+end
+
+local function welcome_action(label: string, to: string, msg: any, primary: boolean?): any
+	return ui.row {
+		class = "setup-action", height = 42, align = "center", justify = "center",
+		accessibility_label = label, to = to, msg = msg,
+		style = { padding = { 0, 18 }, radius = 11, gap = 9, background = if primary then "setup-fill" else "setup-panel" },
+		ui.text { label, weight = "semibold", style = { font_size = 15, color = if primary then "#23150d" else "setup-ink" } },
+		primary and ui.icon { name = "arrow-right", style = { color = "#23150d" } },
+	}
+end
+
 local function onboarding_view(m: any, phase: any, is_mac: boolean): any
 	local allows_local = m.allows_local == true and not m.demo
 		and ((not m.active_server and phase.kind == "onboarding") or (m.active_server and m.active_server.is_local))
 	local starting = phase.starting == true
 	local unavailable = phase.can_install == false
 	local recovering = phase.error ~= nil or unavailable
-	local title = "Where should Moltis run?"
-	local detail = "Moltis runs in the background, even when you close this app. Once it starts, choose a model to chat."
+	local title = "Welcome to Moltis"
+	local detail = "Set up your assistant here. Moltis runs in the background, even when you close the app."
 	if not allows_local then
 		title = "Connect to a Moltis Server"
 		detail = "Connect to a server over HTTPS, your local network, or an SSH tunnel."
 	elseif starting then
 		title = "Starting Moltis…"
-		detail = "Chat will open as soon as the local service is ready."
+		detail = "This may take a moment on first launch."
 	elseif recovering then
 		title = "Couldn’t connect to Moltis"
 		detail = if unavailable
@@ -78,57 +104,28 @@ local function onboarding_view(m: any, phase: any, is_mac: boolean): any
 			else "Retry checks for a running service first. If it’s still offline, you can start it again."
 	end
 
+	if allows_local and not recovering then
+		return welcome(title, detail, starting, ui.column { align = "center", style = { gap = 14 },
+			welcome_action(if is_mac then "Use this Mac" else "Use this computer", "provider:moltis",
+				service_action(m, if phase.kind == "onboarding" then "install" else "start"), true),
+			ui.row { gap = "small", wrap = true,
+				welcome_action("Connect to Remote Server", "shell", { page = "servers" }),
+				welcome_action("Try Demo Mode", "provider:moltis", { enter_demo = true }),
+			},
+		}, nil)
+	end
 	return ui.column {
-		grow = true,
-		align = "center",
-		justify = "center",
-		padding = "large",
-		ui.column {
-			class = "center-card",
-			width = 480,
-			gap = "normal",
-			ui.row {
-				align = "center",
-				gap = "small",
-				ui.icon { name = if starting then "loader-circle" else "bot", size = "large", spin = starting },
-				ui.text { title, size = "large", weight = "semibold" },
-			},
+		grow = true, align = "center", justify = "center", padding = "large",
+		ui.column { class = "center-card", width = 480, gap = "normal",
+			ui.text { title, size = "large", weight = "semibold" },
 			ui.text { detail, tone = "muted", wrap = true },
-			phase.error and ui.column {
-				class = "error-box",
-				ui.text { phase.error, size = "small", wrap = true },
-			},
-			not starting and ui.row {
-				gap = "small",
-				wrap = true,
-				allows_local and not recovering and ui.button {
-					if is_mac then "Use this Mac" else "Use this computer",
-					icon = "cpu",
-					variant = "primary",
-					to = "provider:moltis",
-					msg = service_action(m, if phase.kind == "onboarding" then "install" else "start"),
-				},
-				allows_local and recovering and ui.button {
-					"Retry",
-					icon = "rotate-cw",
-					variant = "primary",
-					to = "provider:moltis",
-					msg = { retry = true, expected_generation = m.generation },
-				},
-				ui.button {
-					if allows_local then "Connect to Remote Server" else "Add Remote Server",
-					icon = "globe",
-					variant = if allows_local then "outline" else "primary",
-					to = "shell",
-					msg = { page = "servers" },
-				},
-				ui.button {
-					"Try Demo Mode",
-					icon = "sparkles",
-					variant = "ghost",
-					to = "provider:moltis",
-					msg = { enter_demo = true },
-				},
+			phase.error and ui.column { class = "error-box", ui.text { phase.error, size = "small", wrap = true } },
+			not starting and ui.row { gap = "small", wrap = true,
+				allows_local and ui.button { "Retry", icon = "rotate-cw", variant = "primary", to = "provider:moltis",
+					msg = { retry = true, expected_generation = m.generation } },
+				ui.button { if allows_local then "Connect to Remote Server" else "Add Remote Server",
+					icon = "globe", variant = if allows_local then "outline" else "primary", to = "shell", msg = { page = "servers" } },
+				ui.button { "Try Demo Mode", icon = "sparkles", variant = "ghost", to = "provider:moltis", msg = { enter_demo = true } },
 			},
 		},
 	}
@@ -192,6 +189,40 @@ end
 local function needs_login_view(state: State, m: any, phase: any): any
 	local server = m and m.active_server
 	local busy = phase.busy == true
+	local existing = server and server.is_local and phase.status and phase.status.setup_complete
+	if m.can_start_desktop and not state.use_existing then
+		local resume = false
+		for _, saved in m.servers or {} do
+			if saved.id == "desktop-local" then resume = true end
+		end
+		local detail = if resume then "Continue with your desktop assistant or sign in to the other Moltis installation on this Mac."
+			else "Start fresh on this Mac. The app keeps your new assistant’s chats and settings separate from your existing installation."
+		return welcome("Welcome to Moltis", detail, false, ui.column { align = "center", style = { gap = 14 },
+			welcome_action(if resume then "Open desktop assistant" else "Set up a new assistant", "provider:moltis",
+				{ select_server = "desktop-local", server_id = server.id, generation = m.generation }, true),
+			ui.row { gap = "small", wrap = true,
+				welcome_action("Use existing Moltis", "chat", "use-existing"),
+				welcome_action("Connect to Remote Server", "chat", "choose-login-server"),
+			},
+		}, phase.error)
+	end
+	if phase.status and phase.status.setup_required then
+		return ui.column {
+			grow = true, align = "center", justify = "center",
+			ui.column {
+				class = "center-card", width = 460, gap = "normal",
+				ui.text { "Finish server setup", size = "title", weight = "semibold" },
+				ui.text { "This server requires secure setup before it accepts connections. Complete setup on the host, then reconnect.", wrap = true },
+				ui.row {
+					gap = "small",
+					state.use_existing and ui.button { "Back", variant = "ghost", to = "chat", msg = "back-to-welcome" },
+					server and server.is_local and m.web_url and ui.button { "Open secure setup", variant = "outline", to = "app:open", msg = m.web_url },
+					ui.button { "Reconnect", variant = "primary", to = "provider:moltis", msg = { retry = true, expected_generation = m.generation } },
+					ui.button { "Switch Server", variant = "outline", to = "chat", msg = "choose-login-server" },
+				},
+			},
+		}
+	end
 	local can_password = not phase.status or phase.status.has_password ~= false
 	local show_key = state.auth_tab == "key" or not can_password
 	return ui.column {
@@ -207,10 +238,12 @@ local function needs_login_view(state: State, m: any, phase: any): any
 				align = "center",
 				gap = "small",
 				ui.icon { name = "lock", size = "large" },
-				ui.text { "Sign in to " .. (server and server.name or "Moltis"), size = "large", weight = "semibold" },
+				ui.text { if existing then "Welcome back to Moltis" else "Sign in to " .. (server and server.name or "Moltis"), size = "large", weight = "semibold" },
 			},
 			ui.text {
-				"Your password is used once to mint a scoped API key stored securely in your system keychain.",
+				if existing and can_password then "Moltis is already set up on this computer. Sign in with your Moltis password or API key to use your existing chats and settings."
+				elseif not can_password then "Enter an API key from your Moltis security settings."
+				else "Sign in once. Moltis stores an API key in your system keychain.",
 				size = "small",
 				tone = "muted",
 				wrap = true,
@@ -235,7 +268,7 @@ local function needs_login_view(state: State, m: any, phase: any): any
 				ui.input {
 					secret = true,
 					value = if state.password == "" then "" else nil,
-					placeholder = "Daemon password",
+					placeholder = "Moltis password",
 					change = "password",
 					submit = "submit-password",
 					disabled = busy,
@@ -284,7 +317,8 @@ local function needs_login_view(state: State, m: any, phase: any): any
 					},
 				},
 			},
-			(phase.error or phase.reason) and ui.column {
+			state.use_existing and ui.button { "Back", variant = "ghost", disabled = busy, to = "chat", msg = "back-to-welcome" },
+			(phase.error or (not phase.status and phase.reason)) and ui.column {
 				class = "error-box",
 				ui.text { phase.error or phase.reason, size = "small", wrap = true },
 			},
@@ -545,27 +579,46 @@ local function guest_panel(state: State, guest: any): any
 	}
 end
 
-local function session_header(state: State, m: any): any
+-- Only the two outer records change. Keep transcript rows shared as they stream.
+local function chat_with_agents(chat: any, agents: { any }, current: string): (any, string?)
+	if not chat or not chat.view then return chat, nil end
+	local selected_name = nil
+	local choices = {}
+	for _, agent in agents do
+		local name = agent.name or agent.id
+		if agent.id == current then selected_name = name end
+		table.insert(choices, { id = agent.id, name = name, current = agent.id == current })
+	end
+	if #choices < 2 then return chat, selected_name end
+	local projected = table.clone(chat)
+	projected.view = table.clone(chat.view)
+	projected.view.agents = choices
+	return projected, selected_name
+end
+
+local function session_header(state: State, m: any, app: any, empty: boolean): any
 	local info = m.selected_session_info
 	local session_key = m.selected_session or "main"
-	local title = (info and info.title) or session_key
-	local current_agent = (info and info.agent_id) or "main"
-
-	local agent_options: { any } = {}
-	local current_agent_name = current_agent
-	for _, ag in state.agents do
-		local label = if ag.emoji and ag.emoji ~= "" then `{ag.emoji} {ag.name or ag.id}` else (ag.name or ag.id)
-		table.insert(agent_options, { id = ag.id, label = label })
-		if ag.id == current_agent then
-			current_agent_name = label
-		end
+	local title = if empty then "Moltis" else (info and info.title) or session_key
+	local project = info and state.project_labels and state.project_labels[info.project_id]
+	local options = ui.button { icon = "ellipsis", variant = "ghost", tooltip = "Session options", msg = "options" }
+	if state.options then
+		options = ui.popover { open = true, dismiss = "dismiss-options", side = "bottom", align = "end", width = 224,
+			content = menu { items = {
+				{ id = "rename", label = "Rename", icon = "pencil", msg = { start_rename = title } },
+				{ id = "fork", label = "Fork chat", icon = "git-branch", msg = { fork_session = session_key } },
+				{ id = "compact", label = "Compact context", icon = "minimize-2", msg = { compact_session = session_key } },
+				{ id = "inspect", label = "Inspect prompt", icon = "code", msg = { toggle_inspector = session_key } },
+				"separator",
+				{ id = "delete", label = "Delete chat", icon = "trash-2", danger = true, msg = "ask-delete" },
+			} }, options }
 	end
-
 	return ui.column {
 		class = "chat-hdr",
 		shrink = false,
 		gap = "small",
 		ui.row {
+			drag = true, height = 40,
 			align = "center",
 			gap = "small",
 			state.renaming and ui.row {
@@ -588,66 +641,25 @@ local function session_header(state: State, m: any): any
 				grow = true,
 				gap = "small",
 				align = "center",
-				ui.text { title, weight = "semibold", truncate = true },
-				ui.button {
-					icon = "pencil",
-					small = true,
-					variant = "ghost",
-					tooltip = "Rename session",
-					msg = { start_rename = title },
-				},
+				project and ui.icon { name = "folder", style = { color = project.color } },
+				project and ui.text { project.label, tone = "muted", truncate = true },
+				project and ui.icon { name = "chevron-right", size = "small", style = { color = "sb-dim" } },
+				ui.row { align = "center", gap = "small", msg = "options",
+					ui.text { title, style = { font_size = 14 }, weight = "semibold", truncate = true },
+					ui.icon { name = "chevron-down", size = "small", style = { color = "sb-dim" } } },
 			},
-			#agent_options > 0 and dropdown {
-				icon = "bot",
-				value = current_agent_name,
-				selected = current_agent,
-				options = agent_options,
-				open = state.agent_menu_open,
-				toggle = "toggle-agent-menu",
-				dismiss = "close-agent-menu",
-				event = "set_session_agent",
-				width = 220,
-			},
+			m.demo and ui.button { "Exit Demo", small = true, variant = "ghost", to = "provider:moltis", msg = { exit_demo = true } },
+			app.capabilities and app.capabilities.acp and ui.row { width = 26, height = 26, ui.mount "feedback" },
 			m.guest and not m.guest.open and ui.button {
 				"Watch", icon = "monitor", small = true, variant = "outline",
 				tooltip = "Watch this session’s virtual Mac",
 				to = "provider:moltis", msg = guest_action(m.guest, "watch"),
 			},
-			ui.button {
-				icon = "git-branch",
-				small = true,
-				variant = "ghost",
-				tooltip = "Fork / branch this session",
-				msg = { fork_session = session_key },
-			},
-			ui.button {
-				icon = "minimize-2",
-				small = true,
-				variant = "ghost",
-				tooltip = "Compact session context",
-				msg = { compact_session = session_key },
-			},
-			ui.button {
-				icon = "share-2",
-				small = true,
-				variant = "ghost",
-				tooltip = "Create share link",
-				msg = { share_session = session_key },
-			},
-			ui.button {
-				icon = "code",
-				small = true,
-				variant = if state.inspector_open then "outline" else "ghost",
-				tooltip = "Inspect raw prompt & full context",
-				msg = { toggle_inspector = session_key },
-			},
-			not state.confirm_delete and ui.button {
-				icon = "trash-2",
-				small = true,
-				variant = "ghost",
-				tooltip = "Delete session",
-				msg = "ask-delete",
-			},
+			if empty then ui.button { icon = "lock", variant = "ghost", tooltip = "Privacy and security",
+				to = "shell", msg = { page = "settings" } }
+			else ui.button { icon = "share", variant = "ghost", tooltip = "Create share link",
+				msg = { share_session = session_key } },
+			not state.confirm_delete and options,
 			state.confirm_delete and ui.row {
 				gap = "small",
 				align = "center",
@@ -748,12 +760,13 @@ local function initial_state(): State
 		password = "",
 		api_key = "",
 		auth_tab = "password",
+		use_existing = false,
 		renaming = false,
 		rename_draft = "",
 		confirm_delete = false,
-		agent_menu_open = false,
 		agents = {},
 		agents_loaded = false,
+		default_agent = "main",
 		inspector_open = false,
 		inspector_tab = "prompt",
 		inspector_loading = false,
@@ -771,11 +784,12 @@ return mod {
 
 	styles = {
 		[".chat-hdr"] = {
-			background = "chrome",
-			border = "bottom",
-			border_color = "border",
-			padding = { 8, 16 },
+			background = "background",
+			padding = { 7, 20 },
 		},
+		[".starter"] = { radius = 18, color = "sb-dim", background = "background", font_size = 13,
+			padding = { 8, 14 }, border = true, border_color = "sb-line" },
+		[".starter:hover"] = { background = "sb-hover" },
 		[".chat-inspector"] = {
 			background = "sidebar",
 			border = "left",
@@ -787,7 +801,16 @@ return mod {
 	init = initial_state,
 
 	update = function(state: State, msg: any)
-		if type(msg) == "table" and msg.topic == "provider/moltis" then
+		if msg == "options" then
+			state.options = not state.options
+			return state
+		end
+		if type(msg) ~= "table" or (not msg.topic and not msg.reply and not msg.project_labels) then
+			state.options = false
+		end
+		if type(msg) == "table" and msg.project_labels and msg.generation == state.generation then
+			state.project_labels = msg.project_labels
+		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
 			local server_id = msg.value and msg.value.active_server and msg.value.active_server.id
 			if msg.value and (state.generation ~= msg.value.generation or state.server_id ~= server_id) then
 				local next_editor = state.guest_editor + 1
@@ -818,6 +841,7 @@ return mod {
 			end
 			if state.web_url ~= (m and m.web_url) or state.session_key ~= (m and m.selected_session) then
 				state.share_url = nil
+				state.options, state.confirm_delete, state.renaming = false, false, false
 			end
 			state.web_url = m and m.web_url
 			state.session_key = m and m.selected_session
@@ -856,11 +880,16 @@ return mod {
 			if msg.ok and type(msg.data) == "table" then
 				local list = if type(msg.data.agents) == "table" then msg.data.agents else msg.data
 				state.agents = list
+				state.default_agent = msg.data.default_id or "main"
 			end
 		elseif type(msg) == "table" and msg.msg == "password" then
 			state.password = msg.value or ""
 		elseif type(msg) == "table" and msg.msg == "api-key" then
 			state.api_key = msg.value or ""
+		elseif msg == "use-existing" or msg == "back-to-welcome" then
+			state.password = ""
+			state.api_key = ""
+			state.use_existing = msg == "use-existing"
 		elseif msg == "choose-login-server" then
 			state.password = ""
 			state.api_key = ""
@@ -906,22 +935,6 @@ return mod {
 			else
 				state.error = msg.error or "Failed to rename session"
 			end
-		elseif msg == "toggle-agent-menu" then
-			state.agent_menu_open = not state.agent_menu_open
-		elseif msg == "close-agent-menu" then
-			state.agent_menu_open = false
-		elseif type(msg) == "table" and msg.set_session_agent then
-			state.agent_menu_open = false
-			return state, {
-				{
-					to = "provider:moltis",
-					msg = {
-						rpc = "agents.set_session",
-						params = { agent_id = msg.set_session_agent, session_key = state.session_key or "main" },
-						id = "chat-set-agent",
-					},
-				},
-			}
 		elseif type(msg) == "table" and msg.reply == "chat-set-agent" then
 			if msg.ok then
 				state.notice = "Updated session agent"
@@ -1041,6 +1054,10 @@ return mod {
 			state.share_url = nil
 			state.notice = nil
 			state.error = nil
+		elseif type(msg) == "table" and msg.msg == "action-link" then
+			return state, { { to = "provider:moltis", msg = { action_link = { url = msg.url, expires = msg.expires } } } }
+		elseif type(msg) == "table" and msg.msg == "expired-link" then
+			state.error = "This link expired or is unavailable."
 		elseif type(msg) == "table" and msg.msg == "open-link" then
 			local url = msg.url
 			if type(url) == "string" and string.match(url, "^https?://[^/%s]+") and not string.find(url, "[%c%s]") then
@@ -1075,9 +1092,13 @@ return mod {
 			end
 		end
 
-		local agent_name = (m.identity and m.identity.name) or "Moltis"
+		local current_agent = (m.selected_session_info and m.selected_session_info.agent_id) or state.default_agent
+		local chat, selected_name = chat_with_agents(m.active_chat, state.agents, current_agent)
+		local agent_name = selected_name or (m.identity and m.identity.name) or "Moltis"
 		local needs_model = m.connected and m.active_server and m.active_server.is_local
 			and type(m.models) == "table" and #m.models == 0
+		local empty = m.connected and chat and chat.view and #(chat.view.rows or {}) == 0
+			and not m.guest and not state.inspector_open and (not m.selected_session_info or (m.selected_session_info.message_count or 0) == 0)
 		local outdated = m.outdated
 		local session_key = m.selected_session or "main"
 
@@ -1116,25 +1137,35 @@ return mod {
 					msg = { page = "providers" },
 				},
 			},
-			session_header(state, m),
+			session_header(state, m, app, empty),
 			m.guest and m.guest.open and guest_panel(state, m.guest),
 			ui.row {
 				grow = true,
 				gap = "none",
-				agent_chat {
-					id = m.chat_instance_id,
-					chat = session_key,
-					title = "Ask " .. agent_name,
-					placeholder = "Message " .. agent_name .. " — / for commands",
-					suggestions = {
-						"What can you help me with?",
-						"Check my connected channels & status",
-						"Summarize recent activity",
-					},
-					view = m.active_chat,
-					to = "provider:moltis",
-					link = "open-link",
-				},
+				ui.spacer(),
+				ui.column { width = if state.inspector_open then nil else 720, grow = state.inspector_open, gap = "none",
+					empty and ui.spacer(),
+					empty and ui.column { align = "center", style = { gap = 15 },
+						ui.row { align = "center", gap = "none",
+							ui.text { "✦", style = { font_size = 15, color = "setup-current-border" } },
+							ui.image { src = "../onboarding/art/mascot-v2.png", width = 84, height = 70, fit = "contain" },
+							ui.column { ui.text { "✦", style = { font_size = 19, color = "setup-completed-border" } }, ui.row { height = 24 } } },
+						ui.text { "What’s on your mind?", weight = "semibold", style = { font_size = 27 } } },
+					ui.column { grow = not empty, height = if empty then 151 else nil,
+						agent_chat {
+							id = m.chat_instance_id, chat = session_key, agent = current_agent,
+							title = "Ask " .. agent_name, placeholder = "Message " .. agent_name,
+							view = chat, to = "provider:moltis", link = "open-link",
+						} },
+					empty and ui.row { align = "center", justify = "center", wrap = true,
+						ui.button { "Plan my day", icon = "calendar-days", variant = "outline", class = "starter",
+							to = "provider:moltis", msg = { chat = session_key, prompt = "Help me plan my day", expected_generation = m.generation } },
+						ui.button { "Catch up on messages", icon = "mail", variant = "outline", class = "starter",
+							to = "provider:moltis", msg = { chat = session_key, prompt = "Catch me up on my recent messages", expected_generation = m.generation } },
+						ui.button { "Explore a project", icon = "folder", variant = "outline", class = "starter",
+							to = "shell", msg = { page = "projects" } } },
+					empty and ui.spacer() },
+				ui.spacer(),
 				state.inspector_open and inspector_drawer(state, session_key),
 			},
 		}

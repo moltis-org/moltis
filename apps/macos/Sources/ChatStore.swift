@@ -4,6 +4,7 @@ import Foundation
 // swiftlint:disable:next type_body_length
 final class ChatStore: ObservableObject {
     @Published private(set) var sessions: [ChatSession] = []
+    @Published private(set) var projects: [BridgeProject] = []
     @Published var selectedSessionKey: String?
     @Published var draftMessage = ""
     @Published var isSending = false
@@ -43,6 +44,7 @@ final class ChatStore: ObservableObject {
         logStore?.log(.info, target: "ChatStore", message: "Loading sessions from disk")
         do {
             let entries = try client.listSessions()
+            projects = try client.listProjects()
             let existingByKey = Dictionary(
                 uniqueKeysWithValues: sessions.map { ($0.key, $0) }
             )
@@ -53,6 +55,8 @@ final class ChatStore: ObservableObject {
                     updatedAt: Date(timeIntervalSince1970: Double(entry.updatedAt) / 1000),
                     messageCount: Int(entry.messageCount)
                 )
+                session.pinned = entry.pinned
+                session.projectId = entry.projectId
                 // Preserve already-loaded messages so they don't flash away.
                 if let existing = existingByKey[entry.key] {
                     session.messages = existing.messages
@@ -77,6 +81,16 @@ final class ChatStore: ObservableObject {
         }
     }
 
+    func organize(_ key: String, pinned: Bool? = nil, project: String? = nil, newProject: String? = nil) {
+        do {
+            let created = try newProject.map { try client.createProject(label: $0) }
+            try client.organize(key: key, pinned: pinned, project: created?.id ?? project)
+            loadSessions()
+        } catch {
+            statusText = "Could not update chat: \(error.localizedDescription)"
+        }
+    }
+
     func switchSession(key: String) {
         guard key != selectedSessionKey else { return }
         selectedSessionKey = key
@@ -93,7 +107,7 @@ final class ChatStore: ObservableObject {
                 updatedAt: Date(timeIntervalSince1970: Double(entry.updatedAt) / 1000),
                 messageCount: 0
             )
-            sessions.insert(session, at: 0)
+            sessions.insert(session, at: sessions.prefix(while: { $0.pinned }).count)
             selectedSessionKey = session.key
             logStore?.log(.info, target: "ChatStore", message: "Created session '\(entry.key)'")
         } catch {

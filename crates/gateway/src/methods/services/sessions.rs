@@ -100,6 +100,38 @@ pub(super) fn register(reg: &mut MethodRegistry) {
         }),
     );
     reg.register(
+        "sessions.organize",
+        Box::new(|ctx| {
+            Box::pin(async move {
+                let request: crate::session_types::OrganizeParams =
+                    crate::session_types::parse_params(ctx.params.clone())
+                        .map_err(ErrorShape::from)?;
+                if request.pinned.is_none() && request.project_id.is_none() {
+                    return Err(ErrorShape::new(
+                        error_codes::INVALID_REQUEST,
+                        "expected pinned or projectId",
+                    ));
+                }
+                let params = serde_json::to_value(request).map_err(|err| {
+                    ErrorShape::new(error_codes::INVALID_REQUEST, err.to_string())
+                })?;
+                let result = ctx
+                    .state
+                    .services
+                    .session
+                    .patch(params)
+                    .await
+                    .map_err(ErrorShape::from)?;
+                Ok(serde_json::json!({
+                    "key": result["key"],
+                    "pinned": result["pinned"],
+                    "projectId": result["projectId"],
+                    "version": result["version"],
+                }))
+            })
+        }),
+    );
+    reg.register(
         "sessions.patch",
         Box::new(|ctx| {
             Box::pin(async move {

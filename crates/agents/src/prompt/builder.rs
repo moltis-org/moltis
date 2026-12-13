@@ -299,6 +299,10 @@ fn build_system_prompt_full(
     append_boot_section(&mut prompt, boot_text);
     append_project_context(&mut prompt, project_context);
     append_runtime_section(&mut prompt, runtime_context, include_tools);
+    if runtime_context.is_some_and(|ctx| ctx.host.rich_replies) {
+        prompt.push_str(include_str!("rich_replies.md"));
+        prompt.push('\n');
+    }
     append_documentation_section(&mut prompt, runtime_context);
     append_skills_section(
         &mut prompt,

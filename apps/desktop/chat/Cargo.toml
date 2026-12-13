@@ -1,0 +1,27 @@
+[package]
+edition      = "2024"
+name         = "moltis-desktop-chat"
+publish      = false
+rust-version = "1.100"
+version      = "0.1.0"
+
+[dependencies]
+anyhow               = { workspace = true }
+moltis-metrics       = { optional = true, workspace = true }
+moonframe            = { workspace = true }
+reqwest              = { workspace = true }
+serde                = { workspace = true }
+serde_json           = { workspace = true }
+sha2                 = { workspace = true }
+sheprd-chat-protocol = { workspace = true }
+sheprd-mods          = { workspace = true }
+time                 = { workspace = true }
+tracing              = { optional = true, workspace = true }
+uuid                 = { workspace = true }
+
+[features]
+metrics = ["dep:moltis-metrics"]
+tracing = ["dep:tracing"]
+
+[lints]
+workspace = true

@@ -35,6 +35,7 @@ export interface SessionMeta {
 	mcpDisabled?: boolean;
 	preview?: string | null;
 	archived?: boolean;
+	pinned?: boolean;
 	/** Snake_case form emitted by the server. */
 	agent_id?: string;
 	/** CamelCase alias emitted alongside agent_id. */

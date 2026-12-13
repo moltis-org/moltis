@@ -148,10 +148,6 @@ impl ChatRuntime for Runtime {
         None
     }
 
-    async fn active_project_id(&self, _: &str) -> Option<String> {
-        None
-    }
-
     fn hostname(&self) -> &str {
         "test"
     }

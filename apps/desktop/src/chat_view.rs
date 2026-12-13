@@ -71,7 +71,7 @@ pub enum RowView {
     },
     Answer {
         key: String,
-        text: String,
+        text: crate::rich_reply::Reply,
         streaming: bool,
     },
     Thought {
@@ -211,9 +211,9 @@ pub fn project(input: &ProjectInput<'_>) -> AgentChatProjection {
 
     let run_state = input.transcript.map_or(RunState::Idle, Transcript::state);
     let working = !matches!(run_state, RunState::Idle);
-    let rows = input
-        .transcript
-        .map_or_else(Vec::new, |t| build_rows(t, working, input.models));
+    let rows = input.transcript.map_or_else(Vec::new, |t| {
+        build_rows(t, working, input.models, &agent_name, input.session_key)
+    });
 
     let chat_status = if input.connected {
         "live"
@@ -326,7 +326,13 @@ fn floor_char_boundary(text: &str, index: usize) -> usize {
     i
 }
 
-fn build_rows(transcript: &Transcript, working: bool, models: &[ModelEntry]) -> Vec<RowView> {
+fn build_rows(
+    transcript: &Transcript,
+    working: bool,
+    models: &[ModelEntry],
+    author: &str,
+    session: &str,
+) -> Vec<RowView> {
     let items = transcript.items();
     let mut rows = Vec::with_capacity(items.len());
     let mut pending_tools: Vec<(u64, &ToolCall)> = Vec::new();
@@ -362,7 +368,14 @@ fn build_rows(transcript: &Transcript, working: bool, models: &[ModelEntry]) -> 
                 if !msg.text.is_empty() || msg.streaming {
                     rows.push(RowView::Answer {
                         key: format!("a-{}", item.id),
-                        text: msg.text.clone(),
+                        text: crate::rich_reply::Reply::new(
+                            session,
+                            item.id,
+                            author,
+                            &msg.text,
+                            !msg.streaming && !msg.aborted,
+                            idx + 1 == items.len(),
+                        ),
                         streaming: msg.streaming,
                     });
                 }

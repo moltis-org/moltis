@@ -97,6 +97,8 @@ pub(crate) struct CreateSessionRequest {
 /// Compact session entry for the Swift side.
 #[derive(Debug, Serialize)]
 pub(crate) struct BridgeSessionEntry {
+    pub pinned: bool,
+    pub project_id: Option<String>,
     pub key: String,
     pub label: Option<String>,
     pub message_count: u32,
@@ -109,6 +111,8 @@ impl From<&SessionEntry> for BridgeSessionEntry {
     fn from(e: &SessionEntry) -> Self {
         Self {
             key: e.key.clone(),
+            pinned: e.pinned,
+            project_id: e.project_id.clone(),
             label: e.label.clone(),
             message_count: e.message_count,
             created_at: e.created_at,

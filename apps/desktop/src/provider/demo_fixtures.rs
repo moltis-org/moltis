@@ -636,7 +636,7 @@ pub(super) fn audit_entries() -> Vec<AuditEntry> {
             domain: "api.anthropic.com".into(),
             method: "POST".into(),
             decision: "allowed".into(),
-            reason: "configured LLM provider".into(),
+            reason: "configured AI provider".into(),
             agent: "Moltis".into(),
         },
         AuditEntry {

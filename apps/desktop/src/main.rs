@@ -8,7 +8,6 @@
 //!   remote Moltis server over HTTPS, LAN mDNS, or SSH tunnel.
 
 mod chat_view;
-mod data_conv;
 mod history;
 mod keychain;
 #[cfg(feature = "local-daemon")]
@@ -19,9 +18,11 @@ mod models;
 mod provider;
 mod servers;
 mod sessions;
+mod setup_window;
 mod transcript;
 
 use {
+    moltis_desktop_chat::{data_conv, rich_reply},
     moonframe::Moonframe,
     std::{path::Path, process::ExitCode},
 };
@@ -58,12 +59,19 @@ fn main() -> ExitCode {
     }
 
     let mode = AppMode::detect();
+    let version = moltis_config::VERSION;
     let app = Moonframe::new(mode.app_name())
         .title(mode.title())
         .app_id(mode.app_id())
-        .version(moltis_config::VERSION)
-        .updates("moltis-org/moltis")
+        .version(version)
         .icon(include_bytes!("../app/icon.png"));
+
+    // Development bundles have no release to compare against.
+    let app = if version == "0.1.0" {
+        app
+    } else {
+        app.updates("moltis-org/moltis")
+    };
 
     let app = if from_checkout() {
         app.app_dir(SOURCE)
@@ -78,6 +86,8 @@ fn main() -> ExitCode {
         app
     };
 
-    app.native_async("moltis", move || MoltisProvider::new(mode))
+    app.view("setup-window", setup_window::SetupWindow::new)
+        .native("reply-cards", rich_reply::Cards::default)
+        .native_async("moltis", move || MoltisProvider::new(mode))
         .run()
 }

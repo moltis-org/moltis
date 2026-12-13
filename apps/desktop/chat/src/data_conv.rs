@@ -69,7 +69,10 @@ pub fn json_to_data(value: &Value) -> Data {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use {super::*, serde_json::json};
+    use {
+        crate::data_conv::{data_to_json, json_to_data},
+        serde_json::json,
+    };
 
     #[test]
     fn round_trips_nested_json() {

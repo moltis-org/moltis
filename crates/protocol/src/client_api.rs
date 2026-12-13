@@ -25,6 +25,7 @@ pub mod methods {
 pub mod events {
     pub const CHAT: &str = crate::chat_event::CHAT_EVENT;
     pub const SESSION: &str = "session";
+    pub const PROJECTS_CHANGED: &str = "projects.changed";
     pub const TICK: &str = "tick";
     pub const EXEC_APPROVAL_REQUESTED: &str = "exec.approval.requested";
     pub const EXEC_APPROVAL_RESOLVED: &str = "exec.approval.resolved";
@@ -50,7 +51,10 @@ pub struct SessionEntry {
     pub last_seen_message_count: u32,
     pub preview: Option<String>,
     pub archived: bool,
+    pub pinned: Option<bool>,
     pub parent_session_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     pub agent_id: Option<String>,
     /// Whether a run is currently streaming in this session.
     pub replying: bool,
@@ -104,6 +108,9 @@ pub struct SessionEvent {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatSendParams {
+    /// This client can render interactive Markdown extensions in text replies.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rich_replies: bool,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_key: Option<String>,
@@ -227,11 +234,12 @@ mod tests {
             "id": "abc", "key": "main", "label": null, "model": "gpt",
             "createdAt": 1, "updatedAt": 2, "messageCount": 4, "lastSeenMessageCount": 2,
             "preview": "hi there", "archived": false, "agent_id": "a", "agentId": "a",
-            "replying": true, "version": 7, "sandbox_enabled": null
+            "replying": true, "version": 7, "sandbox_enabled": null, "projectId": "docs"
         }))
         .unwrap();
         assert_eq!(entry.key, "main");
         assert_eq!(entry.title(), "hi there");
+        assert_eq!(entry.project_id.as_deref(), Some("docs"));
         assert!(entry.has_unread());
         assert!(entry.replying);
         assert_eq!(entry.agent_id.as_deref(), Some("a"));

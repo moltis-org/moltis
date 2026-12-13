@@ -6,9 +6,6 @@ use crate::methods::voice;
 #[cfg(any(feature = "qmd", feature = "code-index-builtin"))]
 use std::{path::PathBuf, sync::Arc};
 
-#[cfg(any(feature = "qmd", feature = "code-index-builtin"))]
-use tracing::info;
-
 pub(super) fn register(reg: &mut MethodRegistry) {
     // Update
     reg.register(
@@ -139,73 +136,42 @@ pub(super) fn register(reg: &mut MethodRegistry) {
         "projects.upsert",
         Box::new(|ctx| {
             Box::pin(async move {
-                // Check if code_index_enabled is transitioning from off → on
                 #[cfg(any(feature = "qmd", feature = "code-index-builtin"))]
-                {
-                    let project_id = ctx
-                        .params
-                        .get("id")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
-
-                    let new_enabled: Option<bool> = ctx
-                        .params
-                        .get("code_index_enabled")
-                        .and_then(|v| v.as_bool());
-
-                    if new_enabled == Some(true)
-                        && let Some(ref pid) = project_id
-                    {
-                        // Fetch old project to check previous state
-                        if let Ok(old) = ctx
-                            .state
-                            .services
-                            .project
-                            .get(serde_json::json!({ "id": pid }))
-                            .await
-                        {
-                            let old_enabled = old
-                                .get("code_index_enabled")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(true);
-
-                            if !old_enabled {
-                                let dir = old
-                                    .get("directory")
-                                    .and_then(|v| v.as_str())
-                                    .map(PathBuf::from);
-
-                                if let Some(project_dir) = dir {
-                                    info!(
-                                        project_id = %pid,
-                                        "code-index: re-indexing project (enabled by user)"
-                                    );
-                                    let code_index = Arc::clone(&ctx.state.code_index);
-                                    let pid_owned = pid.clone();
-                                    tokio::spawn(async move {
-                                        if let Err(e) = code_index
-                                            .index_project(&pid_owned, true, &project_dir)
-                                            .await
-                                        {
-                                            tracing::warn!(
-                                                project_id = %pid_owned,
-                                                error = %e,
-                                                "code-index: background re-index failed"
-                                            );
-                                        }
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-
-                ctx.state
+                let previous = if let Some(id) = ctx.params.get("id").and_then(serde_json::Value::as_str) {
+                    ctx.state.services.project.get(serde_json::json!({ "id": id })).await.ok()
+                } else {
+                    None
+                };
+                let project = ctx
+                    .state
                     .services
                     .project
                     .upsert(ctx.params.clone())
                     .await
-                    .map_err(ErrorShape::from)
+                    .map_err(ErrorShape::from)?;
+                #[cfg(any(feature = "qmd", feature = "code-index-builtin"))]
+                if project["code_index_enabled"] == true
+                    && previous.is_some_and(|old| {
+                        old["code_index_enabled"] == false || old["directory"] != project["directory"]
+                    })
+                    && let Some(directory) = project["directory"].as_str().map(PathBuf::from)
+                    && let Some(id) = project["id"].as_str().map(str::to_owned)
+                {
+                    let index = Arc::clone(&ctx.state.code_index);
+                    tokio::spawn(async move {
+                        if let Err(error) = index.index_project(&id, true, &directory).await {
+                            tracing::warn!(%error, project_id = %id, "code-index: background re-index failed");
+                        }
+                    });
+                }
+                broadcast(
+                    &ctx.state,
+                    moltis_protocol::client_api::events::PROJECTS_CHANGED,
+                    serde_json::json!({}),
+                    BroadcastOpts::default(),
+                )
+                .await;
+                Ok(project)
             })
         }),
     );
@@ -213,12 +179,21 @@ pub(super) fn register(reg: &mut MethodRegistry) {
         "projects.delete",
         Box::new(|ctx| {
             Box::pin(async move {
-                ctx.state
+                let result = ctx
+                    .state
                     .services
                     .project
                     .delete(ctx.params.clone())
                     .await
-                    .map_err(ErrorShape::from)
+                    .map_err(ErrorShape::from)?;
+                broadcast(
+                    &ctx.state,
+                    moltis_protocol::client_api::events::PROJECTS_CHANGED,
+                    serde_json::json!({}),
+                    BroadcastOpts::default(),
+                )
+                .await;
+                Ok(result)
             })
         }),
     );
@@ -226,12 +201,21 @@ pub(super) fn register(reg: &mut MethodRegistry) {
         "projects.detect",
         Box::new(|ctx| {
             Box::pin(async move {
-                ctx.state
+                let result = ctx
+                    .state
                     .services
                     .project
                     .detect(ctx.params.clone())
                     .await
-                    .map_err(ErrorShape::from)
+                    .map_err(ErrorShape::from)?;
+                broadcast(
+                    &ctx.state,
+                    moltis_protocol::client_api::events::PROJECTS_CHANGED,
+                    serde_json::json!({}),
+                    BroadcastOpts::default(),
+                )
+                .await;
+                Ok(result)
             })
         }),
     );

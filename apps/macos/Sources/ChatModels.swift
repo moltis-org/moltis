@@ -103,6 +103,8 @@ struct ChatSession: Identifiable, Equatable {
     var messages: [ChatMessage]
     var updatedAt: Date
     var messageCount: Int
+    var pinned = false
+    var projectId: String?
 
     init(
         id: UUID = UUID(),

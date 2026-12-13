@@ -48,6 +48,7 @@ const PLAINTEXT_REFUSED: &str = "This server uses plain http://, which would sen
 const SUBSCRIPTIONS: &[&str] = &[
     events::CHAT,
     events::SESSION,
+    events::PROJECTS_CHANGED,
     events::EXEC_APPROVAL_REQUESTED,
     events::EXEC_APPROVAL_RESOLVED,
     events::MODELS_UPDATED,
@@ -440,12 +441,19 @@ async fn handle_update(
             LoopAction::Continue
         },
         ClientUpdate::Connected { hello } => {
+            let local_setup = crate::provider::onboarding::pending(
+                profile,
+                endpoint,
+                &profile.onboarding_marker(),
+            )
+            .await;
             let (selected_key, data_epoch, check_local_version) = {
                 let mut guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.generation != generation {
                     return LoopAction::Stop;
                 }
                 guard.phase = ConnectionPhase::Connected;
+                guard.local_setup = local_setup && guard.mode.allows_local_daemon();
                 guard.connected_once = true;
                 guard.guest = crate::provider::guest::Guest::connected(&hello);
                 #[cfg(feature = "local-daemon")]
@@ -459,7 +467,9 @@ async fn handle_update(
                     .selected()
                     .unwrap_or(crate::sessions::MAIN_SESSION)
                     .to_string();
-                let is_local = profile.is_local() && guard.mode.allows_local_daemon();
+                let is_local = profile.id == crate::servers::LOCAL_ID
+                    && profile.is_local()
+                    && guard.mode.allows_local_daemon();
                 (selected, guard.data_epoch, is_local)
             };
             ctx.publish();
@@ -674,18 +684,22 @@ async fn handle_update(
 
 #[cfg(feature = "local-daemon")]
 async fn handle_local_refused(ctx: &RuntimeCtx, generation: u64) -> LoopAction {
-    let (already_connected, already_auto_started, allows_local) = {
+    let (already_connected, already_auto_started, allows_local, desktop) = {
         let guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         (
             guard.connected_once,
             guard.auto_started,
             guard.mode.allows_local_daemon(),
+            guard
+                .active
+                .as_ref()
+                .is_some_and(|profile| profile.id == crate::servers::DESKTOP_ID),
         )
     };
     if !allows_local || already_connected {
         return LoopAction::Continue;
     }
-    if !already_auto_started && let Some(action) = installed_auto_start() {
+    if !already_auto_started && let Some(action) = installed_auto_start(desktop) {
         {
             let mut guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.generation != generation {
@@ -701,6 +715,9 @@ async fn handle_local_refused(ctx: &RuntimeCtx, generation: u64) -> LoopAction {
         }
         ctx.publish();
         let outcome = tokio::task::spawn_blocking(move || match action {
+            AutoStart::Desktop => {
+                local_daemon::desktop_service(crate::provider::action_target::Service::Start)
+            },
             AutoStart::Start(path) => local_daemon::start_installed_service(&path),
             AutoStart::Install => {
                 let bundled = local_daemon::bundled_daemon()
@@ -753,7 +770,10 @@ pub fn find_moltis_binary() -> Option<std::path::PathBuf> {
 }
 
 #[cfg(feature = "local-daemon")]
-fn installed_auto_start() -> Option<AutoStart> {
+fn installed_auto_start(desktop: bool) -> Option<AutoStart> {
+    if desktop {
+        return Some(AutoStart::Desktop);
+    }
     let home = moltis_config::home_dir()?;
     let installed = local_daemon::installed_service_binary(&home, &moltis_config::data_dir());
     let bundled = local_daemon::bundled_daemon().map(|moltis| local_daemon::service_path(&moltis));
@@ -940,6 +960,15 @@ fn handle_event(ctx: &RuntimeCtx, client: &ManagedClient, generation: u64, frame
                 });
             }
         },
+        events::PROJECTS_CHANGED => {
+            let mut guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.generation != generation {
+                return;
+            }
+            guard.projects_revision += 1;
+            drop(guard);
+            ctx.publish();
+        },
         events::SESSION => {
             if let Ok(ev) = serde_json::from_value::<SessionEvent>(payload.clone()) {
                 let changed = {
@@ -947,7 +976,12 @@ fn handle_event(ctx: &RuntimeCtx, client: &ManagedClient, generation: u64, frame
                     if guard.generation != generation {
                         return;
                     }
-                    guard.sessions.apply_session_event(&ev)
+                    let changed = guard.sessions.apply_session_event(&ev);
+                    payload
+                        .get("entry")
+                        .and_then(|value| serde_json::from_value(value.clone()).ok())
+                        .is_some_and(|entry| guard.sessions.apply_organization(entry))
+                        || changed
                 };
                 if changed {
                     ctx.publish();

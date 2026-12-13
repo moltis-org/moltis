@@ -582,6 +582,7 @@ fn attachable_session_filter_skips_archived_and_cron_sessions() {
         last_seen_message_count: 0,
         project_id: None,
         archived: true,
+        pinned: false,
         worktree_branch: None,
         sandbox_enabled: None,
         sandbox_image: None,
@@ -602,11 +603,13 @@ fn attachable_session_filter_skips_archived_and_cron_sessions() {
     let cron = SessionEntry {
         key: "cron:heartbeat".into(),
         archived: false,
+        pinned: false,
         ..archived.clone()
     };
     let normal = SessionEntry {
         key: "session:normal".into(),
         archived: false,
+        pinned: false,
         ..archived.clone()
     };
 
@@ -628,6 +631,7 @@ fn format_attachable_sessions_shows_session_keys_when_labels_are_present() {
             last_seen_message_count: 0,
             project_id: None,
             archived: false,
+            pinned: false,
             worktree_branch: None,
             sandbox_enabled: None,
             sandbox_image: None,
@@ -655,6 +659,7 @@ fn format_attachable_sessions_shows_session_keys_when_labels_are_present() {
             last_seen_message_count: 0,
             project_id: None,
             archived: false,
+            pinned: false,
             worktree_branch: None,
             sandbox_enabled: None,
             sandbox_image: None,

@@ -119,10 +119,31 @@ impl NetworkProxyServer {
         }
     }
 
+    /// Reserve the preferred address or an OS-assigned port on the same
+    /// interface when a second gateway already owns it.
+    pub async fn bind_available(mut addr: SocketAddr) -> Result<TcpListener> {
+        match TcpListener::bind(addr).await {
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                addr.set_port(0);
+                Ok(TcpListener::bind(addr).await?)
+            },
+            result => Ok(result?),
+        }
+    }
+
     /// Start the proxy server. This runs until the `shutdown` future completes.
     pub async fn run(&self, shutdown: tokio::sync::watch::Receiver<bool>) -> Result<()> {
         let listener = TcpListener::bind(self.listener_addr).await?;
-        info!(addr = %self.listener_addr, "network proxy listening");
+        self.run_on(listener, shutdown).await
+    }
+
+    /// Serve a listener whose actual port has already been shared with clients.
+    pub async fn run_on(
+        &self,
+        listener: TcpListener,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<()> {
+        info!(addr = %listener.local_addr()?, "network proxy listening");
 
         loop {
             tokio::select! {
@@ -940,6 +961,19 @@ fn url_to_path(url: &str) -> String {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrent_gateways_reserve_distinct_proxy_ports() -> Result<()> {
+        let first = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = first.local_addr()?;
+        let second = NetworkProxyServer::bind_available(addr).await?;
+        assert_ne!(second.local_addr()?.port(), addr.port());
+        assert_eq!(second.local_addr()?.ip(), addr.ip());
+        drop(first);
+        let preferred = NetworkProxyServer::bind_available(addr).await?;
+        assert_eq!(preferred.local_addr()?, addr);
+        Ok(())
+    }
 
     #[test]
     fn test_parse_host_port() {

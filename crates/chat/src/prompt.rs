@@ -554,6 +554,9 @@ pub(crate) async fn build_prompt_runtime_context(
 }
 
 pub(crate) fn apply_request_runtime_context(host: &mut PromptHostRuntimeContext, params: &Value) {
+    host.rich_replies = params.get("richReplies").and_then(Value::as_bool) == Some(true)
+        && params.get("channel").is_none()
+        && host.channel_type.is_none();
     host.accept_language = params
         .get("_accept_language")
         .and_then(|v| v.as_str())
@@ -892,6 +895,23 @@ mod tests {
         let injected = moltis_agents::prompt::runtime_datetime_message(Some(&runtime))
             .expect("runtime_datetime_message should return Some");
         assert_eq!(injected, format!("The current user datetime is {time}."));
+    }
+
+    #[test]
+    fn rich_replies_are_requested_per_turn_and_never_for_channels() {
+        let mut host = PromptHostRuntimeContext::default();
+        for (params, expected) in [
+            (serde_json::json!({"richReplies": true}), true),
+            (serde_json::json!({}), false),
+            (serde_json::json!({"richReplies": "true"}), false),
+            (
+                serde_json::json!({"richReplies": true, "channel": {}}),
+                false,
+            ),
+        ] {
+            apply_request_runtime_context(&mut host, &params);
+            assert_eq!(host.rich_replies, expected);
+        }
     }
 
     #[test]

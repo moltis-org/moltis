@@ -952,6 +952,7 @@ type SessionEntry {
 	lastSeenMessageCount: Int
 	projectId: String
 	archived: Boolean
+	pinned: Boolean
 	worktreeBranch: String
 	sandboxEnabled: Boolean
 	sandboxImage: String
