@@ -9,8 +9,10 @@ on:
     - cron: "0 4 * * *"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Finish the running beta and keep only the newest pending push. A scheduled
+  # run or manual check must never displace a push from the main queue.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 permissions: {}
 
@@ -128,6 +130,8 @@ jobs:
         run: ./scripts/check-website-install-sync.sh
       - name: Check install script package names match release workflow
         run: ./scripts/check-install-package-names.sh
+      - name: Test beta publication without credentials
+        run: ./scripts/test-publish-beta.sh
       - name: Check install docs avoid stale asset URLs
         run: ./scripts/check-install-docs.sh
       - uses: dtolnay/rust-toolchain@f7ccc83f9ed1e5b9c81d8a67d7ad1a747e22a561 # master
@@ -635,3 +639,58 @@ jobs:
           name: cargo-timings-rust-full-targets-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/cargo-timings/
           if-no-files-found: ignore
+
+  beta-version:
+    name: Prepare beta
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'moltis-org/moltis'
+    needs: [rust-clippy, rust-test, sandbox-runtime-e2e, coverage, e2e, macos-app, ios-app]
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      version: ${{ steps.beta.outputs.version }}
+    steps:
+      - id: beta
+        env:
+          COMMITTED_AT: ${{ github.event.head_commit.timestamp }}
+        run: |
+          day=$(date -u -d "$COMMITTED_AT" +%Y%m%d)
+          echo "version=$day.0-beta.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+
+  beta-packages:
+    needs: beta-version
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/binary-packages.yml
+    secrets:
+      APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+      APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+      APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+      APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+    with:
+      version: ${{ needs.beta-version.outputs.version }}
+
+  publish-beta:
+    name: Publish signed beta
+    needs: [beta-version, beta-packages]
+    runs-on: ubuntu-latest
+    concurrency: website-release-manifest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: artifacts
+          pattern: moltis-*
+          merge-multiple: true
+      - name: Publish GitHub prerelease and advance the beta channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.beta-version.outputs.version }}
+        run: ./scripts/publish-beta.sh "$VERSION" artifacts

@@ -30,6 +30,11 @@ You can also preview Remote Assistant mode at runtime with
 
 ## Installing
 
+For previews from `main`, choose a [beta build](installation.md#beta-builds)
+from [GitHub Releases](https://github.com/moltis-org/moltis/releases). Use the
+`moltis-desktop-` files for the All-in-One app. The separate Swift app has no
+`desktop-` prefix.
+
 ### macOS
 
 Open the signed, notarized `moltis-desktop-<version>-macos.dmg`. Drag

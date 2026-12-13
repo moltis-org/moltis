@@ -155,6 +155,14 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$iconset" -o "$APP/Contents/Resources/Moltis.icns"
 
+# Keep the channel suffix in both binaries, but use numeric bundle versions.
+short_version="$VERSION"
+build_version="$VERSION"
+if [[ "$VERSION" =~ ^[0-9]{8}\.0-beta\.[0-9]+$ ]]; then
+  short_version="${VERSION/.0-beta./.0.}"
+  build_version="${VERSION##*.}"
+fi
+
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -166,8 +174,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleExecutable</key><string>moltis-desktop</string>
   <key>CFBundleIconFile</key><string>Moltis</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>${VERSION}</string>
-  <key>CFBundleVersion</key><string>${VERSION}</string>
+  <key>CFBundleShortVersionString</key><string>${short_version}</string>
+  <key>CFBundleVersion</key><string>${build_version}</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>

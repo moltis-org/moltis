@@ -46,6 +46,23 @@ struct ReleasesManifest {
     unstable: Option<ReleaseChannel>,
 }
 
+impl ReleasesManifest {
+    fn channel(self, current: &str) -> Option<ReleaseChannel> {
+        if let Some(build) = beta_build(current) {
+            // The updater can install a returned version even when the banner
+            // says no update. Never fall back to stable or a stale beta.
+            return self.unstable.filter(|release| {
+                beta_build(&release.version).is_some_and(|latest| latest >= build)
+            });
+        }
+        if is_pre_release(current) {
+            self.unstable.or(self.stable)
+        } else {
+            self.stable
+        }
+    }
+}
+
 pub const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 const DEFAULT_RELEASES_URL: &str = "https://www.moltis.org/releases.json";
@@ -94,14 +111,8 @@ async fn try_fetch_update(
     }
     let manifest: ReleasesManifest = response.json().await?;
 
-    let channel = if is_pre_release(current_version) {
-        manifest.unstable.or(manifest.stable)
-    } else {
-        manifest.stable
-    };
-
     let in_container = crate::updater::is_running_in_container();
-    match channel {
+    match manifest.channel(current_version) {
         Some(release) => Ok(update_from_release(
             &release.version,
             release.release_url.as_deref(),
@@ -132,7 +143,20 @@ fn is_pre_release(version: &str) -> bool {
     normalized.contains('-')
 }
 
-/// Compare two version strings. Handles three cases:
+/// CI run numbers increase across days and stay fixed when a run is retried.
+/// The single zero keeps beta tags outside the stable YYYYMMDD.NN namespace.
+fn beta_build(version: &str) -> Option<u64> {
+    let (date, build) = version.split_once(".0-beta.")?;
+    if date.len() != 8
+        || !date.bytes().all(|b| b.is_ascii_digit())
+        || !build.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    build.parse().ok()
+}
+
+/// Compare beta run numbers, then handle three other cases:
 /// 1. Both date-based (`YYYYMMDD.NN`) — compare as `(date, seq)` tuples.
 /// 2. Both semver (`x.y.z`) — compare as `(major, minor, patch)` tuples.
 /// 3. Mixed: any date-based version is considered newer than any semver version,
@@ -140,6 +164,10 @@ fn is_pre_release(version: &str) -> bool {
 fn is_newer_version(latest: &str, current: &str) -> bool {
     let latest_n = normalize_version(latest);
     let current_n = normalize_version(current);
+
+    if let Some(build) = beta_build(&latest_n) {
+        return beta_build(&current_n).is_some_and(|current| build > current);
+    }
 
     match (
         parse_date_version(&latest_n),
@@ -249,6 +277,64 @@ mod tests {
         assert!(!is_newer_version("0.2.5", "0.2.5"));
         assert!(!is_newer_version("0.2.4", "0.2.5"));
         assert!(!is_newer_version("latest", "0.2.5"));
+    }
+
+    #[test]
+    fn beta_versions_compare_numeric_runs_and_stay_off_stable() {
+        let current = "20261213.0-beta.99";
+        let next = "20261213.0-beta.100";
+        assert!(is_newer_version(next, current));
+        assert!(!is_newer_version(current, next));
+        assert!(!is_newer_version(next, next));
+        assert!(is_newer_version("20261214.0-beta.101", next));
+        assert!(!is_newer_version(next, "20261212.01"));
+        assert!(!is_newer_version(next, "0.10.18"));
+        for invalid in [
+            "20261213.01-beta.42",
+            "20261213.0-beta.",
+            "20261213.0-beta.+1",
+            "20261213.0-beta.2/other",
+            "abcd1213.0-beta.2",
+        ] {
+            assert_eq!(beta_build(invalid), None);
+        }
+    }
+
+    #[test]
+    fn beta_updates_require_a_matching_non_stale_channel() {
+        let manifest = |beta: Option<&str>| {
+            let channel = |version: &str| ReleaseChannel {
+                version: version.to_owned(),
+                release_url: None,
+            };
+            ReleasesManifest {
+                stable: Some(channel("20261214.01")),
+                unstable: beta.map(channel),
+            }
+        };
+        let current = "20261213.0-beta.9";
+        let next = "20261213.0-beta.10";
+        assert_eq!(
+            manifest(Some(next))
+                .channel(current)
+                .map(|c| c.version)
+                .as_deref(),
+            Some(next)
+        );
+        assert_eq!(
+            manifest(Some(next))
+                .channel("20261213.01")
+                .map(|c| c.version)
+                .as_deref(),
+            Some("20261214.01")
+        );
+        assert!(manifest(None).channel(current).is_none());
+        assert!(
+            manifest(Some("20261213.0-beta.8"))
+                .channel(current)
+                .is_none()
+        );
+        assert!(manifest(Some("20261214.01")).channel(current).is_none());
     }
 
     #[test]

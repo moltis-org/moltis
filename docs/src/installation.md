@@ -12,6 +12,32 @@ curl -fsSL https://www.moltis.org/install.sh | sh
 
 This downloads the latest release for your platform and installs it to `~/.local/bin`.
 
+## Beta builds
+
+After CI passes on `main`, Moltis publishes a [GitHub prerelease](https://github.com/moltis-org/moltis/releases)
+with a tag like `20261213.0-beta.100`. The date comes from the commit in UTC and
+the final number identifies the CI run. When merges arrive in quick succession,
+the running build finishes and the newest pending push runs next.
+
+- **Moltis Desktop for Mac** includes the daemon. Download
+  `moltis-desktop-<version>-macos.dmg` or the matching app ZIP for Apple silicon and Intel.
+- **Moltis for Mac (Swift)** is the separate `moltis-<version>-macos.app.zip`.
+  Both Mac apps are signed and notarized.
+- **Linux desktop** ships as an AppImage for x86_64 and aarch64.
+- **CLI** builds include macOS and Linux archives for both architectures and a Windows x86_64 executable.
+
+For the macOS or Linux CLI, copy the beta tag from GitHub and use it in place
+of `<version>` below.
+
+```bash
+curl -fsSL https://www.moltis.org/install.sh | sh -s -- --method=binary --version='<version>'
+```
+
+The beta gateway checks the `unstable` entry in the [release manifest](https://www.moltis.org/releases.json).
+Stable installations continue to use `stable`. To switch back, install the latest
+stable build. Desktop app downloads are separate from gateway updates.
+Homebrew, Docker, Linux package repositories and deployment templates stay on stable releases.
+
 ## Package Managers
 
 ### Homebrew (macOS / Linux)

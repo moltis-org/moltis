@@ -61,7 +61,7 @@ fn main() -> ExitCode {
     let app = Moonframe::new(mode.app_name())
         .title(mode.title())
         .app_id(mode.app_id())
-        .version(env!("CARGO_PKG_VERSION"))
+        .version(moltis_config::VERSION)
         .updates("moltis-org/moltis")
         .icon(include_bytes!("../app/icon.png"));
 
