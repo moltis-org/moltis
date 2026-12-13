@@ -541,6 +541,8 @@ mod guest;
 mod heartbeat_patch;
 mod instrumentation;
 mod modes;
+#[cfg(test)]
+mod organization_tests;
 mod sessions;
 mod system;
 #[cfg(feature = "voice")]
