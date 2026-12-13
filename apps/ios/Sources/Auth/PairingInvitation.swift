@@ -1,7 +1,11 @@
 import Foundation
 
-/// The displayable part of an invitation. The preview never retains the enrollment secret.
-struct PairingInvitation: Identifiable {
+/// The one-use secret lives only for the lifetime of the pairing sheet.
+struct PairingInvitation: Identifiable, CustomDebugStringConvertible {
+    var debugDescription: String { "PairingInvitation(redacted)" }
+    let secret: Data
+    let hostKey: Data
+    let route: Data
     let id = UUID()
     let relays: [URL]
     let hostFingerprint: Data
@@ -28,8 +32,13 @@ struct PairingInvitation: Identifiable {
         guard envelope.version == 1 else { throw Failure.unsupported }
         guard (1...3).contains(envelope.relays.count),
               let fingerprint = Self.decode(envelope.hostFingerprint), fingerprint.count == 32,
-              [envelope.route, envelope.hostX25519, envelope.secret].allSatisfy({ Self.decode($0)?.count == 32 })
+              let route = Self.decode(envelope.route), route.count == 32,
+              let host = Self.decode(envelope.hostX25519), host.count == 32,
+              let secret = Self.decode(envelope.secret), secret.count == 32
         else { throw Failure.invalid }
+        self.route = route
+        hostKey = host
+        self.secret = secret
 
         relays = try envelope.relays.map { raw in
             guard !raw.contains("%"), !raw.hasSuffix(":"), !raw.hasSuffix(":/"),
@@ -65,7 +74,7 @@ struct PairingInvitation: Identifiable {
         return date.addingTimeInterval(seconds)
     }
 
-    private static func decode(_ value: String) -> Data? {
+    static func decode(_ value: String) -> Data? {
         guard !value.isEmpty, !value.contains("=") else { return nil }
         let base64 = value.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
         let padding = String(repeating: "=", count: (4 - base64.utf8.count % 4) % 4)

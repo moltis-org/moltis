@@ -23,12 +23,14 @@ final class ConnectionStore: ObservableObject {
 
     // Each TCP connection can consume a relay tunnel. Reuse one HTTP pool for
     // Apollo and uploads so concurrent refreshes leave room for live sockets.
-    let httpClient: URLSession = {
+    private(set) var httpClient = makeHTTPClient()
+
+    private static func makeHTTPClient() -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpMaximumConnectionsPerHost = 1
         configuration.httpShouldSetCookies = false
         return URLSession(configuration: configuration)
-    }()
+    }
 
     private let logger = Logger(subsystem: "org.moltis.ios", category: "connection")
 
@@ -42,6 +44,7 @@ final class ConnectionStore: ObservableObject {
     private var autoReconnect = true
     private(set) var relayAccess: RelayAccess?
     private var connectionAttempt = UUID()
+    private var relayProxy: RelayProxy?
 
     // MARK: - Connect
 
@@ -52,9 +55,27 @@ final class ConnectionStore: ObservableObject {
         guard state != .revoked else { return }
         state = .connecting
         self.autoReconnect = autoReconnect
-        self.relayAccess = relayAccess
+        self.relayAccess = server.isRelay ? .chat : relayAccess
         if self.server?.id != server.id { sessionStore.reset() }
         self.server = server
+        var server = server
+        if server.isRelay {
+            do {
+                guard #available(iOS 26, *), let pair = RelayPair.load(id: server.id) else {
+                    throw RelayError.unsupported
+                }
+                let proxy = try RelayProxy()
+                relayProxy?.stop()
+                relayProxy = proxy
+                server.url = try await proxy.start(pair: pair)
+                guard relayProxy === proxy, !Task.isCancelled else { return }
+                self.server = server
+            } catch {
+                guard self.server?.id == server.id, !Task.isCancelled else { return }
+                state = .error(error.localizedDescription)
+                return
+            }
+        }
         let selection = SavedSessionSelection(serverID: server.id)
         initialSelection = selection.key
         chatStore.selection = selection
@@ -76,6 +97,10 @@ final class ConnectionStore: ObservableObject {
 
     func retry(authManager: AuthManager) async {
         guard let server, state.canRetry else { return }
+        if server.isRelay && server.url.scheme == "moltis-relay" {
+            await connect(to: server, authManager: authManager, autoReconnect: autoReconnect)
+            return
+        }
         state = .connecting
         await openSocket(server, authManager: authManager)
     }
@@ -123,6 +148,13 @@ final class ConnectionStore: ObservableObject {
         sessionStore.reset()
         chatStore.connectionLost()
         await wsClient.disconnect()
+        if let proxy = relayProxy {
+            httpClient.invalidateAndCancel()
+            httpClient = Self.makeHTTPClient()
+            await graphqlClient.clear()
+            proxy.stop()
+            relayProxy = nil
+        }
         state = .disconnected
         serverVersion = nil
         serverHost = nil
@@ -143,6 +175,8 @@ final class ConnectionStore: ObservableObject {
             approvals.select(nil)
             chatStore.connectionLost()
             httpClient.invalidateAndCancel()
+            relayProxy?.stop()
+            relayProxy = nil
             Task { await graphqlClient.clear() }
         } else if !wsState.isConnected {
             chatStore.connectionLost()
@@ -211,8 +245,11 @@ final class ConnectionStore: ObservableObject {
             logger.debug("Could not fetch identity: \(error.localizedDescription)")
         }
     }
+}
 
+extension ConnectionStore {
     private func connectionFailureMessage(error: Error, server: ServerConnection) async -> String {
+        if server.isRelay { return RelayError.offline.localizedDescription }
         let nsError = error as NSError
         let domain = nsError.domain
         let code = nsError.code

@@ -761,6 +761,8 @@ loopback_http = true                # Plain HTTP on loopback binds: http://local
 # TAILSCALE
 # ══════════════════════════════════════════════════════════════════════════════
 
+# Sheprd Relay pairing is managed locally in Remote Access, independently of
+# Tailscale. Its device grants live in the database, never in this file.
 # [tailscale]
 # mode = "off"                      # "off" | "serve" | "funnel"
 # reset_on_exit = true

@@ -3,6 +3,7 @@
 -- NetBird, ngrok, Cloudflare), Voice/Phone/Imports, GraphQL/Instrumentation,
 -- and Raw `moltis.toml` Config Editor with live validation & daemon restart.
 
+local qr_code = use "qr-code"
 local segmented = use "segmented"
 local secret_field = use "secret-field"
 
@@ -29,6 +30,8 @@ type State = {
 	new_key_label: string,
 	created_key: string?,
 	-- Remote access
+	relay: any,
+	relay_request: number,
 	tailscale: any,
 	netbird: any,
 	ngrok: any,
@@ -69,6 +72,52 @@ local function http_req(method: string, path: string, body: any, id: string, gen
 	return { to = "provider:moltis", msg = { expected_generation = generation, http = { method = method, path = path, body = body }, id = id } }
 end
 
+local function relay_request(state: State, action: string?, wait: boolean?): any
+	state.relay_request += 1
+	local body = if action then { action = action, id = state.relay and state.relay.id } else nil
+	local path = if wait then "/api/sheprd-relay/status?wait=true" else "/api/sheprd-relay/status"
+	return http_req(if action then "POST" else "GET", path, body, "st-relay-" .. tostring(state.relay_request), state.generation)
+end
+
+local function relay_card(relay: any): any
+	local phase = relay and relay.phase
+	local descriptions = {
+		unavailable = "This gateway needs the Moltis relay helper.",
+		auth_required = "Set up gateway authentication before pairing.",
+		off = "Pair a compatible client for encrypted chat outside your tailnet. Tailscale stays unchanged. On iOS 26 or later, scan the QR code with Camera and tap Pair with Mac.",
+		starting = "Contacting Sheprd…",
+		inviting = "Scan this private invitation within two minutes.",
+		confirm = "Approve only if the code matches on both devices.",
+		activating = "Waiting for the device to acknowledge pairing…",
+		connecting = "Connecting to Sheprd…",
+		online = "Listening for your paired device.",
+		failed = "Relay connection failed. Check your network and try again.",
+		denied = "Sign in as an administrator on the gateway host.",
+	}
+	local function action(label: string, name: string): any
+		return ui.button { label, variant = if name == "approve" or name == "pair" then "primary" else "outline", msg = { relay_action = name } }
+	end
+	return ui.column {
+		class = "page-form",
+		gap = "small",
+		ui.text { "Sheprd Relay", weight = "semibold" },
+		ui.text { descriptions[phase] or "Checking relay…", size = "small", tone = "muted", wrap = true },
+		phase == "inviting" and type(relay.invitation) == "string" and qr_code { text = relay.invitation, level = "L", size = 340 },
+		phase == "confirm" and ui.text { relay.code or "", size = "large", weight = "semibold" },
+		relay and relay.device and ui.text { "Device " .. relay.device, size = "small", wrap = true },
+		ui.row {
+			gap = "small",
+			wrap = true,
+			(phase == "off" or (phase == "failed" and not relay.device)) and action("Pair a device", "pair"),
+			phase == "confirm" and action("Codes match, approve", "approve"),
+			(phase == "starting" or phase == "inviting" or phase == "confirm") and action("Cancel pairing", "cancel"),
+			phase == "failed" and relay.device and action("Reconnect", "retry"),
+			relay and relay.device and action("Revoke device", "revoke"),
+			action("Refresh", "refresh"),
+		},
+	}
+end
+
 local function load_section(state: State): { any }
 	if not state.connected then return {} end
 	local section = state.section
@@ -86,6 +135,7 @@ local function load_section(state: State): { any }
 		}
 	elseif section == "remote" then
 		return {
+			relay_request(state),
 			http_req("GET", "/api/tailscale/status", nil, "st-ts"),
 			http_req("GET", "/api/netbird/status", nil, "st-nb"),
 			http_req("GET", "/api/ngrok/status", nil, "st-ng"),
@@ -124,6 +174,7 @@ local function initial_state(): State
 		api_keys = {},
 		new_key_label = "",
 		created_key = nil,
+		relay_request = 0,
 		tailscale = nil,
 		netbird = nil,
 		ngrok = nil,
@@ -185,6 +236,7 @@ return mod {
 		elseif type(msg) == "table" and msg.section then
 			state.config_ready = false
 			state.section = msg.section
+			state.relay = nil
 			state.notice = nil
 			state.error = nil
 			return state, load_section(state)
@@ -304,6 +356,21 @@ return mod {
 			if msg.ok then
 				state.notice = "API key revoked"
 				return state, { http_req("GET", "/api/auth/api-keys", nil, "st-keys") }
+			end
+		elseif type(msg) == "table" and msg.relay_action and state.connected and state.section == "remote" then
+			local action = if msg.relay_action == "refresh" then nil else msg.relay_action
+			local request = relay_request(state, action)
+			state.relay = nil
+			return state, { request }
+		elseif type(msg) == "table" and msg.reply == "st-relay-" .. tostring(state.relay_request) and state.section == "remote" then
+			if not msg.ok or type(msg.data) ~= "table" then
+				state.relay = { phase = if msg.status == 401 or msg.status == 403 then "denied" else "unavailable" }
+				return state
+			end
+			state.relay = msg.data
+			local phase = msg.data.phase
+			if state.connected and (phase == "starting" or phase == "inviting" or phase == "confirm" or phase == "activating" or phase == "connecting") then
+				return state, { relay_request(state, nil, true) }
 			end
 		elseif type(msg) == "table" and msg.reply == "st-ts" then
 			if msg.ok then state.tailscale = msg.data end
@@ -513,6 +580,7 @@ return mod {
 			content = ui.column {
 				gap = "small",
 				tunnel_card("Tailscale", state.tailscale),
+				relay_card(state.relay),
 				tunnel_card("NetBird", state.netbird),
 				tunnel_card("ngrok", state.ngrok),
 				tunnel_card("Cloudflare Tunnel", state.cloudflare),

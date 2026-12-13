@@ -186,7 +186,7 @@ extension ChatView {
                             let selected = server.id == authManager.activeServer?.id
                             Label(server.name, systemImage: selected ? "checkmark" : "server.rack")
                         }
-                        .disabled(server.apiKey == nil)
+                        .disabled(!server.hasCredential)
                     }
                 } label: {
                     Label(authManager.activeServer?.name ?? "Sessions", systemImage: "server.rack")

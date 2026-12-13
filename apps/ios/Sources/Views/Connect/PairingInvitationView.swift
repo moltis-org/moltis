@@ -2,12 +2,27 @@ import SwiftUI
 
 struct PairingInvitationView: View {
     let invitation: PairingInvitation
-    let comparison: PairingComparison?
+    @EnvironmentObject private var authManager: AuthManager
     @Environment(\.dismiss) private var dismiss
+    @State private var pairing = false
+    @State private var code: String?
+    @State private var failure: String?
 
-    init(invitation: PairingInvitation, comparison: PairingComparison? = nil) {
-        self.invitation = invitation
-        self.comparison = comparison
+    @MainActor
+    private func enroll() async {
+        guard pairing, #available(iOS 26, *) else { return }
+        do {
+            let server = try await RelayPair.enroll(invitation) { value in code = value }
+            authManager.activatePair(server)
+            dismiss()
+        } catch {
+            guard !Task.isCancelled else { return }
+            failure = (error as? RelayError)?.errorDescription ??
+                (error as? PairingInvitation.Failure)?.errorDescription ??
+                "Could not pair. Check your Mac and create a new invitation."
+            code = nil
+            pairing = false
+        }
     }
 
     @ViewBuilder
@@ -15,21 +30,27 @@ struct PairingInvitationView: View {
         if date >= invitation.expiresAt {
             Label(PairingInvitation.Failure.expired.localizedDescription, systemImage: "clock.badge.exclamationmark")
                 .foregroundStyle(.orange)
-        } else if let comparison {
-            if let code = try? comparison.displayCode(for: invitation, at: date) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(verbatim: code)
-                        .font(.largeTitle.monospacedDigit())
-                        .accessibilityLabel(code.map(String.init).joined(separator: " "))
-                    Text("Compare these digits with the host. Approve on the host only if both codes match.")
-                }
+        } else if let failure {
+            Label(failure, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+        } else if let code {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(verbatim: code)
+                    .font(.largeTitle.monospacedDigit())
+                    .accessibilityLabel(code.map(String.init).joined(separator: " "))
+                Text("Approve on your Mac only if these six digits match. Otherwise cancel on both devices.")
+            }
+        } else if pairing {
+            ProgressView("Contacting your Mac…")
+        } else if #available(iOS 26, *) {
+            if RelayPair.supports(invitation) {
+                Text("Pair with a trusted Mac to read and send private chats through Sheprd Relay.")
+                Button("Pair with Mac") { pairing = true }
+                    .buttonStyle(.borderedProminent)
             } else {
-                Text(PairingInvitation.Failure.identityChanged.localizedDescription)
-                    .foregroundStyle(.red)
+                Text("This relay is not supported. Create a Sheprd Relay invitation on your Mac.")
             }
         } else {
-            Text("This build can preview the invitation. Connecting requires relay enrollment support.")
-                .foregroundStyle(.secondary)
+            Text("Pairing requires iOS 26 or later. You can still connect using Tailscale.")
         }
     }
 
@@ -61,7 +82,8 @@ struct PairingInvitationView: View {
                 }
             }
             .navigationTitle("Pairing invitation")
-            .toolbar { Button("Done") { dismiss() } }
+            .toolbar { Button(pairing ? "Cancel" : "Done") { dismiss() } }
+            .task(id: pairing) { await enroll() }
         }
     }
 }

@@ -41,6 +41,17 @@ pub struct RelayPeer {
     pub dial_key: [u8; 33],
 }
 
+/// Render the short-lived invitation locally. No external QR service sees the secret.
+pub fn invitation_svg(invitation: &str) -> Option<String> {
+    Some(
+        qrcode::QrCode::new(invitation)
+            .ok()?
+            .render::<qrcode::render::svg::Color>()
+            .quiet_zone(true)
+            .build(),
+    )
+}
+
 impl RelayPeer {
     pub fn device_id(&self) -> String {
         URL_SAFE_NO_PAD.encode(self.x25519)

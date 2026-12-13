@@ -920,6 +920,7 @@ pub async fn prepare_gateway(
     );
 
     let method_count = methods.method_names().len();
+    let app = crate::server::sheprd::attach(app, &app_state, &data_dir).await;
     let app = finalize_gateway_app(app, app_state, config.server.http_request_logs);
 
     super::runtime::finalize_prepared_gateway(FinalizeGatewayArgs {

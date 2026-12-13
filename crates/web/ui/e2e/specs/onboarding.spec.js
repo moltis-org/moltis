@@ -485,6 +485,12 @@ test.describe("Onboarding wizard", () => {
 		await page.goto("/onboarding");
 		expect(await moveToRemoteAccessStep(page)).toBeTruthy();
 		await expect(page.getByRole("tab", { name: /Tailscale/ })).toBeVisible();
+		await page.getByRole("tab", { name: "Sheprd Relay" }).click();
+		await expect(page.getByRole("heading", { name: "Sheprd Relay" })).toBeVisible();
+		await expect(page.getByText(/Tailscale stays unchanged/)).toBeVisible();
+		await expect(page.getByText(/scan the QR code with Camera/)).toBeVisible();
+		await expect(page.getByRole("link", { name: "https://moltis.example.com" })).toBeVisible();
+		await expect(page.getByRole("button", { name: "Enable Funnel" })).toHaveCount(0);
 		await expect(page.getByRole("tab", { name: /ngrok/ })).toBeVisible();
 		await expect(page.getByRole("tab", { name: /NetBird/ })).toBeVisible();
 		await expect(page.getByRole("tab", { name: /Cloudflare/ })).toBeVisible();

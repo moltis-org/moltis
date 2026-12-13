@@ -163,6 +163,9 @@ class ControlHandler(http.server.BaseHTTPRequestHandler):
             if result is None:
                 self.send_error(403)
                 raise RuntimeError("Native confirmation rejected")
+        if self.path == "/invitation":
+            result = self.server.advance()
+        if self.path in ("/confirm", "/invitation"):
             body = json.dumps(result).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")

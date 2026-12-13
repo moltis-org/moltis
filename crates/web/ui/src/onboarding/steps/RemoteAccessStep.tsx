@@ -3,6 +3,7 @@
 import type { VNode } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { TabBar } from "../../components/forms/Tabs";
+import { SheprdRelay } from "../../components/SheprdRelay";
 import { t } from "../../i18n";
 import { targetValue } from "../../typed-events";
 import { ErrorPanel } from "../shared";
@@ -419,8 +420,7 @@ export function RemoteAccessStep({ onNext, onBack }: { onNext: () => void; onBac
 		<div className="flex flex-col gap-4">
 			<h2 className="text-lg font-medium text-[var(--text-strong)]">Remote Access</h2>
 			<p className="text-xs text-[var(--muted)] leading-relaxed">
-				Public endpoints are optional for most channels, but Microsoft Teams needs one. Enable Tailscale Funnel, ngrok,
-				Cloudflare Tunnel, or configure private NetBird access before connecting team channels.
+				Use Sheprd Relay for private chat access or Tailscale for your tailnet. Microsoft Teams needs a public endpoint.
 			</p>
 			{activePublicUrl ? (
 				<div className="rounded-md border border-[var(--border)] bg-[var(--surface2)] p-3 text-xs text-[var(--muted)] flex flex-col gap-1">
@@ -438,12 +438,14 @@ export function RemoteAccessStep({ onNext, onBack }: { onNext: () => void; onBac
 			)}
 
 			<TabBar
+				className="flex flex-wrap border-b border-[var(--border)] text-xs"
 				tabs={[
 					{
 						id: "tailscale",
 						label: "Tailscale",
 						badge: tsLoading ? undefined : tailscaleFunnelEnabled ? "funnel" : undefined,
 					},
+					{ id: "sheprd", label: "Sheprd Relay" },
 					{ id: "ngrok", label: "ngrok", badge: ngLoading ? undefined : ngForm.enabled ? "on" : undefined },
 					{ id: "netbird", label: "NetBird", badge: nbLoading ? undefined : netbirdServeEnabled ? "serve" : undefined },
 					{
@@ -456,6 +458,7 @@ export function RemoteAccessStep({ onNext, onBack }: { onNext: () => void; onBac
 				onChange={setRemoteTab}
 			/>
 
+			{remoteTab === "sheprd" && <SheprdRelay />}
 			{remoteTab === "tailscale" && (
 				<div className="flex flex-col gap-4">
 					<p className="text-xs text-[var(--muted)] leading-relaxed">

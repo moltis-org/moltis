@@ -28,7 +28,12 @@ fn desktop() -> Result<Workspace, Box<dyn std::error::Error>> {
         path: app,
         keep: vec![],
     });
-    let mut workspace = Workspace::open(roots, false);
+    let mut workspace = Workspace::open_with_capabilities(
+        roots,
+        false,
+        None,
+        [("messaging".to_owned(), true)].into(),
+    );
     workspace.take_requests();
 
     Ok(workspace)
@@ -130,6 +135,16 @@ fn local_setup_recovers_and_links_to_model_settings() -> Result<(), Box<dyn std:
     workspace.set_host("moltis", connected(true, Data::Nil));
     assert!(!view(&workspace)?.lines().contains("Set up a model"));
     workspace.set_host("moltis", connected(true, Data::List(vec![])));
+    let (target, msg) = click(&workspace, "Remote access")?;
+    assert_eq!(target, "shell");
+    workspace.send("chat", &target, msg);
+    let remote = workspace
+        .view_tree("settings-window", &|_| true, &|_, _| None)?
+        .lines();
+    assert!(
+        remote.contains("Sheprd Relay") && remote.contains("Tailscale"),
+        "{remote}"
+    );
     let (target, msg) = click(&workspace, "Set up a model")?;
     assert_eq!(target, "shell");
     assert_eq!(msg, Data::map([("page", "providers".into())]));

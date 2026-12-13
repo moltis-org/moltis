@@ -56,7 +56,7 @@ moltis-desktop-chat  = { path = "chat" }
 moltis-desktop-cloud = { path = "cloud" }
 moltis-metrics       = { path = "../../crates/metrics" }
 moltis-protocol      = { path = "../../crates/protocol" }
-moonframe            = { default-features = false, features = ["diagram", "dock", "markdown", "prose", "status-item", "tokio", "updates"], git = "https://github.com/moonframehq/moonframe", rev = "97be218773cb35e0d574e526e3bb65a67ccb2b41" }
+moonframe            = { default-features = false, features = ["diagram", "dock", "markdown", "messaging", "prose", "status-item", "tokio", "updates"], git = "https://github.com/moonframehq/moonframe", rev = "97be218773cb35e0d574e526e3bb65a67ccb2b41" }
 rcgen                = "0.13"
 reqwest              = { default-features = false, features = ["json", "rustls"], version = "0.13" }
 rustls               = { features = ["ring"], version = "0.23" }

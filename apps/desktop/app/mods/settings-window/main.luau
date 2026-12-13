@@ -60,7 +60,7 @@ return mod {
 				{ to = "shell", msg = { page = "chat" } },
 			}
 		end
-		local page = msg.page
+		local page = if msg.page == "remote" then "settings" else msg.page
 		for _, group in groups do
 			for _, item in group.items do
 				if item.id == page then
@@ -70,7 +70,7 @@ return mod {
 					end
 					state.page = page
 					if page ~= "servers" then
-						table.insert(effects, { to = page, msg = "load" })
+						table.insert(effects, { to = page, msg = if msg.page == "remote" then { section = "remote" } else "load" })
 						if page == "projects" and msg.create then
 							table.insert(effects, { to = page, msg = "new-project" })
 						end

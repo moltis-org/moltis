@@ -26,7 +26,9 @@ struct MoltisApp: App {
                 guard url.scheme == "moltis-pair" else { return }
                 reviewInvitation(url.absoluteString)
             }
-            .sheet(item: $invitation) { PairingInvitationView(invitation: $0) }
+            .sheet(item: $invitation) {
+                PairingInvitationView(invitation: $0).environmentObject(authManager)
+            }
             .alert("Pairing invitation", isPresented: Binding(
                 get: { invitationError != nil },
                 set: { if !$0 { invitationError = nil } }
@@ -53,7 +55,7 @@ struct MoltisApp: App {
     private func openNotificationHost() {
         guard let route = notifications.opened,
               let server = authManager.servers.first(where: { $0.id == route.serverID }),
-              server.apiKey != nil else { return }
+              server.hasCredential else { return }
         if server.id != authManager.activeServer?.id { authManager.switchServer(server) }
     }
 }

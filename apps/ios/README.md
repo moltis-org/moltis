@@ -63,10 +63,24 @@ When reconnecting or reopening a conversation, iOS checks its delivered and pend
 
 Live Activities display fixed progress labels and timing. Prompt text, agent names, tool arguments and file names stay out of the ActivityKit payload. Switching sessions, disconnecting from a server or disabling Live Activities dismisses the active turn.
 
-## Physical enrollment boundary
+## Native Sheprd enrollment
 
-The production invitation view validates a preview. It accepts HTTPS relay origins and a single UTC expiry ending in `Z` or `+00:00`. It discards the enrollment secret after decoding. A physical run requires an authenticated mobile transport and desktop listener. The test controller and its loopback endpoint are confined to simulator acceptance. Both hosted and local reports record physical cellular coverage as untested.
+On iOS 26 or later, open a QR invitation with Camera or use **Sheprd Relay → Paste** in Connect. The app contacts the hosted San Francisco relay only after **Pair with Mac**. The handshake binds the route, host key and advertised fingerprint. Compare the six digits on both screens before approving on the Mac.
 
-After comparing the handshake code and confirming on the host, store the pending node and operator credentials in Keychain before acknowledging the issuance on that same verified stream. The host requires the acknowledgment in less than 120 seconds. Wait for commit before using either credential. On a lost receipt, reconnect to the pinned peer and check the same issuance, host fingerprint, peer X25519 key, compressed dial key and access. The agreed `grantId` is an opaque 32-byte value encoded as unpadded base64url. The initial grant authority at `c291719af` lacks this pre-commit identifier. The follow-up at `116bb2113` implements it for the internal authority and a separate test probe. The Watch proof-v5 fixture cannot deliver it.
+The app checks the complete host identity and exact chat scopes, stores device keys, pinned identity and operator bearer in one device-only Keychain item, then acknowledges the grant. It activates the saved server only after the Mac confirms. If the connection drops during confirmation, revoke any device listed on the Mac before scanning a fresh invitation. The app discards the invitation and does not retain a node token.
 
-A saved profile uses a local UUID and a separate last-session key. Never persist the transient proxy origin. The operator bearer authorizes the chat WebSocket upgrade, GraphQL and document uploads. The authenticated hello must match exactly read and write, plus approvals only when granted. The gateway must also enforce permitted operations on each API and event stream before physical enrollment.
+Each active paired profile gets a temporary loopback port for the app’s HTTP and WebSocket clients. The listener checks the local request credential before dialing. Encrypted sessions use the pinned host identity and fresh ML-KEM-768 encapsulation. Neither the port nor the credentials belong in UserDefaults. A relay reporting an offline Mac cannot establish whether access was revoked. Delete the saved profile to forget it locally.
+
+### Hosted simulator check
+
+Use a disposable booted simulator on iOS 26 or later and a built daemon with its sibling relay helper. The command sends encrypted test traffic to the hosted relay. The local test controller compares codes and revokes the disposable grant. No Mac administrator key enters the app.
+
+```sh
+just ios-generate
+python3 -B scripts/relay-smoke/test_host.py "$MOLTIS_BINARY" --hosted --ios \
+  xcodebuild -project apps/ios/Moltis.xcodeproj -scheme MoltisGateway \
+  -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
+  -parallel-testing-enabled NO test -only-testing:MoltisGatewayTests/NativeEnrollmentTests
+```
+
+This covers native pairing, restoration from Keychain, GraphQL, the chat WebSocket, multi-record document uploads, live revocation and rejected redial. The simulator does not exercise a physical camera or cellular network.
