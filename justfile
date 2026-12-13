@@ -454,7 +454,7 @@ desktop-demo:
 desktop-remote-run:
     cd apps/desktop && cargo run --no-default-features --features remote
 
-# Package "Moltis Desktop.app" (macOS) with the moltis daemon inside.
+# Package "Moltis.app" (macOS) with the moltis daemon inside.
 desktop-package-macos:
     ./scripts/package-desktop-macos.sh
 
@@ -470,9 +470,9 @@ desktop-package-linux:
 desktop-package-remote-linux:
     DESKTOP_MODE=remote ./scripts/package-desktop-linux.sh
 
-# Build "Moltis Desktop.app" with the moltis daemon inside (release) and open it.
+# Build "Moltis.app" with the moltis daemon inside (release) and open it.
 desktop-open-macos: desktop-package-macos
-    open "apps/desktop/target/bundle/Moltis Desktop.app"
+    open "apps/desktop/target/bundle/Moltis.app"
 
 # Build Rust static library and generated C header for the macOS app.
 swift-build-rust:

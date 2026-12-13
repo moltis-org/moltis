@@ -12,7 +12,7 @@ from pathlib import Path
 
 TEST = "PairedRelayTests/testPackagedOrdinaryOperatorLifecycle"
 RESTRICTED_TEST = "PairedRelayTests/testConfirmedGrantApprovalReconnectAndRevocation"
-DAEMON = Path("Moltis Desktop.app/Contents/MacOS/moltis")
+DAEMON = Path("Moltis.app/Contents/MacOS/moltis")
 SFO = "sfo3.relay.sheprd.org"
 
 

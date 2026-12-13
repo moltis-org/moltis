@@ -22,7 +22,7 @@ One codebase in `apps/desktop/` builds two native apps:
 
 | Mode | Build / Package | Local Daemon | Best For |
 | --- | --- | --- | --- |
-| **All-in-One** (`default`, `local-daemon`) | `Moltis Desktop.app` / `moltis-desktop-*.AppImage` | Bundles & manages a local `moltis` OS background service (`launchd` / `systemd --user`), plus native local terminal & remote servers | Primary workstation running Moltis locally and/or remotely |
+| **All-in-One** (`default`, `local-daemon`) | `Moltis.app` / `moltis-desktop-*.AppImage` | Bundles & manages a local `moltis` OS background service (`launchd` / `systemd --user`), plus native local terminal & remote servers | Primary workstation running Moltis locally and/or remotely |
 | **Remote Assistant** (`--no-default-features --features remote`) | `Moltis Remote.app` / `moltis-remote-*.AppImage` | Never compiled in or started; connects only to remote Moltis servers over HTTPS, LAN mDNS, or SSH tunnels | Lightweight native remote-control client for laptops/workstations talking to a server or homelab |
 
 You can also preview Remote Assistant mode at runtime with
@@ -38,11 +38,14 @@ from [GitHub Releases](https://github.com/moltis-org/moltis/releases). Use the
 ### macOS
 
 Open the signed, notarized `moltis-desktop-<version>-macos.dmg`. In the
-installer window, drag **Moltis Desktop** along the arrow to the
-**Applications** shortcut. Eject the image and open Moltis Desktop from
+installer window, drag **Moltis** along the arrow to the
+**Applications** shortcut. Eject the image and open Moltis from
 Applications. The universal app includes the daemon and offers to install
 it as a per-user background service on first launch. The same app is also
 available as a ZIP.
+
+The separate Swift client also uses the name `Moltis.app`. If you keep both
+apps, rename one in Finder before dragging the other into Applications.
 
 ### Linux
 
@@ -106,7 +109,7 @@ To test a staged app's daemon without launching its UI, run the following
 from the repository root with OpenSSH, `jq`, Python 3 and OpenSSL available.
 
 ```bash
-scripts/check-ssh-handoff.sh "" "$PWD/apps/desktop/target/bundle/Moltis Desktop.app/Contents/MacOS/moltis"
+scripts/check-ssh-handoff.sh "" "$PWD/apps/desktop/target/bundle/Moltis.app/Contents/MacOS/moltis"
 ```
 
 The probe creates a loopback SSH server, a temporary gateway and a private

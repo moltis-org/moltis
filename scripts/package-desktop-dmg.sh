@@ -20,14 +20,14 @@ codesign --verify --strict --deep "$app"
 work="$(mktemp -d "$(dirname "$output")/.desktop-dmg.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/volume"
-ditto "$app" "$work/volume/Moltis Desktop.app"
+ditto "$app" "$work/volume/Moltis.app"
 ln -s /Applications "$work/volume/Applications"
 # The Finder layout references this volume name and the two root item names.
 # Copy it before creating the image so CI never needs a graphical Finder session.
 art="$(dirname "$0")/../apps/desktop/installer"
 cp "$art/background.png" "$work/volume/.background.png"
 cp "$art/Finder.dsstore" "$work/volume/.DS_Store"
-hdiutil create -srcfolder "$work/volume" -volname "Moltis Desktop" \
+hdiutil create -srcfolder "$work/volume" -volname "Moltis" \
   -fs HFS+ -format UDZO "$work/desktop.dmg"
 
 if [[ -n "${DESKTOP_SIGN_IDENTITY:-}" ]]; then

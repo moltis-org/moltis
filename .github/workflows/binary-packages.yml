@@ -392,20 +392,20 @@ jobs:
           fi
           ./scripts/package-desktop-macos.sh "$PWD/desktop-bundle"
           if [[ "$MOLTIS_VERSION" == *.0-beta.* ]]; then
-            plist="desktop-bundle/Moltis Desktop.app/Contents/Info.plist"
+            plist="desktop-bundle/Moltis.app/Contents/Info.plist"
             [[ "$(plutil -extract CFBundleVersion raw "$plist")" == "${MOLTIS_VERSION##*.}" ]]
             [[ "$(plutil -extract CFBundleShortVersionString raw "$plist")" == "${MOLTIS_VERSION/.0-beta./.0.}" ]]
           fi
           for arch in arm64 x86_64; do
-            lipo "desktop-bundle/Moltis Desktop.app/Contents/MacOS/moltis-desktop" -verify_arch "$arch"
-            lipo "desktop-bundle/Moltis Desktop.app/Contents/MacOS/moltis" -verify_arch "$arch"
+            lipo "desktop-bundle/Moltis.app/Contents/MacOS/moltis-desktop" -verify_arch "$arch"
+            lipo "desktop-bundle/Moltis.app/Contents/MacOS/moltis" -verify_arch "$arch"
           done
 
       - name: Package app
         env:
           VERSION: ${{ inputs.version }}
         run: |
-          ditto -c -k --sequesterRsrc --keepParent "desktop-bundle/Moltis Desktop.app" \
+          ditto -c -k --sequesterRsrc --keepParent "desktop-bundle/Moltis.app" \
             "moltis-desktop-${VERSION}-macos.app.zip"
 
       - name: Notarize and staple app
@@ -418,10 +418,10 @@ jobs:
         run: |
           ARCHIVE="moltis-desktop-${VERSION}-macos.app.zip"
           bash scripts/notarize-macos.sh "$ARCHIVE"
-          xcrun stapler staple "desktop-bundle/Moltis Desktop.app"
-          xcrun stapler validate "desktop-bundle/Moltis Desktop.app"
+          xcrun stapler staple "desktop-bundle/Moltis.app"
+          xcrun stapler validate "desktop-bundle/Moltis.app"
           rm "$ARCHIVE"
-          ditto -c -k --sequesterRsrc --keepParent "desktop-bundle/Moltis Desktop.app" "$ARCHIVE"
+          ditto -c -k --sequesterRsrc --keepParent "desktop-bundle/Moltis.app" "$ARCHIVE"
 
       - name: Create disk image
         env:
@@ -430,7 +430,7 @@ jobs:
           if [[ "$RELEASE_DRY_RUN" != "true" ]]; then
             export DESKTOP_SIGN_IDENTITY="Developer ID Application"
           fi
-          ./scripts/package-desktop-dmg.sh "desktop-bundle/Moltis Desktop.app" "moltis-desktop-${VERSION}-macos.dmg"
+          ./scripts/package-desktop-dmg.sh "desktop-bundle/Moltis.app" "moltis-desktop-${VERSION}-macos.dmg"
 
       - name: Verify development disk image
         if: ${{ env.RELEASE_DRY_RUN == 'true' }}

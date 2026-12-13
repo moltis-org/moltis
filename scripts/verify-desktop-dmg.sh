@@ -20,7 +20,11 @@ mount="$(mktemp -d)"
 trap 'rmdir "$mount"' EXIT
 hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$image"
 trap 'hdiutil detach "$mount" && rmdir "$mount" || exit 1' EXIT
-app="$mount/Moltis Desktop.app"
+app="$mount/Moltis.app"
+[[ "$(diskutil info -plist "$mount" | plutil -extract VolumeName raw -)" == Moltis ]]
+for key in CFBundleName CFBundleDisplayName; do
+  [[ "$(plutil -extract "$key" raw "$app/Contents/Info.plist")" == Moltis ]]
+done
 [[ "$(readlink "$mount/Applications")" == /Applications ]]
 art="$(dirname "$0")/../apps/desktop/installer"
 cmp "$art/Finder.dsstore" "$mount/.DS_Store"
