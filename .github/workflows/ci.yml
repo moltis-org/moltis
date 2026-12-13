@@ -643,7 +643,7 @@ jobs:
   beta-version:
     name: Prepare beta
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'moltis-org/moltis'
-    needs: [rust-clippy, rust-test, sandbox-runtime-e2e, coverage, e2e, macos-app, ios-app]
+    needs: [zizmor, fmt, biome, rust-clippy, rust-test, sandbox-runtime-e2e, coverage, e2e, macos-app, ios-app]
     runs-on: ubuntu-latest
     permissions: {}
     outputs:
@@ -689,6 +689,8 @@ jobs:
           path: artifacts
           pattern: moltis-*
           merge-multiple: true
+      - name: Install cosign for beta verification
+        uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
       - name: Publish GitHub prerelease and advance the beta channel
         env:
           GH_TOKEN: ${{ github.token }}
