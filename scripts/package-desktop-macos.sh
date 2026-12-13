@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build "Moltis Desktop.app" (All-in-One, with the moltis daemon inside) or
+# Build "Moltis.app" (All-in-One, with the moltis daemon inside) or
 # "Moltis Remote.app" (lightweight Remote Assistant client, no daemon) from the
 # Moonframe client in apps/desktop.
 #
@@ -50,13 +50,11 @@ case "$MODE" in
   local)
     BUNDLE_ID="org.moltis.desktop"
     APP_DISPLAY_NAME="Moltis"
-    APP="$OUT/Moltis Desktop.app"
     DESKTOP_BUILD=(cargo build)
     ;;
   remote)
     BUNDLE_ID="org.moltis.remote"
     APP_DISPLAY_NAME="Moltis Remote"
-    APP="$OUT/Moltis Remote.app"
     DESKTOP_BUILD=(cargo build --no-default-features --features remote)
     ;;
   *)
@@ -64,6 +62,7 @@ case "$MODE" in
     exit 1
     ;;
 esac
+APP="$OUT/$APP_DISPLAY_NAME.app"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "error: macOS bundles can only be built on macOS" >&2
@@ -131,6 +130,11 @@ elif [[ "${DESKTOP_DAEMON:-1}" != "0" ]]; then
 fi
 
 echo "==> Assembling $APP"
+# The separate Swift client also ships as Moltis.app.
+if [[ -e "$APP" && "$(plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist")" != "$BUNDLE_ID" ]]; then
+  echo "Refusing to replace a different app at $APP" >&2
+  exit 1
+fi
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$work/moltis-desktop" "$APP/Contents/MacOS/moltis-desktop"

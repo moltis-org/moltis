@@ -94,7 +94,7 @@ To verify a staged daemon through the existing hosted relay, supply the executab
 
 ```sh
 python3 -B scripts/relay-smoke/run.py --sheprd /path/to/sheprd \
-  --moltis "/path/to/Moltis Desktop.app/Contents/MacOS/moltis" \
+  --moltis "/path/to/Moltis.app/Contents/MacOS/moltis" \
   --hosted --pairing-only --confirm-on-client --client swift scripts/relay-smoke/PairedClient.swift
 ```
 

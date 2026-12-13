@@ -18,13 +18,15 @@ sips -g pixelWidth -g pixelHeight -g dpiWidth -g dpiHeight \
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-app="$work/Moltis Desktop.app"
+app="$work/Moltis.app"
 image="$work/Moltis disk image.dmg"
 mkdir -p "$app/Contents/MacOS"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>org.moltis.test.desktop</string>
+<key>CFBundleName</key><string>Moltis</string>
+<key>CFBundleDisplayName</key><string>Moltis</string>
 <key>CFBundleExecutable</key><string>moltis-desktop</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 </dict></plist>

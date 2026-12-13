@@ -88,7 +88,7 @@ if jq -e '.release == null' <<< "$state" >/dev/null; then
   jq -e '.ref == null' <<< "$state" >/dev/null || fail "Beta tag exists without a release"
   gh release create "$version" --repo "$repo" --target "$GITHUB_SHA" --draft \
     --prerelease --latest=false --title "Moltis $version (beta)" \
-    --notes "Built from $GITHUB_SHA. For macOS, download moltis-desktop-$version-macos.dmg for the universal Moltis Desktop app. The Swift app is moltis-$version-macos.app.zip."
+    --notes "Built from $GITHUB_SHA. For macOS, download moltis-desktop-$version-macos.dmg for the universal Moltis app. The Swift app is moltis-$version-macos.app.zip."
   state=$(lookup)
 fi
 tag_sha=$(jq -r '.ref.target.oid // ""' <<< "$state")

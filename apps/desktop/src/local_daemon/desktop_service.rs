@@ -53,7 +53,7 @@ fn plist(dir: &Path, binary: &Path) -> Result<String> {
 
 pub(super) fn manage(action: Service) -> Result<()> {
     let dir = desktop_dir();
-    let binary = bundled_daemon().context("Moltis Desktop is missing its bundled gateway")?;
+    let binary = bundled_daemon().context("Moltis is missing its bundled gateway")?;
     manage_in(action, &dir, &binary)
 }
 
@@ -75,7 +75,7 @@ fn manage_in(action: Service, dir: &Path, binary: &Path) -> Result<()> {
         if loaded {
             run_checked(
                 launchctl().args(["bootout", &target]),
-                "Stop Moltis Desktop",
+                "Stop Moltis gateway",
             )?;
         }
         return Ok(());
@@ -92,18 +92,18 @@ fn manage_in(action: Service, dir: &Path, binary: &Path) -> Result<()> {
         if action == Service::Restart {
             start.arg("-k");
         }
-        return run_checked(start.arg(target), "Start Moltis Desktop");
+        return run_checked(start.arg(target), "Start Moltis gateway");
     }
     if loaded {
         run_checked(
             launchctl().args(["bootout", &target]),
-            "Unload Moltis Desktop",
+            "Unload Moltis gateway",
         )?;
     }
     write_private(&path, contents.as_bytes())?;
     run_checked(
         launchctl().args(["bootstrap", &domain]).arg(path),
-        "Load Moltis Desktop",
+        "Load Moltis gateway",
     )
 }
 
@@ -120,8 +120,7 @@ mod tests {
     #[test]
     fn native_onboarding_launch_agent_is_distinct_and_loopback_only() -> anyhow::Result<()> {
         let dir = Path::new("/Users/test/a&b");
-        let binary =
-            Path::new("/Applications/Some & Other/Moltis Desktop.app/Contents/MacOS/moltis");
+        let binary = Path::new("/Applications/Some & Other/Moltis.app/Contents/MacOS/moltis");
         let job = plist(dir, binary)?;
         assert_ne!(label(dir), label(Path::new("/Users/test/other")));
         assert!(!job.contains("org.moltis.gateway"));

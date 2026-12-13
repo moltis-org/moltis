@@ -19,7 +19,7 @@ with a tag like `20261213.0-beta.100`. The date comes from the commit in UTC and
 the final number identifies the CI run. When merges arrive in quick succession,
 the running build finishes and the newest pending push runs next.
 
-- **Moltis Desktop for Mac** includes the daemon. Download
+- **Moltis for Mac (All-in-One)** includes the daemon. Download
   `moltis-desktop-<version>-macos.dmg` or the matching app ZIP for Apple silicon and Intel.
 - **Moltis for Mac (Swift)** is the separate `moltis-<version>-macos.app.zip`.
   Both Mac apps are signed and notarized.

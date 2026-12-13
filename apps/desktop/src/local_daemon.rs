@@ -38,7 +38,7 @@ fn extra_dirs(home: Option<&Path>) -> Vec<PathBuf> {
 }
 
 /// The directory of the running executable. A packaged app ships `moltis`
-/// next to it (`Moltis Desktop.app/Contents/MacOS/moltis`).
+/// next to it (`Moltis.app/Contents/MacOS/moltis`).
 #[must_use]
 pub fn bundled_dir() -> Option<PathBuf> {
     std::env::current_exe()
@@ -533,7 +533,7 @@ mod tests {
 
     #[test]
     fn auto_start_keeps_other_installs() {
-        let bundled = Path::new("/Applications/Moltis Desktop.app/Contents/MacOS/moltis");
+        let bundled = Path::new("/Applications/Moltis.app/Contents/MacOS/moltis");
         let dir = tempfile::tempdir().unwrap();
         let homebrew = dir.path().join("moltis");
         std::fs::write(&homebrew, "").unwrap();
@@ -561,7 +561,7 @@ mod tests {
 
     #[test]
     fn service_checks() {
-        let bundled = Path::new("/Applications/Moltis Desktop.app/Contents/MacOS/moltis");
+        let bundled = Path::new("/Applications/Moltis.app/Contents/MacOS/moltis");
         let check = |installed: &str, running: Option<&str>, version: Option<&str>| {
             check_service(Some(Path::new(installed)), Some(bundled), running, version)
         };
