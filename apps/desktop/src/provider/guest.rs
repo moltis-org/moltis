@@ -5,6 +5,7 @@ use std::{sync::Arc, time::Duration};
 use {
     anyhow::{Result, ensure},
     moltis_client::{Connection, protocol::HelloOk},
+    moltis_protocol::guest as machine,
     serde_json::{Value, json},
     tokio::sync::Semaphore,
 };
@@ -244,9 +245,9 @@ impl Operation {
     }
 
     async fn permissions(&self, ctx: &RuntimeCtx) -> bool {
-        self.call(ctx, "guest.observe", json!({"input":{"op":"hello"}}))
+        self.call(ctx, "guest.observe", machine::hello_request())
             .await
-            .is_ok_and(|reply| guest_turn::ready(&reply))
+            .is_ok_and(machine::ready)
     }
 
     fn record_delivery(&self, ctx: &RuntimeCtx, delivery: Delivery) -> Result<()> {
@@ -418,7 +419,7 @@ impl Operation {
                     return Ok((status, None, None));
                 }
                 let image = self
-                    .call(&ctx, "guest.observe", json!({"input":{"op":"screenshot"}}))
+                    .call(&ctx, "guest.observe", machine::screenshot_request())
                     .await;
                 // A transfer, console or reboot may have intervened during capture.
                 let fresh = self.status(&ctx).await?;

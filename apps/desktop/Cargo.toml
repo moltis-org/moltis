@@ -80,7 +80,7 @@ moltis-client        = { workspace = true }
 moltis-config        = { workspace = true }
 moltis-desktop-chat  = { workspace = true }
 moltis-desktop-cloud = { workspace = true }
-moltis-protocol      = { workspace = true }
+moltis-protocol      = { features = ["guest"], workspace = true }
 moonframe            = { workspace = true }
 reqwest              = { workspace = true }
 secrecy              = { workspace = true }

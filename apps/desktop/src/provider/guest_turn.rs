@@ -135,23 +135,6 @@ impl Turn {
 }
 
 #[derive(Deserialize)]
-struct PermissionReply {
-    ok: bool,
-    version: u32,
-    screen_recording: bool,
-    accessibility: bool,
-}
-
-pub(super) fn ready(reply: &Value) -> bool {
-    response::<PermissionReply>(reply).is_some_and(|permissions| {
-        permissions.ok
-            && permissions.version == 1
-            && permissions.screen_recording
-            && permissions.accessibility
-    })
-}
-
-#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SendReply<'a> {
     ok: bool,
@@ -208,7 +191,7 @@ mod tests {
     use {
         crate::provider::{
             guest_policy::{Action, Binding, Status},
-            guest_turn::{Delivery, Target, Turn, ready, supported},
+            guest_turn::{Delivery, Target, Turn, supported},
         },
         anyhow::Context,
         moltis_client::protocol::{HelloOk, Policy},
@@ -372,26 +355,7 @@ mod tests {
     }
 
     #[test]
-    fn require_guest_permissions_and_unambiguous_run_acknowledgement() -> anyhow::Result<()> {
-        let hello = json!({"ok":true,"version":1,"screen_recording":true,"accessibility":true});
-        assert!(ready(&hello));
-        assert!(ready(
-            &json!({"ok":true,"version":1,"screen_recording":true,
-            "accessibility":true,"width":1280,"height":800,"scale":2})
-        ));
-        assert!(!ready(&json!([true, 1, true, true])));
-        let mut unknown = hello.clone();
-        unknown["version"] = json!(2);
-        assert!(!ready(&unknown));
-        for key in ["ok", "version", "screen_recording", "accessibility"] {
-            let mut denied = hello.clone();
-            denied.as_object_mut().context("guest hello")?.remove(key);
-            assert!(!ready(&denied));
-            for invalid in [Value::Null, json!(false), json!("true")] {
-                denied[key] = invalid;
-                assert!(!ready(&denied));
-            }
-        }
+    fn require_unambiguous_run_acknowledgement() -> anyhow::Result<()> {
         let ack = json!({"ok":true,"runId":"test"});
 
         for (key, val) in [

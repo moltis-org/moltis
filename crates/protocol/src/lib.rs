@@ -10,6 +10,8 @@
 pub mod chat_event;
 pub mod client_api;
 mod external_agent;
+#[cfg(feature = "guest")]
+pub mod guest;
 pub mod message;
 mod node_exec;
 mod types;

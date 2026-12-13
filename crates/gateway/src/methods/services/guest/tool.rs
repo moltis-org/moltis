@@ -5,9 +5,8 @@ use std::{path::PathBuf, sync::Weak};
 use {
     anyhow::{Context, Result, ensure},
     async_trait::async_trait,
-    base64::{Engine, engine::general_purpose::STANDARD},
     moltis_agents::{multimodal::MAX_IMAGE_URL_BYTES, tool_registry::AgentTool},
-    moltis_protocol::{ErrorShape, error_codes},
+    moltis_protocol::{ErrorShape, error_codes, guest},
     serde::{Deserialize, Serialize},
     serde_json::{Value, json},
     tokio::sync::Semaphore,
@@ -178,47 +177,25 @@ struct VirtualMac {
     flight: Semaphore,
 }
 
-#[derive(Deserialize)]
-struct Reply {
-    ok: bool,
-    version: Option<u32>,
-    screen_recording: Option<bool>,
-    accessibility: Option<bool>,
-    png: Option<String>,
-    width: Option<u32>,
-    height: Option<u32>,
-}
-
 fn result(input: &Input, raw: Value) -> Result<Value> {
-    let reply: Reply = serde_json::from_value(raw)
-        .context("Guest control expired or unavailable. Stop and ask the user to check Watch")?;
-    ensure!(
-        reply.ok,
-        "Guest agent refused the action. Check guest permissions and input"
-    );
     match input {
-        Input::Hello => {
-            ensure!(
-                reply.version == Some(1)
-                    && reply.screen_recording == Some(true)
-                    && reply.accessibility == Some(true),
-                "Guest Agent v1 needs guest-only Screen Recording and Accessibility permissions"
-            );
-        },
+        Input::Hello => ensure!(
+            guest::ready(raw),
+            "Guest Agent v1 needs guest-only Screen Recording and Accessibility permissions"
+        ),
         Input::Screenshot => {
-            let png = reply.png.context("Missing guest PNG")?;
             const PREFIX: &str = "data:image/png;base64,";
-            ensure!(
-                png.len() <= MAX_IMAGE_URL_BYTES - PREFIX.len(),
-                "Guest PNG exceeds image size limit"
-            );
-            let bytes = STANDARD.decode(&png).context("Invalid guest PNG")?;
-            ensure!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "Invalid guest PNG");
-            let width = reply.width.context("Missing guest width")?;
-            let height = reply.height.context("Missing guest height")?;
-            return Ok(json!({"width":width, "height":height, "image":format!("{PREFIX}{png}")}));
+            let picture = guest::screenshot(raw, MAX_IMAGE_URL_BYTES - PREFIX.len())?.picture;
+            return Ok(json!({
+                "width": picture.width,
+                "height": picture.height,
+                "image": format!("{PREFIX}{}", picture.png)
+            }));
         },
-        Input::Click { .. } | Input::Key { .. } | Input::Type { .. } => {},
+        Input::Click { .. } | Input::Key { .. } | Input::Type { .. } => ensure!(
+            guest::acknowledged(raw),
+            "Guest input unconfirmed. Stop and ask the user to check Watch"
+        ),
     }
     Ok(json!({"ok":true}))
 }
@@ -433,7 +410,8 @@ mod tests {
 
     #[test]
     fn permissions_and_multimodal_reply_are_fail_closed() -> Result<()> {
-        let hello = json!({"ok":true,"version":1,"accessibility":true,"screen_recording":true});
+        let hello = json!({"ok":true,"version":1,"accessibility":true,"screen_recording":true,
+            "width":2048,"height":1280,"scale":2});
         result(&Input::Hello, hello.clone())?;
         for key in ["ok", "version", "accessibility", "screen_recording"] {
             let mut missing = hello.clone();
@@ -457,6 +435,16 @@ mod tests {
             assert!(result(&screenshot, invalid).is_err());
         }
         let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+        assert!(
+            result(
+                &screenshot,
+                json!({"ok":true,"width":2,"height":1,"png":png})
+            )
+            .is_err()
+        );
+        let click = Input::Click { x: 1.0, y: 1.0 };
+        assert!(result(&click, json!({"ok":false,"message":"refused"})).is_err());
+        assert_eq!(result(&click, json!({"ok":true}))?, json!({"ok":true}));
         let image = result(
             &screenshot,
             json!({"ok":true,"width":1,"height":1,"png":png}),

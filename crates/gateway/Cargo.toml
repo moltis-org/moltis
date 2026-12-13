@@ -61,7 +61,7 @@ moltis-onboarding         = { workspace = true }
 moltis-openclaw-import    = { optional = true, workspace = true }
 moltis-plugins            = { workspace = true }
 moltis-projects           = { workspace = true }
-moltis-protocol           = { workspace = true }
+moltis-protocol           = { features = ["guest"], workspace = true }
 moltis-provider-setup     = { workspace = true }
 moltis-providers          = { workspace = true }
 moltis-qmd                = { optional = true, workspace = true }

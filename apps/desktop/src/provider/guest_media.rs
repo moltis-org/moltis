@@ -1,11 +1,10 @@
 //! The image renderer only accepts files under a Moonframe image root.
 //! Own one private file for the lifetime of the displayed frame.
+#[cfg(all(target_os = "macos", feature = "local-daemon"))]
+use anyhow::ensure;
 use std::path::{Path, PathBuf};
 
-use {
-    anyhow::{Result, ensure},
-    serde_json::Value,
-};
+use {anyhow::Result, serde_json::Value};
 
 pub struct Frame(PathBuf);
 
@@ -22,16 +21,6 @@ impl Drop for Frame {
 }
 
 pub async fn frame(data: Value) -> Result<Frame> {
-    #[derive(serde::Deserialize)]
-    struct Capture {
-        ok: bool,
-        png: String,
-    }
-    let capture: Capture = serde_json::from_value(data)?;
-    ensure!(
-        capture.ok && capture.png.len() <= 12 * 1024 * 1024,
-        "Invalid guest screenshot"
-    );
     // Match Moonframe's per-app XDG image root. A remote profile has its own cache.
     let cache = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
@@ -41,35 +30,17 @@ pub async fn frame(data: Value) -> Result<Frame> {
     let root = cache
         .join(crate::mode::AppMode::detect().app_name())
         .join("images");
-    tokio::task::spawn_blocking(move || decode(&root, &capture.png)).await?
+    tokio::task::spawn_blocking(move || decode(&root, data)).await?
 }
 
 #[cfg(unix)]
-fn decode(root: &Path, png: &str) -> Result<Frame> {
-    use {
-        base64::{Engine, engine::general_purpose::STANDARD},
-        std::{
-            fs::{self, OpenOptions},
-            io::Write,
-            os::unix::fs::OpenOptionsExt,
-        },
+fn decode(root: &Path, data: Value) -> Result<Frame> {
+    use std::{
+        fs::{self, OpenOptions},
+        io::Write,
+        os::unix::fs::OpenOptionsExt,
     };
-    let bytes = STANDARD
-        .decode(png)
-        .map_err(|_| anyhow::anyhow!("Invalid screenshot encoding"))?;
-    let header = bytes
-        .get(..24)
-        .ok_or_else(|| anyhow::anyhow!("Truncated PNG"))?;
-    ensure!(
-        &header[..16] == b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR",
-        "Expected a PNG"
-    );
-    let width = u32::from_be_bytes(header[16..20].try_into()?);
-    let height = u32::from_be_bytes(header[20..24].try_into()?);
-    ensure!(
-        width > 0 && height > 0 && u64::from(width) * u64::from(height) <= 16_777_216,
-        "Invalid guest dimensions"
-    );
+    let bytes = moltis_protocol::guest::screenshot(data, 12 * 1024 * 1024)?.bytes;
     fs::create_dir_all(root)?;
     let path = root.join(format!("guest-{}.png", uuid::Uuid::new_v4()));
     let mut output = OpenOptions::new()
@@ -83,7 +54,7 @@ fn decode(root: &Path, png: &str) -> Result<Frame> {
 }
 
 #[cfg(not(unix))]
-fn decode(_: &Path, _: &str) -> Result<Frame> {
+fn decode(_: &Path, _: Value) -> Result<Frame> {
     anyhow::bail!("Guest display unavailable on this platform")
 }
 
@@ -169,19 +140,25 @@ mod tests {
         Ok(())
     }
 
+    fn capture(png: &str) -> serde_json::Value {
+        serde_json::json!({"ok":true,"width":1,"height":1,"png":png})
+    }
+
     #[test]
     fn only_private_png_frames_survive_until_drop() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let frame = decode(
             dir.path(),
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            capture(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            ),
         )?;
         assert_eq!(frame.path().metadata()?.permissions().mode() & 0o777, 0o600);
         let bytes = std::fs::read(frame.path())?;
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
         drop(frame);
-        assert!(decode(dir.path(), "aGVsbG8=").is_err());
-        assert!(decode(dir.path(), "not a frame").is_err());
+        assert!(decode(dir.path(), capture("aGVsbG8=")).is_err());
+        assert!(decode(dir.path(), capture("not a frame")).is_err());
         assert!(dir.path().read_dir()?.next().is_none());
         Ok(())
     }
@@ -191,12 +168,12 @@ mod tests {
         use base64::{Engine, engine::general_purpose::STANDARD};
         let root = tempfile::tempdir()?;
         let mut header = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
-        assert!(decode(root.path(), &STANDARD.encode(&header)).is_err());
+        assert!(decode(root.path(), capture(&STANDARD.encode(&header))).is_err());
         for (width, height) in [(0_u32, 1_u32), (1, 0), (4097, 4096), (u32::MAX, u32::MAX)] {
             header.truncate(16);
             header.extend(width.to_be_bytes());
             header.extend(height.to_be_bytes());
-            assert!(decode(root.path(), &STANDARD.encode(&header)).is_err());
+            assert!(decode(root.path(), capture(&STANDARD.encode(&header))).is_err());
         }
         assert!(root.path().read_dir()?.next().is_none());
         Ok(())

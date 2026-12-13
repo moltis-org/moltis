@@ -5275,6 +5275,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sheprd-machine-protocol",
  "thiserror 2.0.21",
 ]
 
@@ -8550,6 +8551,17 @@ version = "0.1.0"
 source = "git+https://github.com/sheprd-labs/sheprd?rev=cd41b563a26bc71f5b88707a7a8c5a4714fe7536#cd41b563a26bc71f5b88707a7a8c5a4714fe7536"
 dependencies = [
  "mlua",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "sheprd-machine-protocol"
+version = "0.1.0"
+source = "git+https://github.com/sheprd-labs/sheprd?rev=6b6d0d3984c0c979340f3f97b51b03b195c1d27e#6b6d0d3984c0c979340f3f97b51b03b195c1d27e"
+dependencies = [
+ "base64 0.23.1",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 
