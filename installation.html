@@ -11,6 +11,26 @@
 <p>The fastest way to get started on macOS or Linux:</p>
 <pre class="astro-code astro-code-themes min-light github-dark" style="background-color:#ffffff;--shiki-dark-bg:#24292e;color:#24292eff;--shiki-dark:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="bash" data-code="curl -fsSL https://www.moltis.org/install.sh | sh"><code><span class="line"><span style="color:#6F42C1;--shiki-dark:#B392F0">curl</span><span style="color:#2B5581;--shiki-dark:#79B8FF"> -fsSL</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> https://www.moltis.org/install.sh</span><span style="color:#D32F2F;--shiki-dark:#F97583"> |</span><span style="color:#6F42C1;--shiki-dark:#B392F0"> sh</span></span></code></pre>
 <p>This downloads the latest release for your platform and installs it to <code>~/.local/bin</code>.</p>
+<h2 id="beta-builds">Beta builds</h2>
+<p>After CI passes on <code>main</code>, Moltis publishes a <a href="https://github.com/moltis-org/moltis/releases">GitHub prerelease</a>
+with a tag like <code>20261213.0-beta.100</code>. The date comes from the commit in UTC and
+the final number identifies the CI run. When merges arrive in quick succession,
+the running build finishes and the newest pending push runs next.</p>
+<ul>
+<li><strong>Moltis Desktop for Mac</strong> includes the daemon. Download
+<code>moltis-desktop-&#x3C;version>-macos.dmg</code> or the matching app ZIP for Apple silicon and Intel.</li>
+<li><strong>Moltis for Mac (Swift)</strong> is the separate <code>moltis-&#x3C;version>-macos.app.zip</code>.
+Both Mac apps are signed and notarized.</li>
+<li><strong>Linux desktop</strong> ships as an AppImage for x86_64 and aarch64.</li>
+<li><strong>CLI</strong> builds include macOS and Linux archives for both architectures and a Windows x86_64 executable.</li>
+</ul>
+<p>For the macOS or Linux CLI, copy the beta tag from GitHub and use it in place
+of <code>&#x3C;version></code> below.</p>
+<pre class="astro-code astro-code-themes min-light github-dark" style="background-color:#ffffff;--shiki-dark-bg:#24292e;color:#24292eff;--shiki-dark:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="bash" data-code="curl -fsSL https://www.moltis.org/install.sh | sh -s -- --method=binary --version=&#x27;<version>&#x27;"><code><span class="line"><span style="color:#6F42C1;--shiki-dark:#B392F0">curl</span><span style="color:#2B5581;--shiki-dark:#79B8FF"> -fsSL</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> https://www.moltis.org/install.sh</span><span style="color:#D32F2F;--shiki-dark:#F97583"> |</span><span style="color:#6F42C1;--shiki-dark:#B392F0"> sh</span><span style="color:#2B5581;--shiki-dark:#79B8FF"> -s</span><span style="color:#2B5581;--shiki-dark:#79B8FF"> --</span><span style="color:#2B5581;--shiki-dark:#79B8FF"> --method=binary</span><span style="color:#2B5581;--shiki-dark:#79B8FF"> --version=</span><span style="color:#22863A;--shiki-dark:#9ECBFF">'&#x3C;version>'</span></span></code></pre>
+<p>The beta gateway checks the <code>unstable</code> entry in the <a href="https://www.moltis.org/releases.json">release manifest</a>.
+Stable installations continue to use <code>stable</code>. To switch back, install the latest
+stable build. Desktop app downloads are separate from gateway updates.
+Homebrew, Docker, Linux package repositories and deployment templates stay on stable releases.</p>
 <h2 id="package-managers">Package Managers</h2>
 <h3 id="homebrew-macos--linux">Homebrew (macOS / Linux)</h3>
 <pre class="astro-code astro-code-themes min-light github-dark" style="background-color:#ffffff;--shiki-dark-bg:#24292e;color:#24292eff;--shiki-dark:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="bash" data-code="brew install moltis-org/tap/moltis"><code><span class="line"><span style="color:#6F42C1;--shiki-dark:#B392F0">brew</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> install</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> moltis-org/tap/moltis</span></span></code></pre>
