@@ -908,7 +908,7 @@ pub(super) fn register(reg: &mut MethodRegistry) {
                 {
                     resolve_params["inherit_agent_from"] = serde_json::json!(previous_key);
                 }
-                let result = ctx
+                let mut result = ctx
                     .state
                     .services
                     .session
@@ -939,7 +939,8 @@ pub(super) fn register(reg: &mut MethodRegistry) {
                 }
 
                 if let Some(pid) = ctx.params.get("project_id").and_then(|v| v.as_str()) {
-                    ctx.state
+                    let mut updated = ctx
+                        .state
                         .services
                         .session
                         .patch(serde_json::json!({ "key": key, "project_id": pid }))
@@ -984,7 +985,7 @@ pub(super) fn register(reg: &mut MethodRegistry) {
                                     .filter(|s| !s.is_empty())
                                     .unwrap_or("moltis");
                                 let branch = format!("{prefix}/{key}");
-                                let _ = ctx
+                                if let Ok(patched) = ctx
                                     .state
                                     .services
                                     .session
@@ -992,7 +993,10 @@ pub(super) fn register(reg: &mut MethodRegistry) {
                                         "key": key,
                                         "worktree_branch": branch,
                                     }))
-                                    .await;
+                                    .await
+                                {
+                                    updated = patched;
+                                }
 
                                 if let Err(e) = moltis_projects::worktree::copy_project_config(
                                     project_dir,
@@ -1021,6 +1025,18 @@ pub(super) fn register(reg: &mut MethodRegistry) {
                             },
                         }
                     }
+
+                    // The resolved entry predates the project and optional worktree patches.
+                    if let Some(entry) = result
+                        .get_mut("entry")
+                        .and_then(serde_json::Value::as_object_mut)
+                    {
+                        for field in ["projectId", "worktree_branch", "version"] {
+                            if let Some(value) = updated.get(field) {
+                                entry.insert(field.to_owned(), value.clone());
+                            }
+                        }
+                    }
                 }
 
                 // If the client already has a cached history with the same
@@ -1030,7 +1046,6 @@ pub(super) fn register(reg: &mut MethodRegistry) {
                     .params
                     .get("cached_message_count")
                     .and_then(|v| v.as_u64());
-                let mut result = result;
                 if !include_history && let Some(obj) = result.as_object_mut() {
                     obj.insert("history".to_string(), serde_json::Value::Array(Vec::new()));
                     obj.insert("historyOmitted".to_string(), serde_json::Value::Bool(true));
