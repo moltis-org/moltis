@@ -4,13 +4,15 @@ name              = "moltis-protocol"
 version.workspace = true
 
 [dependencies]
-moltis-metrics = { optional = true, workspace = true }
-serde          = { workspace = true }
-serde_json     = { workspace = true }
-thiserror      = { workspace = true }
+moltis-metrics          = { optional = true, workspace = true }
+serde                   = { workspace = true }
+serde_json              = { workspace = true }
+sheprd-machine-protocol = { optional = true, workspace = true }
+thiserror               = { workspace = true }
 
 [features]
 default = []
+guest   = ["dep:sheprd-machine-protocol"]
 metrics = ["dep:moltis-metrics"]
 
 [lints]

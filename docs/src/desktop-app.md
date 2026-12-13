@@ -588,7 +588,9 @@ After guest setup, an administrator can authorize one native chat turn on the ac
 
 A busy session rejects the request. Take control to interrupt the agent. An input already in progress finishes before the transfer. Returning control invalidates the previous grant. Refresh status and explicitly start a new turn to continue. Never replay a failed input automatically.
 
-For first login, use the [local setup console and guest installer](https://github.com/moltis-org/moltis/tree/main/apps/virtual-mac#first-login-and-guest-only-permissions) in a developer bundle with the agent disk. Take control before opening the console. Inside the guest, complete Setup Assistant, install Moltis Guest Agent from the read-only disk and grant it Accessibility and Screen Recording there. Keep the host's permissions unchanged. Closing the console leaves human control in place until you explicitly return it. This preview provides the local setup command and session RPCs. Desktop Watch controls are still pending.
+For first login, use the [local setup console and guest installer](https://github.com/moltis-org/moltis/tree/main/apps/virtual-mac#first-login-and-guest-only-permissions) in a developer bundle with the agent disk. Take control before opening the console. Inside the guest, complete Setup Assistant, install Moltis Guest Agent from the read-only disk and grant it Accessibility and Screen Recording there. Keep the host's permissions unchanged. Closing the console leaves human control in place until you explicitly return it. Open Watch to check the guest screen and permissions before authorizing a turn.
+
+If you use a Sheprd image, the installed v1 guest agent must report the display width, height and scale along with both Mac permissions. Watch and the gateway reject screenshots whose PNG dimensions disagree with the guest reply. The guest agent’s shell commands are unavailable to the chat tool.
 
 ## Troubleshooting
 

@@ -1,7 +1,7 @@
 """Run with HELPER and a shut-down Sheprd macOS base image after reserving a host slot."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import ctypes
 import fcntl
 import os
@@ -46,13 +46,23 @@ def cloned_guest(base):
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise RuntimeError("Hardware assertions require Python without optimization")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("helper", type=Path)
     parser.add_argument("base", type=Path)
     parser.add_argument("--require-agent", action="store_true", help="wait for the agent and test guest input")
+    parser.add_argument("--browser-proof", type=Path, metavar="NEW_DIRECTORY",
+                        help="exercise Safari, takeover and Preview, saving guest screenshots")
+    parser.add_argument("--fixture-host", default="192.168.64.1", help="host IPv4 address on the VM NAT bridge")
     args = parser.parse_args()
+    if args.browser_proof:
+        from Smoke.browser import browser_proof
+
+        args.require_agent = True
+        args.browser_proof.mkdir(mode=0o700)
     helper, base = args.helper.resolve(), args.base.resolve()
-    with cloned_guest(base) as (root, disk):
+    with cloned_guest(base) as (root, disk), ExitStack() as resources:
         create_id = """
 import Foundation
 import Virtualization
@@ -97,13 +107,15 @@ try VZMacMachineIdentifier().dataRepresentation.write(to: URL(fileURLWithPath: C
             assert running["supervisorID"] == first["supervisorID"]
             assert running["leaseID"] == first["leaseID"]
             lease = root / "guest-capacity" / (running["leaseID"] + ".lease")
-            with lease.open("rb") as handle:
-                try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    pass
-                else:
-                    raise AssertionError("Lease was released while guest was running")
+            # Status preflight may unlink a released lease. Check the same
+            # inode before and after shutdown even if its name disappears.
+            handle = resources.enter_context(lease.open("rb"))
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError("Lease was released while guest was running")
             assert status(session="another-session", check=False)["requestError"]
             deadline = time.monotonic() + (90 if args.require_agent else 0)
             while True:
@@ -134,6 +146,9 @@ try VZMacMachineIdentifier().dataRepresentation.write(to: URL(fileURLWithPath: C
             if args.require_agent:
                 assert status("agentInput", generation=resumed["generation"], input=press)["ok"]
             print("Fresh client reattached; tested exclusive lease and takeover", running, flush=True)
+            if args.browser_proof:
+                browser_proof(status, resumed, args.fixture_host, args.browser_proof, root)
+                wait_for("running", 3)
             # Give the guest time to reach the OS and accept an ACPI power request.
             deadline = time.monotonic() + 90
             while True:
@@ -153,8 +168,7 @@ try VZMacMachineIdentifier().dataRepresentation.write(to: URL(fileURLWithPath: C
                 status("poweroff")
                 wait_for("stopped", 30)
                 stop_method = "explicit poweroff"
-            with lease.open("rb") as handle:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             assert "leaseID" not in status()
             print(f"Stopped via {stop_method}; peak exclusive guest data {peak_usage} bytes", flush=True)
         finally:

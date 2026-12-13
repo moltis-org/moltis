@@ -288,12 +288,15 @@ ring                = "0.17"
 rustix              = { features = ["fs"], version = "1.1" }
 secrecy             = { features = ["serde"], version = "0.8" }
 serenity            = { default-features = false, features = ["cache", "client", "gateway", "model", "native_tls_backend"], version = "0.12" }
-sha1                = "0.10"
-sha2                = "0.10"
-slack-morphism      = { features = ["axum", "hyper"], version = "2.28" }
-sled                = "0.34"
-sysinfo             = "0.34"
-teloxide            = { features = ["macros"], version = "0.17" }
+
+sheprd-machine-protocol = { git = "https://github.com/sheprd-labs/sheprd", rev = "6b6d0d3984c0c979340f3f97b51b03b195c1d27e" }
+
+sha1           = "0.10"
+sha2           = "0.10"
+slack-morphism = { features = ["axum", "hyper"], version = "2.28" }
+sled           = "0.34"
+sysinfo        = "0.34"
+teloxide       = { features = ["macros"], version = "0.17" }
 # WhatsApp (sqlite-storage disabled to avoid libsqlite3-sys conflict with sqlx;
 # re-enable once sqlx 0.9 stabilises).
 wacore                         = { default-features = false, version = "0.6" }

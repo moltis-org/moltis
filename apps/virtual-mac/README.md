@@ -103,6 +103,18 @@ The disk is raw HFS+ containing a diagnostic package with an ad hoc signed guest
 
 The v1 agent only accepts the hypervisor peer on virtio port 7470. It has no TCP listener, command execution or clipboard operation. Coordinates are guest screenshot pixels. For interactive QA, open a disposable browser tab, take control, return it with the same tab visible, then open a downloaded PDF in guest Preview. A normal chat turn has no automatic access to the virtual Mac.
 
+## Guest protocol boundary
+
+The Swift supervisor owns the VM, virtio connections and session lease. Moltis
+Desktop and the gateway share the `moltis-protocol` guest feature. It uses
+`sheprd-machine-protocol` for v1 observations, replies and PNG checks. A Mac
+must report positive display dimensions and scale, version 1, and both native
+permissions for a guest turn. The dimensions in a screenshot reply must match
+its PNG header. Watch and the model retain separate payload limits.
+
+The gateway accepts only its existing input operations. Sheprd's command
+execution and streaming requests are outside the virtual Mac tool's allowlist.
+
 ## Hardware test
 
 With one macOS slot and sufficient memory reserved, use a shut-down Sheprd base image with a writable parent directory on APFS. The temporary clone is created alongside the base, regardless of the working directory or TMPDIR. The test clones only guest disk, auxiliary storage and hardware model. It creates a new machine identifier, reconnects to the running VM, requests shutdown, and explicitly powers off the disposable clone if guest shutdown times out. It measures exclusive file bytes and removes the clone on exit.
@@ -112,3 +124,31 @@ python3 apps/virtual-mac/test_boot.py "$helper" "$base_image_dir"
 ```
 
 For a disposable base with the v1 guest agent installed and Accessibility already granted inside the VM, append `--require-agent`. This waits up to 90 seconds for the guest agent and sends Escape from each owner through the guest socket. The default smoke covers lifecycle, exclusive lease retention, takeover and stale generation rejection.
+
+### Safari to Preview hardware proof
+
+Use a shut-down, disposable English macOS 26 image with automatic login, Finder active,
+Spotlight on Command-Space and Safari configured to ask before downloading. Finish
+Safari onboarding first. Leave Downloads empty and Preview as the PDF handler.
+The v1 guest agent needs both Screen Recording and Accessibility. This path was
+designed for Sheprd's `screencast-base` with its existing agent. Never use an image
+with accounts or private files. Guest screenshots are written to the new directory.
+
+```sh
+python3 -B apps/virtual-mac/test_boot.py "$helper" "$base_image_dir" \
+  --browser-proof "$PWD/guest-proof" --fixture-host 192.168.64.1
+```
+
+Set `--fixture-host` to the host address on the VM's NAT bridge. The test serves one
+generated PDF at a random path on a temporary port there. It launches Safari through
+Spotlight and uses the supervisor's session-bound `agentTool` requests. At Safari's
+download prompt it tests rejection of stale agent input, uses the human input path
+to approve the fixture, returns control and checks the original grant stays expired.
+After a fresh grant it reveals the download in Finder and opens it in Preview.
+Apple Vision checks the guest PNGs locally for the active app and a per-run document
+number. Each request uses a new helper client. The supervisor, boot and lease must
+remain the same. The disposable clone is removed on exit.
+
+This is a scripted hardware test. It does not start a model, gateway or desktop UI.
+It uses the macOS tools `xcrun swiftc` and `cupsfilter`. If the guest UI changes,
+inspect the saved frames before changing the labels or Safari toolbar offsets.

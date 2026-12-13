@@ -8551,6 +8551,7 @@ dependencies = [
  "moltis-metrics",
  "serde",
  "serde_json",
+ "sheprd-machine-protocol",
  "thiserror 2.0.18",
 ]
 
@@ -12393,6 +12394,17 @@ name = "shell-words"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc6fe69c597f9c37bfeeeeeb33da3530379845f10be461a66d16d03eca2ded77"
+
+[[package]]
+name = "sheprd-machine-protocol"
+version = "0.1.0"
+source = "git+https://github.com/sheprd-labs/sheprd?rev=6b6d0d3984c0c979340f3f97b51b03b195c1d27e#6b6d0d3984c0c979340f3f97b51b03b195c1d27e"
+dependencies = [
+ "base64 0.23.1",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+]
 
 [[package]]
 name = "shlex"
