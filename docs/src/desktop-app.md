@@ -37,9 +37,10 @@ from [GitHub Releases](https://github.com/moltis-org/moltis/releases). Use the
 
 ### macOS
 
-Open the signed, notarized `moltis-desktop-<version>-macos.dmg`. Drag
-**Moltis Desktop** onto **Applications**, eject the image, and open the app
-from Applications. The universal app includes the daemon and offers to install
+Open the signed, notarized `moltis-desktop-<version>-macos.dmg`. In the
+installer window, drag **Moltis Desktop** along the arrow to the
+**Applications** shortcut. Eject the image and open Moltis Desktop from
+Applications. The universal app includes the daemon and offers to install
 it as a per-user background service on first launch. The same app is also
 available as a ZIP.
 

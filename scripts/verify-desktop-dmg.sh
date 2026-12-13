@@ -22,6 +22,9 @@ hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$image"
 trap 'hdiutil detach "$mount" && rmdir "$mount" || exit 1' EXIT
 app="$mount/Moltis Desktop.app"
 [[ "$(readlink "$mount/Applications")" == /Applications ]]
+art="$(dirname "$0")/../apps/desktop/installer"
+cmp "$art/Finder.dsstore" "$mount/.DS_Store"
+cmp "$art/background.png" "$mount/.background.png"
 [[ -x "$app/Contents/MacOS/moltis-desktop" && -x "$app/Contents/MacOS/moltis" ]]
 codesign --verify --strict --deep "$app"
 if lipo "$app/Contents/MacOS/moltis-desktop" -verify_arch arm64; then
