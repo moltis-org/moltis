@@ -18,8 +18,8 @@ use crate::{
     chat_view::{ProjectInput, project},
     history::TranscriptCache,
     mode::AppMode,
-    servers::{LOCAL_ID, ServerKind, ServerProfile, ServerStore},
-    sessions::{Recency, Sessions, today_start_ms},
+    servers::{ServerKind, ServerProfile, ServerStore},
+    sessions::Sessions,
 };
 
 /// Where the active server connection currently stands.
@@ -103,7 +103,11 @@ struct SessionSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     preview: Option<String>,
     updated_at: u64,
-    recency: &'static str,
+    elapsed_seconds: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pinned: Option<bool>,
     replying: bool,
     unread: bool,
     message_count: u32,
@@ -135,9 +139,11 @@ pub struct ProviderState {
     /// None until the first successful model listing for this server.
     pub models: Option<Vec<ModelEntry>>,
     pub model_revision: u64,
+    pub projects_revision: u64,
     pub active_model: Option<String>,
     pub contexts: HashMap<String, ContextTokenUsage>,
     pub identity: Option<AgentIdentity>,
+    pub local_setup: bool,
     pub approvals: Vec<ExecApprovalRequest>,
     pub auto_accept: bool,
     pub nearby: Vec<NearbyServer>,
@@ -179,9 +185,11 @@ impl ProviderState {
             transcripts: TranscriptCache::default(),
             models: None,
             model_revision: 0,
+            projects_revision: 0,
             active_model: None,
             contexts: HashMap::new(),
             identity: None,
+            local_setup: false,
             approvals: Vec::new(),
             auto_accept: false,
             nearby: Vec::new(),
@@ -234,6 +242,7 @@ impl ProviderState {
         self.active_model = None;
         self.contexts.clear();
         self.identity = None;
+        self.local_setup = false;
         self.approvals.clear();
     }
 
@@ -263,13 +272,35 @@ impl ProviderState {
         matches!(self.phase, ConnectionPhase::Connected)
     }
 
+    pub fn can_start_desktop(&self) -> bool {
+        #[cfg(all(target_os = "macos", feature = "local-daemon"))]
+        {
+            self.mode.allows_local_daemon()
+                && !self.demo
+                && (matches!(self.phase, ConnectionPhase::NeedsLogin { busy: false, .. })
+                    || (self.is_connected()
+                        && !self.local_setup
+                        && matches!(
+                            crate::servers::desktop_dir()
+                                .join("moltis.toml")
+                                .try_exists(),
+                            Ok(false)
+                        )))
+                && self.active.as_ref().is_some_and(|profile| {
+                    profile.id == crate::servers::LOCAL_ID && profile.is_local()
+                })
+                && crate::local_daemon::bundled_daemon().is_some()
+        }
+        #[cfg(not(all(target_os = "macos", feature = "local-daemon")))]
+        false
+    }
+
     /// Build the JSON snapshot published to Luau as `app.moltis`.
     #[must_use]
     pub fn snapshot(&mut self) -> Value {
         let guest = crate::provider::guest::snapshot(self);
         let connected = self.is_connected();
         let reconnecting = matches!(self.phase, ConnectionPhase::Reconnecting { .. });
-        let today = today_start_ms();
 
         let mut servers: Vec<ServerSummary> = Vec::new();
         #[cfg(feature = "local-daemon")]
@@ -278,23 +309,38 @@ impl ProviderState {
         {
             servers.push(ServerSummary::from(&local));
         }
+        #[cfg(all(target_os = "macos", feature = "local-daemon"))]
+        if self.mode.allows_local_daemon()
+            && crate::servers::desktop_dir().join("moltis.toml").is_file()
+            && let Some(profile) = ServerProfile::discover(crate::servers::DESKTOP_ID)
+        {
+            servers.push(ServerSummary::from(&profile));
+        }
         for profile in self.store.servers() {
             servers.push(ServerSummary::from(profile));
         }
 
+        let now = time::OffsetDateTime::now_utc() - time::OffsetDateTime::UNIX_EPOCH;
+        let now_ms = u64::try_from(now.whole_milliseconds()).unwrap_or_default();
         let sessions: Vec<SessionSummary> = self
             .sessions
             .entries()
             .iter()
             .map(|entry| SessionSummary {
                 key: entry.key.clone(),
-                title: entry.title().to_string(),
+                title: if entry.message_count == 0 && entry.title() == entry.key {
+                    "New chat".into()
+                } else {
+                    entry.title().to_owned()
+                },
                 preview: entry.preview.clone(),
                 updated_at: entry.updated_at,
-                recency: match Recency::of(entry.updated_at, today) {
-                    Recency::Today => "today",
-                    Recency::Earlier => "earlier",
-                },
+                elapsed_seconds: std::time::Duration::from_millis(
+                    now_ms.saturating_sub(entry.updated_at),
+                )
+                .as_secs(),
+                project_id: entry.project_id.clone(),
+                pinned: entry.pinned,
                 replying: entry.replying,
                 unread: entry.has_unread(),
                 message_count: entry.message_count,
@@ -417,8 +463,10 @@ impl ProviderState {
             "mode": self.mode.as_str(),
             "generation": self.generation,
             "data_epoch": self.data_epoch,
+            "projects_revision": self.projects_revision,
             "demo": self.demo,
             "allows_local": self.mode.allows_local_daemon(),
+            "can_start_desktop": self.can_start_desktop(),
             "supports_ssh": cfg!(feature = "ssh"),
             "supports_mdns": cfg!(feature = "mdns"),
             "connected": connected,
@@ -432,8 +480,11 @@ impl ProviderState {
             "reinstall": self.reinstall,
             "web_url": web_url,
             "identity": identity_json,
+            "local_setup": connected && !self.demo && self.local_setup,
             "guest": guest,
             "sessions": sessions,
+            "archived_sessions": self.sessions.archived().iter().map(|entry|
+                json!({"key": entry.key, "title": entry.title()})).collect::<Vec<_>>(),
             "selected_session": selected_key,
             "selected_session_info": selected_session_info,
             "active_chat": active_chat,
@@ -450,10 +501,10 @@ impl ProviderState {
 /// Pick the initial server profile on launch.
 fn initial_server(mode: AppMode, store: &ServerStore) -> Option<ServerProfile> {
     if let Some(last_id) = store.last_used() {
-        if last_id == LOCAL_ID {
+        if crate::servers::builtin(last_id) {
             #[cfg(feature = "local-daemon")]
             if mode.allows_local_daemon() {
-                return ServerProfile::local();
+                return ServerProfile::discover(last_id);
             }
         } else if let Some(saved) = store.get(last_id) {
             return Some(saved.clone());

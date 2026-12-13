@@ -76,6 +76,7 @@ impl ProjectStore for TomlProjectStore {
     }
 
     async fn upsert(&self, project: Project) -> Result<()> {
+        let project = project.normalized();
         let mut file = self.read_file()?;
         if let Some(existing) = file.projects.iter_mut().find(|p| p.id == project.id) {
             *existing = project;
@@ -114,7 +115,7 @@ impl SqliteProjectStore {
             r#"CREATE TABLE IF NOT EXISTS projects (
                 id               TEXT    PRIMARY KEY,
                 label            TEXT    NOT NULL,
-                directory        TEXT    NOT NULL,
+                directory        TEXT,
                 system_prompt    TEXT,
                 auto_worktree    INTEGER NOT NULL DEFAULT 0,
                 setup_command    TEXT,
@@ -158,6 +159,7 @@ impl ProjectStore for SqliteProjectStore {
     }
 
     async fn upsert(&self, project: Project) -> Result<()> {
+        let project = project.normalized();
         sqlx::query(
             r#"INSERT INTO projects (id, label, directory, system_prompt, auto_worktree, setup_command, teardown_command, branch_prefix, sandbox_image, detected, code_index_enabled, created_at, updated_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -176,7 +178,7 @@ impl ProjectStore for SqliteProjectStore {
         )
         .bind(&project.id)
         .bind(&project.label)
-        .bind(project.directory.to_string_lossy().as_ref())
+        .bind(project.directory.as_deref().map(|path| path.to_string_lossy()))
         .bind(&project.system_prompt)
         .bind(project.auto_worktree as i32)
         .bind(&project.setup_command)
@@ -206,7 +208,7 @@ impl ProjectStore for SqliteProjectStore {
 struct ProjectRow {
     id: String,
     label: String,
-    directory: String,
+    directory: Option<String>,
     system_prompt: Option<String>,
     auto_worktree: i32,
     setup_command: Option<String>,
@@ -224,7 +226,7 @@ impl From<ProjectRow> for Project {
         Self {
             id: r.id,
             label: r.label,
-            directory: PathBuf::from(r.directory),
+            directory: r.directory.map(PathBuf::from),
             system_prompt: r.system_prompt,
             auto_worktree: r.auto_worktree != 0,
             setup_command: r.setup_command,
@@ -239,13 +241,39 @@ impl From<ProjectRow> for Project {
     }
 }
 
+impl Project {
+    /// A blank path must never resolve to the gateway's working directory.
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.label = self.label.trim().to_owned();
+        self.directory = self
+            .directory
+            .filter(|p| !p.to_string_lossy().trim().is_empty());
+        if self.directory.is_none() {
+            self.auto_worktree = false;
+            self.code_index_enabled = false;
+            self.setup_command = None;
+            self.teardown_command = None;
+            self.branch_prefix = None;
+            self.detected = false;
+        }
+        if self.created_at == 0 {
+            self.created_at = now_ms();
+        }
+        if self.updated_at == 0 {
+            self.updated_at = now_ms();
+        }
+        self
+    }
+}
+
 /// Create a new project with auto-derived fields.
 pub fn new_project(id: String, label: String, directory: PathBuf) -> Project {
     let now = now_ms();
     Project {
         id,
         label,
-        directory,
+        directory: Some(directory),
         system_prompt: None,
         auto_worktree: false,
         setup_command: None,
@@ -298,6 +326,27 @@ mod tests {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         SqliteProjectStore::init(&pool).await.unwrap();
         pool
+    }
+
+    #[tokio::test]
+    async fn directory_optional_project_round_trip() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        crate::run_migrations(&pool).await.unwrap();
+        let store = SqliteProjectStore::new(pool);
+        let mut project = new_project("one".into(), "One".into(), "/tmp/example".into());
+        store.upsert(project.clone()).await.unwrap();
+        assert_eq!(
+            store.get("one").await.unwrap().unwrap().directory,
+            project.directory
+        );
+        project.directory = Some("  ".into());
+        project.auto_worktree = true;
+        project.system_prompt = Some("Keep this".into());
+        store.upsert(project).await.unwrap();
+        let saved = store.get("one").await.unwrap().unwrap();
+        assert!(saved.directory.is_none());
+        assert!(!saved.auto_worktree && !saved.code_index_enabled);
+        assert_eq!(saved.system_prompt.as_deref(), Some("Keep this"));
     }
 
     #[tokio::test]

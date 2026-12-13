@@ -216,6 +216,12 @@ function upsertSessionFromEvent(entry: SessionEntry | null): boolean {
 		nextEntry = { ...legacy[idx], ...entry };
 	}
 	sessionStore.upsert(nextEntry as never);
+	if (entry.key === S.activeSessionKey && "projectId" in entry) {
+		const id = typeof entry.projectId === "string" ? entry.projectId : "";
+		S.setActiveProjectId(id);
+		localStorage.setItem("moltis-project", id);
+		renderSessionProjectSelect();
+	}
 	S.setSessions(insertSessionInOrder(legacy as never[], nextEntry as never));
 	renderSessionList();
 	return true;
@@ -224,6 +230,11 @@ function upsertSessionFromEvent(entry: SessionEntry | null): boolean {
 function removeSessionFromEvent(sessionKey: string): boolean {
 	return removeSessionFromClientState(sessionKey, { navigateIfActive: true });
 }
+
+onEvent("projects.changed", () => {
+	fetchProjects();
+	fetchSessions();
+});
 
 onEvent("session", (_payload: unknown) => {
 	const payload = _payload as Record<string, unknown>;

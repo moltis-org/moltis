@@ -461,6 +461,8 @@ pub const KNOWN_EVENTS: &[&str] = &[
     "shutdown",
     "agent",
     "chat",
+    crate::client_api::events::SESSION,
+    crate::client_api::events::PROJECTS_CHANGED,
     "presence",
     "health",
     "exec.approval.requested",

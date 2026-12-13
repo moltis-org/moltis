@@ -162,6 +162,7 @@ fn test_documentation_section_includes_local_docs_path() {
     );
 
     assert!(prompt.contains("## Documentation"));
+    assert!(!prompt.contains("sheprd-luau"));
     assert!(prompt.contains("Moltis docs: /tmp/moltis/docs/moltis"));
     assert!(prompt.contains("consult local docs first"));
     assert!(prompt.contains("config-template.md"));
@@ -343,6 +344,7 @@ fn test_runtime_context_injected_when_provided() {
     let tools = ToolRegistry::new();
     let runtime = PromptRuntimeContext {
         host: PromptHostRuntimeContext {
+            rich_replies: true,
             host: Some("moltis-devbox".into()),
             os: Some("macos".into()),
             arch: Some("aarch64".into()),
@@ -410,6 +412,8 @@ fn test_runtime_context_injected_when_provided() {
     assert!(prompt.contains("Moltis v"));
     assert!(prompt.contains(&format_moltis_runtime_line()));
     assert!(prompt.contains("Host: host=moltis-devbox"));
+    assert!(prompt.contains("sheprd-luau"));
+    assert!(prompt.contains("::button["));
     assert!(!prompt.contains("time=2026-02-17 16:18:00 CET"));
     assert!(!prompt.contains("today="));
     assert!(!prompt.contains("Today is"));

@@ -7,6 +7,7 @@ use std::{
 
 use {
     moltis_agents::model::{ChatMessage as AgentChatMessage, StreamEvent, Usage, UserContent},
+    moltis_gateway::{services::ProjectService, session_types::OrganizeParams},
     moltis_sessions::message::PersistedMessage,
     tokio_stream::StreamExt,
 };
@@ -27,7 +28,60 @@ use crate::{
 
 // ── Session FFI exports ──────────────────────────────────────────────────
 
-/// Returns JSON array of all session entries (sorted by created_at ASC, matching web UI).
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn moltis_list_projects() -> *mut c_char {
+    with_ffi_boundary(|| match BRIDGE.runtime.block_on(BRIDGE.projects.list()) {
+        Ok(projects) => encode_json(&projects),
+        Err(error) => encode_error("projects_failed", &error.to_string()),
+    })
+}
+
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn moltis_create_project(request_json: *const c_char) -> *mut c_char {
+    with_ffi_boundary(|| {
+        let request = match parse_ffi_request::<CreateSessionRequest>(
+            "moltis_create_project",
+            request_json,
+        ) {
+            Ok(request) => request,
+            Err(error) => return error,
+        };
+        let params = serde_json::json!({"label":request.label});
+        match BRIDGE.runtime.block_on(BRIDGE.projects.upsert(params)) {
+            Ok(project) => encode_json(&project),
+            Err(error) => encode_error("project_failed", &error.to_string()),
+        }
+    })
+}
+
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn moltis_organize_session(request_json: *const c_char) -> *mut c_char {
+    with_ffi_boundary(|| {
+        let request =
+            match parse_ffi_request::<OrganizeParams>("moltis_organize_session", request_json) {
+                Ok(request) => request,
+                Err(error) => return error,
+            };
+        let metadata = &BRIDGE.session_metadata;
+        BRIDGE.runtime.block_on(async {
+            if metadata.get(&request.key).await.is_none() {
+                return encode_error("session_not_found", "Unknown chat");
+            }
+            if let Err(error) = metadata
+                .organize(&request.key, request.pinned, request.project_id)
+                .await
+            {
+                return encode_error("organize_failed", &error.to_string());
+            }
+            encode_json(&serde_json::json!({"ok":true}))
+        })
+    })
+}
+
+/// Return all sessions in sidebar order, pinned chats first.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn moltis_list_sessions() -> *mut c_char {
@@ -405,6 +459,33 @@ mod tests {
             history.get("messages").and_then(Value::as_array).is_some(),
             "switch should return messages array"
         );
+    }
+
+    #[test]
+    fn organize_bridge_chat() -> Result<(), Box<dyn std::error::Error>> {
+        let session = json_from_ptr(moltis_create_session(std::ptr::null()));
+        let name = CString::new(r#"{"label":"Travel"}"#)?;
+        let group = json_from_ptr(moltis_create_project(name.as_ptr()));
+        assert!(group["directory"].is_null());
+        assert!(group["id"].is_string());
+        let request = CString::new(
+            serde_json::json!({
+                "key":session["key"],"pinned":true,"project_id":group["id"]
+            })
+            .to_string(),
+        )?;
+        assert_eq!(
+            json_from_ptr(moltis_organize_session(request.as_ptr()))["ok"],
+            true
+        );
+        let sessions = json_from_ptr(moltis_list_sessions());
+        let item = sessions
+            .as_array()
+            .and_then(|list| list.iter().find(|s| s["key"] == session["key"]))
+            .ok_or("missing session")?;
+        assert_eq!(item["pinned"], true);
+        assert_eq!(item["project_id"], group["id"]);
+        Ok(())
     }
 
     #[test]

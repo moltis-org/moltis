@@ -239,7 +239,14 @@ struct BridgePeekToolCall: Decodable, Identifiable {
 
 // MARK: - Session types
 
+struct BridgeProject: Decodable, Identifiable {
+    let id: String
+    let label: String
+}
+
 struct BridgeSessionEntry: Decodable {
+    let pinned: Bool
+    let projectId: String?
     let key: String
     let label: String?
     let messageCount: UInt32
@@ -773,6 +780,20 @@ struct MoltisClient {
 
     // MARK: - Session operations
 
+    func listProjects() throws -> [BridgeProject] {
+        let payload = try consumeCStringPointer(moltis_list_projects())
+        return try decode(payload, as: [BridgeProject].self)
+    }
+
+    func createProject(label: String) throws -> BridgeProject {
+        try callBridge(["label": label], via: moltis_create_project)
+    }
+
+    func organize(key: String, pinned: Bool?, project: String?) throws {
+        let request = OrganizeSessionRequest(key: key, pinned: pinned, projectId: project)
+        let _: BridgeOkPayload = try callBridge(request, via: moltis_organize_session)
+    }
+
     func listSessions() throws -> [BridgeSessionEntry] {
         let payload = try consumeCStringPointer(moltis_list_sessions())
         return try decode(payload, as: [BridgeSessionEntry].self)
@@ -1197,6 +1218,12 @@ private struct StartHttpdRequest: Encodable {
 
 private struct SwitchSessionRequest: Encodable {
     let key: String
+}
+
+private struct OrganizeSessionRequest: Encodable {
+    let key: String
+    let pinned: Bool?
+    let projectId: String?
 }
 
 private struct CreateSessionRequest: Encodable {

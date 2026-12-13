@@ -246,11 +246,12 @@ return mod {
 			state.adding = true
 			return state, { { to = "provider:moltis", msg = { add_server = payload, id = "add-server" } } }
 		elseif type(msg) == "table" and msg.connect_server then
+			if msg.generation and msg.generation ~= state.generation then return state end
 			clear_gateway_key(state)
 			state.cloud_token = ""
 			state.server_error = nil
 			return state, {
-				{ to = "provider:moltis", msg = { select_server = msg.connect_server, id = "select-server" } },
+				{ to = "provider:moltis", msg = { select_server = msg.connect_server, id = "select-server", expected_generation = state.generation } },
 			}
 		elseif type(msg) == "table" and (msg.reply == "select-server" or msg.reply == "remove-server") then
 			if not msg.ok then
@@ -437,6 +438,23 @@ return mod {
 				state.server_error and ui.text { state.server_error, wrap = true },
 				#server_cards > 0 and ui.column { gap = "small", table.unpack(server_cards) }
 					or ui.text { "No servers saved yet. Add one below to connect.", size = "small", tone = "muted" },
+				manage_local and m.can_start_desktop and ui.row {
+					class = "srv-card",
+					align = "center",
+					ui.icon { name = "sparkles" },
+					ui.column {
+						grow = true, gap = "none",
+						ui.text { "Moltis Desktop", weight = "semibold" },
+						ui.text {
+							"Start with the bundled Moltis on this Mac. Your current chats and settings stay separate.",
+							size = "small", tone = "muted", wrap = true,
+						},
+					},
+					ui.button {
+						"Set up a new assistant", variant = "primary", to = "provider:moltis",
+						msg = { select_server = "desktop-local", id = "select-server", server_id = active_id, generation = m.generation },
+					},
+				},
 				ui.row {
 					class = "srv-card",
 					state = if m and m.demo then "active" else nil,

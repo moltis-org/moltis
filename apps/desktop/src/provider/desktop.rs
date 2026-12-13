@@ -25,7 +25,7 @@ use crate::{
         demo, http,
         state::{ConnectionPhase, ProviderState},
     },
-    servers::{LOCAL_ID, ServerProfile},
+    servers::ServerProfile,
     sessions::{MAIN_SESSION, new_session_key},
 };
 
@@ -233,6 +233,7 @@ impl MoltisProvider {
         };
 
         let params = ChatSendParams {
+            rich_replies: true,
             text: prompt,
             session_key: Some(chat_key),
             model,
@@ -389,11 +390,11 @@ impl MoltisProvider {
     fn select_server(&mut self, host: &Handle, id: &str) -> anyhow::Result<()> {
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let found = if id == LOCAL_ID {
+            let found = if crate::servers::builtin(id) {
                 #[cfg(feature = "local-daemon")]
                 {
                     if guard.mode.allows_local_daemon() {
-                        ServerProfile::local()
+                        ServerProfile::discover(id)
                     } else {
                         None
                     }
@@ -640,15 +641,21 @@ impl MoltisProvider {
         host: &Handle,
         message: &serde_json::Map<String, Value>,
     ) {
-        let current_action = {
+        let (current_action, desktop) = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !state.mode.allows_local_daemon() {
                 return;
             }
-            Self::action_target(&state).service(
-                message,
-                state.active.as_ref().is_some_and(ServerProfile::is_local),
-                matches!(state.phase, ConnectionPhase::Onboarding),
+            (
+                Self::action_target(&state).service(
+                    message,
+                    state.active.as_ref().is_some_and(ServerProfile::is_local),
+                    matches!(state.phase, ConnectionPhase::Onboarding),
+                ),
+                state
+                    .active
+                    .as_ref()
+                    .is_some_and(|profile| profile.id == crate::servers::DESKTOP_ID),
             )
         };
         let Some(action) = current_action else {
@@ -679,6 +686,7 @@ impl MoltisProvider {
         self.publish(host);
 
         let outcome = tokio::task::spawn_blocking(move || match action {
+            _ if desktop => crate::local_daemon::desktop_service(action),
             Service::Install => crate::local_daemon::install_service(&moltis),
             Service::Restart => crate::local_daemon::restart_service(&moltis),
             Service::Stop => crate::local_daemon::stop_service(&moltis),
@@ -720,8 +728,13 @@ impl MoltisProvider {
                     guard.auto_started = true;
                     guard.local_starting_until =
                         Some(std::time::Instant::now() + connection::LOCAL_START_TIMEOUT);
-                    if let Some(local) = ServerProfile::local() {
-                        if let Err(error) = guard.store.select(LOCAL_ID) {
+                    let id = if desktop {
+                        crate::servers::DESKTOP_ID
+                    } else {
+                        crate::servers::LOCAL_ID
+                    };
+                    if let Some(local) = ServerProfile::discover(id) {
+                        if let Err(error) = guard.store.select(id) {
                             guard.phase = ConnectionPhase::Failed {
                                 reason: error.to_string(),
                             };
@@ -900,8 +913,9 @@ impl MoltisProvider {
         let state = Arc::clone(&self.state);
         let (generation, epoch, demo, client) = {
             let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-            if from == "providers"
+            if matches!(from, "providers" | "onboarding")
                 && (!guard.is_connected()
+                    || (from == "onboarding" && !guard.local_setup)
                     || !msg.as_object().is_some_and(|obj| {
                         Self::action_target(&guard).provider(obj, guard.data_epoch)
                     }))
@@ -920,7 +934,14 @@ impl MoltisProvider {
                 let mut demo = self.demo.lock().unwrap_or_else(|e| e.into_inner());
                 demo.handle_rpc(&self.state, &method, &params)
             };
-            if method == "sessions.patch" || method == "sessions.fork" || method == "chat.clear" {
+            if matches!(
+                method.as_str(),
+                "sessions.patch"
+                    | "sessions.organize"
+                    | "sessions.fork"
+                    | "chat.clear"
+                    | "agents.set_session"
+            ) {
                 self.publish(host);
             }
             let payload = match result {
@@ -934,9 +955,10 @@ impl MoltisProvider {
         let origin = host.origin();
         let to = from.to_string();
         tokio::spawn(async move {
-            if to == "providers" {
+            if matches!(to.as_str(), "providers" | "onboarding") {
                 let guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.generation != generation
+                    || (to == "onboarding" && !guard.local_setup)
                     || guard.data_epoch != epoch
                     || !guard.is_connected()
                 {
@@ -957,7 +979,9 @@ impl MoltisProvider {
                 }),
             };
             let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.generation == generation && (to != "providers" || guard.data_epoch == epoch) {
+            if guard.generation == generation
+                && (!matches!(to.as_str(), "providers" | "onboarding") || guard.data_epoch == epoch)
+            {
                 host.send_to_origin(origin, &to, json_to_data(&payload));
             }
         });
@@ -996,10 +1020,20 @@ impl MoltisProvider {
             return;
         }
         let state = Arc::clone(&self.state);
-        let (generation, endpoint, api_key) = {
+        let (generation, epoch, endpoint, api_key) = {
             let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if from == "onboarding"
+                && (!guard.local_setup
+                    || !guard.is_connected()
+                    || !msg.as_object().is_some_and(|obj| {
+                        Self::action_target(&guard).provider(obj, guard.data_epoch)
+                    }))
+            {
+                return;
+            }
             (
                 guard.generation,
+                guard.data_epoch,
                 guard.endpoint.clone(),
                 guard.api_key.clone(),
             )
@@ -1031,7 +1065,9 @@ impl MoltisProvider {
                 }),
             };
             let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.generation == generation {
+            if guard.generation == generation
+                && (to != "onboarding" || (guard.local_setup && guard.data_epoch == epoch))
+            {
                 host.send_to_origin(origin, &to, json_to_data(&payload));
             }
         });
@@ -1110,6 +1146,21 @@ impl AsyncNative for MoltisProvider {
             return;
         };
 
+        if from == "chat"
+            && let Some(link) = obj.get("action_link")
+        {
+            let url = link.get("url").and_then(Value::as_str).unwrap_or_default();
+            let valid = link.get("expires").is_none_or(|v| {
+                v.as_i64()
+                    .is_some_and(|end| end > time::OffsetDateTime::now_utc().unix_timestamp())
+            });
+            if valid && crate::rich_reply::web_link(url) {
+                host.send(from, json_to_data(&json!({"msg":"open-link", "url":url})));
+            } else {
+                host.send(from, json_to_data(&json!({"msg":"expired-link"})));
+            }
+            return;
+        }
         if let Some(command) = obj.get("guest") {
             if from == "chat" {
                 crate::provider::guest::receive(
@@ -1118,6 +1169,10 @@ impl AsyncNative for MoltisProvider {
                     Arc::clone(&self.guest_serial),
                 );
             }
+            return;
+        }
+        if from == "onboarding" && obj.contains_key("finish_setup") {
+            crate::provider::onboarding::finish(self.ctx(host), obj).await;
             return;
         }
         // 1. Agent-chat component messages
@@ -1143,7 +1198,9 @@ impl AsyncNative for MoltisProvider {
         {
             return;
         }
-        if from == "providers" && obj.get("refresh_models") == Some(&Value::Bool(true)) {
+        if matches!(from, "providers" | "onboarding")
+            && obj.get("refresh_models") == Some(&Value::Bool(true))
+        {
             let generation = {
                 let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if !Self::action_target(&guard).provider(obj, guard.data_epoch) {
@@ -1156,6 +1213,22 @@ impl AsyncNative for MoltisProvider {
         }
         if obj.contains_key("answer") && obj.contains_key("permission") {
             self.handle_approval(host, &msg).await;
+            return;
+        }
+        if let (Some(chat), Some(agent)) = (
+            obj.get("chat").and_then(Value::as_str),
+            obj.get("agent").and_then(Value::as_str),
+        ) {
+            // The owning chat mod refreshes the session list after a successful switch.
+            self.handle_generic_rpc(
+                host,
+                "chat",
+                &json!({
+                    "rpc": "agents.set_session",
+                    "params": { "session_key": chat, "agent_id": agent },
+                    "id": "chat-set-agent",
+                }),
+            );
             return;
         }
         if let Some(setting) = obj.get("setting").and_then(Value::as_str) {
@@ -1215,6 +1288,22 @@ impl AsyncNative for MoltisProvider {
             self.exit_demo(host);
             return;
         }
+        if obj.get("select_server").and_then(Value::as_str) == Some(crate::servers::DESKTOP_ID) {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            // A new profile must be requested from the classic installation
+            // that displayed the setup choice, even when already signed in.
+            let setup = (if state.is_connected() {
+                from == "servers"
+            } else {
+                from == "chat"
+            }) && state.can_start_desktop()
+                && Self::action_target(&state).matches(obj);
+            let from_servers =
+                from == "servers" && crate::servers::desktop_dir().join("moltis.toml").is_file();
+            if !setup && !from_servers {
+                return;
+            }
+        }
         let mutation = if let Some(id) = obj.get("select_server").and_then(Value::as_str) {
             if id == demo::DEMO_SERVER_ID {
                 self.enter_demo(host);
@@ -1228,6 +1317,14 @@ impl AsyncNative for MoltisProvider {
                 .map(|id| self.remove_server(host, id))
         };
         if let Some(result) = mutation {
+            if let Err(error) = &result
+                && from == "chat"
+            {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let ConnectionPhase::NeedsLogin { error: problem, .. } = &mut state.phase {
+                    *problem = Some(error.to_string());
+                }
+            }
             self.publish(host);
             let reply_id = obj.get("id").cloned();
             match result {
@@ -1275,7 +1372,12 @@ impl AsyncNative for MoltisProvider {
             return;
         }
         if obj.get("retry").and_then(Value::as_bool) == Some(true) {
-            if let Some(client) = self.ctx(host).live_client() {
+            if let Some(client) = self.ctx(host).live_client()
+                && !matches!(
+                    self.state.lock().unwrap_or_else(|e| e.into_inner()).phase,
+                    ConnectionPhase::NeedsLogin { .. }
+                )
+            {
                 client.reconnect_now();
             } else {
                 self.start_connection(host);

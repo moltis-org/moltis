@@ -71,3 +71,33 @@ test.describe("Projects page", () => {
 		expect(pageErrors).toEqual([]);
 	});
 });
+
+test("named projects and session pins persist across reloads", async ({ page }) => {
+	const errors = watchPageErrors(page);
+	await navigateAndWait(page, "/projects");
+	await waitForWsConnected(page);
+	await page.getByRole("textbox", { name: "Project name" }).fill("Reading list");
+	await page.getByRole("button", { name: "Create project", exact: true }).click();
+	await expect(page.getByText("Reading list", { exact: true }).first()).toBeVisible();
+	await page.reload();
+	await expect(page.getByText("Chats only", { exact: true }).first()).toBeVisible();
+	await navigateAndWait(page, "/chats/main");
+	await waitForWsConnected(page);
+	const other = await page.context().newPage();
+	const otherErrors = watchPageErrors(other);
+	await navigateAndWait(other, "/chats/main");
+	await waitForWsConnected(other);
+	await page.getByRole("button", { name: "No project", exact: true }).click();
+	await page.locator("#projectDropdownList").getByText("Reading list", { exact: true }).click();
+	await expect(other.getByRole("button", { name: "Reading list", exact: true })).toBeVisible();
+	await page.getByRole("button", { name: "Pin", exact: true }).click();
+	await expect(other.getByRole("button", { name: "Unpin", exact: true })).toBeVisible();
+	await other.close();
+	expect(otherErrors).toEqual([]);
+	await expect(page.getByRole("heading", { name: "Pinned", exact: true })).toBeVisible();
+	await page.reload();
+	await waitForWsConnected(page);
+	await page.getByRole("button", { name: "Unpin", exact: true }).click();
+	await expect(page.getByRole("heading", { name: "Pinned", exact: true })).toHaveCount(0);
+	expect(errors).toEqual([]);
+});

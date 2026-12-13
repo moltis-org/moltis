@@ -96,6 +96,8 @@ struct ChatSession: Identifiable, Equatable {
     var unreadCount: Int
     var model: String?
     var archived: Bool
+    var pinned = false
+    var projectId: String?
 
     init(
         key: String = "main",
@@ -105,7 +107,9 @@ struct ChatSession: Identifiable, Equatable {
         messageCount: Int = 0,
         unreadCount: Int = 0,
         model: String? = nil,
-        archived: Bool = false
+        archived: Bool = false,
+        pinned: Bool = false,
+        projectId: String? = nil
     ) {
         self.key = key
         self.title = title
@@ -115,6 +119,8 @@ struct ChatSession: Identifiable, Equatable {
         self.unreadCount = unreadCount
         self.model = model
         self.archived = archived
+        self.pinned = pinned
+        self.projectId = projectId
     }
 
     /// Convert epoch-millisecond timestamp to Date.
@@ -135,7 +141,9 @@ struct ChatSession: Identifiable, Equatable {
             messageCount: total,
             unreadCount: max(0, total - seen),
             model: gql.model,
-            archived: gql.archived ?? false
+            archived: gql.archived ?? false,
+            pinned: gql.pinned ?? false,
+            projectId: gql.projectId
         )
     }
 }

@@ -386,6 +386,17 @@ export function SessionHeader({
 			.finally(() => setSavingMarkdown(false));
 	}, [currentKey, fullName, savingMarkdown]);
 
+	async function togglePin(): Promise<void> {
+		if (!session) return;
+		const pinned = !session.pinned;
+		const result = await sendRpc<{ pinned: boolean }>("sessions.organize", { key: currentKey, pinned });
+		if (!result?.ok || result.payload?.pinned !== pinned) {
+			showToast("Could not update the pin on this server", "error");
+			return;
+		}
+		fetchSessions();
+	}
+
 	const onArchive = useCallback(() => {
 		if (!(session && canArchive)) return;
 		if (typeof onBeforeArchive === "function") {
@@ -614,6 +625,16 @@ export function SessionHeader({
 				)}
 				{!nameOwnLine && showName && nameControl}
 				{!nameOwnLine && renameCta}
+				{showArchive && session?.pinned !== undefined && !session.archived && (
+					<button
+						type="button"
+						className={actionButtonClass}
+						onClick={togglePin}
+						title={session.pinned ? "Unpin chat" : "Pin chat"}
+					>
+						{session.pinned ? "Unpin" : "Pin"}
+					</button>
+				)}
 				{showArchive && canArchive && (
 					<button
 						className={actionButtonClass}

@@ -4,6 +4,7 @@ import UIKit
 struct SessionRow: View {
     let session: ChatSession
     let isActive: Bool
+    var project: String?
 
     private static let relativeDateFormatter: RelativeDateTimeFormatter = {
         let fmt = RelativeDateTimeFormatter()
@@ -13,7 +14,9 @@ struct SessionRow: View {
 
     var body: some View {
         HStack {
+            if session.pinned { Image(systemName: "pin.fill").font(.caption).accessibilityLabel("Pinned") }
             VStack(alignment: .leading, spacing: 4) {
+                if let project { Label(project, systemImage: "folder").font(.caption).lineLimit(1) }
                 Text(session.title)
                     .font(.body)
                     .fontWeight(isActive ? .semibold : .regular)
@@ -69,6 +72,50 @@ struct SessionRow: View {
         )
     }
 }
+
+struct SessionActions: View {
+    @EnvironmentObject var sessionStore: SessionStore
+    @EnvironmentObject var connectionStore: ConnectionStore
+    let session: ChatSession
+    let createProject: () -> Void
+
+    private var sortedProjects: [(key: String, value: String)] {
+        sessionStore.projects.sorted { $0.value.localizedStandardCompare($1.value) == .orderedAscending }
+    }
+
+    var body: some View {
+        if connectionStore.canOrganizeChats {
+            Button {
+                Task { await sessionStore.organize(session.key, pin: !session.pinned) }
+            } label: {
+                Label(session.pinned ? "Unpin chat" : "Pin chat", systemImage: session.pinned ? "pin.slash" : "pin")
+            }
+            if connectionStore.canListProjects {
+                Menu("Move to project", systemImage: "folder") {
+                    if connectionStore.canCreateProject {
+                        Button("New project…", action: createProject)
+                    }
+                    if session.projectId != nil {
+                        Button("No project") { Task { await sessionStore.organize(session.key) } }
+                    }
+                    ForEach(sortedProjects, id: \.key) { id, name in
+                        Button(name) {
+                            Task { await sessionStore.organize(session.key, project: id) }
+                        }.disabled(id == session.projectId)
+                    }
+                }
+            }
+        }
+        if connectionStore.canDeleteSession {
+            Button(role: .destructive) {
+                Task { await sessionStore.deleteSession(key: session.key) }
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+        }
+    }
+}
+
 #if DEBUG
 private struct _PreviewChatSession: Identifiable {
     let id = UUID()
@@ -113,4 +160,3 @@ extension _PreviewChatSession {
     .padding()
 }
 #endif
-

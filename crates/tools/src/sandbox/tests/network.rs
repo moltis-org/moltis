@@ -79,15 +79,13 @@ fn test_docker_network_run_args_bypass() {
 #[test]
 fn test_docker_proxy_exec_env_args_trusted() {
     let config = SandboxConfig {
+        trusted_proxy_port: 50123,
         network: NetworkPolicy::Trusted,
         ..Default::default()
     };
     let docker = DockerSandbox::new(config);
     let args = docker.proxy_exec_env_args();
-    let expected_url = format!(
-        "http://host.docker.internal:{}",
-        moltis_network_filter::DEFAULT_PROXY_PORT
-    );
+    let expected_url = "http://host.docker.internal:50123";
     // Should contain -e pairs for HTTP_PROXY, http_proxy, HTTPS_PROXY, https_proxy,
     // NO_PROXY, no_proxy (6 keys x 2 args each = 12 args).
     assert_eq!(args.len(), 12);
@@ -150,26 +148,10 @@ fn test_podman_network_run_args_trusted_contains_add_host() {
 #[cfg(target_os = "macos")]
 #[test]
 fn test_apple_container_proxy_prefix_trusted() {
-    // Build the same prefix that exec() would build for Trusted mode,
-    // but using the helper logic directly.
-    let gateway = "192.168.64.1";
-    let proxy_url = format!(
-        "http://{}:{}",
-        gateway,
-        moltis_network_filter::DEFAULT_PROXY_PORT
-    );
-    let mut prefix = String::new();
-    let escaped_proxy = proxy_url.replace('\'', "'\\''");
-    for key in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"] {
-        prefix.push_str(&format!("export {key}='{escaped_proxy}'; "));
-    }
-    for key in ["NO_PROXY", "no_proxy"] {
-        prefix.push_str(&format!("export {key}='localhost,127.0.0.1,::1'; "));
-    }
-
+    let prefix = apple_container_trusted_proxy_prefix("192.168.64.1", 50123);
     assert!(prefix.contains("export HTTP_PROXY="));
     assert!(prefix.contains("export https_proxy="));
-    assert!(prefix.contains(&format!(":{}", moltis_network_filter::DEFAULT_PROXY_PORT)));
+    assert!(prefix.contains(":50123"));
     assert!(prefix.contains("export NO_PROXY='localhost,127.0.0.1,::1'"));
 }
 
@@ -351,9 +333,9 @@ fn test_is_dns_resolution_error_matches_apt_and_curl_failures() {
 
 #[test]
 fn test_provision_packages_shell_command_includes_trusted_proxy_prefix() {
-    let prefix = apple_container_trusted_proxy_prefix("192.168.64.1");
+    let prefix = apple_container_trusted_proxy_prefix("192.168.64.1", 50123);
     let cmd = provision_packages_shell_command(&["curl".into(), "git".into()], Some(&prefix));
-    assert!(cmd.contains("export HTTP_PROXY='http://192.168.64.1:"));
+    assert!(cmd.contains("export HTTP_PROXY='http://192.168.64.1:50123"));
     assert!(cmd.contains("export https_proxy='http://192.168.64.1:"));
     assert!(cmd.ends_with("apt-get update -qq && apt-get install -y -qq curl git"));
 

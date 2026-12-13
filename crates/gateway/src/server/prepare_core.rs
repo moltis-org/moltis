@@ -52,10 +52,7 @@ fn apply_web_fetch_network_policy(
     let proxy = if profile.is_headless() {
         "http://127.0.0.1:0".to_string()
     } else {
-        format!(
-            "http://127.0.0.1:{}",
-            moltis_network_filter::DEFAULT_PROXY_PORT
-        )
+        format!("http://127.0.0.1:{}", sandbox.trusted_proxy_port)
     };
     tool.with_proxy(proxy)
 }
@@ -997,11 +994,8 @@ pub async fn prepare_gateway_core_with_profile(
 
     // Build sandbox router from config.
     let sandbox_config = moltis_tools::sandbox::SandboxConfig::from(&config.tools.exec.sandbox);
-    let sandbox_router = Arc::new(sandbox::build_sandbox_router(
-        &sandbox_config,
-        &sandbox_container_prefix,
-        config.user.timezone.as_ref().map(|tz| tz.name()),
-    ));
+    #[cfg(feature = "trusted-network")]
+    let mut sandbox_config = sandbox_config;
 
     // ── Upstream proxy (user-configured) ─────────────────────────────────
     let upstream_proxy = config
@@ -1043,21 +1037,23 @@ pub async fn prepare_gateway_core_with_profile(
             );
             let proxy_addr: SocketAddr =
                 ([0, 0, 0, 0], moltis_network_filter::DEFAULT_PROXY_PORT).into();
+            let listener =
+                moltis_network_filter::proxy::NetworkProxyServer::bind_available(proxy_addr)
+                    .await?;
+            let bound = listener.local_addr()?;
+            sandbox_config.trusted_proxy_port = bound.port();
             let proxy = moltis_network_filter::proxy::NetworkProxyServer::new(
-                proxy_addr,
+                bound,
                 Arc::clone(&domain_mgr),
                 Some(audit_tx.clone()),
             );
             let (shutdown_tx, proxy_shutdown_rx) = tokio::sync::watch::channel(false);
             tokio::spawn(async move {
-                if let Err(e) = proxy.run(proxy_shutdown_rx).await {
+                if let Err(e) = proxy.run_on(listener, proxy_shutdown_rx).await {
                     tracing::warn!("network proxy exited: {e}");
                 }
             });
-            let url = format!(
-                "http://127.0.0.1:{}",
-                moltis_network_filter::DEFAULT_PROXY_PORT
-            );
+            let url = format!("http://127.0.0.1:{}", sandbox_config.trusted_proxy_port);
             info!(
                 proxy_url = %url,
                 "trusted-network proxy started, routing all HTTP tools through proxy"
@@ -1094,6 +1090,12 @@ pub async fn prepare_gateway_core_with_profile(
     {
         moltis_tools::init_shared_http_client(upstream_proxy);
     }
+
+    let sandbox_router = Arc::new(sandbox::build_sandbox_router(
+        &sandbox_config,
+        &sandbox_container_prefix,
+        config.user.timezone.as_ref().map(|tz| tz.name()),
+    ));
 
     // Spawn background sandbox tasks (image pre-build, host provisioning, container GC).
     if !profile.is_headless() {

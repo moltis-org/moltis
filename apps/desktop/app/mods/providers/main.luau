@@ -1,4 +1,4 @@
--- LLM Providers & Models workspace: configure provider API keys / OAuth /
+-- AI Providers & Models workspace: configure provider API keys / OAuth /
 -- custom OpenAI-compatible endpoints, enable/disable & test models in the
 -- catalog, auto-detect supported models, and browse local llama.cpp models.
 
@@ -122,7 +122,7 @@ local function initial_state(): State
 end
 
 return mod {
-	title = "LLMs & Models",
+	title = "AI Providers",
 	subscribe = { "provider/moltis" },
 
 	init = initial_state,
@@ -146,6 +146,21 @@ return mod {
 			return state
 		end
 		if not state.server_id or state.generation == nil or state.epoch == nil then return state end
+		if type(msg) == "table" and msg.setup_provider then
+			if msg.generation ~= state.generation or msg.epoch ~= state.epoch or msg.server_id ~= state.server_id then return state end
+			clear_form(state)
+			state.tab = "providers"
+			state.error, state.notice = nil, nil
+			if msg.oauth then
+				return state, { rpc(state, "providers.oauth.start", { provider = msg.setup_provider }, "pr-oauth") }
+			end
+			if msg.setup_provider ~= "" then state.config_provider = msg.setup_provider end
+			return state, load_all(state)
+		end
+		if msg == "leave-setup" then
+			clear_form(state)
+			return state
+		end
 		if msg == "load" then
 			state.error = nil
 			return state, load_all(state)
@@ -341,7 +356,7 @@ return mod {
 				grow = true,
 				align = "center",
 				justify = "center",
-				ui.text { "Connect to a Moltis daemon to manage LLM providers.", tone = "muted" },
+				ui.text { "Connect to a Moltis daemon to manage AI providers.", tone = "muted" },
 			}
 		end
 
@@ -461,7 +476,7 @@ return mod {
 				ui.column {
 					grow = true,
 					gap = "none",
-					ui.text { "LLMs & Models", size = "title", weight = "semibold" },
+					ui.text { "AI Providers", size = "title", weight = "semibold" },
 					ui.text { "Manage API keys, OAuth providers, custom endpoints, model catalog, and local models.", size = "small", tone = "muted" },
 				},
 				ui.button { "Custom Provider", icon = "plus", variant = "outline", msg = action("toggle-custom") },

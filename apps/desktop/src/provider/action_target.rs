@@ -60,7 +60,7 @@ impl Target<'_> {
 
 #[cfg(feature = "local-daemon")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Service {
+pub(crate) enum Service {
     Install,
     Start,
     Restart,

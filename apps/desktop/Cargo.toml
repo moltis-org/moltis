@@ -10,7 +10,7 @@
 # Its own Cargo workspace (and lockfile) so Moonframe/GPUI's dependency tree
 # (including rusqlite's libsqlite3-sys) stays isolated from the main workspace.
 [workspace]
-members  = [".", "cloud"]
+members  = [".", "chat", "cloud"]
 resolver = "2"
 
 [workspace.lints.rust]
@@ -27,7 +27,7 @@ edition      = "2024"
 license      = "MIT"
 name         = "moltis-desktop"
 publish      = false
-rust-version = "1.99"
+rust-version = "1.100"
 version      = "0.1.0"
 
 [[bin]]
@@ -39,17 +39,20 @@ name = "ca_distrust"
 path = "../../crates/client/tests/ca_distrust.rs"
 
 [workspace.dependencies]
-anyhow      = "1"
-base64      = "0.22"
-futures     = "0.3"
-gethostname = "1"
-keyring     = "3"
+anyhow               = "1"
+base64               = "0.22"
+futures              = "0.3"
+gethostname          = "1"
+keyring              = "3"
+sheprd-chat-protocol = { git = "https://github.com/sheprd-labs/sheprd", rev = "cd41b563a26bc71f5b88707a7a8c5a4714fe7536" }
+sheprd-mods          = { git = "https://github.com/sheprd-labs/sheprd", rev = "cd41b563a26bc71f5b88707a7a8c5a4714fe7536" }
 # Moonframe: the native GPUI + Luau desktop framework. Pinned to a commit of
 # https://github.com/moonframehq/moonframe; to hack on both locally, add:
 #   [patch."https://github.com/moonframehq/moonframe"]
 #   moonframe = { path = "/path/to/moonframe/crates/moonframe" }
 moltis-client        = { default-features = false, path = "../../crates/client" }
 moltis-config        = { path = "../../crates/config" }
+moltis-desktop-chat  = { path = "chat" }
 moltis-desktop-cloud = { path = "cloud" }
 moltis-metrics       = { path = "../../crates/metrics" }
 moltis-protocol      = { path = "../../crates/protocol" }
@@ -66,7 +69,6 @@ thiserror            = "2"
 time                 = { features = ["formatting", "local-offset", "macros"], version = "0.3" }
 tokio                = { features = ["macros", "rt-multi-thread", "sync", "time"], version = "1" }
 tracing              = "0.1"
-tracing-subscriber   = { features = ["env-filter", "fmt"], version = "0.3" }
 uuid                 = { features = ["v4"], version = "1" }
 
 [dependencies]
@@ -76,6 +78,7 @@ futures              = { workspace = true }
 gethostname          = { workspace = true }
 moltis-client        = { workspace = true }
 moltis-config        = { workspace = true }
+moltis-desktop-chat  = { workspace = true }
 moltis-desktop-cloud = { workspace = true }
 moltis-protocol      = { workspace = true }
 moonframe            = { workspace = true }
@@ -121,7 +124,7 @@ local-daemon = [
 ]
 # Discover Moltis daemons on the local network via mDNS/Bonjour.
 mdns    = ["moltis-client/mdns"]
-metrics = ["moltis-client/metrics", "moltis-desktop-cloud/metrics"]
+metrics = ["moltis-client/metrics", "moltis-desktop-chat/metrics", "moltis-desktop-cloud/metrics"]
 # Remote Assistant mode: lightweight remote-control client (no local daemon).
 remote = ["mdns", "ssh", "tracing"]
 # Reach remote daemons through SSH port forwarding.
@@ -129,7 +132,12 @@ ssh = ["moltis-client/ssh"]
 # Moonframe Developer Mode (Inspect Element, Developer Tools, Component Gallery).
 studio = ["moonframe/studio"]
 # Log diagnostics through tracing.
-tracing = ["dep:tracing", "moltis-client/tracing", "moltis-desktop-cloud/tracing"]
+tracing = [
+  "dep:tracing",
+  "moltis-client/tracing",
+  "moltis-desktop-chat/tracing",
+  "moltis-desktop-cloud/tracing",
+]
 
 [lints]
 workspace = true

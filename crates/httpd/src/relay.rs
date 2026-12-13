@@ -210,6 +210,9 @@ struct SessionView {
     message_count: u32,
     last_seen_message_count: u32,
     archived: bool,
+    pinned: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
 }
 
 impl From<SessionEntry> for SessionView {
@@ -225,6 +228,9 @@ impl From<SessionEntry> for SessionView {
             message_count: entry.message_count,
             last_seen_message_count: entry.last_seen_message_count,
             archived: entry.archived,
+            pinned: entry.pinned,
+            // Project-bound sessions are excluded from relay grants.
+            project_id: None,
         }
     }
 }

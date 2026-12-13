@@ -133,16 +133,6 @@ impl ChatRuntime for GatewayChatRuntime {
             .cloned()
     }
 
-    async fn active_project_id(&self, conn_id: &str) -> Option<String> {
-        self.state
-            .client_registry
-            .read()
-            .await
-            .active_projects
-            .get(conn_id)
-            .cloned()
-    }
-
     // ── Immutable accessors ─────────────────────────────────────────────────
 
     fn hostname(&self) -> &str {

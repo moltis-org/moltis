@@ -19,6 +19,14 @@ export function fetchProjects(): void {
 	projectStore.fetch().then(() => {
 		const projects = projectStore.projects.value;
 		// Dual-write to state.js for backward compat
+		if (projectStore.projectFilterId.value && !projectStore.getById(projectStore.projectFilterId.value)) {
+			projectStore.setFilterId("");
+			S.setProjectFilterId("");
+		}
+		if (S.activeProjectId && !projectStore.getById(S.activeProjectId)) {
+			S.setActiveProjectId("");
+			localStorage.removeItem("moltis-project");
+		}
 		S.setProjects(projects);
 		renderProjectSelect();
 		renderSessionProjectSelect();

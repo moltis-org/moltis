@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Pin chats and organize them into shared projects from the chat list. New projects need only a name.
 - Attach a file from Files, preview its name and size, and see attachments in restored chats.
 - Group local alerts by server and conversation, and clear resolved approval notifications.
 - Review the fingerprint, relays and expiry of a Moltis v1 invitation from Camera or Paste on the connection screen.

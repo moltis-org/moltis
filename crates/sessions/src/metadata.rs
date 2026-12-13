@@ -29,6 +29,8 @@ pub struct SessionEntry {
     pub project_id: Option<String>,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default)]
+    pub pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,8 +80,9 @@ fn compare_sidebar_order(lhs: &SessionEntry, rhs: &SessionEntry) -> Ordering {
     let lhs_main = lhs.key == "main";
     let rhs_main = rhs.key == "main";
 
-    rhs_main
-        .cmp(&lhs_main)
+    rhs.pinned
+        .cmp(&lhs.pinned)
+        .then_with(|| rhs_main.cmp(&lhs_main))
         .then_with(|| rhs.updated_at.cmp(&lhs.updated_at))
         .then_with(|| rhs.created_at.cmp(&lhs.created_at))
         .then_with(|| lhs.key.cmp(&rhs.key))
@@ -137,6 +140,7 @@ impl SessionMetadata {
                 last_seen_message_count: 0,
                 project_id: None,
                 archived: false,
+                pinned: false,
                 worktree_branch: None,
                 sandbox_enabled: None,
                 sandbox_image: None,
@@ -306,7 +310,7 @@ impl SessionMetadata {
     }
 
     /// List all entries for sidebar rendering.
-    /// `main` is pinned first, then sessions are sorted by recency.
+    /// Pinned sessions come first. Each group shows `main` first, then recent chats.
     pub fn list(&self) -> Vec<SessionEntry> {
         let mut entries: Vec<_> = self.entries.values().cloned().collect();
         entries.sort_by(compare_sidebar_order);
@@ -334,6 +338,7 @@ struct SessionRow {
     last_seen_message_count: i32,
     project_id: Option<String>,
     archived: i32,
+    pinned: i32,
     worktree_branch: Option<String>,
     sandbox_enabled: Option<i32>,
     sandbox_image: Option<String>,
@@ -364,6 +369,7 @@ impl From<SessionRow> for SessionEntry {
             last_seen_message_count: r.last_seen_message_count as u32,
             project_id: r.project_id,
             archived: r.archived != 0,
+            pinned: r.pinned != 0,
             worktree_branch: r.worktree_branch,
             sandbox_enabled: r.sandbox_enabled.map(|v| v != 0),
             sandbox_image: r.sandbox_image,
@@ -434,6 +440,7 @@ impl SqliteSessionMetadata {
                 message_count   INTEGER NOT NULL DEFAULT 0,
                 last_seen_message_count INTEGER NOT NULL DEFAULT 0,
                 project_id      TEXT    REFERENCES projects(id) ON DELETE SET NULL,
+                pinned INTEGER NOT NULL DEFAULT 0,
                 archived        INTEGER NOT NULL DEFAULT 0,
                 worktree_branch TEXT,
                 sandbox_enabled     INTEGER,
@@ -636,19 +643,39 @@ impl SqliteSessionMetadata {
     }
 
     pub async fn set_project_id(&self, key: &str, project_id: Option<String>) {
-        let now = now_ms() as i64;
-        sqlx::query(
-            "UPDATE sessions SET project_id = ?, updated_at = ?, version = version + 1 WHERE key = ?",
+        if let Err(error) = self.organize(key, None, Some(project_id)).await {
+            tracing::warn!(%error, "could not assign session project");
+        }
+    }
+
+    /// Save a pin and/or move atomically, without changing last activity.
+    /// An omitted project keeps the current binding. An explicit null clears it.
+    pub async fn organize(
+        &self,
+        key: &str,
+        pinned: Option<bool>,
+        project: Option<Option<String>>,
+    ) -> Result<()> {
+        let move_chat = project.is_some();
+        let id = project.flatten().filter(|id| !id.is_empty());
+        let change = sqlx::query(
+            "UPDATE sessions SET pinned = COALESCE(?1, pinned),
+                project_id = CASE WHEN ?2 THEN ?3 ELSE project_id END,
+                version = version + 1
+             WHERE key = ?4 AND (pinned != ?1 OR (?2 AND project_id IS NOT ?3))",
         )
-        .bind(&project_id)
-        .bind(now)
+        .bind(pinned)
+        .bind(move_chat)
+        .bind(id)
         .bind(key)
-            .execute(&self.pool)
-            .await
-            .ok();
-        self.emit(crate::session_events::SessionEvent::Patched {
-            session_key: key.to_string(),
-        });
+        .execute(&self.pool)
+        .await?;
+        if change.rows_affected() != 0 {
+            self.emit(crate::session_events::SessionEvent::Patched {
+                session_key: key.to_owned(),
+            });
+        }
+        Ok(())
     }
 
     pub async fn set_archived(&self, key: &str, archived: bool) {
@@ -891,7 +918,7 @@ impl SqliteSessionMetadata {
 
     pub async fn list(&self) -> Vec<SessionEntry> {
         sqlx::query_as::<_, SessionRow>(
-            "SELECT * FROM sessions ORDER BY CASE WHEN key = 'main' THEN 0 ELSE 1 END ASC, updated_at DESC, created_at DESC, key ASC",
+            "SELECT * FROM sessions ORDER BY pinned DESC, CASE WHEN key = 'main' THEN 0 ELSE 1 END ASC, updated_at DESC, created_at DESC, key ASC",
         )
             .fetch_all(&self.pool)
             .await

@@ -52,6 +52,8 @@ struct ContentView: View {
 private struct SessionsSidebarView: View {
     @ObservedObject var chatStore: ChatStore
     @State private var selectedKey: String?
+    @State private var projectName = ""
+    @State private var projectTarget: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -72,12 +74,43 @@ private struct SessionsSidebarView: View {
             ScrollViewReader { proxy in
                 List(selection: $selectedKey) {
                     ForEach(chatStore.sessions) { session in
-                        SessionRowView(session: session)
+                        SessionRowView(
+                            session: session,
+                            project: chatStore.projects.first { $0.id == session.projectId }?.label
+                        )
+                            .contextMenu {
+                                Button(session.pinned ? "Unpin chat" : "Pin chat") {
+                                    chatStore.organize(session.key, pinned: !session.pinned)
+                                }
+                                Menu("Move to project") {
+                                    Button("New project…") {
+                                        projectName = ""
+                                        projectTarget = session.key
+                                    }
+                                    if session.projectId != nil {
+                                        Button("No project") { chatStore.organize(session.key, project: "") }
+                                    }
+                                    ForEach(chatStore.projects) { project in
+                                        Button(project.label) { chatStore.organize(session.key, project: project.id) }
+                                            .disabled(project.id == session.projectId)
+                                    }
+                                }
+                            }
                             .tag(Optional(session.key))
                             .id(session.key)
                     }
                 }
                 .listStyle(.sidebar)
+                .alert("New project", isPresented: Binding(
+                    get: { projectTarget != nil },
+                    set: { if !$0 { projectTarget = nil } }
+                ), presenting: projectTarget) { key in
+                    TextField("Project name", text: $projectName)
+                    Button("Cancel", role: .cancel) {}
+                    Button("Create and move") {
+                        chatStore.organize(key, newProject: projectName)
+                    }.disabled(projectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
                 .onChange(of: selectedKey) { _, newKey in
                     guard let newKey else { return }
                     chatStore.switchSession(key: newKey)
@@ -100,10 +133,13 @@ private struct SessionsSidebarView: View {
 
 private struct SessionRowView: View {
     let session: ChatSession
+    let project: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
+            if let project { Label(project, systemImage: "folder").font(.caption).lineLimit(1) }
             HStack {
+                if session.pinned { Image(systemName: "pin.fill").accessibilityLabel("Pinned") }
                 Text(session.title)
                     .font(.headline)
                     .lineLimit(1)

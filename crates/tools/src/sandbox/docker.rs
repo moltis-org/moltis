@@ -392,7 +392,7 @@ impl DockerSandbox {
         }
         let proxy_url = format!(
             "http://host.docker.internal:{}",
-            moltis_network_filter::DEFAULT_PROXY_PORT
+            self.config.trusted_proxy_port
         );
         let mut args = Vec::new();
         for key in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"] {

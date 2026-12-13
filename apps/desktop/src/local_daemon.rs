@@ -4,6 +4,19 @@
 //! user service (launchd / systemd) through `moltis service install`, so the
 //! daemon keeps running after the app quits and starts again at login.
 
+#[cfg(target_os = "macos")]
+mod desktop_service;
+
+pub fn desktop_service(action: crate::provider::action_target::Service) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    return desktop_service::manage(action);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = action;
+        anyhow::bail!("Separate desktop services require macOS")
+    }
+}
+
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -282,6 +295,7 @@ fn program_from_supervisor(script: &str) -> Option<PathBuf> {
 /// How to bring back a local service that is installed but not running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AutoStart {
+    Desktop,
     /// The service is this app's but its binary is gone or another app copy:
     /// install this app's daemon.
     Install,

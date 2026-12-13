@@ -157,3 +157,34 @@ async fn search_includes_results_without_metadata_rows() {
     assert!(results[0]["label"].is_null());
     assert_eq!(results[0]["archived"], false);
 }
+
+#[tokio::test]
+async fn patch_pin_is_shared_by_list_and_resolve() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
+    let metadata = Arc::new(SqliteSessionMetadata::new(sqlite_pool().await));
+    metadata.upsert("main", None).await.unwrap();
+    metadata.upsert("session:pin", None).await.unwrap();
+    let svc = LiveSessionService::new(store, metadata);
+    for pinned in [true, false] {
+        let result = svc
+            .patch(serde_json::json!({"key":"session:pin","pinned":pinned}))
+            .await
+            .unwrap();
+        assert_eq!(result["pinned"], pinned);
+        let list = svc.list().await.unwrap();
+        assert_eq!(
+            list[0]["key"],
+            if pinned {
+                "session:pin"
+            } else {
+                "main"
+            }
+        );
+        let resolved = svc
+            .resolve(serde_json::json!({"key":"session:pin","include_history":false}))
+            .await
+            .unwrap();
+        assert_eq!(resolved["entry"]["pinned"], pinned);
+    }
+}

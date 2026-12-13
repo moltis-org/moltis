@@ -140,6 +140,22 @@ public final class GatewayContract {
         boolean found = false;
         for (int i = 0; i < entries.length(); i++) found |= "main".equals(entries.getJSONObject(i).getString("key"));
         if (!found) throw new AssertionError("Missing main session");
+        JSONObject group = (JSONObject) Gateway.call(server, token, "projects.upsert", new JSONObject().put("label", "Reading"));
+        if (!group.isNull("directory") || group.getBoolean("code_index_enabled")) throw new AssertionError("Unexpected folder");
+        String id = group.getString("id");
+        JSONObject changes = new JSONObject().put("key", "main").put("pinned", true).put("projectId", id);
+        Gateway.call(server, token, "sessions.organize", changes);
+        JSONObject first = ((JSONArray) Gateway.call(server, token, "sessions.list", new JSONObject())).getJSONObject(0);
+        if (!first.getBoolean("pinned") || !id.equals(first.getString("projectId"))) throw new AssertionError("Lost organization");
+        try {
+            Gateway.call(server, token, "sessions.organize", new JSONObject().put("key", "main")
+                    .put("pinned", false).put("sandboxEnabled", false));
+            throw new AssertionError("Organization method allowed unrelated fields");
+        } catch (java.io.IOException expected) {}
+        Gateway.call(server, token, "projects.delete", new JSONObject().put("id", id));
+        first = ((JSONArray) Gateway.call(server, token, "sessions.list", new JSONObject())).getJSONObject(0);
+        if (!first.isNull("projectId") || !first.getBoolean("pinned")) throw new AssertionError("Project deletion changed the pin");
+        Gateway.call(server, token, "sessions.organize", new JSONObject().put("key", "main").put("pinned", false));
         JSONArray history = (JSONArray) Gateway.call(server, token, "chat.history", a);
         if (!Gateway.transcript(history).contains("You\nAndroid contract fixture"))
             throw new AssertionError("Expected the seeded Moltis transcript");

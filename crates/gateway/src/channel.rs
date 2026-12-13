@@ -255,21 +255,25 @@ impl ChannelService for LiveChannelService {
             };
 
             for aid in &account_ids {
-                let (snap_result, config_json) = {
+                let (snap_result, config_json, pending_count) = {
                     let p = plugin_lock.read().await;
                     let snap = match p.status() {
                         Some(status) => Some(status.probe(aid).await),
                         None => None,
                     };
                     let cfg = p.account_config_json(aid).await;
-                    (snap, cfg)
+                    let pending = p
+                        .as_otp_provider()
+                        .map_or(0, |otp| otp.pending_otp_challenges(aid).len());
+                    (snap, cfg, pending)
                 };
 
                 match snap_result {
                     Some(Ok(snap)) => {
-                        let entry = self
+                        let mut entry = self
                             .channel_status_entry(channel_type, aid, snap, config_json)
                             .await;
+                        entry["pending_count"] = serde_json::json!(pending_count);
                         channels.push(entry);
                     },
                     Some(Err(e)) => channels.push(serde_json::json!({

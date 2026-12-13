@@ -12,6 +12,7 @@ type State = {
 	form_id: string,
 	form_label: string,
 	form_directory: string,
+	revision: number?,
 	form_branch_prefix: string,
 	form_sandbox_image: string,
 	form_setup: string,
@@ -91,7 +92,8 @@ return mod {
 				state.generation = msg.value.generation
 				if not msg.value.connected then return state end
 			end
-			if msg.value and msg.value.connected and #state.projects == 0 and not state.loading then
+			if msg.value and msg.value.connected and (state.revision ~= (msg.value.projects_revision or 0)) and not state.loading then
+				state.revision = msg.value.projects_revision or 0
 				state.loading = true
 				return state, { rpc("projects.list", {}, "proj-list") }
 			end
@@ -147,13 +149,13 @@ return mod {
 			state.form_worktree = not state.form_worktree
 		elseif msg == "save-project" then
 			local dir = string.gsub(state.form_directory, "^%s*(.-)%s*$", "%1")
-			if dir == "" then
-				state.error = "Directory is required"
+			if dir == "" and not string.find(state.form_label, "%S") then
+				state.error = "Enter a project name"
 				return state
 			end
 			local original = if state.editing_id then state.original else {}
 			local base = string.match(dir, "([^/\\]+)/*$") or "project"
-			local id = if state.editing_id then state.editing_id else string.gsub(string.lower(base), "[^a-z0-9_-]", "-")
+			local id = state.editing_id or ""
 			local label = if state.form_label ~= "" then state.form_label else base
 			state.saving = true
 			state.error = nil
@@ -164,7 +166,7 @@ return mod {
 					detected = original.detected == true,
 					code_index_enabled = original.code_index_enabled ~= false,
 					label = label,
-					directory = dir,
+					directory = if dir ~= "" then dir else nil,
 					branch_prefix = if state.form_branch_prefix ~= "" then state.form_branch_prefix else nil,
 					sandbox_image = if state.form_sandbox_image ~= "" then state.form_sandbox_image else nil,
 					setup_command = if state.form_setup ~= "" then state.form_setup else nil,
@@ -186,6 +188,13 @@ return mod {
 			state.loading = false
 			if msg.ok and type(msg.data) == "table" then
 				state.projects = if type(msg.data.projects) == "table" then msg.data.projects else msg.data
+				local folders = {}
+				for _, project in state.projects do
+					if project.id then
+						table.insert(folders, { id = project.id, label = project.label or project.id })
+					end
+				end
+				return state, { { to = "sidebar", msg = { folders = folders, generation = state.generation } } }
 			elseif not msg.ok then
 				state.error = msg.error or "Failed to load projects"
 			end
@@ -258,7 +267,7 @@ return mod {
 								p.code_index_enabled and ui.row { class = "tag-pill", state = "success", ui.text { "Indexed", size = "small" } },
 								p.detected and ui.row { class = "tag-pill", ui.text { "Detected", size = "small" } },
 							},
-							ui.text { p.directory or "", size = "small", tone = "muted" },
+							ui.text { p.directory or "Chats only", size = "small", tone = "muted" },
 						},
 						ui.button { "Context", icon = "eye", small = true, variant = "outline", msg = { inspect_context = p.id } },
 						ui.button { "Edit", icon = "pencil", small = true, variant = "outline", msg = { edit_project = p } },
@@ -280,7 +289,7 @@ return mod {
 					grow = true,
 					gap = "none",
 					ui.text { "Projects", size = "title", weight = "semibold" },
-					ui.text { "Codebases and workspaces bound to sessions, sandboxes, and git worktrees.", size = "small", tone = "muted" },
+					ui.text { "Group chats by name. Link a directory for code context and worktrees.", size = "small", tone = "muted" },
 				},
 				ui.button {
 					if state.detecting then "Detecting…" else "Auto-Detect",
@@ -299,10 +308,10 @@ return mod {
 				ui.text { if state.editing_id then `Edit Project: {state.editing_id}` else "Add Project", weight = "semibold" },
 				ui.row {
 					gap = "small",
-					ui.input { id = "proj-label", value = state.form_label, placeholder = "Label (e.g. Moltis)", change = "form-label", width = 220 },
-					ui.input { id = "proj-dir", value = state.form_directory, placeholder = "/absolute/path/to/repo", change = "form-dir", grow = true },
+					ui.input { id = "proj-label", value = state.form_label, placeholder = "Project name", change = "form-label", width = 220 },
+					ui.input { id = "proj-dir", value = state.form_directory, placeholder = "Directory (optional)", change = "form-dir", grow = true },
 				},
-				ui.row {
+				state.form_directory ~= "" and ui.row {
 					gap = "small",
 					align = "center",
 					ui.input { id = "proj-branch", value = state.form_branch_prefix, placeholder = "Branch prefix (optional)", change = "form-branch", width = 220 },
@@ -314,7 +323,7 @@ return mod {
 						msg = "toggle-worktree",
 					},
 				},
-				ui.row {
+				state.form_directory ~= "" and ui.row {
 					gap = "small",
 					ui.input { id = "proj-setup", value = state.form_setup, placeholder = "Setup command (optional)", change = "form-setup", grow = true },
 					ui.input { id = "proj-teardown", value = state.form_teardown, placeholder = "Teardown command (optional)", change = "form-teardown", grow = true },

@@ -198,20 +198,30 @@ impl DemoBackend {
                 "mcpServers": ["filesystem", "github"],
                 "mode": "demo"
             })),
-            "sessions.patch" => {
+            "sessions.patch" | "sessions.organize" => {
                 let key = params
                     .get("key")
                     .and_then(Value::as_str)
                     .unwrap_or(MAIN_SESSION);
                 let label = params.get("label").and_then(Value::as_str).map(Into::into);
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                let pinned = params.get("pinned").and_then(Value::as_bool);
+                if let Some(pin) = pinned {
+                    guard.sessions.set_pinned(key, pin)?;
+                }
+                if let Some(archived) = params.get("archived").and_then(Value::as_bool) {
+                    guard.sessions.set_archived(key, archived)?;
+                }
+                if let Some(id) = params.get("projectId").and_then(Value::as_str) {
+                    guard.sessions.set_project(key, id)?;
+                }
                 guard.sessions.apply_session_event(&SessionEvent {
                     kind: SessionEventKind::Patched,
                     session_key: key.into(),
                     label,
                     version: None,
                 });
-                Ok(json!({ "ok": true }))
+                Ok(json!({ "ok": true, "pinned": pinned }))
             },
             "sessions.fork" => {
                 let new_key = self.alloc_id("demo:fork");
@@ -262,7 +272,18 @@ impl DemoBackend {
 
             // --- Agents ---
             "agents.list" => Ok(json!({ "agents": self.agents })),
-            "agents.set_session" => Ok(json!({ "ok": true })),
+            "agents.set_session" => {
+                let key = params["session_key"]
+                    .as_str()
+                    .ok_or("Missing session key")?;
+                let agent = params["agent_id"].as_str().ok_or("Missing agent")?;
+                if !self.agents.iter().any(|entry| entry.id == agent) {
+                    return Err(format!("Unknown agent {agent}"));
+                }
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.sessions.set_agent(key, agent)?;
+                Ok(json!({ "ok": true }))
+            },
             "agents.presets_list" => Ok(json!({
                 "presets": [
                     { "id": "coder", "name": "Rust Engineer", "description": "Tools + high reasoning + strict test verification" },
@@ -573,7 +594,27 @@ impl DemoBackend {
             },
 
             // --- Channels ---
-            "channels.status" => Ok(json!({ "channels": self.channels })),
+            "channels.status" => {
+                let channels: Vec<_> = self
+                    .channels
+                    .iter()
+                    .map(|channel| {
+                        let pending = self
+                            .channel_senders
+                            .iter()
+                            .filter(|sender| {
+                                sender.channel_type == channel.channel_type
+                                    && sender.account_id == channel.account_id
+                                    && sender.otp_pending.is_some()
+                            })
+                            .count();
+                        let mut entry = json!(channel);
+                        entry["pending_count"] = json!(pending);
+                        entry
+                    })
+                    .collect();
+                Ok(json!({ "channels": channels }))
+            },
             "channels.add" | "channels.update" => {
                 let ch_type = params
                     .get("type")
@@ -1150,7 +1191,74 @@ impl DemoBackend {
 #[allow(clippy::unwrap_used)]
 #[cfg(test)]
 mod tests {
-    use {super::*, crate::mode::AppMode};
+    use {
+        crate::{
+            mode::AppMode,
+            provider::{demo::DemoBackend, state::ProviderState},
+        },
+        serde_json::json,
+        std::sync::{Arc, Mutex},
+    };
+
+    #[test]
+    fn sidebar_project_move_archive_and_pending_counts() -> Result<(), String> {
+        let mut backend = DemoBackend::new();
+        let mut seeded = ProviderState::new(AppMode::RemoteAssistant);
+        DemoBackend::seed_provider_state(&mut seeded);
+        let state = Arc::new(Mutex::new(seeded));
+        let key = "demo:rust-review";
+        backend.handle_rpc(
+            &state,
+            "sessions.patch",
+            &json!({"key":key,"projectId":"proj-homelab"}),
+        )?;
+        backend.handle_rpc(
+            &state,
+            "sessions.patch",
+            &json!({"key":key,"archived":true}),
+        )?;
+        {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!guard.sessions.entries().iter().any(|s| s.key == key));
+            let [item] = guard.sessions.archived() else {
+                return Err("expected one archived chat".into());
+            };
+            assert_eq!(item.project_id.as_deref(), Some("proj-homelab"));
+        }
+        backend.handle_rpc(
+            &state,
+            "sessions.patch",
+            &json!({"key":key,"archived":false}),
+        )?;
+        backend.handle_rpc(&state, "sessions.patch", &json!({"key":key,"projectId":""}))?;
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(guard.sessions.archived().is_empty());
+        assert!(
+            guard
+                .sessions
+                .entries()
+                .iter()
+                .any(|s| s.key == key && s.project_id.is_none())
+        );
+        drop(guard);
+
+        let status = backend.handle_rpc(&state, "channels.status", &json!({}))?;
+        let telegram = &status["channels"][0];
+        assert_eq!(telegram["pending_count"], 1);
+        assert!(telegram.get("otp_pending").is_none());
+        let selector = json!({"type":telegram["type"], "account_id":telegram["account_id"]});
+        let senders = backend.handle_rpc(&state, "channels.senders.list", &selector)?;
+        let mut approval = selector;
+        let pending = senders["senders"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|sender| sender["otp_pending"].is_object()))
+            .ok_or("missing pending sender")?;
+        approval["peer_id"] = pending["peer_id"].clone();
+        backend.handle_rpc(&state, "channels.senders.approve", &approval)?;
+        let status = backend.handle_rpc(&state, "channels.status", &json!({}))?;
+        assert_eq!(status["channels"][0]["pending_count"], 0);
+        Ok(())
+    }
 
     #[test]
     fn typed_demo_records_preserve_rpc_fields_and_reject_invalid_updates() {
@@ -1187,6 +1295,43 @@ mod tests {
             before
         );
         assert!(backend.handle_rpc(&state, "cron.add", &json!([])).is_err());
+    }
+
+    #[test]
+    fn composer_agent_switch_only_updates_the_requested_demo_session() {
+        let mut backend = DemoBackend::new();
+        let state = Arc::new(Mutex::new(ProviderState::new(AppMode::RemoteAssistant)));
+        DemoBackend::seed_provider_state(&mut state.lock().unwrap());
+        let switch = |key: &str, agent: &str| json!({"session_key": key, "agent_id": agent});
+        backend
+            .handle_rpc(
+                &state,
+                "agents.set_session",
+                &switch("demo:rust-review", "ops"),
+            )
+            .unwrap();
+        assert!(
+            backend
+                .handle_rpc(&state, "agents.set_session", &switch("main", "unknown"))
+                .is_err()
+        );
+        assert!(
+            backend
+                .handle_rpc(&state, "agents.set_session", &switch("missing", "ops"))
+                .is_err()
+        );
+        let guard = state.lock().unwrap();
+        assert_eq!(
+            guard.sessions.selected_entry().unwrap().agent_id.as_deref(),
+            Some("main")
+        );
+        let review = guard
+            .sessions
+            .entries()
+            .iter()
+            .find(|entry| entry.key == "demo:rust-review")
+            .unwrap();
+        assert_eq!(review.agent_id.as_deref(), Some("ops"));
     }
 
     #[test]

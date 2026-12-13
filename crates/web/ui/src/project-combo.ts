@@ -4,6 +4,7 @@ import { sendRpc } from "./helpers";
 import { t } from "./i18n";
 import * as S from "./state";
 import type { ProjectInfo } from "./types";
+import { showToast } from "./ui";
 
 export function openProjectDropdown(): void {
 	if (!S.projectDropdown) return;
@@ -45,13 +46,19 @@ export function renderProjectDropdownList(): void {
 }
 
 export function selectProject(id: string, label: string): void {
-	S.setActiveProjectId(id);
-	localStorage.setItem("moltis-project", S.activeProjectId);
-	if (S.projectComboLabel) S.projectComboLabel.textContent = label;
 	closeProjectDropdown();
-	if (S.connected && S.activeSessionKey) {
-		sendRpc("sessions.patch", { key: S.activeSessionKey, projectId: id });
-	}
+	const key = S.activeSessionKey;
+	if (!(S.connected && key)) return;
+	sendRpc("sessions.organize", { key, projectId: id }).then((result) => {
+		if (S.activeSessionKey !== key) return;
+		if (!result?.ok) {
+			showToast("Could not move chat to project", "error");
+			return;
+		}
+		S.setActiveProjectId(id);
+		localStorage.setItem("moltis-project", id);
+		if (S.projectComboLabel) S.projectComboLabel.textContent = label;
+	});
 }
 
 export function updateSessionProjectSelect(projectId: string): void {

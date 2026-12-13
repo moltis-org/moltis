@@ -214,6 +214,8 @@ pub struct SandboxConfig {
     pub network: NetworkPolicy,
     /// Domains allowed through the proxy in `Trusted` mode.
     pub trusted_domains: Vec<String>,
+    /// Actual port reserved by this gateway for its trusted network proxy.
+    pub trusted_proxy_port: u16,
     /// Backend: `"auto"` (default), `"docker"`, `"podman"`, `"apple-container"`,
     /// `"restricted-host"`, or `"wasm"`.
     /// `"auto"` prefers Apple Container on macOS, then Podman, then Docker, then restricted-host.
@@ -297,6 +299,7 @@ impl Default for SandboxConfig {
             container_prefix: None,
             no_network: false,
             network: NetworkPolicy::default(),
+            trusted_proxy_port: moltis_network_filter::DEFAULT_PROXY_PORT,
             trusted_domains: Vec::new(),
             backend: "auto".into(),
             resource_limits: ResourceLimits::default(),
@@ -374,6 +377,7 @@ impl From<&moltis_config::schema::SandboxConfig> for SandboxConfig {
                 _ if cfg.no_network => NetworkPolicy::Blocked,
                 _ => NetworkPolicy::Trusted,
             },
+            trusted_proxy_port: moltis_network_filter::DEFAULT_PROXY_PORT,
             trusted_domains: cfg.trusted_domains.clone(),
             backend: cfg.backend.clone(),
             resource_limits: ResourceLimits {

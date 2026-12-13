@@ -288,7 +288,7 @@ return mod {
 		elseif type(msg) == "table" and msg.action == "new-channel" and not state.saving then
 			state.show_form = true
 			state.editing = false
-			state.form_type = "telegram"
+			state.form_type = def_for(msg.setup_type or "telegram").id
 			state.form_account_id = ""
 			reset_fields(state)
 			state.error = nil
@@ -392,6 +392,13 @@ return mod {
 			state.loading = false
 			if msg.ok and type(msg.data) == "table" then
 				state.channels = msg.data.channels or msg.data
+				local requests = {}
+				for _, ch in state.channels do
+					if ch.type and ch.account_id and (ch.pending_count or 0) > 0 then
+						table.insert(requests, { type = ch.type, account_id = ch.account_id, count = ch.pending_count })
+					end
+				end
+				return state, { { to = "sidebar", msg = { requests = requests, generation = state.generation } } }
 			elseif not msg.ok then
 				state.error = msg.error or "Failed to load channels"
 			end
@@ -433,7 +440,7 @@ return mod {
 			else
 				state.notice = "Sender allowlist updated"
 				state.senders = {}
-				return state, { sender_rpc(state, "channels.senders.list", state.senders_channel) }
+				return state, { sender_rpc(state, "channels.senders.list", state.senders_channel), status_rpc(state) }
 			end
 		end
 	end,

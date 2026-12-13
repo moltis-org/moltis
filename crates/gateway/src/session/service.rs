@@ -385,6 +385,7 @@ impl SessionService for LiveSessionService {
                 "mcpDisabled": e.mcp_disabled,
                 "preview": preview,
                 "archived": e.archived,
+                "pinned": e.pinned,
                 "agent_id": agent_id,
                 "agentId": agent_id,
                 "mode_id": e.mode_id,
@@ -461,6 +462,7 @@ impl SessionService for LiveSessionService {
                     "messageCount": entry.message_count,
                     "projectId": entry.project_id,
                     "archived": entry.archived,
+                    "pinned": entry.pinned,
                     "sandbox_enabled": entry.sandbox_enabled,
                     "sandbox_image": entry.sandbox_image,
                     "worktree_branch": entry.worktree_branch,
@@ -519,6 +521,7 @@ impl SessionService for LiveSessionService {
                 "messageCount": entry.message_count,
                 "projectId": entry.project_id,
                 "archived": entry.archived,
+                "pinned": entry.pinned,
                 "sandbox_enabled": entry.sandbox_enabled,
                 "sandbox_image": entry.sandbox_image,
                 "worktree_branch": entry.worktree_branch,
@@ -559,9 +562,11 @@ impl SessionService for LiveSessionService {
         if let Some(archived) = p.archived {
             self.metadata.set_archived(key, archived).await;
         }
-        if let Some(project_id_opt) = p.project_id {
-            let project_id = project_id_opt.filter(|s| !s.is_empty());
-            self.metadata.set_project_id(key, project_id).await;
+        if p.project_id.is_some() || p.pinned.is_some() {
+            self.metadata
+                .organize(key, p.pinned, p.project_id)
+                .await
+                .map_err(ServiceError::message)?;
         }
         if let Some(worktree_branch_opt) = p.worktree_branch {
             let worktree_branch = worktree_branch_opt.filter(|s| !s.is_empty());
@@ -673,6 +678,8 @@ impl SessionService for LiveSessionService {
             "label": entry.label,
             "model": entry.model,
             "archived": entry.archived,
+            "pinned": entry.pinned,
+            "projectId": entry.project_id,
             "sandbox_enabled": entry.sandbox_enabled,
             "sandbox_image": entry.sandbox_image,
             "sandbox_backend": entry.sandbox_backend,

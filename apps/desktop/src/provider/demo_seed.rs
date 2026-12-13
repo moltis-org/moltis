@@ -92,7 +92,9 @@ pub fn seed_provider_state(state: &mut ProviderState) {
 
     let sessions = vec![
         SessionEntry {
+            pinned: Some(false),
             key: MAIN_SESSION.into(),
+            project_id: Some("proj-moltis".into()),
             label: Some("Moonframe Desktop Walkthrough".into()),
             preview: Some("Here's the architecture summary and a pending sandbox command…".into()),
             updated_at: updated_at(time::Duration::minutes(1)),
@@ -103,7 +105,9 @@ pub fn seed_provider_state(state: &mut ProviderState) {
             ..SessionEntry::default()
         },
         SessionEntry {
+            pinned: Some(false),
             key: "demo:rust-review".into(),
+            project_id: Some("proj-moltis".into()),
             label: Some("Audit TLS Pinning & Keychain".into()),
             preview: Some("All 56 unit tests pass with zero unwrap() calls.".into()),
             updated_at: updated_at(time::Duration::hours(2)),
@@ -114,6 +118,7 @@ pub fn seed_provider_state(state: &mut ProviderState) {
             ..SessionEntry::default()
         },
         SessionEntry {
+            pinned: Some(true),
             key: "demo:morning-brief".into(),
             label: Some("Morning Engineering Digest".into()),
             preview: Some("4 PRs ready for review, 0 failed cron jobs overnight.".into()),
@@ -125,6 +130,7 @@ pub fn seed_provider_state(state: &mut ProviderState) {
             ..SessionEntry::default()
         },
         SessionEntry {
+            pinned: Some(false),
             key: "demo:homelab".into(),
             label: Some("Homelab Tailscale Migration".into()),
             preview: Some("pi-gateway.lan reachable on Tailscale MagicDNS.".into()),
@@ -152,7 +158,7 @@ pub fn seed_provider_state(state: &mut ProviderState) {
         state,
         "demo:morning-brief",
         "Give me today's engineering digest.",
-        "### Today's Digest\n\n- **CI**: `main` is green across Linux & macOS.\n- **Channels**: Telegram (`@moltis_demo_bot`) and Discord (`eng-guild`) connected; 2 pending OTP senders awaiting approval in **Channels**.\n- **Crons**: `Morning Engineering Digest` ran at 08:00 (4.2s, ok).",
+        include_str!("morning_brief.md"),
         "claude-sonnet-4-5",
         9_120,
     );
@@ -265,7 +271,7 @@ pub fn spawn_demo_chat_turn(
         }
 
         let reply = format!(
-            "Running in **Demo Mode** — here is a simulated streaming response to:\n\n> {prompt}\n\n```rust\n// Everything in this workspace is interactive!\n// Try typing \"deploy\" or \"approval\" to trigger a live command approval.\nlet status = \"ok\";\n```\n\nYou can also explore **Agents**, **Channels**, **LLMs & Models**, **Monitoring**, and **Settings** in the sidebar without starting a `moltis` daemon."
+            "Running in **Demo Mode** — here is a simulated streaming response to:\n\n> {prompt}\n\n```rust\n// Everything in this workspace is interactive!\n// Try typing \"deploy\" or \"approval\" to trigger a live command approval.\nlet status = \"ok\";\n```\n\nYou can also explore **Agents**, **Channels**, **AI Providers**, **Monitoring**, and **Settings** in the sidebar without starting a `moltis` daemon."
         );
         for chunk in reply.as_bytes().chunks(36) {
             let text = String::from_utf8_lossy(chunk).into_owned();

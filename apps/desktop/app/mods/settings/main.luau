@@ -3,6 +3,7 @@
 -- NetBird, ngrok, Cloudflare), Voice/Phone/Imports, GraphQL/Instrumentation,
 -- and Raw `moltis.toml` Config Editor with live validation & daemon restart.
 
+local segmented = use "segmented"
 local secret_field = use "secret-field"
 
 type State = {
@@ -139,6 +140,23 @@ local function initial_state(): State
 		saving = false,
 		notice = nil,
 		error = nil,
+	}
+end
+
+local function appearance(app: any)
+	return ui.row {
+		class = "page-card", align = "center", gap = "normal",
+		ui.text { "Appearance", weight = "semibold" },
+		ui.spacer(),
+		segmented {
+			selected = app.appearance.mode,
+			to = "app:appearance",
+			options = {
+				{ id = "system", label = "System", msg = "system" },
+				{ id = "light", label = "Light", msg = "light" },
+				{ id = "dark", label = "Dark", msg = "dark" },
+			},
+		},
 	}
 end
 
@@ -357,7 +375,8 @@ return mod {
 				grow = true,
 				align = "center",
 				justify = "center",
-				ui.text { "Connect to a Moltis daemon to edit settings.", tone = "muted" },
+				appearance(app),
+				ui.text { "Connect to a Moltis daemon to edit server settings.", tone = "muted" },
 			}
 		end
 
@@ -595,6 +614,7 @@ return mod {
 				},
 				ui.button { icon = "rotate-cw", variant = "outline", tooltip = "Refresh", msg = "load" },
 			},
+			appearance(app),
 			ui.row { gap = "small", wrap = true, table.unpack(nav_buttons) },
 			state.notice and ui.row { class = "notice-ok", ui.text { state.notice, size = "small" } },
 			state.error and ui.row { class = "error-box", ui.text { state.error, size = "small", wrap = true } },

@@ -242,13 +242,90 @@ public final class SessionsActivity extends Activity {
         request((server, token) -> Gateway.call(server, token, "sessions.list", new JSONObject()), value -> {
             JSONArray entries = (JSONArray) value;
             status.setText(entries.length() == 0 ? "No sessions" : "");
+            boolean hasProjects = false;
+            Map<String, String> projects = new TreeMap<>();
             for (int i = 0; i < entries.length(); i++) {
-                JSONObject item = entries.getJSONObject(i);
-                String key = item.getString("key");
-                String name = item.isNull("label") ? key : item.getString("label");
-                button(items, name, () -> openSession(key));
+                if (!entries.getJSONObject(i).isNull("projectId")) hasProjects = true;
             }
+            renderChats(items, entries, projects);
+            if (hasProjects) request((server, token) -> Gateway.call(server, token, "projects.list", new JSONObject()), data -> {
+                JSONArray rows = (JSONArray) data;
+                for (int i = 0; i < rows.length(); i++) {
+                    JSONObject project = rows.getJSONObject(i);
+                    projects.put(project.getString("id"), project.getString("label"));
+                }
+                renderChats(items, entries, projects);
+            }, () -> {});
         }, () -> {});
+    }
+
+    private void renderChats(LinearLayout items, JSONArray entries, Map<String, String> projects) throws Exception {
+        items.removeAllViews();
+        String section = "";
+        for (int i = 0; i < entries.length(); i++) {
+            JSONObject item = entries.getJSONObject(i);
+            if (item.optBoolean("archived")) continue;
+            String key = item.getString("key");
+            boolean pin = item.optBoolean("pinned");
+            String group = pin ? "Pinned" : "Recent";
+            if (!group.equals(section)) label(items, group);
+            section = group;
+            String name = item.isNull("label") ? key : item.getString("label");
+            String project = projects.get(item.optString("projectId", ""));
+            LinearLayout row = new LinearLayout(this);
+            items.addView(row);
+            Button chat = button(row, project == null ? name : name + " · " + project, () -> openSession(key));
+            chat.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+            // Limited relay views omit projectId and do not grant organization actions.
+            if (item.has("projectId") && item.has("pinned")) {
+                Button more = button(row, "⋯", () -> new AlertDialog.Builder(this).setTitle(name)
+                        .setItems(new String[]{pin ? "Unpin chat" : "Pin chat", "Move to project"}, (dialog, choice) -> {
+                            if (choice == 0) organize(key, "pinned", !pin);
+                            else chooseProject(key);
+                        }).show());
+                more.setContentDescription("Organize " + name);
+            }
+        }
+        for (int i = 0; i < entries.length(); i++) {
+            JSONObject item = entries.getJSONObject(i);
+            if (!item.optBoolean("archived")) continue;
+            if (!"Archived".equals(section)) label(items, "Archived");
+            section = "Archived";
+            String key = item.getString("key");
+            button(items, item.isNull("label") ? key : item.getString("label"), () -> openSession(key));
+        }
+    }
+
+    private void organize(String key, String field, Object value) {
+        request((server, token) -> Gateway.call(server, token, "sessions.organize",
+                new JSONObject().put("key", key).put(field, value)), result -> list(), () -> {});
+    }
+
+    private void chooseProject(String key) {
+        request((server, token) -> Gateway.call(server, token, "projects.list", new JSONObject()), data -> {
+            JSONArray projects = (JSONArray) data;
+            String[] labels = new String[projects.length() + 2];
+            labels[0] = "New project…";
+            labels[1] = "No project";
+            for (int i = 0; i < projects.length(); i++) labels[i + 2] = projects.getJSONObject(i).getString("label");
+            new AlertDialog.Builder(this).setTitle("Move to project").setItems(labels, (dialog, index) -> {
+                if (index == 0) newProject(key);
+                else organize(key, "projectId", index == 1 ? "" : projects.optJSONObject(index - 2).optString("id"));
+            }).show();
+        }, () -> {});
+    }
+
+    private void newProject(String key) {
+        EditText field = new EditText(this);
+        field.setHint("Project name");
+        field.setSingleLine();
+        new AlertDialog.Builder(this).setTitle("New project").setView(field)
+                .setNegativeButton("Cancel", null).setPositiveButton("Create and move", (dialog, which) -> {
+                    String name = field.getText().toString().trim();
+                    if (name.isEmpty()) { status.setText("Enter a project name"); return; }
+                    request((server, token) -> Gateway.call(server, token, "projects.upsert", new JSONObject().put("label", name)),
+                            result -> organize(key, "projectId", ((JSONObject) result).getString("id")), () -> {});
+                }).show();
     }
 
     private void openSession(String key) {

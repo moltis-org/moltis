@@ -12,6 +12,9 @@ final class ConnectionStore: ObservableObject {
     @Published var agentEmoji: String?
     @Published private var features: HelloOkPayload.Features?
 
+    var canOrganizeChats: Bool { state.isConnected && features?.methods?.contains("sessions.organize") == true }
+    var canListProjects: Bool { state.isConnected && features?.methods?.contains("projects.list") == true }
+    var canCreateProject: Bool { state.isConnected && features?.methods?.contains("projects.upsert") == true }
     var canChangeModel: Bool { state.isConnected && features?.canChangeModel == true }
     var canDeleteSession: Bool { state.isConnected && features?.canDeleteSession == true }
 
@@ -50,6 +53,7 @@ final class ConnectionStore: ObservableObject {
         state = .connecting
         self.autoReconnect = autoReconnect
         self.relayAccess = relayAccess
+        if self.server?.id != server.id { sessionStore.reset() }
         self.server = server
         let selection = SavedSessionSelection(serverID: server.id)
         initialSelection = selection.key
@@ -116,6 +120,7 @@ final class ConnectionStore: ObservableObject {
     func disconnect() async {
         connectionAttempt = UUID()
         server = nil
+        sessionStore.reset()
         chatStore.connectionLost()
         await wsClient.disconnect()
         state = .disconnected
@@ -134,6 +139,7 @@ final class ConnectionStore: ObservableObject {
             connectionAttempt = UUID()
             if let server { SessionNotifications.clear(serverID: server.id) }
             server = nil
+            sessionStore.reset()
             approvals.select(nil)
             chatStore.connectionLost()
             httpClient.invalidateAndCancel()
@@ -182,6 +188,8 @@ final class ConnectionStore: ObservableObject {
                 }
             }
             Task { await approvals.refresh() }
+        case "session", "projects.changed":
+            sessionStore.scheduleRefresh(projects: event == "projects.changed")
         case "models.updated":
             Task { await modelStore.loadModels() }
         default:

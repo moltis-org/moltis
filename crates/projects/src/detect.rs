@@ -121,7 +121,7 @@ pub fn detect_project(dir: &Path) -> Option<Project> {
     Some(Project {
         id,
         label,
-        directory: dir.to_path_buf(),
+        directory: Some(dir.to_path_buf()),
         system_prompt: None,
         auto_worktree: is_git_repo(dir),
         setup_command: None,

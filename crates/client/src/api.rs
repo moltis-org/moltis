@@ -163,6 +163,7 @@ mod tests {
     async fn send_abort_and_approvals_use_wire_names() {
         let rpc = fake(json!({"ok": true}));
         rpc.chat_send(&ChatSendParams {
+            rich_replies: false,
             text: "yo".into(),
             session_key: Some("s".into()),
             model: Some("m".into()),

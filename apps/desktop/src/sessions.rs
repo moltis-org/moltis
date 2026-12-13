@@ -11,6 +11,7 @@ pub const MAIN_SESSION: &str = "main";
 #[derive(Debug, Default)]
 pub struct Sessions {
     entries: Vec<SessionEntry>,
+    archived: Vec<SessionEntry>,
     selected: Option<String>,
     revision: u64,
 }
@@ -19,6 +20,11 @@ impl Sessions {
     #[must_use]
     pub fn entries(&self) -> &[SessionEntry] {
         &self.entries
+    }
+
+    #[must_use]
+    pub fn archived(&self) -> &[SessionEntry] {
+        &self.archived
     }
 
     #[must_use]
@@ -37,9 +43,8 @@ impl Sessions {
     /// newest first. Keeps the selection when it still exists, else selects
     /// the newest session (or `main` on an empty daemon).
     pub fn replace(&mut self, mut entries: Vec<SessionEntry>) {
-        entries.retain(|entry| !entry.archived);
         entries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.key.cmp(&b.key)));
-        self.entries = entries;
+        (self.archived, self.entries) = entries.into_iter().partition(|entry| entry.archived);
         let keep = self
             .selected
             .as_deref()
@@ -77,6 +82,67 @@ impl Sessions {
             });
         }
         self.select(key);
+    }
+
+    pub fn set_archived(&mut self, key: &str, archived: bool) -> Result<(), String> {
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .chain(&mut self.archived)
+            .find(|e| e.key == key)
+        else {
+            return Err(format!("Unknown session {key}"));
+        };
+        entry.archived = archived;
+        let mut entries = std::mem::take(&mut self.entries);
+        entries.append(&mut self.archived);
+        self.replace(entries);
+        Ok(())
+    }
+
+    pub fn set_pinned(&mut self, key: &str, pinned: bool) -> Result<(), String> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.key == key)
+            .ok_or_else(|| format!("Unknown session {key}"))?;
+        entry.pinned = Some(pinned);
+        Ok(())
+    }
+
+    pub fn apply_organization(&mut self, update: SessionEntry) -> bool {
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .chain(&mut self.archived)
+            .find(|entry| entry.key == update.key && entry.version <= update.version)
+        else {
+            return false;
+        };
+        entry.pinned = update.pinned.or(entry.pinned);
+        entry.project_id = update.project_id;
+        entry.version = update.version;
+        true
+    }
+
+    pub fn set_project(&mut self, key: &str, id: &str) -> Result<(), String> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.key == key)
+            .ok_or_else(|| format!("Unknown session {key}"))?;
+        entry.project_id = (!id.is_empty()).then(|| id.to_owned());
+        Ok(())
+    }
+
+    pub fn set_agent(&mut self, key: &str, agent: &str) -> Result<(), String> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.key == key)
+            .ok_or_else(|| format!("Unknown session {key}"))?;
+        entry.agent_id = Some(agent.to_owned());
+        Ok(())
     }
 
     /// Apply a `session` event; returns whether anything changed.
@@ -140,35 +206,6 @@ impl Sessions {
     }
 }
 
-/// Which sidebar group a session falls in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Recency {
-    Today,
-    Earlier,
-}
-
-impl Recency {
-    /// `updated_at_ms` against the start of the local day. A draft has no
-    /// timestamp yet and was just created, so it counts as today.
-    #[must_use]
-    pub fn of(updated_at_ms: u64, today_start_ms: u64) -> Self {
-        if updated_at_ms == 0 || updated_at_ms >= today_start_ms {
-            Self::Today
-        } else {
-            Self::Earlier
-        }
-    }
-}
-
-/// Milliseconds since the epoch at the last local midnight (UTC when the
-/// local offset is unknown).
-#[must_use]
-pub fn today_start_ms() -> u64 {
-    let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
-    let midnight = now.replace_time(time::Time::MIDNIGHT);
-    u64::try_from(midnight.unix_timestamp_nanos() / 1_000_000).unwrap_or_default()
-}
-
 /// A fresh session key, like the web UI's `session:<uuid>`.
 #[must_use]
 pub fn new_session_key() -> String {
@@ -179,7 +216,13 @@ pub fn new_session_key() -> String {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use {super::*, moltis_protocol::chat_event::ChatFinal};
+    use {
+        crate::sessions::{MAIN_SESSION, Sessions, new_session_key},
+        moltis_protocol::{
+            chat_event::{ChatEvent, ChatEventKind, ChatFinal},
+            client_api::{SessionEntry, SessionEvent, SessionEventKind},
+        },
+    };
 
     #[test]
     fn selection_revision_covers_switch_back_and_implicit_replacement() {
@@ -195,16 +238,6 @@ mod tests {
         sessions.replace(vec![entry("b", 3)]);
         assert_eq!(sessions.selected(), Some("b"));
         assert_ne!(sessions.revision(), current);
-    }
-
-    #[test]
-    fn recency_splits_at_midnight() {
-        assert_eq!(Recency::of(1_000, 1_000), Recency::Today);
-        assert_eq!(Recency::of(999, 1_000), Recency::Earlier);
-        assert_eq!(Recency::of(0, 1_000), Recency::Today);
-        let start = today_start_ms();
-        assert!(start > 0);
-        assert_eq!(start % 60_000, 0);
     }
 
     fn entry(key: &str, updated_at: u64) -> SessionEntry {

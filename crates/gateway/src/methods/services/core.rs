@@ -887,27 +887,16 @@ pub(super) fn register(reg: &mut MethodRegistry) {
                         false
                     };
 
-                // Store the active session (and project if provided) for this connection.
-                {
-                    let mut registry = ctx.state.client_registry.write().await;
-                    registry
-                        .active_sessions
-                        .insert(ctx.client_conn_id.clone(), key.to_string());
+                // Project membership belongs to the session. A connection cache can
+                // shadow moves made by another client after this switch.
+                ctx.state
+                    .client_registry
+                    .write()
+                    .await
+                    .active_sessions
+                    .insert(ctx.client_conn_id.clone(), key.to_string());
 
-                    if let Some(project_id) = ctx.params.get("project_id").and_then(|v| v.as_str())
-                    {
-                        if project_id.is_empty() {
-                            registry.active_projects.remove(&ctx.client_conn_id);
-                        } else {
-                            registry
-                                .active_projects
-                                .insert(ctx.client_conn_id.clone(), project_id.to_string());
-                        }
-                    }
-                }
-
-                // Resolve first (auto-creates session if needed), then
-                // persist project_id so the entry exists when we patch.
+                // Resolve first so the entry exists when we patch its project.
                 let mut resolve_params = serde_json::json!({
                     "key": key,
                     "include_history": include_history,
@@ -950,12 +939,12 @@ pub(super) fn register(reg: &mut MethodRegistry) {
                 }
 
                 if let Some(pid) = ctx.params.get("project_id").and_then(|v| v.as_str()) {
-                    let _ = ctx
-                        .state
+                    ctx.state
                         .services
                         .session
                         .patch(serde_json::json!({ "key": key, "project_id": pid }))
-                        .await;
+                        .await
+                        .map_err(ErrorShape::from)?;
 
                     // Auto-create worktree if project has auto_worktree enabled.
                     if let Ok(proj_val) = ctx

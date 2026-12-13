@@ -60,11 +60,13 @@ from there.
 
 ## Building & Development
 
-The desktop app lives in `apps/desktop`, a separate Cargo workspace (using the
-toolchain pinned in `apps/desktop/rust-toolchain.toml`):
+The desktop app lives in `apps/desktop`, a separate Cargo workspace pinned to
+Rust 1.100.1 like Moonframe and Sheprd. The gateway and formatting tools
+use the repository's nightly toolchain.
 
 ```bash
 # Run with live-reloading Luau mods from apps/desktop/app/
+# All-in-One also builds the web assets and stages the daemon beside the client.
 just desktop-run                  # All-in-One mode
 just desktop-remote-run           # Remote Assistant mode
 
@@ -136,15 +138,57 @@ in All-in-One mode, reading `moltis.toml` and honouring `MOLTIS_CONFIG_DIR`).
 
 On a fresh All-in-One installation, choose **Use this Mac** (**Use this
 computer** on other platforms). Moltis starts the local service in the
-background. Closing the app leaves the service running. To stop it, use
-**Servers → Stop Daemon** or `moltis service stop`.
+background with the bundled executable. No separate CLI installation is needed.
+
+On macOS, the welcome screen opens in a compact window. Continuing to the
+numbered setup steps or chat restores the previous window size.
+
+The numbered setup screens follow the web wizard. Security appears when
+sign-in needs attention, Import when Moltis finds a supported installation,
+and Voice when the gateway supports it. Import copies only the categories you
+select when you click **Import selected**.
+
+Choose an AI provider or local model, review skills and remote access, and
+connect any messaging channels you want. In **Identity**, enter both names
+and customize the assistant’s emoji and personality. Click a row in **Summary**
+to edit that choice, then return directly to the review.
+
+Choose **Start chatting**, or **Finish setup** if you skipped the provider.
+You can add one later in Settings. Desktop and the web app share the same
+profile and setup status. Closing the window before finishing leaves setup
+available on the next launch. Changes already saved to the gateway, including
+imports and skill switches, take effect immediately.
+
+If you already completed setup in classic Moltis, Desktop opens your existing
+profile. To start fresh without resetting it, open **Server → Servers &
+Connection…** (⇧⌘S) and choose **Set up a new assistant**. Once created,
+the separate profile appears in the server list as **Moltis Desktop**.
+
+If the local installation requires sign-in, All-in-One on macOS offers two choices.
+
+- **Set up a new assistant** starts the bundled gateway on a separate loopback
+  port and opens native onboarding. No existing Moltis password is needed.
+  The new assistant keeps its settings, chats and credentials in
+  `~/.moltis/desktop-instance/` by default. The original installation stays intact.
+- **Use existing Moltis** lets you sign in to access your existing chats and
+  settings. Desktop stores an API key in the system keychain.
+
+Desktop remembers your selection. Switch between **This computer** and
+**Moltis Desktop** in **Servers**. Closing the app leaves the service running.
+Use **Servers → Stop Daemon** for the selected local server. The separate
+desktop service starts again when Desktop reconnects after you log in to macOS.
 
 If startup is interrupted, reopen the app. If a connection error appears,
 choose **Retry** to check for a running service. If the service is still
 offline, choose **Use this Mac** to start it again.
 
+Desktop and its setup wizard follow your system appearance by default.
+Choose **System**, **Light**, or **Dark** under **Settings → General → Appearance**.
+**View → Toggle Dark Mode** (⌘⇧L) sets a fixed appearance. Choose
+**View → Appearance → System** to follow macOS again.
+
 When the local service has no models, choose **Set up a model** in chat to
-open **Settings → LLMs & Models**. Configure a provider or a local model and
+open **Settings → AI Providers**. Configure a provider or a local model and
 return to chat. Saving a provider refreshes the model picker automatically.
 The key field clears on submission, cancellation or a server change. If a
 save fails, re-enter the key before trying again.
@@ -396,9 +440,74 @@ refresh to check the connection status.
 
 ## Desktop windows
 
-The main window shows the session list on the left and the selected conversation beside it. Use **New Chat**, filter recent sessions, or press Enter in the search field to search message history.
+Choose **New chat** (⌘N) to start a conversation. Use the arrows above the
+Moltis menu to revisit chats, or open the menu to switch servers. Search
+(⌘F) filters titles and previews as you type. Press Enter to search message
+history. The filter beside Search shows unread or running chats.
+
+**Activity** shows running conversations, approvals, and pending channel
+requests reported by the gateway. Click its heading to collapse it. Right-click
+a chat or use its **…** menu to pin, rename, move, or archive it. The gateway saves
+pins and project membership for all clients using that installation. The
+desktop app imports its existing local pins when it connects to an upgraded
+gateway. Folder expansion stays local. Use **More → Archived chats** to restore
+a conversation.
+
+Choose **+** beside **Projects** and enter a name to group chats. A directory
+is optional. Without one, project instructions still apply, but Moltis loads no
+repository context, runs no worktree hooks and does no project code indexing.
+Deleting a project keeps its chats and pins. Use the chat header on the web,
+the chat context menu on iOS or macOS, or **⋯** on Android to organize chats.
+Restricted relay connections can see pins on eligible chats. They cannot edit
+organization or access project-bound chats.
+
+For API clients, `projects.upsert` accepts `{"label":"Travel"}` and returns an
+ID. Send `sessions.organize` with a chat `key` and `pinned`, `projectId`, or
+both. Set `projectId` to `null` to remove membership. This method requires
+operator write access. The chat list and session events include both fields.
 
 Open **Settings** at the bottom of the session list or press **⌘,**. Workspace management, integrations, servers, and diagnostics share this window. Closing it returns you to your conversation. **⌘6** opens Terminal in its own window.
+
+## Interactive replies
+
+Open **⌘K → Enter Demo Mode → Morning Engineering Digest** to try an
+interactive answer offline. Choose **Open card**, switch channels, then use
+**Add to draft** to review a selection in the composer. Suggested follow-ups
+also replace the draft. You decide whether to send it. The copy control
+copies the original Markdown, including any component source.
+
+Desktop advertises `richReplies: true` on each `chat.send` request. The
+daemon includes formatting instructions for that turn without modifying the
+user's text. Older daemons can still display replies written in this format.
+Only completed assistant answers gain controls. A code example inside a
+Markdown fence stays code.
+
+````text
+:::progress Delivery
+percent: 67
+step: Two of three messages delivered
+:::
+
+::button[Read the docs](https://docs.moltis.org)
+::next Check the remaining delivery
+````
+
+Action buttons accept HTTP(S) links and an optional UTC expiry such as
+`{expires=2030-01-01T00:00:00Z}`. Both `::button` and `:::button` work.
+Use `:::modal` or `:::urgent` with a `choices: A | B` line for inline choices.
+The reader also supports `:::progress`, `:::diff`, `:::runbook`, `:::spotlight`,
+`:::slam`, `:::gentle`, `:::loud`, and `:::ink`. Close each block with `:::`.
+
+A `sheprd-luau` fence can return a `sheprd.mod` with `init`, `update` and
+`view`. Use `require("@sheprd/ui")` for cards, charts, tables, fields and
+buttons. **Open card** runs the module in Sheprd's in-memory Luau sandbox.
+Each card has a 2 MiB memory budget, a per-call execution limit and up to
+400 UI elements. Moonframe draws the validated controls. The module has no
+access to host topics, network, filesystem, shell or Moltis commands.
+Desktop retains the 16 most recently used cards in memory.
+A `sheprd.send(summary, data)` result is offered for
+review. Never enter credentials into an assistant-generated card. Use
+Settings for sign-in and provider keys.
 
 ## Full Workspace Parity
 
@@ -410,6 +519,9 @@ Moltis Desktop includes native views for the entire Moltis Web surface:
   switching, fork, compact, share links, context window meter, model picker,
   Slide-in **Session Inspector** (raw prompt & full context), and cross-page
   **Command Approval** banners with macOS Dock badge & Menu Bar status item.
+  When multiple agents are available, switch agents next to the model picker
+  below your draft while the chat is idle. Type `/` for commands or use
+  Shift+Enter to add a line.
   Choose **Review in Chat** to see the complete command in its session before approving it.
 - **Workspace**:
   - **Agents (`⌘2`)**: Persona CRUD, workspace file editor (`SOUL.md`,
@@ -427,7 +539,7 @@ Moltis Desktop includes native views for the entire Moltis Web surface:
     WhatsApp, Signal, MS Teams, and Nostr, plus an Advanced JSON escape hatch,
     and Senders / OTP allowlist approval (settings stored in
     `data_dir()/moltis.db`).
-  - **LLMs & Models (`⌘9`)**: Provider API keys, OAuth flows, custom
+  - **AI Providers (`⌘9`)**: Provider API keys, OAuth flows, custom
     OpenAI-compatible providers, filterable model catalog with test/toggle and
     auto-detect, plus local `llama.cpp` models & Hugging Face search.
   - **Crons (`⌘8`)**, **Connectors**, **Webhooks**, and **Hooks**: Full CRUD,
@@ -449,7 +561,7 @@ Moltis Desktop includes native views for the entire Moltis Web surface:
 | `⌘K` | Open global **Command Palette** (jump to any page, recent session, or action) |
 | `⌘N` | New chat session |
 | `⌘B` | Toggle sidebar |
-| `⌘1` – `⌘9` | Open Chat, Agents, Projects, Skills, MCP, Terminal, Channels, Crons, or LLMs |
+| `⌘1` – `⌘9` | Open Chat, Agents, Projects, Skills, MCP, Terminal, Channels, Crons, or AI Providers |
 | `⌘,` | Open Settings |
 | `⌘⇧S` | Open Servers & Connection |
 

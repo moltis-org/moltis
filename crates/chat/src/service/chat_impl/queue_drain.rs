@@ -373,10 +373,6 @@ mod tests {
             None
         }
 
-        async fn active_project_id(&self, _conn_id: &str) -> Option<String> {
-            None
-        }
-
         fn hostname(&self) -> &str {
             "test"
         }

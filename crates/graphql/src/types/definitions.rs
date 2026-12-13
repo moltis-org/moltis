@@ -104,6 +104,7 @@ pub struct SessionEntry {
     pub project_id: Option<String>,
     #[serde(default)]
     pub archived: Option<bool>,
+    pub pinned: Option<bool>,
     #[serde(default)]
     pub worktree_branch: Option<String>,
     #[serde(default)]

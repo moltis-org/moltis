@@ -411,8 +411,15 @@ ui-e2e-headed:
 packages-all: deb-all rpm-all arch-pkg-all
 
 # Build the native Moonframe desktop app (All-in-One mode, apps/desktop).
-desktop-build:
-    cd apps/desktop && cargo build
+desktop-build: build-web-assets
+    MOLTIS_BUILD_FEATURES=portable,embedded-assets ./scripts/cargo-build-moltis.sh --locked
+    cd apps/desktop && cargo build --locked
+    # A shared target directory already contains both binaries. Otherwise
+    # replace the staged daemon atomically so a running service keeps its inode.
+    if [ -z "${CARGO_TARGET_DIR:-}" ]; then \
+        cp target/debug/moltis apps/desktop/target/debug/moltis.new && \
+        mv apps/desktop/target/debug/moltis.new apps/desktop/target/debug/moltis; \
+    fi
 
 # Build the lightweight Remote Assistant desktop app (no local daemon).
 desktop-remote-build:
@@ -420,7 +427,8 @@ desktop-remote-build:
 
 # Run the desktop app's Rust tests (both All-in-One and Remote Assistant).
 desktop-test:
-    cd apps/desktop && cargo test -p moltis-desktop-cloud
+    cd apps/desktop && cargo test -p moltis-desktop-cloud -p moltis-desktop-chat
+    cd apps/desktop && cargo test --test navigation rich_reply
     cd apps/desktop && cargo test --bin moltis-desktop
     cd apps/desktop && cargo test --no-default-features --features remote --bin moltis-desktop
 
@@ -431,12 +439,12 @@ desktop-check:
 
 # Lint the desktop app (All-in-One and Remote Assistant feature combinations).
 desktop-lint:
-    cd apps/desktop && cargo clippy --bins --tests -- -D warnings -A deprecated
+    cd apps/desktop && cargo clippy --workspace --bins --tests -- -D warnings -A deprecated
     cd apps/desktop && cargo clippy --bins --tests --no-default-features --features remote -- -D warnings -A deprecated
 
 # Run the desktop app in All-in-One mode (live-reloads apps/desktop/app/).
-desktop-run:
-    cd apps/desktop && cargo run
+desktop-run: desktop-build
+    cd apps/desktop && cargo run --locked
 
 # Run the desktop app directly in interactive Demo Mode (no moltis daemon needed).
 desktop-demo:

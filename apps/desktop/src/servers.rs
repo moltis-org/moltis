@@ -101,6 +101,15 @@ impl SshRequest {
 
 /// Id of the daemon configured on this machine (never saved to disk).
 pub const LOCAL_ID: &str = "local";
+pub const DESKTOP_ID: &str = "desktop-local";
+
+pub fn desktop_dir() -> PathBuf {
+    moltis_config::data_dir().join("desktop-instance")
+}
+
+pub fn builtin(id: &str) -> bool {
+    matches!(id, LOCAL_ID | DESKTOP_ID)
+}
 
 /// How a daemon is reached.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,13 +143,47 @@ impl ServerProfile {
         Self::local_for(&config, &moltis_config::config_dir()?).ok()
     }
 
+    #[cfg(feature = "local-daemon")]
+    pub fn discover(id: &str) -> Option<Self> {
+        match id {
+            LOCAL_ID => Self::local(),
+            #[cfg(target_os = "macos")]
+            DESKTOP_ID => Self::desktop_in(&desktop_dir()),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(feature = "local-daemon", target_os = "macos"))]
+    fn desktop_in(dir: &Path) -> Option<Self> {
+        let path = dir.join("moltis.toml");
+        let mut config = if path.try_exists().ok()? {
+            moltis_config::loader::load_config(&path).ok()?
+        } else {
+            moltis_config::MoltisConfig::default()
+        };
+        // The separate launch agent always binds to loopback.
+        config.server.bind = "127.0.0.1".into();
+        let mut profile = Self::local_for(&config, dir).ok()?;
+        profile.id = DESKTOP_ID.into();
+        profile.name = "Moltis Desktop".into();
+        Some(profile)
+    }
+
+    pub fn onboarding_marker(&self) -> PathBuf {
+        if self.id == DESKTOP_ID {
+            desktop_dir().join(".onboarded")
+        } else {
+            moltis_config::onboarded_sentinel_path()
+        }
+    }
+
     /// The local profile read again when its endpoint (port, scheme, host, or
     /// TLS CA) has changed since this copy was made. On a clean install the
     /// profile is read before the daemon's first launch writes `moltis.toml`
     /// (with a generated port) and `certs/ca.pem`.
     #[cfg(feature = "local-daemon")]
     pub fn reloaded_local(&self) -> Option<Self> {
-        self.reloaded(Self::local())
+        self.reloaded(Self::discover(&self.id))
     }
 
     #[cfg(feature = "local-daemon")]
@@ -185,7 +228,7 @@ impl ServerProfile {
     #[must_use]
     pub fn is_local(&self) -> bool {
         // A forward terminates on loopback, but its service belongs to the remote host.
-        self.id == LOCAL_ID && matches!(self.kind, ServerKind::Direct { .. })
+        builtin(&self.id) && matches!(self.kind, ServerKind::Direct { .. })
     }
 
     /// Keychain entry holding this server's API key.
@@ -296,7 +339,7 @@ impl<'a> RegistryLock<'a> {
         anyhow::ensure!(
             file.servers
                 .iter()
-                .all(|p| p.id != LOCAL_ID && !p.id.is_empty() && ids.insert(&p.id)),
+                .all(|p| !builtin(&p.id) && !p.id.is_empty() && ids.insert(&p.id)),
             UNREADABLE
         );
         Ok(file)
@@ -342,7 +385,7 @@ impl ServerStore {
             .unwrap_or_default();
         // Only discovery can supply the local profile. Its ID is valid as a
         // last-used selection, never as an entry in the saved server list.
-        file.servers.retain(|profile| profile.id != LOCAL_ID);
+        file.servers.retain(|profile| !builtin(&profile.id));
         Self { path, file }
     }
 
@@ -447,7 +490,7 @@ impl ServerStore {
         let previous = self.file.last_used.clone();
         self.mutate(|file| {
             anyhow::ensure!(
-                profile.id != LOCAL_ID
+                !builtin(&profile.id)
                     && !profile.id.is_empty()
                     && file.last_used == previous
                     && !file.servers.iter().any(|p| p.id == profile.id),
@@ -467,7 +510,7 @@ impl ServerStore {
                 file.last_used == previous || file.last_used.as_deref() == Some(id),
                 CHANGED
             );
-            if id != LOCAL_ID {
+            if !builtin(id) {
                 anyhow::ensure!(expected.is_some_and(|p| file.servers.contains(&p)), CHANGED);
             }
             file.last_used = Some(id.to_owned());
@@ -517,7 +560,7 @@ impl ServerStore {
     }
 }
 
-fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
+pub(crate) fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -556,6 +599,39 @@ mod tests {
 
     fn endpoint(url: &str) -> Endpoint {
         Endpoint::parse(url, TlsTrust::System).unwrap()
+    }
+
+    #[cfg(feature = "local-daemon")]
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn native_onboarding_separate_profile_uses_its_own_settings() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let initial = ServerProfile::desktop_in(dir.path()).unwrap();
+        assert!(initial.is_unconfigured_local());
+        assert_ne!(
+            initial.onboarding_marker(),
+            moltis_config::onboarded_sentinel_path()
+        );
+        assert_ne!(
+            initial.keychain_url(),
+            format!("moltis-desktop://{LOCAL_ID}")
+        );
+        std::fs::write(
+            dir.path().join("moltis.toml"),
+            "[server]\nport = 50123\nbind = '192.0.2.1'\n[tls]\nloopback_http = true\n",
+        )?;
+        let profile = initial
+            .reloaded(ServerProfile::desktop_in(dir.path()))
+            .unwrap();
+        assert_eq!(profile.address(), "http://localhost:50123");
+        let path = dir.path().join("servers.json");
+        let mut store = ServerStore::load(Some(path.clone()));
+        assert!(store.add_and_select(&profile).is_err());
+        store.select(DESKTOP_ID)?;
+        let reloaded = ServerStore::load(Some(path));
+        assert_eq!(reloaded.last_used(), Some(DESKTOP_ID));
+        assert!(reloaded.servers().is_empty());
+        Ok(())
     }
 
     #[cfg(feature = "local-daemon")]

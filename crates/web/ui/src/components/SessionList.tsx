@@ -334,12 +334,13 @@ export function SessionList(): VNode {
 	const keyMap: KeyMap = {};
 	filtered.forEach((s) => {
 		keyMap[s.key] = s;
-		if (s.parentSessionKey) {
+		if (s.parentSessionKey && !s.pinned) {
 			if (!childrenMap[s.parentSessionKey]) childrenMap[s.parentSessionKey] = [];
 			childrenMap[s.parentSessionKey].push(s);
 		}
 	});
-	const roots = filtered.filter((s) => !(s.parentSessionKey && keyMap[s.parentSessionKey]));
+	const roots = filtered.filter((s) => !(s.pinned || (s.parentSessionKey && keyMap[s.parentSessionKey])));
+	const pins = filtered.filter((s) => s.pinned);
 
 	function renderTree(session: Session, depth: number): VNode {
 		const children = childrenMap[session.key] || [];
@@ -359,5 +360,16 @@ export function SessionList(): VNode {
 		);
 	}
 
-	return <div ref={spinnersRef}>{roots.map((s) => renderTree(s, 0))}</div>;
+	return (
+		<div ref={spinnersRef}>
+			{pins.length > 0 && (
+				<>
+					<h3 className="px-3 pt-2 text-xs font-medium text-[var(--muted)]">Pinned</h3>
+					{pins.map((s) => renderTree(s, 0))}
+					{roots.length > 0 && <h3 className="px-3 pt-2 text-xs font-medium text-[var(--muted)]">Recent</h3>}
+				</>
+			)}
+			{roots.map((s) => renderTree(s, 0))}
+		</div>
+	);
 }

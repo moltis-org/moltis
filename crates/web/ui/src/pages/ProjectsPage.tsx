@@ -12,11 +12,11 @@ import { routes } from "../routes";
 import * as S from "../state";
 import { projects as projectsSig } from "../stores/project-store";
 import type { ProjectInfo } from "../types";
-import { ConfirmDialog, requestConfirm } from "../ui";
+import { ConfirmDialog, requestConfirm, showToast } from "../ui";
 
 interface Project extends ProjectInfo {
 	label: string;
-	directory: string;
+	directory: string | null;
 	system_prompt?: string | null;
 	setup_command?: string | null;
 	teardown_command?: string | null;
@@ -152,7 +152,7 @@ function ProjectEditForm(props: ProjectEditFormProps): VNode {
 	function onSave(): void {
 		const updated: Project = JSON.parse(JSON.stringify(p));
 		updated.label = labelRef.current?.value.trim() || p.label;
-		updated.directory = dirRef.current?.value.trim() || p.directory;
+		updated.directory = dirRef.current?.value.trim() || null;
 		updated.system_prompt = promptRef.current?.value.trim() || null;
 		updated.setup_command = setupRef.current?.value.trim() || null;
 		updated.teardown_command = teardownRef.current?.value.trim() || null;
@@ -161,7 +161,11 @@ function ProjectEditForm(props: ProjectEditFormProps): VNode {
 		updated.code_index_enabled = indexRef.current?.checked;
 		updated.sandbox_image = imageRef.current?.value.trim() || null;
 		updated.updated_at = Date.now();
-		sendRpc("projects.upsert", updated).then(() => {
+		sendRpc("projects.upsert", updated).then((result) => {
+			if (!result?.ok) {
+				showToast("Could not save project", "error");
+				return;
+			}
 			editingProject.value = null;
 			fetchProjects();
 		});
@@ -192,7 +196,13 @@ function ProjectEditForm(props: ProjectEditFormProps): VNode {
 	return (
 		<div className="project-edit-form">
 			{field(t("projects:editForm.label"), labelRef, p.label, t("projects:editForm.labelPlaceholder"))}
-			{field(t("projects:editForm.directory"), dirRef, p.directory, t("projects:editForm.directoryPlaceholder"), true)}
+			{field(
+				t("projects:editForm.directory"),
+				dirRef,
+				p.directory ?? "",
+				t("projects:editForm.directoryPlaceholder"),
+				true,
+			)}
 			<div className="project-edit-group">
 				<div className="text-xs text-[var(--muted)] project-edit-label">{t("projects:editForm.systemPrompt")}</div>
 				<textarea
@@ -304,7 +314,7 @@ function ProjectCard(props: ProjectCardProps): VNode {
 						marginTop: "2px",
 					}}
 				>
-					{p.directory}
+					{p.directory || "Chats only"}
 				</div>
 				{p.system_prompt && (
 					<div style={{ fontSize: ".7rem", color: "var(--muted)", marginTop: "2px", fontStyle: "italic" }}>
@@ -337,6 +347,18 @@ function ProjectCard(props: ProjectCardProps): VNode {
 }
 
 function ProjectsPageComponent(): VNode {
+	const nameRef = useRef<HTMLInputElement>(null);
+	async function createGroup(): Promise<void> {
+		const label = nameRef.current?.value.trim();
+		if (!label) return;
+		const result = await sendRpc("projects.upsert", { label });
+		if (!result?.ok) {
+			showToast("Could not create project", "error");
+			return;
+		}
+		if (nameRef.current) nameRef.current.value = "";
+		fetchProjects();
+	}
 	useEffect(() => {
 		sendRpc("projects.list", {}).then((res) => {
 			if (res?.ok) S.setProjects((res.payload as Project[]) || []);
@@ -422,13 +444,12 @@ function ProjectsPageComponent(): VNode {
 				</button>
 			</div>
 			<p className="text-xs text-[var(--muted)] max-w-form">
-				Clear All only removes repository entries from Moltis, it does not delete anything from disk.
+				Clear All only removes project entries from Moltis, it does not delete anything from disk.
 			</p>
 			<p className="text-sm text-[var(--muted)]" style={{ maxWidth: "600px", margin: 0 }}>
-				Projects bind sessions to a codebase directory. When a session is linked to a project, context files (CLAUDE.md,
-				AGENTS.md, .cursorrules, and rule directories) are loaded automatically, scanned for risky prompt-injection
-				patterns, and injected into the system prompt. Enable auto-worktree to give each session its own git branch for
-				isolated work.
+				Group chats under a project name. With an optional directory, context files (CLAUDE.md, AGENTS.md, .cursorrules,
+				and rule directories) are loaded automatically, scanned for risky prompt-injection patterns, and injected into
+				the system prompt. Enable auto-worktree to give each session its own git branch for isolated work.
 			</p>
 			<p className="text-sm text-[var(--muted)]" style={{ maxWidth: "600px", margin: 0 }}>
 				<strong className="text-[var(--text)]">Auto-detect</strong> scans common directories under your home folder (
@@ -439,13 +460,31 @@ function ProjectsPageComponent(): VNode {
 				worktrees (<code className="font-mono text-xs">~/.superset/worktrees</code>) for git repositories and adds them
 				as projects.
 			</p>
+			<form
+				className="flex gap-2 max-w-form"
+				onSubmit={(event) => {
+					event.preventDefault();
+					void createGroup();
+				}}
+			>
+				<input
+					required
+					ref={nameRef}
+					aria-label="Project name"
+					className="provider-key-input flex-1"
+					placeholder="Project name"
+				/>
+				<button type="submit" className="provider-btn">
+					Create project
+				</button>
+			</form>
 			<div className="project-form-row">
 				<PathInput onAdd={onAdd} />
 			</div>
 			<div style={{ maxWidth: "600px", marginTop: "8px" }}>
 				{list.length === 0 && (
 					<div className="text-sm text-[var(--muted)]" style={{ padding: "12px 0" }}>
-						No projects configured. Add a directory above or use auto-detect.
+						Create a project by name or add a directory.
 					</div>
 				)}
 				{list.map((p) =>

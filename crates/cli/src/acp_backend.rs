@@ -158,7 +158,9 @@ impl MoltisBackend {
         let listed = self.state.services.project.list().await?;
         let projects = serde_json::from_value::<Vec<moltis_projects::Project>>(listed)?;
         let existing = projects.iter().find(|project| {
-            std::fs::canonicalize(&project.directory).is_ok_and(|directory| directory == cwd)
+            project.directory.as_ref().is_some_and(|dir| {
+                std::fs::canonicalize(dir).is_ok_and(|directory| directory == cwd)
+            })
         });
         let project_id = if let Some(project) = existing {
             project.id.clone()

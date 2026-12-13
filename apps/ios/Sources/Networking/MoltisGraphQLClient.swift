@@ -9,6 +9,7 @@ actor MoltisGraphQLClient {
     private let logger = Logger(subsystem: "org.moltis.ios", category: "graphql")
     private var server: ServerConnection?
     private var apolloClient: ApolloClient?
+    private var legacySessions = false
 
     func clear() {
         apolloClient = nil
@@ -17,6 +18,7 @@ actor MoltisGraphQLClient {
 
     func configure(server: ServerConnection, httpClient: URLSession) {
         self.server = server
+        legacySessions = false
 
         guard let apiKey = server.apiKey else {
             apolloClient = nil
@@ -128,14 +130,41 @@ actor MoltisGraphQLClient {
     // MARK: - Standard queries
 
     func fetchSessions() async throws -> [GQLSession] {
-        let data = try await execute(MoltisAPI.FetchSessionsQuery(), operationName: "FetchSessions")
+        if !legacySessions {
+            let current = server?.id
+            do {
+                let data = try await execute(MoltisAPI.FetchSessionsQuery(), operationName: "FetchSessions")
+                return data.sessions.list.map {
+                    mapSession($0.fragments.sessionFields, pinned: $0.pinned, projectId: $0.projectId)
+                }
+            } catch AuthError.serverError(_, let message)
+                where current == server?.id && missingOrganizationFields(message) {
+                legacySessions = true
+            }
+        }
+        let data = try await execute(MoltisAPI.FetchLegacySessionsQuery(), operationName: "FetchLegacySessions")
         return data.sessions.list.map { mapSession($0.fragments.sessionFields) }
     }
 
     func searchSessions(query searchQuery: String) async throws -> [GQLSession] {
+        if !legacySessions {
+            let current = server?.id
+            do {
+                let data = try await execute(
+                    MoltisAPI.SearchSessionsQuery(query: searchQuery),
+                    operationName: "SearchSessions"
+                )
+                return data.sessions.search.map {
+                    mapSession($0.fragments.sessionFields, pinned: $0.pinned, projectId: $0.projectId)
+                }
+            } catch AuthError.serverError(_, let message)
+                where current == server?.id && missingOrganizationFields(message) {
+                legacySessions = true
+            }
+        }
         let data = try await execute(
-            MoltisAPI.SearchSessionsQuery(query: searchQuery),
-            operationName: "SearchSessions"
+            MoltisAPI.SearchLegacySessionsQuery(query: searchQuery),
+            operationName: "SearchLegacySessions"
         )
         return data.sessions.search.map { mapSession($0.fragments.sessionFields) }
     }
@@ -152,7 +181,14 @@ actor MoltisGraphQLClient {
         }
     }
 
-    private func mapSession(_ entry: MoltisAPI.SessionFields) -> GQLSession {
+    private func missingOrganizationFields(_ message: String) -> Bool {
+        message.contains("SessionEntry") && message.contains("field")
+            && (message.contains("pinned") || message.contains("projectId"))
+    }
+
+    private func mapSession(
+        _ entry: MoltisAPI.SessionFields, pinned: Bool? = nil, projectId: String? = nil
+    ) -> GQLSession {
         let key = entry.key ?? ""
         return GQLSession(
             id: entry.id ?? key,
@@ -164,7 +200,9 @@ actor MoltisGraphQLClient {
             updatedAt: entry.updatedAt,
             messageCount: entry.messageCount,
             lastSeenMessageCount: entry.lastSeenMessageCount,
-            archived: entry.archived
+            archived: entry.archived,
+            pinned: pinned,
+            projectId: projectId
         )
     }
 
@@ -211,6 +249,8 @@ struct GQLSession: Decodable, Identifiable, Equatable {
     let messageCount: Int?
     let lastSeenMessageCount: Int?
     let archived: Bool?
+    var pinned: Bool?
+    var projectId: String?
 }
 
 struct GQLModel: Decodable, Identifiable, Equatable {

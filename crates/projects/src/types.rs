@@ -2,12 +2,14 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// A project represents a codebase directory that moltis can work with.
+/// A named group of chats, optionally linked to a working directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
+    #[serde(default)]
     pub id: String,
     pub label: String,
-    pub directory: PathBuf,
+    #[serde(default)]
+    pub directory: Option<PathBuf>,
     #[serde(default)]
     pub system_prompt: Option<String>,
     #[serde(default)]
@@ -24,7 +26,9 @@ pub struct Project {
     pub detected: bool,
     #[serde(default = "default_true")]
     pub code_index_enabled: bool,
+    #[serde(default)]
     pub created_at: u64,
+    #[serde(default)]
     pub updated_at: u64,
 }
 
@@ -89,11 +93,11 @@ pub struct ProjectContext {
 impl ProjectContext {
     /// Build the combined context string suitable for system prompt injection.
     pub fn to_prompt_section(&self) -> String {
-        let mut out = format!(
-            "# Project: {}\nDirectory: {}\n\n",
-            self.project.label,
-            self.project.directory.display()
-        );
+        let mut out = format!("# Project: {}\n", self.project.label);
+        if let Some(directory) = &self.project.directory {
+            out.push_str(&format!("Directory: {}\n", directory.display()));
+        }
+        out.push('\n');
         if let Some(ref wt_dir) = self.worktree_dir {
             out.push_str(&format!(
                 "Working directory (worktree): {}\n\n",
@@ -142,7 +146,7 @@ mod tests {
         Project {
             id: "test".into(),
             label: "Test Project".into(),
-            directory: PathBuf::from("/projects/test"),
+            directory: Some(PathBuf::from("/projects/test")),
             system_prompt: None,
             auto_worktree: false,
             setup_command: None,
@@ -154,6 +158,22 @@ mod tests {
             created_at: 0,
             updated_at: 0,
         }
+    }
+
+    #[test]
+    fn name_only_project_keeps_instructions_without_a_directory() {
+        let mut project = test_project();
+        project.directory = None;
+        project.system_prompt = Some("Check dates".into());
+        let prompt = ProjectContext {
+            project,
+            context_files: Vec::new(),
+            worktree_dir: None,
+        }
+        .to_prompt_section();
+        assert!(prompt.contains("Test Project"));
+        assert!(prompt.contains("Check dates"));
+        assert!(!prompt.contains("Directory:"));
     }
 
     #[test]
