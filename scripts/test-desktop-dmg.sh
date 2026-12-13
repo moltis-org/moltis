@@ -2,6 +2,20 @@
 # Exercise hdiutil, filesystem metadata and nested code signatures on macOS.
 set -euo pipefail
 scripts="$(cd "$(dirname "$0")" && pwd)"
+
+# Finder uses the image resolution for layout. Losing the DPI metadata puts
+# the arrow out of alignment even when the pixel count is right.
+sips -g pixelWidth -g pixelHeight -g dpiWidth -g dpiHeight \
+  "$scripts/../apps/desktop/installer/background.png" | awk '
+  { values[$1] = $2 }
+  END {
+    if (values["pixelWidth:"] != 1280 || values["pixelHeight:"] != 800 ||
+        values["dpiWidth:"] != 144 || values["dpiHeight:"] != 144) {
+      print "Expected a 1280 x 800 background at 144 dpi for the 640 x 400 Finder window" > "/dev/stderr"
+      exit 1
+    }
+  }'
+
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 app="$work/Moltis Desktop.app"
