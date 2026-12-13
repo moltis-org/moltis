@@ -17,6 +17,8 @@ use {
     tracing::{debug, warn},
 };
 
+use crate::config::DEFAULT_TENANT;
+
 /// Bot Framework JWKS endpoint.
 const BOT_FRAMEWORK_JWKS_URL: &str = "https://login.botframework.com/v1/.well-known/keys";
 
@@ -61,6 +63,11 @@ impl BotFrameworkJwtValidator {
         }
     }
 
+    /// Return the configured single-tenant Azure AD tenant ID, if any.
+    pub fn tenant_id(&self) -> Option<&str> {
+        self.effective_tenant()
+    }
+
     /// Validate a JWT from the `Authorization: Bearer <token>` header.
     ///
     /// Returns `true` if the token is valid (signature, audience, issuer,
@@ -103,17 +110,26 @@ impl BotFrameworkJwtValidator {
                 kid,
                 BOT_FRAMEWORK_JWKS_URL,
                 &self.bot_framework_jwks,
-                BOT_FRAMEWORK_ISSUER,
+                &[BOT_FRAMEWORK_ISSUER],
             )
             .await
         {
             return result;
         }
 
-        // Try Entra issuer.
-        let entra_issuer = self.entra_issuer();
+        // Try Entra issuer (tenant-specific JWKS when configured, accepting
+        // both v1 and v2 Entra token issuers).
+        let entra_jwks_url = self.entra_jwks_url();
+        let entra_issuers = self.entra_issuers();
+        let entra_issuer_refs: Vec<&str> = entra_issuers.iter().map(String::as_str).collect();
         if let Some(result) = self
-            .try_validate_with_jwks(token, kid, ENTRA_JWKS_URL, &self.entra_jwks, &entra_issuer)
+            .try_validate_with_jwks(
+                token,
+                kid,
+                &entra_jwks_url,
+                &self.entra_jwks,
+                &entra_issuer_refs,
+            )
             .await
         {
             return result;
@@ -129,7 +145,7 @@ impl BotFrameworkJwtValidator {
         kid: &str,
         jwks_url: &str,
         cache: &Arc<tokio::sync::RwLock<Option<CachedJwks>>>,
-        expected_issuer: &str,
+        expected_issuers: &[&str],
     ) -> Option<bool> {
         let jwks = self.get_or_fetch_jwks(jwks_url, cache).await?;
 
@@ -150,14 +166,13 @@ impl BotFrameworkJwtValidator {
 
         let mut validation = Validation::new(Algorithm::RS256);
         validation.set_audience(&[&self.app_id]);
-        validation.set_issuer(&[expected_issuer]);
-        // Also accept common Entra issuers.
+        validation.set_issuer(expected_issuers);
         validation.validate_exp = true;
 
         match jsonwebtoken::decode::<serde_json::Value>(token, &decoding_key, &validation) {
             Ok(_) => Some(true),
             Err(e) => {
-                debug!("Teams JWT: validation failed with issuer {expected_issuer}: {e}");
+                debug!("Teams JWT: validation failed with issuers {expected_issuers:?}: {e}");
                 Some(false)
             },
         }
@@ -221,13 +236,36 @@ impl BotFrameworkJwtValidator {
         Ok(jwks)
     }
 
-    fn entra_issuer(&self) -> String {
-        match self.tenant_id.as_deref() {
-            Some(tid) if !tid.is_empty() && tid != "botframework.com" => {
-                format!("https://sts.windows.net/{tid}/")
-            },
-            _ => "https://sts.windows.net/botframework.com/".to_string(),
+    fn effective_tenant(&self) -> Option<&str> {
+        self.tenant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|tid| !tid.is_empty() && !tid.eq_ignore_ascii_case(DEFAULT_TENANT))
+    }
+
+    fn entra_jwks_url(&self) -> String {
+        match self.effective_tenant() {
+            Some(tid) => format!(
+                "https://login.microsoftonline.com/{}/discovery/v2.0/keys",
+                urlencoding::encode(tid),
+            ),
+            None => ENTRA_JWKS_URL.to_string(),
         }
+    }
+
+    fn entra_issuer(&self) -> String {
+        match self.effective_tenant() {
+            Some(tid) => format!("https://sts.windows.net/{tid}/"),
+            None => format!("https://sts.windows.net/{DEFAULT_TENANT}/"),
+        }
+    }
+
+    fn entra_issuers(&self) -> Vec<String> {
+        let tid = self.effective_tenant().unwrap_or(DEFAULT_TENANT);
+        vec![
+            self.entra_issuer(),
+            format!("https://login.microsoftonline.com/{tid}/v2.0"),
+        ]
     }
 }
 
@@ -243,6 +281,15 @@ mod tests {
             reqwest::Client::new(),
         );
         assert_eq!(v.entra_issuer(), "https://sts.windows.net/my-tenant-id/");
+        let expected_issuers = vec![
+            "https://sts.windows.net/my-tenant-id/",
+            "https://login.microsoftonline.com/my-tenant-id/v2.0",
+        ];
+        assert_eq!(v.entra_issuers(), expected_issuers);
+        assert_eq!(
+            v.entra_jwks_url(),
+            "https://login.microsoftonline.com/my-tenant-id/discovery/v2.0/keys"
+        );
     }
 
     #[test]
@@ -252,6 +299,12 @@ mod tests {
             v.entra_issuer(),
             "https://sts.windows.net/botframework.com/"
         );
+        let expected_issuers = vec![
+            "https://sts.windows.net/botframework.com/",
+            "https://login.microsoftonline.com/botframework.com/v2.0",
+        ];
+        assert_eq!(v.entra_issuers(), expected_issuers);
+        assert_eq!(v.entra_jwks_url(), ENTRA_JWKS_URL);
     }
 
     #[test]
@@ -265,6 +318,7 @@ mod tests {
             v.entra_issuer(),
             "https://sts.windows.net/botframework.com/"
         );
+        assert_eq!(v.entra_jwks_url(), ENTRA_JWKS_URL);
     }
 
     #[tokio::test]
