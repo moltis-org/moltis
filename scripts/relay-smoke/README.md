@@ -4,6 +4,42 @@ Run from the Moltis checkout with Python 3.10+, Rust 1.99.0 and a GraphQL-enable
 
 To share a build across test clients, replace `--sheprd /path/to/sheprd` with `--built-probe /path/to/moltis-relay-proof`. Use only a trusted executable built from the same sources. The launcher skips Cargo and the checkout revision check in this mode. If a service fails during startup, the launcher reports the path to a private log. It can contain setup codes, so delete it after diagnosis.
 
+## Daemon-hosted pairing
+
+The experimental Unix transport uses the same pinned upstream crates and
+lockfile as the probe. The daemon only starts the sibling `moltis-relay`
+executable for a local administrator's pairing request or to restore a previous
+host identity. See [packaging](../../docs/src/desktop-app.md#building-with-sheprd-relay).
+Use a trusted binary directory. Only install the host built by `build_host.py`.
+Never install a test peer or proof executable as the host.
+
+Run the daemon integration test on macOS with Python 3.12+, Rust 1.99.0 and a
+portable gateway built from this checkout.
+
+```sh
+python3 -B scripts/relay-smoke/test_host.py target/debug/moltis --checkout "$SHEPRD_CHECKOUT"
+```
+
+The test starts a real loopback relay and a disposable gateway. It cancels the
+first QR, compares the second invitation's code with the tunnel transcript,
+rejects a stale approval, exchanges the device's permanent dial key and grant,
+then checks anonymous and admin denials, scoped GraphQL, restart recovery,
+the chat WebSocket, revocation and redial. No hosted traffic or model is needed.
+The test binary substitutes a loopback endpoint for the public endpoint in the
+invitation. Only the test coordinator handles the admin credential.
+
+Add `--hosted` to exercise the packaged daemon and its actual sibling
+`moltis-relay` through the San Francisco service. This sends encrypted test
+traffic with fresh keys and a temporary profile. The default stays on loopback.
+
+The client sends its compressed P-256 dial key inside the encrypted handshake
+before waiting for host approval. After confirmation the host sends its full
+identity and a length-prefixed JSON grant. The client echoes the 43-byte grant
+ID and waits for the same receipt before reconnecting. Each new encrypted
+stream carries HTTP with the granted operator bearer, including WebSocket
+upgrades. The dedicated listener accepts only this grant. It has no node or
+administrative endpoints.
+
 ## Pairing, reconnect and live revocation
 
 ```sh
@@ -23,7 +59,7 @@ The launcher above owns the listener, peer mapping and host identity across rest
 
 ### Daemon grant permissions
 
-Product enrollment remains blocked pending independent permission verification and the transport integration decision. The daemon tests activate temporary grants directly through the internal authority. The earlier launcher flows use ordinary API keys and do not demonstrate the daemon permission boundary.
+The lower-level daemon tests below activate temporary grants directly through the internal authority. The earlier launcher flows use ordinary API keys and do not demonstrate the daemon permission boundary.
 
 The router classifies an operator by its verified API key row and a node by its verified device token. An unrelated operator with identical scope names keeps the ordinary gateway policy. A relay node authenticates only for lifecycle checks. It cannot register commands, invoke methods or receive broadcasts.
 

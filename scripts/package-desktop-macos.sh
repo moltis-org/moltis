@@ -25,6 +25,7 @@
 #                           the guest agent scripts and ad hoc signing.
 #   DESKTOP_DAEMON=0        leave the daemon out (local mode only; the app then
 #                           needs `moltis` on PATH)
+#   DESKTOP_RELAY_BIN       optional trusted moltis-relay host for All-in-One
 #   DESKTOP_DAEMON_BIN      ship this moltis binary instead of building one
 #   DESKTOP_DAEMON_FEATURES daemon cargo features (default "portable"; release
 #                           CI adds "embedded-wasm" after building the WASM
@@ -141,6 +142,13 @@ cp "$work/moltis-desktop" "$APP/Contents/MacOS/moltis-desktop"
 if [[ -n "$daemon" ]]; then
   echo "==> Bundling daemon"
   cp "$daemon" "$APP/Contents/MacOS/moltis"
+  if [[ -n "${DESKTOP_RELAY_BIN:-}" ]]; then
+    relay="$APP/Contents/MacOS/moltis-relay"
+    install -m 755 "$DESKTOP_RELAY_BIN" "$relay"
+    for arch in $(lipo -archs "$APP/Contents/MacOS/moltis"); do
+      lipo "$relay" -verify_arch "$arch"
+    done
+  fi
 elif [[ "$MODE" == "remote" ]]; then
   echo "==> Remote Assistant build: no local daemon bundled"
 else
@@ -202,6 +210,9 @@ fi
 # Nested executables are signed before the bundle that seals them. The daemon
 # runs WASM tools through wasmtime, which needs executable memory under the
 # hardened runtime.
+if [[ -f "$APP/Contents/MacOS/moltis-relay" ]]; then
+  codesign "${sign_args[@]}" "$APP/Contents/MacOS/moltis-relay"
+fi
 if [[ -f "$APP/Contents/MacOS/moltis" ]]; then
   codesign "${sign_args[@]}" --entitlements "$DAEMON_ENTITLEMENTS" \
     "$APP/Contents/MacOS/moltis"

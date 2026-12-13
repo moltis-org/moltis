@@ -15,13 +15,20 @@ struct ServerConnection: Identifiable, Codable, Equatable {
         self.keychainKey = "apikey-\(id.uuidString)"
     }
 
+    var isRelay: Bool { keychainKey == RelayPair.key(id) }
+    var hasCredential: Bool { isRelay ? RelayPair.load(id: id) != nil : apiKey != nil }
+
     var apiKey: String? {
-        KeychainHelper.loadString(key: keychainKey)
+        if isRelay {
+            guard url.scheme == "http", url.host == "127.0.0.1", url.port != nil else { return nil }
+            return RelayPair.load(id: id)?.bearer
+        }
+        return KeychainHelper.loadString(key: keychainKey)
     }
 
     @discardableResult
     func saveApiKey(_ key: String) -> Bool {
-        KeychainHelper.save(key: keychainKey, string: key)
+        !isRelay && KeychainHelper.save(key: keychainKey, string: key)
     }
 
     func deleteApiKey() {

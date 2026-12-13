@@ -10,11 +10,40 @@ authentication is configured.
 
 | Provider | Access model | Best for |
 |----------|--------------|----------|
+| Sheprd Relay (experimental) | Encrypted, paired chat | A compatible device outside your tailnet |
 | Tailscale Serve | Private tailnet HTTPS | Personal devices and team tailnets |
 | Tailscale Funnel | Public HTTPS | Public callbacks through Tailscale |
 | NetBird | Private mesh access | Open source mesh VPN users |
 | ngrok | Public HTTPS | Demos, tests, and webhook callbacks |
 | Cloudflare Tunnel | Public HTTPS | Stable public hostnames managed by Cloudflare |
+
+## Sheprd Relay
+
+Relay is optional and independent of Tailscale. Leave Serve running for private
+browser access. Relay uses outbound WebSockets to `sfo3.relay.sheprd.org` and
+an end-to-end encrypted tunnel for one paired device. It provides no public URL
+for Teams or other webhooks. No relay connection starts until you request pairing
+or restart with an active device.
+
+Use a gateway with the [relay helper](desktop-app.md#building-with-sheprd-relay)
+and configure authentication first. Sign in as an administrator directly on the
+gateway computer using localhost. Forwarded connections cannot approve devices.
+
+1. In onboarding or **Settings → Remote Access**, choose **Sheprd Relay** and
+   **Pair a device**. Keep the QR private. It expires after two minutes.
+2. On iOS 26 or later, scan with Camera, open Moltis and tap **Pair with Mac**.
+   Approve on the Mac only if both devices show the same six digits. Otherwise cancel.
+3. The device gets access to eligible private chats. It cannot manage settings,
+   run tools or approve commands. Choose **Revoke device** to end access before
+   pairing another device.
+
+Moltis for iOS saves the device keys in Keychain and reopens the paired chat
+on launch. If pairing is interrupted after approval, revoke any listed device
+before trying again. Older iOS versions can use Tailscale for remote access.
+
+The daemon keeps its private host identity in `sheprd-relay.key` under the data
+directory, with owner-only permissions. Grants live in the gateway database.
+Keep the host awake. Closing Desktop leaves the background service running.
 
 ## Tailscale
 

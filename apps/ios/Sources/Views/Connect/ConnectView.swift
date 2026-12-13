@@ -42,7 +42,10 @@ struct ConnectView: View {
                     }
                 }
 
-                Section("Pairing invitation") {
+                Section("Sheprd Relay") {
+                    Text("Scan the QR code on your Mac with Camera, or paste its pairing link here.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                     PasteButton(payloadType: String.self) { values in
                         if let text = values.first { reviewInvitation(text) }
                     }
@@ -273,9 +276,9 @@ struct ConnectView: View {
             }
         }
     }
+}
 
-    // MARK: - Actions
-
+extension ConnectView {
     private func selectDiscovered(_ server: DiscoveredServer) {
         if let discoveredURL = server.url {
             serverURL = discoveredURL.absoluteString
@@ -303,11 +306,11 @@ struct ConnectView: View {
                 }
                 if graphQLEnabled == false {
                     showError(
-                        message: "GraphQL is disabled on this server. Enable it in Moltis (Settings > GraphQL), then check connection again."
+                        message: "Enable GraphQL in Moltis (Settings > GraphQL), then check the connection again."
                     )
                 } else if status.setupRequired || !status.setupComplete {
                     showError(
-                        message: "Server auth is not fully configured for remote access. On the Moltis host, complete authentication setup (password or passkey), then try again from iOS."
+                        message: "Set up a password or passkey on the Moltis host, then try again from iOS."
                     )
                 } else if status.authDisabled {
                     // No auth needed — connect directly with empty key

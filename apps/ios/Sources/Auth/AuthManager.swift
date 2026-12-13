@@ -274,7 +274,7 @@ final class AuthManager: ObservableObject {
         if let activeId = UserDefaults.standard.string(forKey: activeServerKey),
            let uuid = UUID(uuidString: activeId),
            let server = servers.first(where: { $0.id == uuid }),
-           server.apiKey != nil {
+           server.hasCredential {
             activeServer = server
         }
     }
@@ -411,7 +411,7 @@ final class AuthManager: ObservableObject {
 
     /// Switch to a different saved server.
     func switchServer(_ server: ServerConnection) {
-        guard server.apiKey != nil else { return }
+        guard server.hasCredential else { return }
         activeServer = server
         saveServers()
     }
@@ -450,7 +450,7 @@ final class AuthManager: ObservableObject {
         server.deleteApiKey()
         servers.removeAll { $0.id == server.id }
         if activeServer?.id == server.id {
-            activeServer = servers.first(where: { $0.apiKey != nil })
+            activeServer = servers.first(where: { $0.hasCredential })
         }
         saveServers()
     }
@@ -461,8 +461,13 @@ final class AuthManager: ObservableObject {
         UserDefaults.standard.removeObject(forKey: activeServerKey)
     }
 
-    // MARK: - Private helpers
+    func activatePair(_ server: ServerConnection) {
+        guard server.isRelay, server.url.scheme == "moltis-relay", server.hasCredential else { return }
+        upsertAndActivate(server)
+    }
+}
 
+extension AuthManager {
     private func savedServer(name: String, url: URL) -> ServerConnection {
         if var saved = servers.first(where: { ServerConnection.normalizedURL($0.url) == url }) {
             saved.name = name

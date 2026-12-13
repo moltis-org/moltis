@@ -90,7 +90,7 @@ local function onboarding_view(m: any, phase: any, is_mac: boolean): any
 	local unavailable = phase.can_install == false
 	local recovering = phase.error ~= nil or unavailable
 	local title = "Welcome to Moltis"
-	local detail = "Set up your assistant here. Moltis runs in the background, even when you close the app."
+	local detail = "Moltis runs in the background when you close the app. For remote access, you can pair with Sheprd Relay or use Tailscale."
 	if not allows_local then
 		title = "Connect to a Moltis Server"
 		detail = "Connect to a server over HTTPS, your local network, or an SSH tunnel."
@@ -1130,6 +1130,12 @@ return mod {
 				gap = "small",
 				ui.text { "Choose a local model or connect a provider to start chatting.", wrap = true },
 				ui.spacer(),
+				ui.button {
+					"Remote access",
+					variant = "outline",
+					to = "shell",
+					msg = { page = "remote" },
+				},
 				ui.button {
 					"Set up a model",
 					variant = "primary",

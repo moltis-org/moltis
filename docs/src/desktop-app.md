@@ -28,6 +28,24 @@ One codebase in `apps/desktop/` builds two native apps:
 You can also preview Remote Assistant mode at runtime with
 `MOLTIS_DESKTOP_MODE=remote`.
 
+## Building with Sheprd Relay
+
+The All-in-One app can bundle the independent Unix transport. Use a local
+Sheprd checkout containing revision `137fec72cbeac8459009d87b2e22e0b7b372b632`,
+Python 3.12+ and Rust 1.99.0. The builder reads that revision from Git and
+uses the relay interoperability lockfile. For a universal app, build both
+architectures with `--target` and combine the two helpers with `lipo`.
+
+```sh
+python3 -B scripts/relay-smoke/build_host.py "$SHEPRD_CHECKOUT" "$PWD/target/moltis-relay"
+DESKTOP_RELAY_BIN="$PWD/target/moltis-relay" scripts/package-desktop-macos.sh
+```
+
+Choose **Use this Mac** and open **Remote access** during model setup, or
+open **Settings → General → Remote Access** later. See [pairing and access
+limits](remote-access.md#sheprd-relay). Builds without the helper still offer
+Tailscale. The Remote Assistant does not host a relay.
+
 ## Installing
 
 For previews from `main`, choose a [beta build](installation.md#beta-builds)

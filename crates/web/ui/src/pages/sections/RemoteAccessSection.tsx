@@ -3,6 +3,7 @@
 import type { VNode } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { TabBar } from "../../components/forms/Tabs";
+import { SheprdRelay } from "../../components/SheprdRelay";
 import { navigate } from "../../router";
 import { settingsPath } from "../../routes";
 import { targetValue } from "../../typed-events";
@@ -1006,6 +1007,7 @@ export function RemoteAccessSection(): VNode {
 	const tabs = [
 		{ id: "tailscale", label: "Tailscale", badge: tsBadge },
 		{ id: "netbird", label: "NetBird", badge: nbBadge },
+		{ id: "sheprd", label: "Sheprd Relay" },
 		{ id: "ngrok", label: "ngrok", badge: ngBadge },
 		{ id: "cloudflare", label: "Cloudflare", badge: cfBadge },
 	];
@@ -1014,11 +1016,17 @@ export function RemoteAccessSection(): VNode {
 		<div className="flex-1 flex flex-col min-w-0 p-4 gap-4 overflow-y-auto">
 			<h2 className="text-lg font-medium text-[var(--text-strong)]">Remote Access</h2>
 			<p className="text-xs text-[var(--muted)] leading-relaxed max-w-[60rem]" style={{ margin: 0 }}>
-				Choose how moltis is exposed beyond localhost. Tailscale is the safer default for tailnet access and optional
-				public Funnel. NetBird provides private mesh access, while ngrok and Cloudflare Tunnel provide managed public
-				HTTPS URLs.
+				Use Sheprd Relay for paired devices. Tailscale is the safer default for tailnet access and optional public
+				Funnel. NetBird provides private mesh access, while ngrok and Cloudflare Tunnel provide managed public HTTPS
+				URLs.
 			</p>
-			<TabBar tabs={tabs} active={activeTab} onChange={setActiveTab} />
+			<TabBar
+				className="flex flex-wrap border-b border-[var(--border)] text-xs"
+				tabs={tabs}
+				active={activeTab}
+				onChange={setActiveTab}
+			/>
+			{activeTab === "sheprd" && <SheprdRelay />}
 			{activeTab === "tailscale" && renderTailscaleCard()}
 			{activeTab === "netbird" && renderNetbirdCard()}
 			{activeTab === "ngrok" && renderNgrokCard()}

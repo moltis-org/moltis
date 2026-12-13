@@ -12,7 +12,7 @@ struct ServerListView: View {
                         Text(server.name)
                     }
                     .font(.body)
-                    Text(server.url.absoluteString)
+                    Text(server.isRelay ? "Encrypted chat" : server.url.absoluteString)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -22,7 +22,7 @@ struct ServerListView: View {
                 if server.id == authManager.activeServer?.id {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(.green)
-                } else if server.apiKey != nil {
+                } else if server.hasCredential {
                     Button("Connect") {
                         authManager.switchServer(server)
                     }

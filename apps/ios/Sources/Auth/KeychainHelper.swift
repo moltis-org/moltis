@@ -4,14 +4,15 @@ import Security
 enum KeychainHelper {
     private static let service = "org.moltis.ios"
 
-    static func save(key: String, data: Data) -> Bool {
+    static func save(key: String, data: Data, deviceOnly: Bool = false) -> Bool {
         delete(key: key)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: key,
             kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+            kSecAttrAccessible as String: deviceOnly
+                ? kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly : kSecAttrAccessibleAfterFirstUnlock
         ]
         let status = SecItemAdd(query as CFDictionary, nil)
         return status == errSecSuccess

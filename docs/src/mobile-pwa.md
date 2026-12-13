@@ -311,4 +311,8 @@ Pending commands appear in the conversation that requested them. Review the comm
 
 In the native app’s Settings, turn on **Reply and approval notifications**. Tapping one opens its saved server and session. Alerts show the server name and omit command and message text. The app removes an approval alert when it sees that the request was resolved. These local notifications depend on the app receiving a gateway event. The installed web app’s push notifications, described above, can also arrive while that app is suspended.
 
-Open a version 1 Moltis pairing QR link in Camera, or use **Pairing invitation → Paste** on the connection screen. The preview shows the host fingerprint, relay origins and expiration. If the invitation expires while the preview is open, request a fresh link from the host. Host confirmation and credential enrollment require the mobile relay transport.
+### Pair an iPhone with a Mac
+
+On iOS 26 or later, open [Sheprd Relay](remote-access.md#sheprd-relay) on the Mac and choose **Pair a device**. Scan the code with Camera or use **Sheprd Relay → Paste** on the connection screen. Review the relay and expiry, tap **Pair with Mac**, then compare the six digits. Approve on the Mac only if they match. The invitation expires after two minutes.
+
+The paired device can read and send private chats and upload documents. It cannot approve commands or change settings. Revoke access on the Mac. Deleting the saved server on the phone removes its local keys. For older iOS versions, use Tailscale or a direct connection.
