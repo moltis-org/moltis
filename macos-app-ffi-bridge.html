@@ -184,7 +184,10 @@ so both share the same channel. Events:</p>
 
 
 
-<table><thead><tr><th>Kind</th><th>Trigger</th></tr></thead><tbody><tr><td><code>created</code></td><td><code>sessions.resolve</code> (new), <code>sessions.fork</code>, bridge <code>moltis_create_session</code></td></tr><tr><td><code>patched</code></td><td><code>sessions.patch</code></td></tr><tr><td><code>deleted</code></td><td><code>sessions.delete</code></td></tr></tbody></table>
+<table><thead><tr><th>Kind</th><th>Trigger</th></tr></thead><tbody><tr><td><code>created</code></td><td><code>sessions.resolve</code> (new), <code>sessions.fork</code>, bridge <code>moltis_create_session</code></td></tr><tr><td><code>patched</code></td><td><code>sessions.patch</code>, <code>sessions.organize</code>, bridge <code>moltis_organize_session</code></td></tr><tr><td><code>deleted</code></td><td><code>sessions.delete</code></td></tr></tbody></table>
+<p>The Swift app uses <code>moltis_list_projects</code> and <code>moltis_create_project</code> for its
+project menu. The bridge and gateway use the same database. The project ID
+and pin are returned with each chat.</p>
 <p>Swift receives events via <code>moltis_set_session_event_callback</code> — each event is a
 JSON object <code>{"kind":"created","sessionKey":"..."}</code> dispatched to
 <code>ChatStore.handleSessionEvent()</code> on the main thread.</p>

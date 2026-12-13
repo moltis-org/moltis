@@ -45,7 +45,7 @@ clients keep running uninterrupted.</p>
 
 
 
-<table><thead><tr><th>Mode</th><th>Build / Package</th><th>Local Daemon</th><th>Best For</th></tr></thead><tbody><tr><td><strong>All-in-One</strong> (<code>default</code>, <code>local-daemon</code>)</td><td><code>Moltis Desktop.app</code> / <code>moltis-desktop-*.AppImage</code></td><td>Bundles &#x26; manages a local <code>moltis</code> OS background service (<code>launchd</code> / <code>systemd --user</code>), plus native local terminal &#x26; remote servers</td><td>Primary workstation running Moltis locally and/or remotely</td></tr><tr><td><strong>Remote Assistant</strong> (<code>--no-default-features --features remote</code>)</td><td><code>Moltis Remote.app</code> / <code>moltis-remote-*.AppImage</code></td><td>Never compiled in or started; connects only to remote Moltis servers over HTTPS, LAN mDNS, or SSH tunnels</td><td>Lightweight native remote-control client for laptops/workstations talking to a server or homelab</td></tr></tbody></table>
+<table><thead><tr><th>Mode</th><th>Build / Package</th><th>Local Daemon</th><th>Best For</th></tr></thead><tbody><tr><td><strong>All-in-One</strong> (<code>default</code>, <code>local-daemon</code>)</td><td><code>Moltis.app</code> / <code>moltis-desktop-*.AppImage</code></td><td>Bundles &#x26; manages a local <code>moltis</code> OS background service (<code>launchd</code> / <code>systemd --user</code>), plus native local terminal &#x26; remote servers</td><td>Primary workstation running Moltis locally and/or remotely</td></tr><tr><td><strong>Remote Assistant</strong> (<code>--no-default-features --features remote</code>)</td><td><code>Moltis Remote.app</code> / <code>moltis-remote-*.AppImage</code></td><td>Never compiled in or started; connects only to remote Moltis servers over HTTPS, LAN mDNS, or SSH tunnels</td><td>Lightweight native remote-control client for laptops/workstations talking to a server or homelab</td></tr></tbody></table>
 <p>You can also preview Remote Assistant mode at runtime with
 <code>MOLTIS_DESKTOP_MODE=remote</code>.</p>
 <h2 id="installing">Installing</h2>
@@ -54,11 +54,14 @@ from <a href="https://github.com/moltis-org/moltis/releases">GitHub Releases</a>
 <code>moltis-desktop-</code> files for the All-in-One app. The separate Swift app has no
 <code>desktop-</code> prefix.</p>
 <h3 id="macos">macOS</h3>
-<p>Open the signed, notarized <code>moltis-desktop-&#x3C;version>-macos.dmg</code>. Drag
-<strong>Moltis Desktop</strong> onto <strong>Applications</strong>, eject the image, and open the app
-from Applications. The universal app includes the daemon and offers to install
+<p>Open the signed, notarized <code>moltis-desktop-&#x3C;version>-macos.dmg</code>. In the
+installer window, drag <strong>Moltis</strong> along the arrow to the
+<strong>Applications</strong> shortcut. Eject the image and open Moltis from
+Applications. The universal app includes the daemon and offers to install
 it as a per-user background service on first launch. The same app is also
 available as a ZIP.</p>
+<p>The separate Swift client also uses the name <code>Moltis.app</code>. If you keep both
+apps, rename one in Finder before dragging the other into Applications.</p>
 <h3 id="linux">Linux</h3>
 <p>Each release attaches AppImages for <code>x86_64</code> and <code>aarch64</code>:</p>
 <pre class="astro-code astro-code-themes min-light github-dark" style="background-color:#ffffff;--shiki-dark-bg:#24292e;color:#24292eff;--shiki-dark:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="bash" data-code="chmod +x moltis-desktop-*.AppImage
@@ -70,9 +73,11 @@ AppImage mounts at a temporary path on each launch, All-in-One mode copies its
 bundled daemon to <code>~/.moltis/bin/moltis</code> and installs the background service
 from there.</p>
 <h2 id="building--development">Building &#x26; Development</h2>
-<p>The desktop app lives in <code>apps/desktop</code>, a separate Cargo workspace (using the
-toolchain pinned in <code>apps/desktop/rust-toolchain.toml</code>):</p>
+<p>The desktop app lives in <code>apps/desktop</code>, a separate Cargo workspace pinned to
+Rust 1.100.1 like Moonframe and Sheprd. The gateway and formatting tools
+use the repository’s nightly toolchain.</p>
 <pre class="astro-code astro-code-themes min-light github-dark" style="background-color:#ffffff;--shiki-dark-bg:#24292e;color:#24292eff;--shiki-dark:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="bash" data-code="# Run with live-reloading Luau mods from apps/desktop/app/
+# All-in-One also builds the web assets and stages the daemon beside the client.
 just desktop-run                  # All-in-One mode
 just desktop-remote-run           # Remote Assistant mode
 
@@ -89,6 +94,7 @@ just desktop-package-remote-macos # Remote:     apps/desktop/target/bundle/Molti
 just desktop-package-linux        # All-in-One: apps/desktop/target/bundle/moltis-desktop-*.AppImage
 just desktop-package-remote-linux # Remote:     apps/desktop/target/bundle/moltis-remote-*.AppImage
 just desktop-open-macos           # Package All-in-One release bundle and launch it"><code><span class="line"><span style="color:#C2C3C5;--shiki-dark:#6A737D"># Run with live-reloading Luau mods from apps/desktop/app/</span></span>
+<span class="line"><span style="color:#C2C3C5;--shiki-dark:#6A737D"># All-in-One also builds the web assets and stages the daemon beside the client.</span></span>
 <span class="line"><span style="color:#6F42C1;--shiki-dark:#B392F0">just</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> desktop-run</span><span style="color:#C2C3C5;--shiki-dark:#6A737D">                  # All-in-One mode</span></span>
 <span class="line"><span style="color:#6F42C1;--shiki-dark:#B392F0">just</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> desktop-remote-run</span><span style="color:#C2C3C5;--shiki-dark:#6A737D">           # Remote Assistant mode</span></span>
 <span class="line"></span>
@@ -118,7 +124,7 @@ for example on Debian or Ubuntu:</p>
 <h3 id="verifying-ssh-reconnect-on-macos">Verifying SSH reconnect on macOS</h3>
 <p>To test a staged app’s daemon without launching its UI, run the following
 from the repository root with OpenSSH, <code>jq</code>, Python 3 and OpenSSL available.</p>
-<pre class="astro-code astro-code-themes min-light github-dark" style="background-color:#ffffff;--shiki-dark-bg:#24292e;color:#24292eff;--shiki-dark:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="bash" data-code="scripts/check-ssh-handoff.sh &#x22;&#x22; &#x22;$PWD/apps/desktop/target/bundle/Moltis Desktop.app/Contents/MacOS/moltis&#x22;"><code><span class="line"><span style="color:#6F42C1;--shiki-dark:#B392F0">scripts/check-ssh-handoff.sh</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> ""</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> "</span><span style="color:#22863A;--shiki-dark:#E1E4E8">$PWD</span><span style="color:#22863A;--shiki-dark:#9ECBFF">/apps/desktop/target/bundle/Moltis Desktop.app/Contents/MacOS/moltis"</span></span></code></pre>
+<pre class="astro-code astro-code-themes min-light github-dark" style="background-color:#ffffff;--shiki-dark-bg:#24292e;color:#24292eff;--shiki-dark:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="bash" data-code="scripts/check-ssh-handoff.sh &#x22;&#x22; &#x22;$PWD/apps/desktop/target/bundle/Moltis.app/Contents/MacOS/moltis&#x22;"><code><span class="line"><span style="color:#6F42C1;--shiki-dark:#B392F0">scripts/check-ssh-handoff.sh</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> ""</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> "</span><span style="color:#22863A;--shiki-dark:#E1E4E8">$PWD</span><span style="color:#22863A;--shiki-dark:#9ECBFF">/apps/desktop/target/bundle/Moltis.app/Contents/MacOS/moltis"</span></span></code></pre>
 <p>The probe creates a loopback SSH server, a temporary gateway and a private
 profile registry. It interrupts profile creation, then restarts the daemon
 and reads the original labeled session through a fresh connection.</p>
@@ -143,13 +149,48 @@ and default keychain unchanged.</p>
 in All-in-One mode, reading <code>moltis.toml</code> and honouring <code>MOLTIS_CONFIG_DIR</code>).</p>
 <p>On a fresh All-in-One installation, choose <strong>Use this Mac</strong> (<strong>Use this
 computer</strong> on other platforms). Moltis starts the local service in the
-background. Closing the app leaves the service running. To stop it, use
-<strong>Servers → Stop Daemon</strong> or <code>moltis service stop</code>.</p>
+background with the bundled executable. No separate CLI installation is needed.</p>
+<p>On macOS, the welcome screen opens in a compact window. Continuing to the
+numbered setup steps or chat restores the previous window size.</p>
+<p>The numbered setup screens follow the web wizard. Security appears when
+sign-in needs attention, Import when Moltis finds a supported installation,
+and Voice when the gateway supports it. Import copies only the categories you
+select when you click <strong>Import selected</strong>.</p>
+<p>Choose an AI provider or local model, review skills and remote access, and
+connect any messaging channels you want. In <strong>Identity</strong>, enter both names
+and customize the assistant’s emoji and personality. Click a row in <strong>Summary</strong>
+to edit that choice, then return directly to the review.</p>
+<p>Choose <strong>Start chatting</strong>, or <strong>Finish setup</strong> if you skipped the provider.
+You can add one later in Settings. Desktop and the web app share the same
+profile and setup status. Closing the window before finishing leaves setup
+available on the next launch. Changes already saved to the gateway, including
+imports and skill switches, take effect immediately.</p>
+<p>If you already completed setup in classic Moltis, Desktop opens your existing
+profile. To start fresh without resetting it, open <strong>Server → Servers &#x26;
+Connection…</strong> (⇧⌘S) and choose <strong>Set up a new assistant</strong>. Once created,
+the separate profile appears in the server list as <strong>Moltis Desktop</strong>.</p>
+<p>If the local installation requires sign-in, All-in-One on macOS offers two choices.</p>
+<ul>
+<li><strong>Set up a new assistant</strong> starts the bundled gateway on a separate loopback
+port and opens native onboarding. No existing Moltis password is needed.
+The new assistant keeps its settings, chats and credentials in
+<code>~/.moltis/desktop-instance/</code> by default. The original installation stays intact.</li>
+<li><strong>Use existing Moltis</strong> lets you sign in to access your existing chats and
+settings. Desktop stores an API key in the system keychain.</li>
+</ul>
+<p>Desktop remembers your selection. Switch between <strong>This computer</strong> and
+<strong>Moltis Desktop</strong> in <strong>Servers</strong>. Closing the app leaves the service running.
+Use <strong>Servers → Stop Daemon</strong> for the selected local server. The separate
+desktop service starts again when Desktop reconnects after you log in to macOS.</p>
 <p>If startup is interrupted, reopen the app. If a connection error appears,
 choose <strong>Retry</strong> to check for a running service. If the service is still
 offline, choose <strong>Use this Mac</strong> to start it again.</p>
+<p>Desktop and its setup wizard follow your system appearance by default.
+Choose <strong>System</strong>, <strong>Light</strong>, or <strong>Dark</strong> under <strong>Settings → General → Appearance</strong>.
+<strong>View → Toggle Dark Mode</strong> (⌘⇧L) sets a fixed appearance. Choose
+<strong>View → Appearance → System</strong> to follow macOS again.</p>
 <p>When the local service has no models, choose <strong>Set up a model</strong> in chat to
-open <strong>Settings → LLMs &#x26; Models</strong>. Configure a provider or a local model and
+open <strong>Settings → AI Providers</strong>. Configure a provider or a local model and
 return to chat. Saving a provider refreshes the model picker automatically.
 The key field clears on submission, cancellation or a server change. If a
 save fails, re-enter the key before trying again.</p>
@@ -354,8 +395,68 @@ may ask you to sign in to the selected server. If sign-in opens chat, click
 the wizard button in Desktop again. After setup, return to Channels and
 refresh to check the connection status.</p>
 <h2 id="desktop-windows">Desktop windows</h2>
-<p>The main window shows the session list on the left and the selected conversation beside it. Use <strong>New Chat</strong>, filter recent sessions, or press Enter in the search field to search message history.</p>
+<p>Choose <strong>New chat</strong> (⌘N) to start a conversation. Use the arrows above the
+Moltis menu to revisit chats, or open the menu to switch servers. Search
+(⌘F) filters titles and previews as you type. Press Enter to search message
+history. The filter beside Search shows unread or running chats.</p>
+<p><strong>Activity</strong> shows running conversations, approvals, and pending channel
+requests reported by the gateway. Click its heading to collapse it. Right-click
+a chat or use its <strong>…</strong> menu to pin, rename, move, or archive it. The gateway saves
+pins and project membership for all clients using that installation. The
+desktop app imports its existing local pins when it connects to an upgraded
+gateway. Folder expansion stays local. Use <strong>More → Archived chats</strong> to restore
+a conversation.</p>
+<p>Choose <strong>+</strong> beside <strong>Projects</strong> and enter a name to group chats. A directory
+is optional. Without one, project instructions still apply, but Moltis loads no
+repository context, runs no worktree hooks and does no project code indexing.
+Deleting a project keeps its chats and pins. Use the chat header on the web,
+the chat context menu on iOS or macOS, or <strong>⋯</strong> on Android to organize chats.
+Restricted relay connections can see pins on eligible chats. They cannot edit
+organization or access project-bound chats.</p>
+<p>For API clients, <code>projects.upsert</code> accepts <code>{"label":"Travel"}</code> and returns an
+ID. Send <code>sessions.organize</code> with a chat <code>key</code> and <code>pinned</code>, <code>projectId</code>, or
+both. Set <code>projectId</code> to <code>null</code> to remove membership. This method requires
+operator write access. The chat list and session events include both fields.</p>
 <p>Open <strong>Settings</strong> at the bottom of the session list or press <strong>⌘,</strong>. Workspace management, integrations, servers, and diagnostics share this window. Closing it returns you to your conversation. <strong>⌘6</strong> opens Terminal in its own window.</p>
+<h2 id="interactive-replies">Interactive replies</h2>
+<p>Open <strong>⌘K → Enter Demo Mode → Morning Engineering Digest</strong> to try an
+interactive answer offline. Choose <strong>Open card</strong>, switch channels, then use
+<strong>Add to draft</strong> to review a selection in the composer. Suggested follow-ups
+also replace the draft. You decide whether to send it. The copy control
+copies the original Markdown, including any component source.</p>
+<p>Desktop advertises <code>richReplies: true</code> on each <code>chat.send</code> request. The
+daemon includes formatting instructions for that turn without modifying the
+user’s text. Older daemons can still display replies written in this format.
+Only completed assistant answers gain controls. A code example inside a
+Markdown fence stays code.</p>
+<pre class="astro-code astro-code-themes min-light github-dark" style="background-color:#ffffff;--shiki-dark-bg:#24292e;color:#24292eff;--shiki-dark:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="text" data-code=":::progress Delivery
+percent: 67
+step: Two of three messages delivered
+:::
+
+::button[Read the docs](https://docs.moltis.org)
+::next Check the remaining delivery"><code><span class="line"><span>:::progress Delivery</span></span>
+<span class="line"><span>percent: 67</span></span>
+<span class="line"><span>step: Two of three messages delivered</span></span>
+<span class="line"><span>:::</span></span>
+<span class="line"><span></span></span>
+<span class="line"><span>::button[Read the docs](https://docs.moltis.org)</span></span>
+<span class="line"><span>::next Check the remaining delivery</span></span></code></pre>
+<p>Action buttons accept HTTP(S) links and an optional UTC expiry such as
+<code>{expires=2030-01-01T00:00:00Z}</code>. Both <code>::button</code> and <code>:::button</code> work.
+Use <code>:::modal</code> or <code>:::urgent</code> with a <code>choices: A | B</code> line for inline choices.
+The reader also supports <code>:::progress</code>, <code>:::diff</code>, <code>:::runbook</code>, <code>:::spotlight</code>,
+<code>:::slam</code>, <code>:::gentle</code>, <code>:::loud</code>, and <code>:::ink</code>. Close each block with <code>:::</code>.</p>
+<p>A <code>sheprd-luau</code> fence can return a <code>sheprd.mod</code> with <code>init</code>, <code>update</code> and
+<code>view</code>. Use <code>require("@sheprd/ui")</code> for cards, charts, tables, fields and
+buttons. <strong>Open card</strong> runs the module in Sheprd’s in-memory Luau sandbox.
+Each card has a 2 MiB memory budget, a per-call execution limit and up to
+400 UI elements. Moonframe draws the validated controls. The module has no
+access to host topics, network, filesystem, shell or Moltis commands.
+Desktop retains the 16 most recently used cards in memory.
+A <code>sheprd.send(summary, data)</code> result is offered for
+review. Never enter credentials into an assistant-generated card. Use
+Settings for sign-in and provider keys.</p>
 <h2 id="full-workspace-parity">Full Workspace Parity</h2>
 <p>Moltis Desktop includes native views for the entire Moltis Web surface:</p>
 <ul>
@@ -365,6 +466,9 @@ grouped tool call cards with paginated outputs, inline session rename, agent
 switching, fork, compact, share links, context window meter, model picker,
 Slide-in <strong>Session Inspector</strong> (raw prompt &#x26; full context), and cross-page
 <strong>Command Approval</strong> banners with macOS Dock badge &#x26; Menu Bar status item.
+When multiple agents are available, switch agents next to the model picker
+below your draft while the chat is idle. Type <code>/</code> for commands or use
+Shift+Enter to add a line.
 Choose <strong>Review in Chat</strong> to see the complete command in its session before approving it.</li>
 <li><strong>Workspace</strong>:
 <ul>
@@ -386,7 +490,7 @@ launcher to the remote daemon’s web terminal in Remote Assistant mode).</li>
 WhatsApp, Signal, MS Teams, and Nostr, plus an Advanced JSON escape hatch,
 and Senders / OTP allowlist approval (settings stored in
 <code>data_dir()/moltis.db</code>).</li>
-<li><strong>LLMs &#x26; Models (<code>⌘9</code>)</strong>: Provider API keys, OAuth flows, custom
+<li><strong>AI Providers (<code>⌘9</code>)</strong>: Provider API keys, OAuth flows, custom
 OpenAI-compatible providers, filterable model catalog with test/toggle and
 auto-detect, plus local <code>llama.cpp</code> models &#x26; Hugging Face search.</li>
 <li><strong>Crons (<code>⌘8</code>)</strong>, <strong>Connectors</strong>, <strong>Webhooks</strong>, and <strong>Hooks</strong>: Full CRUD,
@@ -440,7 +544,7 @@ restart.</li>
 
 
 
-<table><thead><tr><th>Shortcut</th><th>Action</th></tr></thead><tbody><tr><td><code>⌘K</code></td><td>Open global <strong>Command Palette</strong> (jump to any page, recent session, or action)</td></tr><tr><td><code>⌘N</code></td><td>New chat session</td></tr><tr><td><code>⌘B</code></td><td>Toggle sidebar</td></tr><tr><td><code>⌘1</code> – <code>⌘9</code></td><td>Open Chat, Agents, Projects, Skills, MCP, Terminal, Channels, Crons, or LLMs</td></tr><tr><td><code>⌘,</code></td><td>Open Settings</td></tr><tr><td><code>⌘⇧S</code></td><td>Open Servers &#x26; Connection</td></tr></tbody></table>
+<table><thead><tr><th>Shortcut</th><th>Action</th></tr></thead><tbody><tr><td><code>⌘K</code></td><td>Open global <strong>Command Palette</strong> (jump to any page, recent session, or action)</td></tr><tr><td><code>⌘N</code></td><td>New chat session</td></tr><tr><td><code>⌘B</code></td><td>Toggle sidebar</td></tr><tr><td><code>⌘1</code> – <code>⌘9</code></td><td>Open Chat, Agents, Projects, Skills, MCP, Terminal, Channels, Crons, or AI Providers</td></tr><tr><td><code>⌘,</code></td><td>Open Settings</td></tr><tr><td><code>⌘⇧S</code></td><td>Open Servers &#x26; Connection</td></tr></tbody></table>
 <h2 id="protocol--architecture">Protocol &#x26; Architecture</h2>
 <p>The Rust host registers a <code>MoltisProvider</code> (<code>apps/desktop/src/provider/</code>) that
 speaks WebSocket RPC v4 via <code>moltis-client</code> / <code>moltis-protocol</code> alongside
@@ -455,7 +559,8 @@ reloadable Luau mods in <code>apps/desktop/app/mods/</code> and reusable compone
 <p>On Apple silicon, the gateway can start a separately signed virtual Mac helper for the current session. Every gateway <code>guest.*</code> request requires <code>expectedSession</code> matching the selected key. A reconnecting client selects the same session and calls <code>guest.status</code> to recover its boot ID, lease and input owner. Taking control rotates the input generation. Returning control keeps the guest running with the same apps and tabs. Browser and native-app input require an available agent inside the guest. <a href="https://github.com/moltis-org/moltis/tree/main/apps/virtual-mac">Helper build and RPC reference</a></p>
 <p>After guest setup, an administrator can authorize one native chat turn on the active WebSocket with <code>guest.send</code>. Send <code>{"expectedSession":"work","generation":"&#x3C;current UUID>","message":"Open Preview inside this Mac"}</code> using the generation from <code>guest.status</code>. The agent needs both guest permissions and control of the running Mac. Keep the private session selected. This turn exposes only the policy-filtered <code>virtual_mac</code> tool. Choose a vision-capable model to receive guest screenshots and keep sensitive content out of the guest. Text-only models receive a notice to stop.</p>
 <p>A busy session rejects the request. Take control to interrupt the agent. An input already in progress finishes before the transfer. Returning control invalidates the previous grant. Refresh status and explicitly start a new turn to continue. Never replay a failed input automatically.</p>
-<p>For first login, use the <a href="https://github.com/moltis-org/moltis/tree/main/apps/virtual-mac#first-login-and-guest-only-permissions">local setup console and guest installer</a> in a developer bundle with the agent disk. Take control before opening the console. Inside the guest, complete Setup Assistant, install Moltis Guest Agent from the read-only disk and grant it Accessibility and Screen Recording there. Keep the host’s permissions unchanged. Closing the console leaves human control in place until you explicitly return it. This preview provides the local setup command and session RPCs. Desktop Watch controls are still pending.</p>
+<p>For first login, use the <a href="https://github.com/moltis-org/moltis/tree/main/apps/virtual-mac#first-login-and-guest-only-permissions">local setup console and guest installer</a> in a developer bundle with the agent disk. Take control before opening the console. Inside the guest, complete Setup Assistant, install Moltis Guest Agent from the read-only disk and grant it Accessibility and Screen Recording there. Keep the host’s permissions unchanged. Closing the console leaves human control in place until you explicitly return it. Open Watch to check the guest screen and permissions before authorizing a turn.</p>
+<p>If you use a Sheprd image, the installed v1 guest agent must report the display width, height and scale along with both Mac permissions. Watch and the gateway reject screenshots whose PNG dimensions disagree with the guest reply. The guest agent’s shell commands are unavailable to the chat tool.</p>
 <h2 id="troubleshooting">Troubleshooting</h2>
 <ul>
 <li>Verbose logs: run with <code>MOLTIS_DESKTOP_LOG=debug</code>.</li>

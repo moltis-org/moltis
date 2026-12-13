@@ -132,7 +132,8 @@ trusted_domains = [
 <table><thead><tr><th>Pattern</th><th>Example</th><th>Matches</th></tr></thead><tbody><tr><td>Exact</td><td><code>github.com</code></td><td>Only <code>github.com</code></td></tr><tr><td>Wildcard subdomain</td><td><code>*.npmjs.org</code></td><td><code>registry.npmjs.org</code>, <code>www.npmjs.org</code>, etc.</td></tr><tr><td>Full wildcard</td><td><code>*</code></td><td>Everything (equivalent to <code>open</code> mode)</td></tr></tbody></table>
 <h2 id="how-the-proxy-works">How the proxy works</h2>
 <p>When <code>network = "trusted"</code>, the gateway starts an HTTP CONNECT proxy on
-<code>127.0.0.1:18791</code> at startup. Sandbox containers are configured to route
+port <code>18791</code>. If that port is in use, the operating system assigns a free port
+so each gateway enforces its own network policy. Sandbox containers route
 traffic through this proxy via <code>HTTP_PROXY</code> / <code>HTTPS_PROXY</code> environment
 variables.</p>
 <p>For each connection the proxy:</p>
@@ -283,7 +284,7 @@ independently of the network policy.</li>
 </ul>
 <h2 id="troubleshooting">Troubleshooting</h2>
 <p><strong>Proxy not starting</strong>: Check the gateway startup log for
-<code>trusted-network proxy started on port 18791</code>. If missing, verify
+<code>trusted-network proxy started</code> and the selected proxy URL. If missing, verify
 <code>network = "trusted"</code> is set in <code>moltis.toml</code>.</p>
 <p><strong>Connections timing out</strong>: Some tools don’t respect <code>HTTP_PROXY</code>. Verify
 the tool uses the proxy by checking the audit log — if no entries appear
