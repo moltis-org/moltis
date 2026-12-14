@@ -423,7 +423,7 @@ local function content(s: any, m: any): { any }
 				icon("folder"), text("Browse projects", 13.5, "sb-dim") })
 		end
 	end
-	if section("Recents") then
+	if section("Recents", control("plus", "New chat", "new-chat")) then
 		for _, session in recents do add(chat_row(s, session, "recent")) end
 		if #recents == 0 then empty("No recent chats") end
 	end

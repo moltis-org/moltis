@@ -462,10 +462,11 @@ refresh to check the connection status.
 
 ## Desktop windows
 
-Choose **New chat** (⌘N) to start a conversation. Use the arrows above the
-Moltis menu to revisit chats, or open the menu to switch servers. Search
-(⌘F) filters titles and previews as you type. Press Enter to search message
-history. The filter beside Search shows unread or running chats.
+To start a chat, click **+** beside **Recents**, choose **New chat**,
+or press ⌘N. Use the arrows above the Moltis menu to revisit chats, or
+open the menu to switch servers. Search (⌘F) filters titles and previews
+as you type. Press Enter to search message history. The filter beside
+Search shows unread or running chats.
 
 **Activity** shows running conversations, approvals, and pending channel
 requests reported by the gateway. Click its heading to collapse it. Right-click

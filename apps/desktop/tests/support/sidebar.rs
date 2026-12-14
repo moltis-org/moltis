@@ -1,5 +1,5 @@
 use {
-    crate::{Data, Workspace, desktop},
+    crate::{Acting, Data, ViewAct, Workspace, desktop},
     moltis_desktop_chat::data_conv::json_to_data,
     serde_json::{Value, json},
     std::error::Error,
@@ -34,6 +34,37 @@ fn view(ws: &Workspace) -> Result<String, Box<dyn Error>> {
     let tree = ws.view_tree("sidebar", &|_| true, &|_, _| None)?;
     assert!(ws.problems().is_empty(), "{:?}", ws.problems());
     Ok(tree.lines())
+}
+
+#[test]
+fn recents_new_chat_works_when_expanded_and_folded() -> Result<(), Box<dyn Error>> {
+    let mut ws = desktop()?;
+    connect(&mut ws, "Laptop", 1, "b");
+    for folded in [false, true] {
+        if folded {
+            send(&mut ws, json!({"fold":"Recents"}));
+        }
+        ws.take_outbox();
+        let tree = ws.view_tree("sidebar", &|_| true, &|_, _| None)?;
+        let button = tree
+            .nodes
+            .iter()
+            .skip_while(|node| node.name != "Recents")
+            .find(|node| node.role == "button" && node.name == "New chat")
+            .ok_or("missing New chat button beside Recents")?;
+        let Acting::Send { owner, action } =
+            ws.view_act("sidebar", &|_| true, &button.reference, &ViewAct::Click)?
+        else {
+            return Err("missing New chat action".into());
+        };
+        ws.dispatch(&owner, &action);
+        ws.flush();
+        assert!(ws.take_outbox().iter().any(|(_, owner, msg)| {
+            owner == "sidebar" && msg.get("new_session") == Some(&Data::Bool(true))
+        }));
+        assert_eq!(view(&ws)?.contains("Trail routes"), !folded);
+    }
+    Ok(())
 }
 
 #[test]
