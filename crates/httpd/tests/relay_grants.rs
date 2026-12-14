@@ -46,6 +46,30 @@ use {
     tower::ServiceExt,
 };
 
+// Password setup and reset persist auth settings outside SQLite. Tests using
+// this fixture share the config_dir serial group because both paths are global.
+struct TestHome(tempfile::TempDir);
+
+impl TestHome {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        moltis_config::set_config_dir(dir.path().to_owned());
+        moltis_config::set_data_dir(dir.path().to_owned());
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl Drop for TestHome {
+    fn drop(&mut self) {
+        moltis_config::clear_config_dir();
+        moltis_config::clear_data_dir();
+    }
+}
+
 fn peer() -> RelayPeer {
     RelayPeer {
         host_fingerprint: [1; 32],
@@ -300,10 +324,9 @@ async fn expect_revoked(mut ws: Socket) {
 }
 
 #[tokio::test]
+#[serial_test::serial(config_dir)]
 async fn restart_and_revoke_live_grants_by_device_and_by_key() {
-    let home = tempfile::tempdir().unwrap();
-    moltis_config::set_config_dir(home.path().to_path_buf());
-    moltis_config::set_data_dir(home.path().to_path_buf());
+    let _home = TestHome::new();
     timeout(Duration::from_secs(30), lifecycle())
         .await
         .expect("gateway lifecycle timed out");

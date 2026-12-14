@@ -9,8 +9,9 @@ use {
 };
 
 #[tokio::test]
+#[serial_test::serial(config_dir)]
 async fn upgrade_preserves_paired_node_and_key_then_real_reset_removes_only_relay_access() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::TestHome::new();
     let pool = Stores::pool(dir.path()).await;
     let mut previous = sqlx::migrate!("../gateway/migrations");
     previous
@@ -78,6 +79,7 @@ async fn upgrade_preserves_paired_node_and_key_then_real_reset_removes_only_rela
         [grant]
     );
     db.auth.reset_all().await.unwrap();
+    assert!(dir.path().join("moltis.toml").is_file());
     db.pool.close().await;
     let db = Stores::open(dir.path()).await;
     db.assert_invalid(bearer.expose_secret(), token.expose_secret())
