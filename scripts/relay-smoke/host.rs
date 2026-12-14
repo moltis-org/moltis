@@ -1,15 +1,20 @@
 //! External transport for the daemon's private stdin/stdout protocol.
 //! No gateway admin credential, user-supplied destination, or public socket.
+#[path = "sheprd_wire.rs"]
+mod sheprd_wire;
+
 use {
+    self::sheprd_wire::Serve,
     anyhow::{Context, Result, ensure},
     p256::ecdsa::SigningKey,
     secrecy::{ExposeSecret, Secret},
+    serde::{Deserialize, de::DeserializeOwned},
     serde_json::{Value, json},
     sheprd_relay::{
         Endpoint, RouteId,
         client_ws::{self, Applied, Listener, ListenerConfig, ListenerStatus},
         route::pairing_dial_key,
-        wire::{Key, Status},
+        wire::Status,
     },
     sheprd_tunnel::{Keys, Responder, handshake::pairing_code, stream},
     std::{net::Ipv4Addr, os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duration},
@@ -49,7 +54,7 @@ async fn keys(path: &Path) -> Result<(SigningKey, Keys)> {
 
 type Input = Lines<BufReader<Stdin>>;
 
-async fn read(input: &mut Input) -> Result<Value> {
+async fn read<T: DeserializeOwned>(input: &mut Input) -> Result<T> {
     let raw = Secret::new(input.next_line().await?.context("daemon closed")?);
     Ok(serde_json::from_str(raw.expose_secret())?)
 }
@@ -83,7 +88,7 @@ async fn pair(
     tunnel.io.read_exact(&mut dial).await?;
     p256::ecdsa::VerifyingKey::from_sec1_bytes(&dial)?;
     send(json!({"peer":tunnel.remote,"dial":dial.as_slice(),"code":format!("{:06}",pairing_code(&tunnel.hash))})).await?;
-    let grant = Secret::new(serde_json::to_vec(&read(input).await?)?);
+    let grant = Secret::new(serde_json::to_vec(&read::<Value>(input).await?)?);
     tunnel.io.write_all(&keys.identity().to_bytes()).await?;
     tunnel
         .io
@@ -94,17 +99,14 @@ async fn pair(
     tunnel.io.read_exact(&mut receipt).await?;
     let ack = std::str::from_utf8(&receipt)?;
     send(json!(ack)).await?;
-    ensure!(read(input).await?.as_str() == Some(ack));
+    ensure!(read::<String>(input).await? == ack);
     tunnel.io.write_all(&receipt).await?;
     Ok(())
 }
 
-async fn serve(mut listener: Listener, keys: Arc<Keys>, config: Value) -> Result<()> {
-    let dial: Key = serde_json::from_value::<Vec<u8>>(config["dial"].clone())?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("dial key"))?;
-    let peer: [u8; 32] = serde_json::from_value(config["peer"].clone())?;
-    let port: u16 = serde_json::from_value(config["port"].clone())?;
+async fn serve(mut listener: Listener, keys: Arc<Keys>, config: Serve) -> Result<()> {
+    let Serve { dial, peer, port } = config;
+    p256::ecdsa::VerifyingKey::from_sec1_bytes(&dial)?;
     ensure!(matches!(
         listener.set_dial_keys(vec![dial]).await?,
         Applied::Queued | Applied::Answered(Status::Ok)
@@ -131,7 +133,7 @@ async fn serve(mut listener: Listener, keys: Arc<Keys>, config: Value) -> Result
                     sessions.spawn(async move{
                         let responder=Responder::session(&keys,route.as_bytes())?;
                         let mut tunnel=timeout(Duration::from_secs(15),stream::accept(incoming.session,&keys,responder,|x|*x==peer)).await??;
-                        let mut connection=TcpStream::connect((Ipv4Addr::LOCALHOST,port)).await?;
+                        let mut connection=TcpStream::connect((Ipv4Addr::LOCALHOST,port.get())).await?;
                         tokio::io::copy_bidirectional(&mut tunnel.io,&mut connection).await?;
                         Ok::<_,anyhow::Error>(())
                     });
@@ -155,18 +157,24 @@ pub(crate) async fn run(endpoint: Endpoint) -> Result<()> {
     let route = RouteId::of(signing.verifying_key());
     send(json!({"route":route.as_bytes(),"fingerprint":identity.fingerprint(),"x":identity.x25519()})).await?;
     let mut input = BufReader::new(tokio::io::stdin()).lines();
-    let mut config = read(&mut input).await?;
-
-    let mut listener = Listener::spawn(ListenerConfig::new(endpoint, signing));
-    if config.is_array() {
-        let secret = Secret::new(serde_json::from_value(config)?);
-        timeout(
-            Duration::from_secs(120),
-            pair(&mut input, &mut listener, &keys, secret),
-        )
-        .await??;
-        config = read(&mut input).await?;
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Start {
+        Pair([u8; 32]),
+        Resume(Serve),
     }
+    let mut listener = Listener::spawn(ListenerConfig::new(endpoint, signing));
+    let config = match read(&mut input).await? {
+        Start::Resume(config) => config,
+        Start::Pair(secret) => {
+            timeout(
+                Duration::from_secs(120),
+                pair(&mut input, &mut listener, &keys, Secret::new(secret)),
+            )
+            .await??;
+            read(&mut input).await?
+        },
+    };
     tokio::select! {
         _=input.next_line()=>Ok(()),
         result=serve(listener,Arc::new(keys),config)=>result,

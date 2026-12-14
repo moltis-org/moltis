@@ -49,6 +49,8 @@ def build(checkout, output, *, fixture=False, target=None):
         (root / "Cargo.toml").write_text(manifest)
         for name in ["Cargo.lock", "host.rs", "fixture.rs"]:
             shutil.copyfile(SOURCE / name, root / name)
+        wire = SOURCE.parents[1] / "crates/httpd/src/server/sheprd_wire.rs"
+        shutil.copyfile(wire, root / wire.name)
         args = [
             "cargo",
             "+1.99.0",

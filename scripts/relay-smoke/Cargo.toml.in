@@ -14,6 +14,7 @@ futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.4"
 p256 = { version = "0.14", features = ["ecdsa"] }
 secrecy = "0.8"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sheprd-relay = { path = @RELAY@, default-features = false, features = ["testing", "client-ws"] }
 sheprd-tunnel = { path = @TUNNEL@, features = ["tokio"] }

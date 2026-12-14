@@ -143,9 +143,7 @@ fn build_api_routes() -> Router<AppState> {
     let write_routes = Router::new()
         .route(
             "/api/sessions/{session_key}/upload",
-            axum::routing::post(moltis_httpd::upload_routes::session_upload).layer(
-                axum::extract::DefaultBodyLimit::max(moltis_httpd::upload_routes::MAX_UPLOAD_SIZE),
-            ),
+            moltis_httpd::upload_routes::session_upload_route(),
         )
         .route_layer(from_fn(require_write_middleware));
 

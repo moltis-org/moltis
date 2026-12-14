@@ -178,6 +178,92 @@ fn local_setup_recovers_and_links_to_model_settings() -> Result<(), Box<dyn std:
 }
 
 #[test]
+fn relay_conflict_refreshes_once_and_request_errors_remain_distinct()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut workspace = desktop()?;
+    workspace.set_host(
+        "moltis",
+        Data::map([("generation", Data::Integer(1)), ("connected", true.into())]),
+    );
+    workspace.send(
+        "settings",
+        "settings",
+        Data::map([("section", "remote".into())]),
+    );
+    let request = |workspace: &mut Workspace, method: &str| -> Result<Data, &'static str> {
+        let msg = workspace
+            .take_outbox()
+            .into_iter()
+            .map(|(_, _, msg)| msg)
+            .find(|msg| {
+                msg.get("id")
+                    .and_then(Data::as_str)
+                    .is_some_and(|id| id.starts_with("st-relay-"))
+            })
+            .ok_or("missing relay request")?;
+        let http = msg.get("http").ok_or("missing HTTP request")?;
+        assert_eq!(http.get("method").and_then(Data::as_str), Some(method));
+        msg.get("id").cloned().ok_or("missing request id")
+    };
+    let id = request(&mut workspace, "GET")?;
+    workspace.send(
+        "settings",
+        "settings",
+        Data::map([
+            ("reply", id),
+            ("ok", true.into()),
+            (
+                "data",
+                Data::map([("phase", "starting".into()), ("id", "invitation".into())]),
+            ),
+        ]),
+    );
+    let stale = request(&mut workspace, "GET")?;
+    workspace.send(
+        "settings",
+        "settings",
+        Data::map([("relay_action", "cancel".into())]),
+    );
+    let post = request(&mut workspace, "POST")?;
+    let failure = |reply, status| {
+        Data::map([
+            ("reply", reply),
+            ("ok", false.into()),
+            ("status", Data::Integer(status)),
+        ])
+    };
+    workspace.send("settings", "settings", failure(post, 409));
+    let refresh = request(&mut workspace, "GET")?;
+    workspace.send("settings", "settings", failure(stale, 403));
+    workspace.send("settings", "settings", failure(refresh, 409));
+    assert!(workspace.take_outbox().is_empty());
+    let phase = |workspace: &Workspace| -> Result<String, Box<dyn std::error::Error>> {
+        let state = workspace
+            .slot("settings")
+            .and_then(|slot| slot.state())
+            .ok_or("missing settings state")??;
+        Ok(state
+            .get("relay")
+            .and_then(|r| r.get("phase"))
+            .and_then(Data::as_str)
+            .ok_or("missing relay phase")?
+            .to_owned())
+    };
+    assert_eq!(phase(&workspace)?, "request_error");
+    for (status, expected) in [(503, "request_error"), (401, "denied"), (403, "denied")] {
+        workspace.send(
+            "settings",
+            "settings",
+            Data::map([("relay_action", "refresh".into())]),
+        );
+        let id = request(&mut workspace, "GET")?;
+        workspace.send("settings", "settings", failure(id, status));
+        assert_eq!(phase(&workspace)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn management_pages_share_a_window_while_chat_stays_mounted()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut workspace = desktop()?;

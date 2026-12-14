@@ -130,6 +130,18 @@ async fn client(dir: PathBuf) -> Result<()> {
                     }
                 }
             }
+            let select = json!({"type":"req","id":"select","method":"sessions.switch","params":{"key":"main"}});
+            ws.send(Message::text(select.to_string())).await?;
+            loop {
+                let frame = ws.next().await.context("no session selection")??;
+                if let Message::Text(text) = frame {
+                    let result: Value = serde_json::from_str(&text)?;
+                    if result["id"] == "select" {
+                        ensure!(result["ok"] == true);
+                        break;
+                    }
+                }
+            }
             live = Some(ws);
             println!("ok");
             continue;
@@ -139,6 +151,29 @@ async fn client(dir: PathBuf) -> Result<()> {
         } else {
             format!("Authorization: Bearer {}\r\n", key.expose_secret())
         };
+        if op == "upload" {
+            // One byte above the gateway's ordinary JSON limit.
+            let size = 2 * 1024 * 1024 + 1;
+            let headers = format!(
+                "POST /api/sessions/main/upload HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: text/plain\r\nX-Filename: relay-test.txt\r\nConnection: close\r\nContent-Length: {size}\r\n\r\n"
+            );
+            stream.write_all(headers.as_bytes()).await?;
+            stream.write_all(&vec![b'a'; size]).await?;
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await?;
+            ensure!(
+                response.starts_with("HTTP/1.1 200"),
+                "upload status {:?}",
+                response.split_whitespace().nth(1)
+            );
+            let (_, body) = response
+                .split_once("\r\n\r\n")
+                .context("missing upload response")?;
+            let data: Value = serde_json::from_str(body)?;
+            ensure!(data["size"] == size && data["filename"] == "relay-test.txt");
+            println!("ok");
+            continue;
+        }
         let query = r#"{"query":"{sessions{list{key}}}"}"#;
         let path = if op == "admin" {
             "/api/sheprd-relay/status"

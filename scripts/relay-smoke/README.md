@@ -24,7 +24,7 @@ The test starts a real loopback relay and a disposable gateway. It cancels the
 first QR, compares the second invitation's code with the tunnel transcript,
 rejects a stale approval, exchanges the device's permanent dial key and grant,
 then checks anonymous and admin denials, scoped GraphQL, restart recovery,
-the chat WebSocket, revocation and redial. No hosted traffic or model is needed.
+the chat WebSocket, an attachment over 2 MiB, revocation and redial. No hosted traffic or model is needed.
 The test binary substitutes a loopback endpoint for the public endpoint in the
 invitation. Only the test coordinator handles the admin credential.
 

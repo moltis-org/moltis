@@ -61,6 +61,7 @@ mod netbird;
 mod ngrok;
 mod runtime;
 mod sheprd;
+mod sheprd_wire;
 mod shutdown;
 #[cfg(feature = "slack")]
 mod slack_callbacks;
