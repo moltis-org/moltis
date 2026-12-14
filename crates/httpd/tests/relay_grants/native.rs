@@ -214,14 +214,11 @@ async fn phase(
 }
 
 #[test]
+#[serial_test::serial(config_dir)]
 fn native_grant_restart() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::TestHome::new();
     let socket = std::env::var_os("MOLTIS_TEST_PAIRED_SOCKET").map(std::path::PathBuf::from);
     let session = format!("session:{}", uuid::Uuid::new_v4());
-    if socket.is_some() {
-        moltis_config::set_config_dir(root.path().to_owned());
-        moltis_config::set_data_dir(root.path().to_owned());
-    }
     // Drop all sockets, tasks and services before reopening the same database.
     let run = |previous| {
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
@@ -235,9 +232,6 @@ fn native_grant_restart() {
         })
     };
     let saved = run(None).unwrap();
+    assert!(root.path().join("moltis.toml").is_file());
     assert!(run(Some(saved)).is_none());
-    if socket.is_some() {
-        moltis_config::clear_config_dir();
-        moltis_config::clear_data_dir();
-    }
 }

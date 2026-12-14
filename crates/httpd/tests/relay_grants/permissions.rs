@@ -243,10 +243,9 @@ async fn expect_only_marker(state: &Arc<GatewayState>, ws: &mut Socket, session:
 }
 
 #[tokio::test]
+#[serial_test::serial(config_dir)]
 async fn only_selected_private_chats_and_opted_in_approvals_cross_the_grant() {
-    let dir = tempfile::tempdir().unwrap();
-    moltis_config::set_config_dir(dir.path().to_owned());
-    moltis_config::set_data_dir(dir.path().to_owned());
+    let dir = crate::TestHome::new();
     let db = Stores::open(dir.path()).await;
     let mut projects = sqlx::migrate!("../projects/migrations");
     projects
@@ -586,8 +585,6 @@ async fn only_selected_private_chats_and_opted_in_approvals_cross_the_grant() {
     assert!(other_result.try_recv().is_err());
     assert!(global_result.try_recv().is_err());
     server.abort();
-    moltis_config::clear_config_dir();
-    moltis_config::clear_data_dir();
 }
 
 #[cfg(feature = "graphql")]
