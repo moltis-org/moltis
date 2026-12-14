@@ -36,6 +36,7 @@ use moltis_client::ssh::SshTunnel;
 use crate::local_daemon::{self, AutoStart, ServiceCheck};
 
 use crate::{
+    history::HistoryPreview,
     keychain,
     provider::state::{ConnectionPhase, ProviderState},
     servers::{ServerKind, ServerProfile},
@@ -905,22 +906,14 @@ async fn indexed_history(
     key: &str,
 ) -> moltis_client::Result<Vec<crate::transcript::HistoryRow>> {
     use crate::transcript::HistoryRow;
-    #[derive(serde::Deserialize)]
-    struct Preview {
-        messages: Vec<serde_json::Value>,
-    }
-    let preview: moltis_client::Result<Preview> = client
+    let preview: moltis_client::Result<HistoryPreview> = client
         .call_typed(
             "sessions.preview",
             &serde_json::json!({"key":key,"limit":u32::MAX}),
         )
         .await;
     match preview {
-        Ok(preview) => Ok(preview
-            .messages
-            .into_iter()
-            .filter_map(|v| serde_json::from_value(v).ok())
-            .collect()),
+        Ok(preview) => Ok(preview.into_rows()),
         Err(_) => Ok(client
             .chat_history(key)
             .await?

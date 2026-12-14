@@ -217,10 +217,15 @@ fn reply_targets_survive_filtered_history_and_live_finalization() {
         data.message_index = Some(11);
     }
     cache.apply(&done);
-    cache.finish_load("s",request,&history(json!([
-        {"role":"assistant","content":"old","run_id":"historic","historyIndex":8,"audio":"media/s/voice.ogg"},
-        {"role":"assistant","content":"legacy"}
-    ])));
+    let preview: HistoryPreview = serde_json::from_value(json!({
+        "messages": [
+            {"role":"future","content":{"new":true},"historyIndex":7},
+            {"role":"assistant","content":"old","run_id":"historic","historyIndex":8,"audio":"media/s/voice.ogg"},
+            {"role":"assistant","historyIndex":"invalid"},
+            {"role":"assistant","content":"legacy"}
+        ]
+    })).unwrap();
+    cache.finish_load("s", request, &preview.into_rows());
     let items = cache.get("s").unwrap().items();
     let target = |i: usize| {
         let ItemKind::Assistant(message) = &items[i].kind else {

@@ -9,6 +9,32 @@ use moltis_protocol::{
 
 use crate::transcript::{Change, HistoryRow, Transcript};
 
+/// A newer gateway can return message kinds this client cannot display.
+/// Skip just those rows and keep the gateway's storage indexes on the rest.
+#[derive(serde::Deserialize)]
+pub(crate) struct HistoryPreview {
+    messages: Vec<PreviewRow>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum PreviewRow {
+    Known(Box<HistoryRow>),
+    Unknown(serde::de::IgnoredAny),
+}
+
+impl HistoryPreview {
+    pub fn into_rows(self) -> Vec<HistoryRow> {
+        self.messages
+            .into_iter()
+            .filter_map(|row| match row {
+                PreviewRow::Known(row) => Some(*row),
+                PreviewRow::Unknown(_) => None,
+            })
+            .collect()
+    }
+}
+
 #[derive(Default)]
 struct Entry {
     transcript: Transcript,
