@@ -65,22 +65,7 @@ pub fn find_moltis(
         .chain(path.iter().flat_map(std::env::split_paths))
         .chain(extra_dirs(home))
         .map(|dir| dir.join(name))
-        .find(|candidate| is_executable(candidate))
-}
-
-fn is_executable(path: &Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        metadata.is_file()
-    }
+        .find(|candidate| crate::executable::is_executable(candidate))
 }
 
 /// `moltis service install` — installs and starts the user service.
@@ -367,7 +352,7 @@ pub fn check_service(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::*;
+    use crate::local_daemon::*;
 
     #[cfg(unix)]
     fn write_script(dir: &Path, body: &str) -> PathBuf {

@@ -14,7 +14,7 @@ return component {
 	description = "Follow up, listen to, fork or rate a completed answer.",
 	when = "Below an assistant reply with a gateway target.",
 	props = { target = "Message identifiers", session = "Chat key", generation = "Server generation",
-		epoch = "Connection epoch", voice = "Speech available", feedback = "Ratings available", working = "Turn running" },
+		epoch = "Connection epoch", voice = "Speech available", player_error = "Local player installation help", feedback = "Ratings available", working = "Turn running" },
 	example = { target = { index = 1 }, session = "main" },
 	init = function(previous: any)
 		return previous or {}
@@ -38,7 +38,9 @@ return component {
 				state.sending = true
 				return request { prompt = retries[msg.retry][3], id = "retry" }
 			end
-		elseif msg == "voice" then
+		elseif msg == "player-help" then
+			state.error = if state.error == props.player_error then nil else props.player_error
+		elseif msg == "voice" and not props.player_error then
 			local stop = state.playing
 			state.playing = true
 			return request { voice = if stop then "stop" else "play", target = t, id = "voice" }
@@ -89,11 +91,13 @@ return component {
 		local audio = t.audio or state.generated
 		return ui.row { gap = "none", align = "center", wrap = true,
 			retry,
-			(audio or (props.voice and (t.run_id or t.index))) and ui.button {
+			(audio or (props.voice and (t.run_id or t.index))) and (if props.player_error then
+				ui.button { icon = "info", tooltip = props.player_error, small = true, variant = "ghost", msg = "player-help" }
+			else ui.button {
 				icon = if state.playing then "square" elseif audio then "play" else "mic",
 				tooltip = if state.playing then "Stop voice" elseif audio then "Play voice" else "Voice it",
 				small = true, variant = "ghost", msg = "voice",
-			},
+			}),
 			t.index and ui.button { icon = "git-fork", tooltip = "Fork into new session", small = true, variant = "ghost",
 				to = "chat", msg = { fork_session = props.session, fork_point = t.index + 1, generation = props.generation, epoch = props.epoch } },
 			rate and thumb("positive", "thumbs-up", "Good response"),
