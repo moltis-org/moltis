@@ -386,6 +386,26 @@ return mod {
 			state.loading = false
 			if msg.ok and type(msg.data) == "table" then
 				state.skills = msg.data.skills or msg.data
+				local on = 0
+				for _, sk in state.skills do
+					if type(sk) == "table" and sk.enabled ~= false then
+						on += 1
+					end
+				end
+				return state, {
+					{
+						to = "settings-window",
+						msg = {
+							page_status = {
+								page = "skills",
+								active = on > 0,
+								badge = if on > 0 then `{on} on` else nil,
+								tone = "muted",
+								generation = state.generation,
+							},
+						},
+					},
+				}
 			elseif not msg.ok then
 				return state, { rpc("skills.list", {}, "sk-list-fallback") }
 			end
@@ -393,6 +413,26 @@ return mod {
 			state.loading = false
 			if msg.ok and type(msg.data) == "table" then
 				state.skills = msg.data.skills or msg.data
+				local on = 0
+				for _, sk in state.skills do
+					if type(sk) == "table" and sk.enabled ~= false then
+						on += 1
+					end
+				end
+				return state, {
+					{
+						to = "settings-window",
+						msg = {
+							page_status = {
+								page = "skills",
+								active = on > 0,
+								badge = if on > 0 then `{on} on` else nil,
+								tone = "muted",
+								generation = state.generation,
+							},
+						},
+					},
+				}
 			elseif not msg.ok then
 				state.error = msg.error or "Failed to load skills"
 			end

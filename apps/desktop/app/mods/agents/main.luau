@@ -601,6 +601,21 @@ return mod {
 			if msg.ok and type(msg.data) == "table" then
 				state.default_id = msg.data.default_id or "main"
 				state.agents = if type(msg.data.agents) == "table" then msg.data.agents else msg.data
+				local n = #state.agents
+				return state, {
+					{
+						to = "settings-window",
+						msg = {
+							page_status = {
+								page = "agents",
+								active = n > 0,
+								badge = if n > 0 then tostring(n) else nil,
+								tone = "muted",
+								generation = state.generation,
+							},
+						},
+					},
+				}
 			elseif not msg.ok then
 				state.error = msg.error or "Failed to load agents"
 			end

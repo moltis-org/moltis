@@ -113,6 +113,21 @@ return mod {
 			state.loading = false
 			if msg.ok and type(msg.data) == "table" then
 				state.nodes = msg.data.nodes or msg.data
+				local n = #state.nodes
+				return state, {
+					{
+						to = "settings-window",
+						msg = {
+							page_status = {
+								page = "nodes",
+								active = n > 0,
+								badge = if n > 0 then tostring(n) else nil,
+								tone = if n > 0 then "live" else "muted",
+								generation = state.generation,
+							},
+						},
+					},
+				}
 			end
 		elseif type(msg) == "table" and msg.reply == "nd-pair" then
 			if msg.ok then

@@ -36,10 +36,10 @@ fn desktop() -> Result<Workspace, Box<dyn std::error::Error>> {
     Ok(workspace)
 }
 
-fn connected_host() -> Data {
+fn connected_host_epoch(data_epoch: i64) -> Data {
     Data::map([
         ("generation", Data::Integer(1)),
-        ("data_epoch", Data::Integer(1)),
+        ("data_epoch", Data::Integer(data_epoch)),
         ("connected", true.into()),
         ("allows_local", true.into()),
         ("daemon_version", "0.1.0".into()),
@@ -66,6 +66,10 @@ fn connected_host() -> Data {
             Data::List(vec![Data::map([("key", "main".into())])]),
         ),
     ])
+}
+
+fn connected_host() -> Data {
+    connected_host_epoch(1)
 }
 
 #[test]
@@ -268,13 +272,20 @@ fn settings_history_tracks_subsections_and_tabs_and_active_filter_uses_real_stat
         Data::map([("set_filter", "active".into())]),
     );
     let probes = ws.take_outbox();
-    assert!(
-        probes.iter().any(|(_, from, msg)| {
-            from == "settings-window"
+    let probe_seq = probes
+        .iter()
+        .find_map(|(_, from, msg)| {
+            if from == "settings-window"
                 && msg.get("rpc").and_then(Data::as_str) == Some("channels.status")
-        }),
-        "expected channels.status probe in {probes:?}"
-    );
+            {
+                msg.get("id")
+                    .and_then(|id| id.get("seq"))
+                    .and_then(Data::as_i64)
+            } else {
+                None
+            }
+        })
+        .ok_or("expected channels.status probe with seq")?;
 
     // Reply with 1 active channel and 0 webhooks: Channels stays visible with "1 on", Webhooks hides.
     ws.send(
@@ -286,6 +297,8 @@ fn settings_history_tracks_subsections_and_tabs_and_active_filter_uses_real_stat
                 Data::map([
                     ("probe", "channels".into()),
                     ("generation", Data::Integer(1)),
+                    ("data_epoch", Data::Integer(1)),
+                    ("seq", Data::Integer(probe_seq)),
                 ]),
             ),
             ("ok", true.into()),
@@ -307,6 +320,8 @@ fn settings_history_tracks_subsections_and_tabs_and_active_filter_uses_real_stat
                 Data::map([
                     ("probe", "webhooks".into()),
                     ("generation", Data::Integer(1)),
+                    ("data_epoch", Data::Integer(1)),
+                    ("seq", Data::Integer(probe_seq)),
                 ]),
             ),
             ("ok", true.into()),
@@ -318,6 +333,114 @@ fn settings_history_tracks_subsections_and_tabs_and_active_filter_uses_real_stat
         .lines();
     assert!(active_only.contains("Channels 1 on"), "{active_only}");
     assert!(!active_only.contains("Webhooks"), "{active_only}");
+
+    // When a management page reloads after a mutation (e.g. a webhook is enabled),
+    // it reports fresh page_status so Active reflects the change immediately.
+    ws.send(
+        "settings-window",
+        "settings-window",
+        Data::map([("page", "webhooks".into())]),
+    );
+    ws.send(
+        "provider:moltis",
+        "webhooks",
+        Data::map([
+            ("reply", "wh-list".into()),
+            ("ok", true.into()),
+            (
+                "data",
+                Data::map([(
+                    "webhooks",
+                    Data::List(vec![Data::map([
+                        ("id", "wh-1".into()),
+                        ("name", "Deploy".into()),
+                        ("enabled", true.into()),
+                    ])]),
+                )]),
+            ),
+        ]),
+    );
+    let after_mutation = ws
+        .view_tree("settings-window", &|_| true, &|_, _| None)?
+        .lines();
+    assert!(after_mutation.contains("Webhooks 1 on"), "{after_mutation}");
+
+    // Reconnecting to the same server bumps data_epoch (same generation):
+    // cached counts reset, a fresh probe batch runs with a higher seq, and
+    // replies from the earlier probe check are rejected.
+    ws.take_outbox();
+    ws.set_host("moltis", connected_host_epoch(2));
+    let reprobes = ws.take_outbox();
+    let reprobe_seq = reprobes
+        .iter()
+        .find_map(|(_, from, msg)| {
+            if from == "settings-window"
+                && msg.get("rpc").and_then(Data::as_str) == Some("channels.status")
+            {
+                msg.get("id")
+                    .and_then(|id| id.get("seq"))
+                    .and_then(Data::as_i64)
+            } else {
+                None
+            }
+        })
+        .ok_or("expected channels.status re-probe on data_epoch change")?;
+    assert!(reprobe_seq > probe_seq, "{reprobe_seq} <= {probe_seq}");
+
+    // Stale reply from old epoch/seq must be ignored.
+    ws.send(
+        "provider:moltis",
+        "settings-window",
+        Data::map([
+            (
+                "reply",
+                Data::map([
+                    ("probe", "channels".into()),
+                    ("generation", Data::Integer(1)),
+                    ("data_epoch", Data::Integer(1)),
+                    ("seq", Data::Integer(probe_seq)),
+                ]),
+            ),
+            ("ok", true.into()),
+            (
+                "data",
+                Data::map([(
+                    "channels",
+                    Data::List(vec![
+                        Data::map([("type", "telegram".into())]),
+                        Data::map([("type", "discord".into())]),
+                    ]),
+                )]),
+            ),
+        ]),
+    );
+    let after_stale = ws
+        .view_tree("settings-window", &|_| true, &|_, _| None)?
+        .lines();
+    assert!(!after_stale.contains("Channels 2 on"), "{after_stale}");
+
+    // Fresh reply for data_epoch=2 / reprobe_seq updates cleanly.
+    ws.send(
+        "provider:moltis",
+        "settings-window",
+        Data::map([
+            (
+                "reply",
+                Data::map([
+                    ("probe", "channels".into()),
+                    ("generation", Data::Integer(1)),
+                    ("data_epoch", Data::Integer(2)),
+                    ("seq", Data::Integer(reprobe_seq)),
+                ]),
+            ),
+            ("ok", true.into()),
+            ("data", Data::map([("channels", Data::List(vec![]))])),
+        ]),
+    );
+    let after_reprobe = ws
+        .view_tree("settings-window", &|_| true, &|_, _| None)?
+        .lines();
+    assert!(!after_reprobe.contains("Channels"), "{after_reprobe}");
 
     Ok(())
 }

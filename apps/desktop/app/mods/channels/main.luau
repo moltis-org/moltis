@@ -407,7 +407,22 @@ return mod {
 						table.insert(requests, { type = ch.type, account_id = ch.account_id, count = ch.pending_count })
 					end
 				end
-				return state, { { to = "sidebar", msg = { requests = requests, generation = state.generation } } }
+				local n = #state.channels
+				return state, {
+					{ to = "sidebar", msg = { requests = requests, generation = state.generation } },
+					{
+						to = "settings-window",
+						msg = {
+							page_status = {
+								page = "channels",
+								active = n > 0,
+								badge = if n > 0 then `{n} on` else nil,
+								tone = if n > 0 then "live" else "muted",
+								generation = state.generation,
+							},
+						},
+					},
+				}
 			elseif not msg.ok then
 				state.error = msg.error or "Failed to load channels"
 			end
