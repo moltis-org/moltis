@@ -47,7 +47,36 @@ authentication is configured.</p>
 
 
 
-<table><thead><tr><th>Provider</th><th>Access model</th><th>Best for</th></tr></thead><tbody><tr><td>Tailscale Serve</td><td>Private tailnet HTTPS</td><td>Personal devices and team tailnets</td></tr><tr><td>Tailscale Funnel</td><td>Public HTTPS</td><td>Public callbacks through Tailscale</td></tr><tr><td>NetBird</td><td>Private mesh access</td><td>Open source mesh VPN users</td></tr><tr><td>ngrok</td><td>Public HTTPS</td><td>Demos, tests, and webhook callbacks</td></tr><tr><td>Cloudflare Tunnel</td><td>Public HTTPS</td><td>Stable public hostnames managed by Cloudflare</td></tr></tbody></table>
+
+
+
+
+
+<table><thead><tr><th>Provider</th><th>Access model</th><th>Best for</th></tr></thead><tbody><tr><td>Sheprd Relay (experimental)</td><td>Encrypted, paired chat</td><td>A compatible device outside your tailnet</td></tr><tr><td>Tailscale Serve</td><td>Private tailnet HTTPS</td><td>Personal devices and team tailnets</td></tr><tr><td>Tailscale Funnel</td><td>Public HTTPS</td><td>Public callbacks through Tailscale</td></tr><tr><td>NetBird</td><td>Private mesh access</td><td>Open source mesh VPN users</td></tr><tr><td>ngrok</td><td>Public HTTPS</td><td>Demos, tests, and webhook callbacks</td></tr><tr><td>Cloudflare Tunnel</td><td>Public HTTPS</td><td>Stable public hostnames managed by Cloudflare</td></tr></tbody></table>
+<h2 id="sheprd-relay">Sheprd Relay</h2>
+<p>Relay is optional and independent of Tailscale. Leave Serve running for private
+browser access. Relay uses outbound WebSockets to <code>sfo3.relay.sheprd.org</code> and
+an end-to-end encrypted tunnel for one paired device. It provides no public URL
+for Teams or other webhooks. No relay connection starts until you request pairing
+or restart with an active device.</p>
+<p>Use a gateway with the <a href="/desktop-app.html#building-with-sheprd-relay">relay helper</a>
+and configure authentication first. Sign in as an administrator directly on the
+gateway computer using localhost. Forwarded connections cannot approve devices.</p>
+<ol>
+<li>In onboarding or <strong>Settings → Remote Access</strong>, choose <strong>Sheprd Relay</strong> and
+<strong>Pair a device</strong>. Keep the QR private. It expires after two minutes.</li>
+<li>On iOS 26 or later, scan with Camera, open Moltis and tap <strong>Pair with Mac</strong>.
+Approve on the Mac only if both devices show the same six digits. Otherwise cancel.</li>
+<li>The device gets access to eligible private chats. It cannot manage settings,
+run tools or approve commands. Choose <strong>Revoke device</strong> to end access before
+pairing another device.</li>
+</ol>
+<p>Moltis for iOS saves the device keys in Keychain and reopens the paired chat
+on launch. If pairing is interrupted after approval, revoke any listed device
+before trying again. Older iOS versions can use Tailscale for remote access.</p>
+<p>The daemon keeps its private host identity in <code>sheprd-relay.key</code> under the data
+directory, with owner-only permissions. Grants live in the gateway database.
+Keep the host awake. Closing Desktop leaves the background service running.</p>
 <h2 id="tailscale">Tailscale</h2>
 <p>Tailscale support shells out to the <code>tailscale</code> CLI and supports two modes:</p>
 <ul>

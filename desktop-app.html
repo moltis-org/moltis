@@ -48,6 +48,19 @@ clients keep running uninterrupted.</p>
 <table><thead><tr><th>Mode</th><th>Build / Package</th><th>Local Daemon</th><th>Best For</th></tr></thead><tbody><tr><td><strong>All-in-One</strong> (<code>default</code>, <code>local-daemon</code>)</td><td><code>Moltis.app</code> / <code>moltis-desktop-*.AppImage</code></td><td>Bundles &#x26; manages a local <code>moltis</code> OS background service (<code>launchd</code> / <code>systemd --user</code>), plus native local terminal &#x26; remote servers</td><td>Primary workstation running Moltis locally and/or remotely</td></tr><tr><td><strong>Remote Assistant</strong> (<code>--no-default-features --features remote</code>)</td><td><code>Moltis Remote.app</code> / <code>moltis-remote-*.AppImage</code></td><td>Never compiled in or started; connects only to remote Moltis servers over HTTPS, LAN mDNS, or SSH tunnels</td><td>Lightweight native remote-control client for laptops/workstations talking to a server or homelab</td></tr></tbody></table>
 <p>You can also preview Remote Assistant mode at runtime with
 <code>MOLTIS_DESKTOP_MODE=remote</code>.</p>
+<h2 id="building-with-sheprd-relay">Building with Sheprd Relay</h2>
+<p>The All-in-One app can bundle the independent Unix transport. Use a local
+Sheprd checkout containing revision <code>137fec72cbeac8459009d87b2e22e0b7b372b632</code>,
+Python 3.12+ and Rust 1.99.0. The builder reads that revision from Git and
+uses the relay interoperability lockfile. For a universal app, build both
+architectures with <code>--target</code> and combine the two helpers with <code>lipo</code>.</p>
+<pre class="astro-code astro-code-themes min-light github-dark" style="background-color:#ffffff;--shiki-dark-bg:#24292e;color:#24292eff;--shiki-dark:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="sh" data-code="python3 -B scripts/relay-smoke/build_host.py &#x22;$SHEPRD_CHECKOUT&#x22; &#x22;$PWD/target/moltis-relay&#x22;
+DESKTOP_RELAY_BIN=&#x22;$PWD/target/moltis-relay&#x22; scripts/package-desktop-macos.sh"><code><span class="line"><span style="color:#6F42C1;--shiki-dark:#B392F0">python3</span><span style="color:#2B5581;--shiki-dark:#79B8FF"> -B</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> scripts/relay-smoke/build_host.py</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> "</span><span style="color:#22863A;--shiki-dark:#E1E4E8">$SHEPRD_CHECKOUT</span><span style="color:#22863A;--shiki-dark:#9ECBFF">"</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> "</span><span style="color:#22863A;--shiki-dark:#E1E4E8">$PWD</span><span style="color:#22863A;--shiki-dark:#9ECBFF">/target/moltis-relay"</span></span>
+<span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">DESKTOP_RELAY_BIN</span><span style="color:#D32F2F;--shiki-dark:#F97583">=</span><span style="color:#22863A;--shiki-dark:#9ECBFF">"</span><span style="color:#22863A;--shiki-dark:#E1E4E8">$PWD</span><span style="color:#22863A;--shiki-dark:#9ECBFF">/target/moltis-relay"</span><span style="color:#6F42C1;--shiki-dark:#B392F0"> scripts/package-desktop-macos.sh</span></span></code></pre>
+<p>Choose <strong>Use this Mac</strong> and open <strong>Remote access</strong> during model setup, or
+open <strong>Settings → General → Remote Access</strong> later. See <a href="/remote-access.html#sheprd-relay">pairing and access
+limits</a>. Builds without the helper still offer
+Tailscale. The Remote Assistant does not host a relay.</p>
 <h2 id="installing">Installing</h2>
 <p>For previews from <code>main</code>, choose a <a href="/installation.html#beta-builds">beta build</a>
 from <a href="https://github.com/moltis-org/moltis/releases">GitHub Releases</a>. Use the
