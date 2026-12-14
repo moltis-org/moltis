@@ -1,6 +1,10 @@
 -- Connectors workspace: manage CalDAV, Gmail, Himalaya and other data
 -- connectors, their accounts, synced datasets, and recent sync runs.
 
+local segmented = use "segmented"
+local settings_hero = use "settings-hero"
+local settings_empty = use "settings-empty"
+
 type State = {
 	generation: number?,
 	tab: string,
@@ -257,23 +261,26 @@ return mod {
 			class = "page-shell",
 			grow = true,
 			scroll = true,
-			ui.row {
-				align = "center",
-				gap = "small",
-				ui.column {
-					grow = true,
-					gap = "none",
-					ui.text { "Connectors", size = "title", weight = "semibold" },
-					ui.text { "External data accounts (CalDAV, Gmail, Himalaya), synced datasets, and sync runs.", size = "small", tone = "muted" },
-				},
-				ui.button { if state.show_form then "Close Form" else "Add Account", icon = "plus", variant = "primary", msg = "toggle-form" },
-				ui.button { icon = "rotate-cw", variant = "outline", tooltip = "Refresh", msg = "load" },
+			settings_hero {
+				title = "Connectors",
+				description = "External data accounts (CalDAV, Gmail, Himalaya), synced datasets, and sync runs.",
+				icon = "cable",
+				color = "#0284c7",
+				gradient = "180deg, #38bdf8, #0369a1",
+				ui.button { if state.show_form then "Close Form" else "Add Account", icon = "plus", small = true, variant = "primary", msg = "toggle-form" },
+				ui.button { icon = "rotate-cw", small = true, variant = "outline", tooltip = "Refresh", msg = "load" },
 			},
 			ui.row {
-				gap = "small",
-				ui.button { `Accounts ({#state.accounts})`, small = true, variant = if state.tab == "accounts" then "primary" else "outline", msg = { tab = "accounts" } },
-				ui.button { `Datasets ({#state.datasets})`, small = true, variant = if state.tab == "datasets" then "primary" else "outline", msg = { tab = "datasets" } },
-				ui.button { `Sync Runs ({#state.runs})`, small = true, variant = if state.tab == "runs" then "primary" else "outline", msg = { tab = "runs" } },
+				align = "center",
+				segmented {
+					selected = state.tab,
+					small = true,
+					options = {
+						{ id = "accounts", label = `Accounts ({#state.accounts})`, msg = { tab = "accounts" } },
+						{ id = "datasets", label = `Datasets ({#state.datasets})`, msg = { tab = "datasets" } },
+						{ id = "runs", label = `Sync Runs ({#state.runs})`, msg = { tab = "runs" } },
+					},
+				},
 			},
 			state.notice and ui.row { class = "notice-ok", ui.text { state.notice, size = "small" } },
 			state.error and ui.row { class = "error-box", ui.text { state.error, size = "small", wrap = true } },
@@ -297,7 +304,11 @@ return mod {
 				},
 			},
 			#body > 0 and ui.column { gap = "small", table.unpack(body) }
-				or ui.text { if state.loading then "Loading connectors…" else "Nothing configured in this tab yet.", size = "small", tone = "muted" },
+				or settings_empty {
+					icon = "cable",
+					title = if state.loading then "Loading connectors…" else "Nothing configured in this tab yet",
+					description = "Add a CalDAV, Gmail, or Himalaya connector account to start syncing data.",
+				},
 		}
 	end,
 }

@@ -3,6 +3,9 @@
 -- run security scans, and search/install skills from ClawHub.
 
 local markdown = use "markdown"
+local segmented = use "segmented"
+local settings_hero = use "settings-hero"
+local settings_empty = use "settings-empty"
 
 type State = {
 	generation: number?,
@@ -437,9 +440,19 @@ return mod {
 			return ui.column {
 				class = "page-shell",
 				grow = true,
-				align = "center",
-				justify = "center",
-				ui.text { "Connect to a Moltis daemon to manage skills.", tone = "muted" },
+				scroll = true,
+				settings_hero {
+					title = "Skills",
+					description = "Enable bundled skills, install Git skill packs, or search ClawHub.",
+					icon = "sparkles",
+					color = "#d97706",
+					gradient = "180deg, #f59e0b, #c2610c",
+				},
+				settings_empty {
+					icon = "sparkles",
+					title = "Connect to manage skills",
+					description = "Connect to a Moltis daemon to browse bundled skills and repositories.",
+				},
 			}
 		end
 
@@ -452,29 +465,33 @@ return mod {
 			class = "page-shell",
 			grow = true,
 			scroll = true,
-			ui.row {
-				align = "center",
-				gap = "small",
-				ui.column {
-					grow = true,
-					gap = "none",
-					ui.text { "Skills", size = "title", weight = "semibold" },
-					ui.text { "Enable bundled skills, install Git skill packs, or search ClawHub.", size = "small", tone = "muted" },
-				},
+			settings_hero {
+				title = "Skills",
+				description = "Enable bundled skills, install Git skill packs, or search ClawHub.",
+				icon = "sparkles",
+				color = "#d97706",
+				gradient = "180deg, #f59e0b, #c2610c",
 				ui.button {
 					if state.scanning then "Scanning…" else "Security Scan",
 					icon = "shield-check",
+					small = true,
 					variant = "outline",
 					disabled = state.scanning,
 					msg = "security-scan",
 				},
-				ui.button { icon = "rotate-cw", variant = "outline", tooltip = "Refresh", msg = "load" },
+				ui.button { icon = "rotate-cw", small = true, variant = "outline", tooltip = "Refresh", msg = "load" },
 			},
 			ui.row {
-				gap = "small",
-				ui.button { `Skills ({#state.skills})`, small = true, variant = if state.tab == "installed" then "primary" else "outline", msg = { tab = "installed" } },
-				ui.button { `Repositories ({#state.repos})`, small = true, variant = if state.tab == "repos" then "primary" else "outline", msg = { tab = "repos" } },
-				ui.button { "ClawHub Registry", icon = "globe", small = true, variant = if state.tab == "clawhub" then "primary" else "outline", msg = { tab = "clawhub" } },
+				align = "center",
+				segmented {
+					selected = state.tab,
+					small = true,
+					options = {
+						{ id = "installed", label = `Skills ({#state.skills})`, msg = { tab = "installed" } },
+						{ id = "repos", label = `Repositories ({#state.repos})`, msg = { tab = "repos" } },
+						{ id = "clawhub", label = "ClawHub Registry", msg = { tab = "clawhub" } },
+					},
+				},
 			},
 			state.scan_summary and ui.row { class = "page-card", ui.text { state.scan_summary, size = "small", wrap = true } },
 			state.notice and ui.row { class = "notice-ok", ui.text { state.notice, size = "small" } },

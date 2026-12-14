@@ -2,6 +2,11 @@
 -- view live discovered tools per server, enable/disable/restart/remove, add
 -- stdio/SSE/HTTP servers, and configure global MCP timeout.
 
+local settings_hero = use "settings-hero"
+local settings_group = use "settings-group"
+local settings_item = use "settings-item"
+local settings_empty = use "settings-empty"
+
 type State = {
 	generation: number?,
 	loading: boolean,
@@ -303,23 +308,20 @@ return mod {
 			class = "page-shell",
 			grow = true,
 			scroll = true,
-			ui.row {
-				align = "center",
-				gap = "small",
-				ui.column {
-					grow = true,
-					gap = "none",
-					ui.text { "MCP Servers", size = "title", weight = "semibold" },
-					ui.text { "Connect Model Context Protocol tool servers (stdio, SSE, Streamable HTTP).", size = "small", tone = "muted" },
-				},
-				ui.button { if state.show_form then "Close Form" else "Add Server", icon = "plus", variant = "primary", msg = "toggle-form" },
-				ui.button { icon = "rotate-cw", variant = "outline", tooltip = "Refresh", msg = "load" },
+			settings_hero {
+				title = "MCP Servers",
+				description = "Connect Model Context Protocol tool servers (stdio, SSE, Streamable HTTP).",
+				icon = "plug",
+				color = "#0d9488",
+				gradient = "180deg, #14b8a6, #0f766e",
+				ui.button { if state.show_form then "Close Form" else "Add Server", icon = "plus", small = true, variant = "primary", msg = "toggle-form" },
+				ui.button { icon = "rotate-cw", small = true, variant = "outline", tooltip = "Refresh", msg = "load" },
 			},
 			state.notice and ui.row { class = "notice-ok", ui.text { state.notice, size = "small" } },
 			state.error and ui.row { class = "error-box", ui.text { state.error, size = "small", wrap = true } },
-			state.show_form and ui.column {
-				class = "page-form",
-				ui.text { "Add MCP Server", weight = "semibold" },
+			state.show_form and settings_group {
+				title = "Add MCP Server",
+				padded = true,
 				ui.row {
 					gap = "small",
 					ui.button { "stdio", small = true, variant = if state.form_transport == "stdio" then "primary" else "outline", msg = { transport = "stdio" } },
@@ -345,19 +347,24 @@ return mod {
 				} or ui.input { id = "mcp-url", value = state.form_url, placeholder = "https://mcp.example.com/sse", change = "form-url" },
 				ui.row {
 					gap = "small",
-					ui.button { if state.saving then "Adding…" else "Add MCP Server", icon = "plus", variant = "primary", disabled = state.saving, msg = "add-server" },
-					ui.button { "Cancel", variant = "outline", msg = "toggle-form" },
+					ui.button { if state.saving then "Adding…" else "Add MCP Server", icon = "plus", small = true, variant = "primary", disabled = state.saving, msg = "add-server" },
+					ui.button { "Cancel", small = true, variant = "outline", msg = "toggle-form" },
 				},
 			},
 			#cards > 0 and ui.column { gap = "small", table.unpack(cards) }
-				or ui.text { if state.loading then "Loading MCP servers…" else "No MCP servers configured yet.", size = "small", tone = "muted" },
-			ui.row {
-				class = "page-card",
-				align = "center",
-				gap = "small",
-				ui.text { "Global tool call timeout (seconds):", size = "small", weight = "medium" },
-				ui.input { id = "mcp-timeout", value = state.timeout_secs, change = "timeout-secs", width = 90 },
-				ui.button { "Save", small = true, variant = "outline", msg = "save-timeout" },
+				or settings_empty {
+					icon = "plug",
+					title = if state.loading then "Loading MCP servers…" else "No MCP servers configured yet",
+					description = "Add a stdio, SSE, or Streamable HTTP server to expose external tools to your agents.",
+				},
+			settings_group {
+				title = "Global MCP Settings",
+				settings_item {
+					title = "Tool Call Timeout",
+					description = "Maximum seconds to wait for an MCP server tool invocation.",
+					ui.input { id = "mcp-timeout", value = state.timeout_secs, change = "timeout-secs", width = 90 },
+					ui.button { "Save", small = true, variant = "outline", msg = "save-timeout" },
+				},
 			},
 		}
 	end,

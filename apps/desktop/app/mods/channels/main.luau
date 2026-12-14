@@ -3,6 +3,9 @@
 -- Nostr), Advanced JSON escape hatch, clear storage notice (data_dir()/moltis.db),
 -- ownership retry, and Senders / OTP allowlist management.
 
+local settings_hero = use "settings-hero"
+local settings_empty = use "settings-empty"
+
 type ChannelField = {
 	key: string,
 	label: string,
@@ -622,24 +625,15 @@ return mod {
 			class = "page-shell",
 			grow = true,
 			scroll = true,
-			ui.row {
-				align = "center",
-				gap = "small",
-				ui.column {
-					grow = true,
-					gap = "none",
-					ui.text { "Channels", size = "title", weight = "semibold" },
-					ui.text { server.name .. " · " .. server.address, weight = "medium", wrap = true },
-					ui.text {
-						"Connect messaging channels and manage sender allowlists/OTP. Settings are stored in data_dir()/moltis.db (not moltis.toml).",
-						size = "small",
-						tone = "muted",
-						wrap = true,
-					},
-				},
+			settings_hero {
+				title = "Channels",
+				description = `{server.name} · {server.address} — Connect messaging channels and manage sender allowlists/OTP. Stored in data_dir()/moltis.db (not moltis.toml).`,
+				icon = "radio",
+				color = "#9333ea",
+				gradient = "180deg, #a855f7, #7e22ce",
 				choose_server,
-				ui.button { "Add to " .. server.name, icon = "plus", variant = "primary", disabled = state.saving, msg = { action = "new-channel", generation = app.moltis.generation } },
-				ui.button { icon = "rotate-cw", variant = "outline", tooltip = "Refresh", msg = "load" },
+				ui.button { "Add to " .. server.name, icon = "plus", small = true, variant = "primary", disabled = state.saving, msg = { action = "new-channel", generation = app.moltis.generation } },
+				ui.button { icon = "rotate-cw", small = true, variant = "outline", tooltip = "Refresh", msg = "load" },
 			},
 			state.notice and ui.row { class = "notice-ok", ui.text { state.notice, size = "small" } },
 			state.error and ui.row { class = "error-box", ui.text { state.error, size = "small", wrap = true } },
@@ -714,7 +708,11 @@ return mod {
 				not state.senders_loading and #sender_rows == 0 and ui.text { "No senders or pending OTP requests for this channel yet.", size = "small", tone = "muted" },
 			},
 			#cards > 0 and ui.column { gap = "small", table.unpack(cards) }
-				or ui.text { if state.loading then "Loading channels…" else "No channels configured yet.", size = "small", tone = "muted" },
+				or settings_empty {
+					icon = "radio",
+					title = if state.loading then "Loading channels…" else "No channels configured yet",
+					description = "Add Telegram, Discord, Slack, Matrix, WhatsApp, Signal, MS Teams, or Nostr.",
+				},
 		}
 	end,
 }

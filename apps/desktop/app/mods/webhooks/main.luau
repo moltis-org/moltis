@@ -3,6 +3,8 @@
 -- webhook deliveries and payloads.
 
 local secret_field = use "secret-field"
+local settings_hero = use "settings-hero"
+local settings_empty = use "settings-empty"
 
 type State = {
 	generation: number?,
@@ -263,17 +265,14 @@ return mod {
 			class = "page-shell",
 			grow = true,
 			scroll = true,
-			ui.row {
-				align = "center",
-				gap = "small",
-				ui.column {
-					grow = true,
-					gap = "none",
-					ui.text { "Webhooks", size = "title", weight = "semibold" },
-					ui.text { "Inbound HTTP webhooks that trigger agent runs with signature verification and delivery logs.", size = "small", tone = "muted" },
-				},
-				ui.button { "New Webhook", icon = "plus", variant = "primary", msg = "new-webhook" },
-				ui.button { icon = "rotate-cw", variant = "outline", tooltip = "Refresh", msg = "load" },
+			settings_hero {
+				title = "Webhooks",
+				description = "Inbound HTTP webhooks that trigger agent runs with signature verification and delivery logs.",
+				icon = "webhook",
+				color = "#db2777",
+				gradient = "180deg, #f472b6, #be185d",
+				ui.button { "New Webhook", icon = "plus", small = true, variant = "primary", msg = "new-webhook" },
+				ui.button { icon = "rotate-cw", small = true, variant = "outline", tooltip = "Refresh", msg = "load" },
 			},
 			state.notice and ui.row { class = "notice-ok", ui.text { state.notice, size = "small" } },
 			state.error and ui.row { class = "error-box", ui.text { state.error, size = "small", wrap = true } },
@@ -305,7 +304,11 @@ return mod {
 				},
 			},
 			#cards > 0 and ui.column { gap = "small", table.unpack(cards) }
-				or ui.text { if state.loading then "Loading webhooks…" else "No webhooks configured yet.", size = "small", tone = "muted" },
+				or settings_empty {
+					icon = "webhook",
+					title = if state.loading then "Loading webhooks…" else "No webhooks configured yet",
+					description = "Create an inbound webhook endpoint to trigger agent turns from GitHub, Stripe, Linear, or custom HTTP POSTs.",
+				},
 		}
 	end,
 }

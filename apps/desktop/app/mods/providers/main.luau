@@ -2,6 +2,14 @@
 -- custom OpenAI-compatible endpoints, enable/disable & test models in the
 -- catalog, auto-detect supported models, and browse local llama.cpp models.
 
+local segmented = use "segmented"
+local switch = use "switch"
+local status_pill = use "status-pill"
+local settings_hero = use "settings-hero"
+local settings_group = use "settings-group"
+local settings_item = use "settings-item"
+local settings_empty = use "settings-empty"
+
 type State = {
 	generation: number?,
 	epoch: number?,
@@ -354,9 +362,19 @@ return mod {
 			return ui.column {
 				class = "page-shell",
 				grow = true,
-				align = "center",
-				justify = "center",
-				ui.text { "Connect to a Moltis daemon to manage AI providers.", tone = "muted" },
+				scroll = true,
+				settings_hero {
+					title = "AI Providers",
+					description = "Manage API keys, OAuth providers, custom endpoints, model catalog, and local models.",
+					icon = "layers",
+					color = "#16a34a",
+					gradient = "180deg, #22c55e, #15803d",
+				},
+				settings_empty {
+					icon = "layers",
+					title = "Connect to manage AI providers",
+					description = "Connect to a Moltis daemon to configure LLM providers and models.",
+				},
 			}
 		end
 
@@ -368,33 +386,20 @@ return mod {
 			message.editor = state.editor
 			return message
 		end
-		local provider_cards: { any } = {}
+		local provider_rows: { any } = {}
 		for _, p in state.providers do
 			local name = p.name or p.id or ""
 			local configured = p.configured == true
 			local auth_type = p.authType or p.auth_type or "api-key"
-			table.insert(provider_cards, ui.row {
-				key = name,
-				class = "page-card",
-				state = if configured then "active" else nil,
-				align = "center",
-				gap = "small",
-				ui.icon { name = "layers", size = "normal" },
-				ui.column {
-					grow = true,
-					gap = "none",
-					ui.row {
-						align = "center",
-						gap = "small",
-						ui.text { p.displayName or p.display_name or name, weight = "semibold" },
-						ui.row {
-							class = "tag-pill",
-							state = if configured then "success" else nil,
-							ui.text { if configured then "Configured" else "Not configured", size = "small" },
-						},
-						ui.row { class = "tag-pill", ui.text { auth_type, size = "small" } },
-					},
-					p.defaultBaseUrl and ui.text { p.defaultBaseUrl, size = "small", tone = "muted", truncate = true },
+			local desc = if p.defaultBaseUrl then `{auth_type} · {p.defaultBaseUrl}` else auth_type
+			table.insert(provider_rows, settings_item {
+				title = p.displayName or p.display_name or name,
+				description = desc,
+				icon = "layers",
+				badge = status_pill {
+					label = if configured then "Configured" else "Not configured",
+					tone = if configured then "success" else "neutral",
+					dot = configured,
 				},
 				auth_type == "oauth" and ui.button { "Sign in (OAuth)", icon = "external-link", small = true, variant = "outline", msg = action({ start_oauth = name }) },
 				ui.button { if configured then "Update Key" else "Configure", small = true, variant = if configured then "outline" else "primary", msg = action({ open_config = name }) },
@@ -402,7 +407,7 @@ return mod {
 			})
 		end
 
-		local model_cards: { any } = {}
+		local model_rows: { any } = {}
 		local q = string.lower(state.model_filter)
 		for _, m in state.models do
 			local id = m.id or ""
@@ -410,59 +415,35 @@ return mod {
 			local prov = m.provider or ""
 			if q == "" or string.find(string.lower(label .. " " .. id .. " " .. prov), q, 1, true) ~= nil then
 				local disabled = m.disabled == true
-				table.insert(model_cards, ui.row {
-					key = string.sub(string.gsub("mdl_" .. tostring(id), "[^%w_%-]", "_"), 1, 64),
-					class = "page-card",
-					align = "center",
-					gap = "small",
-					ui.column {
-						grow = true,
-						gap = "none",
-						ui.row {
-							align = "center",
-							gap = "small",
-							ui.text { label, weight = "semibold" },
-							ui.row { class = "tag-pill", ui.text { prov, size = "small" } },
-							m.supportsTools and ui.row { class = "tag-pill", state = "accent", ui.text { "tools", size = "small" } },
-							m.supportsReasoning and ui.row { class = "tag-pill", state = "accent", ui.text { "reasoning", size = "small" } },
-							m.supportsVision and ui.row { class = "tag-pill", ui.text { "vision", size = "small" } },
-						},
-						ui.text { id, size = "small", tone = "muted" },
-					},
+				local caps: { string } = { prov }
+				if m.supportsTools then table.insert(caps, "tools") end
+				if m.supportsReasoning then table.insert(caps, "reasoning") end
+				if m.supportsVision then table.insert(caps, "vision") end
+				table.insert(model_rows, settings_item {
+					title = label,
+					description = `{id} · {table.concat(caps, " · ")}`,
 					ui.button { "Test", small = true, variant = "ghost", msg = action({ test_model = id }) },
-					ui.button { if disabled then "Enable" else "Disable", small = true, variant = if disabled then "primary" else "outline", msg = action({ toggle_model = id, disabled = disabled }) },
+					switch { on = not disabled, msg = action({ toggle_model = id, disabled = disabled }) },
 				})
 			end
 		end
 
-		local local_cards: { any } = {}
+		local local_rows: { any } = {}
 		for _, lm in state.local_models do
-			table.insert(local_cards, ui.row {
-				key = lm.id or lm.name or "",
-				class = "page-card",
-				align = "center",
-				ui.column {
-					grow = true,
-					gap = "none",
-					ui.text { lm.displayName or lm.name or lm.id, weight = "semibold" },
-					lm.description and ui.text { lm.description, size = "small", tone = "muted", wrap = true },
-				},
-				lm.downloaded and ui.row { class = "tag-pill", state = "success", ui.text { "Downloaded", size = "small" } },
+			table.insert(local_rows, settings_item {
+				title = lm.displayName or lm.name or lm.id,
+				description = lm.description,
+				icon = "cpu",
+				lm.downloaded and status_pill { label = "Downloaded", tone = "success", dot = true },
 			})
 		end
 
-		local hf_cards: { any } = {}
+		local hf_rows: { any } = {}
 		for _, hit in state.hf_results do
-			table.insert(hf_cards, ui.row {
-				key = hit.id or hit.repo or "",
-				class = "page-card",
-				align = "center",
-				ui.column {
-					grow = true,
-					gap = "none",
-					ui.text { hit.id or hit.repo or hit.name, weight = "semibold" },
-					hit.downloads and ui.text { `{hit.downloads} downloads`, size = "small", tone = "muted" },
-				},
+			table.insert(hf_rows, settings_item {
+				title = hit.id or hit.repo or hit.name,
+				description = if hit.downloads then `{hit.downloads} downloads` else nil,
+				icon = "download",
 			})
 		end
 
@@ -470,36 +451,40 @@ return mod {
 			class = "page-shell",
 			grow = true,
 			scroll = true,
-			ui.row {
-				align = "center",
-				gap = "small",
-				ui.column {
-					grow = true,
-					gap = "none",
-					ui.text { "AI Providers", size = "title", weight = "semibold" },
-					ui.text { "Manage API keys, OAuth providers, custom endpoints, model catalog, and local models.", size = "small", tone = "muted" },
-				},
-				ui.button { "Custom Provider", icon = "plus", variant = "outline", msg = action("toggle-custom") },
+			settings_hero {
+				title = "AI Providers",
+				description = "Manage API keys, OAuth providers, custom endpoints, model catalog, and local models.",
+				icon = "layers",
+				color = "#16a34a",
+				gradient = "180deg, #22c55e, #15803d",
+				ui.button { "Custom Provider", icon = "plus", small = true, variant = "outline", msg = action("toggle-custom") },
 				ui.button {
 					if state.detecting then "Detecting…" else "Detect Models",
 					icon = "sparkles",
+					small = true,
 					variant = "outline",
 					disabled = state.detecting,
 					msg = action("detect-models"),
 				},
-				ui.button { icon = "rotate-cw", variant = "outline", tooltip = "Refresh", msg = action("load") },
+				ui.button { icon = "rotate-cw", small = true, variant = "outline", tooltip = "Refresh", msg = action("load") },
 			},
 			ui.row {
-				gap = "small",
-				ui.button { `Providers ({#state.providers})`, small = true, variant = if state.tab == "providers" then "primary" else "outline", msg = action({ tab = "providers" }) },
-				ui.button { `Models ({#state.models})`, small = true, variant = if state.tab == "models" then "primary" else "outline", msg = action({ tab = "models" }) },
-				ui.button { `Local Models ({#state.local_models})`, small = true, variant = if state.tab == "local" then "primary" else "outline", msg = action({ tab = "local" }) },
+				align = "center",
+				segmented {
+					selected = state.tab,
+					small = true,
+					options = {
+						{ id = "providers", label = `Providers ({#state.providers})`, msg = action({ tab = "providers" }) },
+						{ id = "models", label = `Models ({#state.models})`, msg = action({ tab = "models" }) },
+						{ id = "local", label = `Local Models ({#state.local_models})`, msg = action({ tab = "local" }) },
+					},
+				},
 			},
 			state.notice and ui.row { class = "notice-ok", ui.text { state.notice, size = "small" } },
 			state.error and ui.row { class = "error-box", ui.text { state.error, size = "small", wrap = true } },
-			state.config_provider and ui.column {
-				class = "page-form",
-				ui.text { `Configure Provider: {state.config_provider}`, weight = "semibold" },
+			state.config_provider and settings_group {
+				title = `Configure Provider: {state.config_provider}`,
+				padded = true,
 				ui.input { secret = true, disabled = state.saving, value = if state.form_api_key == "" then "" else nil, placeholder = "API key (stored securely in provider_keys.json)", change = action("form-key") },
 				ui.row {
 					gap = "small",
@@ -508,13 +493,13 @@ return mod {
 				},
 				ui.row {
 					gap = "small",
-					ui.button { if state.saving then "Saving…" else "Save Key", icon = "check", variant = "primary", disabled = state.saving, msg = action("save-key") },
-					ui.button { "Cancel", variant = "outline", msg = action("close-config") },
+					ui.button { if state.saving then "Saving…" else "Save Key", icon = "check", small = true, variant = "primary", disabled = state.saving, msg = action("save-key") },
+					ui.button { "Cancel", small = true, variant = "outline", msg = action("close-config") },
 				},
 			},
-			state.show_custom and ui.column {
-				class = "page-form",
-				ui.text { "Add Custom OpenAI-Compatible Provider", weight = "semibold" },
+			state.show_custom and settings_group {
+				title = "Add Custom OpenAI-Compatible Provider",
+				padded = true,
 				ui.row {
 					gap = "small",
 					ui.input { id = "pr-cname", value = state.custom_name, placeholder = "Provider name (e.g. my-vllm)", change = action("custom-name"), width = 200 },
@@ -527,27 +512,36 @@ return mod {
 				},
 				ui.row {
 					gap = "small",
-					ui.button { if state.saving then "Adding…" else "Add Provider", icon = "plus", variant = "primary", disabled = state.saving, msg = action("save-custom") },
-					ui.button { "Cancel", variant = "outline", msg = action("toggle-custom") },
+					ui.button { if state.saving then "Adding…" else "Add Provider", icon = "plus", small = true, variant = "primary", disabled = state.saving, msg = action("save-custom") },
+					ui.button { "Cancel", small = true, variant = "outline", msg = action("toggle-custom") },
 				},
 			},
-			state.tab == "providers" and (#provider_cards > 0 and ui.column { gap = "small", table.unpack(provider_cards) } or ui.text { if state.loading then "Loading providers…" else "No providers available.", size = "small", tone = "muted" }),
+			state.tab == "providers" and (#provider_rows > 0 and settings_group { title = "Configured & Available Providers", table.unpack(provider_rows) }
+				or settings_empty { icon = "layers", title = if state.loading then "Loading providers…" else "No providers available" }),
 			state.tab == "models" and ui.column {
-				gap = "small",
-				ui.input { id = "pr-mfilter", value = state.model_filter, placeholder = "Filter models by name or provider…", change = action("model-filter") },
-				#model_cards > 0 and ui.column { gap = "small", table.unpack(model_cards) }
-					or ui.text { "No matching models.", size = "small", tone = "muted" },
+				gap = "normal",
+				settings_group {
+					title = "Filter Catalog",
+					padded = true,
+					ui.input { id = "pr-mfilter", value = state.model_filter, placeholder = "Filter models by name or provider…", change = action("model-filter") },
+				},
+				#model_rows > 0 and settings_group { title = `Models ({#model_rows})`, table.unpack(model_rows) }
+					or settings_empty { icon = "layers", title = "No matching models", description = "Try a different filter or run Detect Models above." },
 			},
 			state.tab == "local" and ui.column {
 				gap = "normal",
-				ui.row {
-					gap = "small",
-					ui.input { id = "pr-hf-q", value = state.hf_query, placeholder = "Search HuggingFace GGUF models…", change = action("hf-query"), submit = action("hf-search"), grow = true },
-					ui.button { if state.hf_searching then "Searching…" else "Search HF", icon = "search", variant = "primary", disabled = state.hf_searching, msg = action("hf-search") },
+				settings_group {
+					title = "Search HuggingFace GGUF Models",
+					padded = true,
+					ui.row {
+						gap = "small",
+						ui.input { id = "pr-hf-q", value = state.hf_query, placeholder = "Search HuggingFace GGUF models…", change = action("hf-query"), submit = action("hf-search"), grow = true },
+						ui.button { if state.hf_searching then "Searching…" else "Search HF", icon = "search", small = true, variant = "primary", disabled = state.hf_searching, msg = action("hf-search") },
+					},
 				},
-				#hf_cards > 0 and ui.column { gap = "small", ui.text { "HuggingFace Results", weight = "semibold" }, table.unpack(hf_cards) },
-				#local_cards > 0 and ui.column { gap = "small", ui.text { "Local Models", weight = "semibold" }, table.unpack(local_cards) }
-					or ui.text { "No local llama.cpp models installed on this daemon.", size = "small", tone = "muted" },
+				#hf_rows > 0 and settings_group { title = "HuggingFace Results", table.unpack(hf_rows) },
+				#local_rows > 0 and settings_group { title = "Installed Local Models", table.unpack(local_rows) }
+					or settings_empty { icon = "cpu", title = "No local llama.cpp models installed", description = "Search HuggingFace GGUF models above to browse offline models." },
 			},
 		}
 	end,
