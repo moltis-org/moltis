@@ -1,13 +1,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use {
-    super::*,
-    crate::transcript::{ItemKind, RunState},
+    crate::{
+        history::*,
+        transcript::{ItemKind, RunState},
+    },
     moltis_protocol::chat_event::ChatFinal,
     serde_json::{Value, json},
 };
 
-fn history(value: Value) -> Vec<PersistedMessage> {
+fn history(value: Value) -> Vec<HistoryRow> {
     serde_json::from_value(value).unwrap()
 }
 
@@ -203,4 +205,34 @@ fn session_clear_during_load_does_not_resurrect_history() {
     assert!(
         matches!(&cache.get("s").unwrap().items()[0].kind, ItemKind::User {text} if text == "hello")
     );
+}
+
+#[test]
+fn reply_targets_survive_filtered_history_and_live_finalization() {
+    let mut cache = TranscriptCache::default();
+    let request = cache.begin_load("s").unwrap();
+    cache.apply(&delta("live", "partial"));
+    let mut done = final_event("live");
+    if let ChatEventKind::Final(data) = &mut done.kind {
+        data.message_index = Some(11);
+    }
+    cache.apply(&done);
+    cache.finish_load("s",request,&history(json!([
+        {"role":"assistant","content":"old","run_id":"historic","historyIndex":8,"audio":"media/s/voice.ogg"},
+        {"role":"assistant","content":"legacy"}
+    ])));
+    let items = cache.get("s").unwrap().items();
+    let target = |i: usize| {
+        let ItemKind::Assistant(message) = &items[i].kind else {
+            panic!("expected an answer")
+        };
+        message.target.as_ref().unwrap()
+    };
+    assert_eq!(items.len(), 3);
+    assert_eq!(target(0).index, Some(8));
+    assert_eq!(target(0).audio.as_deref(), Some("media/s/voice.ogg"));
+    assert_eq!(target(0).run_id.as_deref(), Some("historic"));
+    assert_eq!(target(1).index, None);
+    assert_eq!(target(2).run_id.as_deref(), Some("live"));
+    assert_eq!(target(2).index, Some(11));
 }

@@ -187,6 +187,10 @@ pub struct CommandView {
 
 /// Inputs required to build one session's `agent-chat` projection.
 pub struct ProjectInput<'a> {
+    pub generation: u64,
+    pub epoch: u64,
+    pub feedback: bool,
+    pub voice: bool,
     pub session_key: &'a str,
     pub connected: bool,
     pub reconnecting: bool,
@@ -211,9 +215,9 @@ pub fn project(input: &ProjectInput<'_>) -> AgentChatProjection {
 
     let run_state = input.transcript.map_or(RunState::Idle, Transcript::state);
     let working = !matches!(run_state, RunState::Idle);
-    let rows = input.transcript.map_or_else(Vec::new, |t| {
-        build_rows(t, working, input.models, &agent_name, input.session_key)
-    });
+    let rows = input
+        .transcript
+        .map_or_else(Vec::new, |t| build_rows(t, working, input, &agent_name));
 
     let chat_status = if input.connected {
         "live"
@@ -329,9 +333,8 @@ fn floor_char_boundary(text: &str, index: usize) -> usize {
 fn build_rows(
     transcript: &Transcript,
     working: bool,
-    models: &[ModelEntry],
+    input: &ProjectInput<'_>,
     author: &str,
-    session: &str,
 ) -> Vec<RowView> {
     let items = transcript.items();
     let mut rows = Vec::with_capacity(items.len());
@@ -366,16 +369,31 @@ fn build_rows(
                     });
                 }
                 if !msg.text.is_empty() || msg.streaming {
+                    let mut text = crate::rich_reply::Reply::new(
+                        input.session_key,
+                        item.id,
+                        author,
+                        &msg.text,
+                        !msg.streaming && !msg.aborted,
+                        idx + 1 == items.len(),
+                    );
+                    if input.connected
+                        && let Some(target) = &msg.target
+                    {
+                        text.actions = Some(Box::new(crate::rich_reply::ReplyActions {
+                            id: format!("reply-{}-{}-{}", input.generation, input.epoch, item.id),
+                            session: input.session_key.into(),
+                            generation: input.generation,
+                            epoch: input.epoch,
+                            feedback: input.feedback,
+                            voice: input.voice,
+                            working,
+                            target: target.clone(),
+                        }));
+                    }
                     rows.push(RowView::Answer {
                         key: format!("a-{}", item.id),
-                        text: crate::rich_reply::Reply::new(
-                            session,
-                            item.id,
-                            author,
-                            &msg.text,
-                            !msg.streaming && !msg.aborted,
-                            idx + 1 == items.len(),
-                        ),
+                        text,
                         streaming: msg.streaming,
                     });
                 }
@@ -403,7 +421,7 @@ fn build_rows(
                                 usage,
                                 msg.model
                                     .as_deref()
-                                    .map(|id| crate::models::message_model_label(models, id))
+                                    .map(|id| crate::models::message_model_label(input.models, id))
                                     .as_deref(),
                             ),
                         });
@@ -741,7 +759,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use {
-        super::*,
+        crate::chat_view::*,
         moltis_protocol::chat_event::{ChatEventKind, ChatFinal},
         serde_json::json,
     };
@@ -768,14 +786,18 @@ mod tests {
             result: Some(json!({ "stdout": "README.md\nCargo.toml\n" })),
             error: None,
         });
-        transcript.apply(&ChatEventKind::Final(ChatFinal {
-            text: "Here are the files.".into(),
-            model: "claude-sonnet".into(),
-            input_tokens: 500,
-            output_tokens: 120,
-            duration_ms: 1_500,
-            ..ChatFinal::default()
-        }));
+        transcript.apply_run(
+            &ChatEventKind::Final(ChatFinal {
+                message_index: Some(7),
+                text: "Here are the files.".into(),
+                model: "claude-sonnet".into(),
+                input_tokens: 500,
+                output_tokens: 120,
+                duration_ms: 1_500,
+                ..ChatFinal::default()
+            }),
+            Some("run7"),
+        );
 
         let base = ModelEntry {
             id: "claude-sonnet".into(),
@@ -804,6 +826,10 @@ mod tests {
         };
 
         let projection = project(&ProjectInput {
+            generation: 9,
+            epoch: 4,
+            voice: true,
+            feedback: true,
             session_key: "main",
             connected: true,
             reconnecting: false,
@@ -834,7 +860,14 @@ mod tests {
         assert!(matches!(projection.view.rows[0], RowView::User { .. }));
         assert!(matches!(projection.view.rows[1], RowView::Thought { .. }));
         assert!(matches!(projection.view.rows[2], RowView::Tools(_)));
-        assert!(matches!(projection.view.rows[3], RowView::Answer { .. }));
+        let RowView::Answer { text, .. } = &projection.view.rows[3] else {
+            panic!("missing final reply")
+        };
+        let actions = text.actions.as_ref().unwrap();
+        assert_eq!(actions.target.index, Some(7));
+        assert_eq!(actions.target.run_id.as_deref(), Some("run7"));
+        assert_eq!(actions.session, "main");
+        assert!(actions.voice && actions.feedback && !actions.working);
         assert!(matches!(projection.view.rows[4], RowView::Turn { .. }));
 
         let model = projection.view.model.as_ref().unwrap();

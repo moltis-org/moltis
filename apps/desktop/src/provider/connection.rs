@@ -788,6 +788,13 @@ async fn fetch_initial_state(
     data_epoch: u64,
     local_running_version: Option<String>,
 ) {
+    // Optional capabilities must not delay the initial transcript.
+    tokio::spawn(load_reply_capabilities(
+        ctx.clone(),
+        client.clone(),
+        generation,
+        data_epoch,
+    ));
     let revision = ctx
         .state
         .lock()
@@ -860,6 +867,70 @@ async fn fetch_initial_state(
     let _ = local_running_version;
 }
 
+#[derive(serde::Deserialize)]
+struct Capability {
+    enabled: bool,
+    #[serde(default)]
+    instrumentation_active: bool,
+}
+
+async fn load_reply_capabilities(
+    ctx: RuntimeCtx,
+    client: ManagedClient,
+    generation: u64,
+    epoch: u64,
+) {
+    let params = serde_json::json!({});
+    let (voice, feedback) = tokio::join!(
+        client.call_typed::<_, Capability>("tts.status", &params),
+        client.call_typed::<_, Capability>("feedback.status", &params),
+    );
+    {
+        let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.generation != generation || state.data_epoch != epoch {
+            return;
+        }
+        state.voice_enabled = voice.is_ok_and(|v| v.enabled);
+        state.feedback_enabled = feedback.is_ok_and(|f| f.enabled && f.instrumentation_active);
+    }
+    ctx.publish();
+}
+
+// Unlike chat.history, preview preserves the storage offsets across filtered
+// tool messages. Request the entire history because preview indexes its slice.
+async fn indexed_history(
+    client: &ManagedClient,
+    key: &str,
+) -> moltis_client::Result<Vec<crate::transcript::HistoryRow>> {
+    use crate::transcript::HistoryRow;
+    #[derive(serde::Deserialize)]
+    struct Preview {
+        messages: Vec<serde_json::Value>,
+    }
+    let preview: moltis_client::Result<Preview> = client
+        .call_typed(
+            "sessions.preview",
+            &serde_json::json!({"key":key,"limit":u32::MAX}),
+        )
+        .await;
+    match preview {
+        Ok(preview) => Ok(preview
+            .messages
+            .into_iter()
+            .filter_map(|v| serde_json::from_value(v).ok())
+            .collect()),
+        Err(_) => Ok(client
+            .chat_history(key)
+            .await?
+            .into_iter()
+            .map(|message| HistoryRow {
+                index: None,
+                message,
+            })
+            .collect()),
+    }
+}
+
 /// Fetch history and token context for `session_key` if not yet cached.
 pub async fn load_session_history(
     ctx: &RuntimeCtx,
@@ -880,7 +951,7 @@ pub async fn load_session_history(
     };
 
     let (history_res, context_res) = tokio::join!(
-        client.chat_history(session_key),
+        indexed_history(client, session_key),
         client.chat_context(session_key),
     );
 

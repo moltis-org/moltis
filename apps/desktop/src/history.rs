@@ -7,7 +7,7 @@ use moltis_protocol::{
     message::PersistedMessage,
 };
 
-use crate::transcript::{Change, Transcript};
+use crate::transcript::{Change, HistoryRow, Transcript};
 
 #[derive(Default)]
 struct Entry {
@@ -28,10 +28,10 @@ struct Coverage {
 }
 
 impl Coverage {
-    fn from_history(history: &[PersistedMessage]) -> Self {
+    fn from_history(history: &[HistoryRow]) -> Self {
         let mut coverage = Self::default();
         for message in history {
-            match message {
+            match &message.message {
                 PersistedMessage::User {
                     run_id: Some(id), ..
                 } => {
@@ -83,7 +83,7 @@ impl Coverage {
         if self.contains_tool(event) {
             return Change::None;
         }
-        transcript.apply(&event.kind)
+        transcript.apply_run(&event.kind, event.run_id.as_deref())
     }
 }
 
@@ -139,7 +139,7 @@ impl TranscriptCache {
         true
     }
 
-    pub fn finish_load(&mut self, key: &str, request: u64, history: &[PersistedMessage]) -> bool {
+    pub fn finish_load(&mut self, key: &str, request: u64, history: &[HistoryRow]) -> bool {
         let Some(entry) = self.entries.get_mut(key) else {
             return false;
         };

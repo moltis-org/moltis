@@ -18,5 +18,6 @@ mod guest_turn;
 mod http;
 mod onboarding;
 pub mod state;
+mod voice;
 
 pub use desktop::MoltisProvider;

@@ -1,5 +1,6 @@
 -- Moonframe's agent-chat delegates answers to this component. Keep ordinary
 -- Markdown callers working too (message-row and the component gallery).
+local reply_actions = use "reply-actions"
 local chat_message = use "chat-message"
 local widget = use "reply-widget"
 local progress = use "progress"
@@ -149,6 +150,7 @@ return component {
 			table.insert(body, ui.row {
 				class = "reply-footer", align = "center", wrap = true,
 				ui.button { icon = "copy", copy = reply.body, tooltip = "Copy reply as Markdown", small = true, variant = "ghost" },
+				reply.actions and reply_actions(reply.actions),
 				#reply.suggestions > 0 and choices(reply.suggestions, "corner-down-right"),
 			})
 		end

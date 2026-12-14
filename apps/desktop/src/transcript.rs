@@ -1,4 +1,4 @@
-//! The displayed conversation of one session, built from `chat.history` and
+//! The displayed conversation of one session, built from indexed history and
 //! kept current by `chat` events. Pure state, no UI.
 
 use {
@@ -8,6 +8,16 @@ use {
     },
     serde_json::Value,
 };
+
+use crate::rich_reply::ReplyTarget;
+
+#[derive(serde::Deserialize)]
+pub struct HistoryRow {
+    #[serde(rename = "historyIndex")]
+    pub index: Option<usize>,
+    #[serde(flatten)]
+    pub message: PersistedMessage,
+}
 
 /// Longest tool output kept for display.
 const MAX_TOOL_OUTPUT: usize = 4_000;
@@ -30,6 +40,7 @@ impl Usage {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AssistantMessage {
+    pub target: Option<ReplyTarget>,
     pub text: String,
     pub reasoning: Option<String>,
     pub model: Option<String>,
@@ -105,7 +116,7 @@ pub struct Transcript {
 
 impl Transcript {
     #[must_use]
-    pub fn from_history(messages: &[PersistedMessage]) -> Self {
+    pub fn from_history(messages: &[HistoryRow]) -> Self {
         let mut transcript = Self::default();
         for message in messages {
             if let Some(kind) = item_from_history(message) {
@@ -207,6 +218,10 @@ impl Transcript {
 
     /// Apply one `chat` event of this session.
     pub fn apply(&mut self, event: &ChatEventKind) -> Change {
+        self.apply_run(event, None)
+    }
+
+    pub fn apply_run(&mut self, event: &ChatEventKind, run_id: Option<&str>) -> Change {
         match event {
             ChatEventKind::UserMessage { text } => {
                 self.state = RunState::Thinking;
@@ -272,7 +287,7 @@ impl Transcript {
             },
             ChatEventKind::Final(done) => {
                 self.state = RunState::Idle;
-                self.finish(done)
+                self.finish(done, run_id)
             },
             ChatEventKind::Error { error } => {
                 self.state = RunState::Idle;
@@ -343,7 +358,12 @@ impl Transcript {
         }))
     }
 
-    fn finish(&mut self, done: &ChatFinal) -> Change {
+    fn finish(&mut self, done: &ChatFinal, run_id: Option<&str>) -> Change {
+        let target = Some(ReplyTarget {
+            index: done.message_index,
+            run_id: run_id.map(str::to_owned),
+            audio: None,
+        });
         let usage = Some(Usage {
             input_tokens: done.input_tokens,
             output_tokens: done.output_tokens,
@@ -362,6 +382,7 @@ impl Transcript {
                 if done.reasoning.is_some() {
                     message.reasoning.clone_from(&done.reasoning);
                 }
+                message.target = target;
                 message.model = model;
                 message.usage = usage;
                 message.streaming = false;
@@ -372,6 +393,7 @@ impl Transcript {
             return Change::None;
         }
         self.push(ItemKind::Assistant(AssistantMessage {
+            target,
             text: done.text.clone(),
             reasoning: done.reasoning.clone(),
             model,
@@ -382,8 +404,8 @@ impl Transcript {
     }
 }
 
-fn item_from_history(message: &PersistedMessage) -> Option<ItemKind> {
-    match message {
+fn item_from_history(row: &HistoryRow) -> Option<ItemKind> {
+    match &row.message {
         PersistedMessage::User { content, .. } => Some(ItemKind::User {
             text: user_text(content),
         }),
@@ -394,6 +416,9 @@ fn item_from_history(message: &PersistedMessage) -> Option<ItemKind> {
             output_tokens,
             input_tokens,
             duration_ms,
+            run_id,
+            audio,
+            tool_calls,
             ..
         } => {
             if content.is_empty() && reasoning.is_none() {
@@ -405,6 +430,14 @@ fn item_from_history(message: &PersistedMessage) -> Option<ItemKind> {
                 duration_ms: duration_ms.unwrap_or_default(),
             });
             Some(ItemKind::Assistant(AssistantMessage {
+                target: tool_calls
+                    .as_ref()
+                    .is_none_or(Vec::is_empty)
+                    .then(|| ReplyTarget {
+                        index: row.index,
+                        run_id: run_id.clone(),
+                        audio: audio.clone(),
+                    }),
                 text: content.clone(),
                 reasoning: reasoning.clone(),
                 model: model.clone(),

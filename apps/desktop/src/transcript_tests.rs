@@ -5,9 +5,9 @@ use {
     serde_json::json,
 };
 
-use super::*;
+use crate::transcript::*;
 
-fn history(values: Value) -> Vec<PersistedMessage> {
+fn history(values: Value) -> Vec<HistoryRow> {
     serde_json::from_value(values).unwrap()
 }
 

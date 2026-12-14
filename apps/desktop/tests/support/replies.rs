@@ -263,3 +263,135 @@ fn composer_switches_agents_for_the_displayed_chat_without_sending_the_draft()
     assert!(tree.lines().contains("Message Writer"), "{}", tree.lines());
     Ok(())
 }
+
+fn action_chat() -> serde_json::Value {
+    let mut answer = Reply::new("work", 2, "Moltis", "Hello **there**", true, false);
+    answer.actions = Some(Box::new(moltis_desktop_chat::rich_reply::ReplyActions {
+        id: "reply-9-4-2".into(),
+        session: "work".into(),
+        generation: 9,
+        epoch: 4,
+        voice: true,
+        feedback: true,
+        working: false,
+        target: moltis_desktop_chat::rich_reply::ReplyTarget {
+            run_id: Some("run7".into()),
+            index: Some(7),
+            audio: None,
+        },
+    }));
+    json!({
+        "connected":true, "phase":{"kind":"connected"}, "generation":9, "data_epoch":4,
+
+        "chat_instance_id":"work", "selected_session":"work", "active_chat":{
+            "id":"work", "status":"live","view":{"agent":"Moltis","status":"idle","accepts":true,
+            "rows":[{"type":"answer","key":"a-2","text":answer,"streaming":false}]}
+        }
+    })
+}
+
+fn action(ws: &mut Workspace, label: &str) -> Result<(String, serde_json::Value), Box<dyn Error>> {
+    ws.take_outbox();
+    press(ws, label)?;
+    let messages = ws.take_outbox();
+    let [(provider, owner, msg)] = messages.as_slice() else {
+        return Err(format!("unexpected {label} sends {messages:?}").into());
+    };
+    assert_eq!(provider, "moltis");
+    let msg = moltis_desktop_chat::data_conv::data_to_json(msg);
+    assert_eq!(msg["chat"], "work");
+    assert_eq!(msg["expected_generation"], 9);
+    assert_eq!(msg["reply_epoch"], 4);
+    Ok((owner.clone(), msg))
+}
+
+#[test]
+fn rich_reply_toolbar_targets_the_selected_answer() -> Result<(), Box<dyn Error>> {
+    let mut ws = desktop()?;
+    ws.set_host("moltis", json_to_data(&action_chat()));
+    ws.flush();
+    let (_, fork) = action(&mut ws, "Fork into new session")?;
+    assert_eq!(fork["rpc"], "sessions.fork");
+    assert_eq!(fork["params"], json!({"key":"work","forkPoint":8}));
+    let (_, play) = action(&mut ws, "Voice it")?;
+    assert_eq!(play["voice"], "play");
+    assert_eq!(play["target"]["run_id"], "run7");
+    assert_eq!(play["target"]["index"], 7);
+    assert_eq!(action(&mut ws, "Stop voice")?.1["voice"], "stop");
+    for (label, signal) in [
+        ("Good response", "positive"),
+        ("Bad response", "negative"),
+        ("Remove rating", "clear"),
+    ] {
+        let (owner, vote) = action(&mut ws, label)?;
+        assert_eq!(vote["rpc"], "feedback.submit");
+        assert_eq!(
+            vote["params"],
+            json!({"sessionKey":"work","messageId":"run7","signal":signal})
+        );
+        ws.send(
+            "provider:moltis",
+            &owner,
+            json_to_data(&json!({"reply":"rate","ok":true,"data":{"ok":true}})),
+        );
+        ws.flush();
+    }
+    assert!(ws.problems().is_empty(), "{:?}", ws.problems());
+    Ok(())
+}
+
+#[test]
+fn rich_reply_retry_presets() -> Result<(), Box<dyn Error>> {
+    let mut ws = desktop()?;
+    ws.set_host("moltis", json_to_data(&action_chat()));
+    ws.flush();
+    for (name, text) in [
+        ("Try again", "Please try again with a different response."),
+        (
+            "Add details",
+            "Please provide more details and expand on your answer.",
+        ),
+        (
+            "More concise",
+            "Please be more concise and brief in your response.",
+        ),
+    ] {
+        press(&mut ws, "Retry")?;
+        let (owner, send) = action(&mut ws, name)?;
+        assert_eq!(send["prompt"], text);
+        ws.send(
+            "provider:moltis",
+            &owner,
+            json_to_data(&json!({"reply":"retry","ok":true})),
+        );
+        ws.flush();
+    }
+    Ok(())
+}
+
+#[test]
+fn rich_reply_toolbar_requires_final_and_supported_actions() -> Result<(), Box<dyn Error>> {
+    let mut ws = desktop()?;
+    let mut data = action_chat();
+    let actions = &mut data["active_chat"]["view"]["rows"][0]["text"]["actions"];
+    actions["voice"] = false.into();
+    actions["feedback"] = false.into();
+    for streaming in [true, false] {
+        data["active_chat"]["view"]["rows"][0]["streaming"] = streaming.into();
+        ws.set_host("moltis", json_to_data(&data));
+        ws.flush();
+        let tree = ws.view_tree("chat", &|_| true, &|_, _| None)?;
+        for name in ["Voice it", "Good response", "Bad response"] {
+            assert!(!tree.nodes.iter().any(|n| n.name == name));
+        }
+        for name in ["Retry", "Fork into new session", "Copy reply as Markdown"] {
+            assert_eq!(
+                tree.nodes.iter().any(|n| n.name == name),
+                !streaming,
+                "{}",
+                tree.lines()
+            );
+        }
+    }
+    Ok(())
+}
