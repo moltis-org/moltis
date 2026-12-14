@@ -8,6 +8,7 @@
 //!   remote Moltis server over HTTPS, LAN mDNS, or SSH tunnel.
 
 mod chat_view;
+mod executable;
 mod history;
 mod keychain;
 #[cfg(feature = "local-daemon")]

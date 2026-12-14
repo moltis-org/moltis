@@ -874,6 +874,7 @@ struct Capability {
     instrumentation_active: bool,
 }
 
+#[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
 async fn load_reply_capabilities(
     ctx: RuntimeCtx,
     client: ManagedClient,
@@ -898,6 +899,7 @@ async fn load_reply_capabilities(
 
 // Unlike chat.history, preview preserves the storage offsets across filtered
 // tool messages. Request the entire history because preview indexes its slice.
+#[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
 async fn indexed_history(
     client: &ManagedClient,
     key: &str,

@@ -191,6 +191,7 @@ pub struct ProjectInput<'a> {
     pub epoch: u64,
     pub feedback: bool,
     pub voice: bool,
+    pub player_error: Option<&'static str>,
     pub session_key: &'a str,
     pub connected: bool,
     pub reconnecting: bool,
@@ -387,6 +388,7 @@ fn build_rows(
                             epoch: input.epoch,
                             feedback: input.feedback,
                             voice: input.voice,
+                            player_error: input.player_error,
                             working,
                             target: target.clone(),
                         }));
@@ -829,6 +831,7 @@ mod tests {
             generation: 9,
             epoch: 4,
             voice: true,
+            player_error: None,
             feedback: true,
             session_key: "main",
             connected: true,

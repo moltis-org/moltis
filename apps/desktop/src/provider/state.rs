@@ -1,8 +1,8 @@
 //! Snapshot state of the `moltis` native provider published to Luau as `app.moltis`.
 
-use std::collections::HashMap;
 #[cfg(feature = "local-daemon")]
-use std::{path::PathBuf, time::Instant};
+use std::time::Instant;
+use std::{collections::HashMap, path::PathBuf};
 
 use {
     moltis_client::{
@@ -142,6 +142,7 @@ pub struct ProviderState {
     pub projects_revision: u64,
     pub active_model: Option<String>,
     pub contexts: HashMap<String, ContextTokenUsage>,
+    pub voice_player: Result<PathBuf, &'static str>,
     pub voice_enabled: bool,
     pub feedback_enabled: bool,
     pub identity: Option<AgentIdentity>,
@@ -190,6 +191,7 @@ impl ProviderState {
             projects_revision: 0,
             active_model: None,
             contexts: HashMap::new(),
+            voice_player: crate::provider::voice::find_player(),
             voice_enabled: false,
             feedback_enabled: false,
             identity: None,
@@ -365,6 +367,7 @@ impl ProviderState {
             epoch: self.data_epoch,
             feedback: self.feedback_enabled,
             voice: self.voice_enabled,
+            player_error: self.voice_player.as_ref().err().copied(),
             session_key: &selected_key,
             connected,
             reconnecting,

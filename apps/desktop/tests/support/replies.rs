@@ -28,11 +28,16 @@ fn display(ws: &mut Workspace, text: &str, complete: bool) {
 }
 
 fn press(ws: &mut Workspace, name: &str) -> Result<(), Box<dyn Error>> {
+    press_nth(ws, name, 0)
+}
+
+fn press_nth(ws: &mut Workspace, name: &str, index: usize) -> Result<(), Box<dyn Error>> {
     let tree = ws.view_tree("chat", &|_| true, &|_, _| None)?;
     let button = tree
         .nodes
         .iter()
-        .find(|n| n.name == name && !n.disabled)
+        .filter(|n| n.name == name && !n.disabled)
+        .nth(index)
         .ok_or_else(|| format!("missing {name} in {} {:?}", tree.lines(), ws.problems()))?;
     let Acting::Send { owner, action } =
         ws.view_act("chat", &|_| true, &button.reference, &ViewAct::Click)?
@@ -272,6 +277,7 @@ fn action_chat() -> serde_json::Value {
         generation: 9,
         epoch: 4,
         voice: true,
+        player_error: None,
         feedback: true,
         working: false,
         target: moltis_desktop_chat::rich_reply::ReplyTarget {
@@ -393,5 +399,117 @@ fn rich_reply_toolbar_requires_final_and_supported_actions() -> Result<(), Box<d
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn rich_reply_no_player_blocks_generation_and_saved_playback() -> Result<(), Box<dyn Error>> {
+    let mut ws = desktop()?;
+    let mut data = action_chat();
+    let help = "Install FFmpeg with ffplay on PATH and restart Moltis to play voice clips.";
+    for saved in [false, true] {
+        let actions = &mut data["active_chat"]["view"]["rows"][0]["text"]["actions"];
+        actions["player_error"] = help.into();
+        if saved {
+            actions["target"]["audio"] = "media/work/clip.ogg".into();
+            actions["voice"] = false.into();
+        }
+        ws.set_host("moltis", json_to_data(&data));
+        ws.flush();
+        ws.take_outbox();
+        press(&mut ws, help)?;
+        let tree = ws.view_tree("chat", &|_| true, &|_, _| None)?;
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|n| matches!(n.name.as_str(), "Voice it" | "Play voice"))
+        );
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|n| n.role == "text" && n.name == help),
+            "{}",
+            tree.lines()
+        );
+        assert!(tree.nodes.iter().any(|n| n.name == "Retry" && !n.disabled));
+        assert!(ws.take_outbox().is_empty());
+        press(&mut ws, help)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn rich_reply_delayed_responses_stay_with_their_answer() -> Result<(), Box<dyn Error>> {
+    let mut ws = desktop()?;
+    let mut data = action_chat();
+    let first = data["active_chat"]["view"]["rows"][0].clone();
+    let answer = |i: usize| {
+        let mut row = first.clone();
+        row["key"] = format!("a-{i}").into();
+        row["text"]["body"] = format!("Answer {i}").into();
+        let actions = &mut row["text"]["actions"];
+        actions["id"] = format!("reply-9-4-{i}").into();
+        actions["target"] = json!({"index":i,"run_id":format!("run{i}")});
+        row
+    };
+    data["active_chat"]["view"]["rows"] = json!([answer(2), answer(4)]);
+    ws.set_host("moltis", json_to_data(&data));
+    ws.flush();
+    let (owner, vote) = action(&mut ws, "Good response")?;
+    assert_eq!(vote["params"]["messageId"], "run2");
+    press_nth(&mut ws, "Retry", 1)?;
+    data["active_chat"]["view"]["rows"] = json!([answer(2), answer(4), answer(6)]);
+    ws.set_host("moltis", json_to_data(&data));
+    ws.flush();
+    ws.send(
+        "provider:moltis",
+        &owner,
+        json_to_data(&json!({"reply":"rate","ok":true,"data":{"ok":true}})),
+    );
+    ws.flush();
+    let tree = ws.view_tree("chat", &|_| true, &|_, _| None)?;
+    let ratings: Vec<_> = tree
+        .nodes
+        .iter()
+        .map(|n| n.name.as_str())
+        .filter(|n| matches!(*n, "Remove rating" | "Good response"))
+        .collect();
+    assert_eq!(ratings, ["Remove rating", "Good response", "Good response"]);
+    assert_eq!(
+        tree.nodes.iter().filter(|n| n.name == "Try again").count(),
+        1
+    );
+    let (other, request) = action(&mut ws, "Add details")?;
+    assert_ne!(owner, other);
+    assert_eq!(request["id"], "retry");
+    let tree = ws.view_tree("chat", &|_| true, &|_, _| None)?;
+    let busy: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|n| n.name == "Retry")
+        .map(|n| n.disabled)
+        .collect();
+    assert_eq!(busy, [false, true, false]);
+    ws.send(
+        "provider:moltis",
+        &other,
+        json_to_data(&json!({"reply":"retry","ok":false,"error":"Follow-up failed"})),
+    );
+    ws.flush();
+    let tree = ws.view_tree("chat", &|_| true, &|_, _| None)?;
+    let order: Vec<_> = tree
+        .nodes
+        .iter()
+        .map(|n| n.name.as_str())
+        .filter(|n| n.starts_with("Answer ") || *n == "Follow-up failed")
+        .collect();
+    assert_eq!(order, [
+        "Answer 2",
+        "Answer 4",
+        "Follow-up failed",
+        "Answer 6"
+    ]);
+    assert!(ws.problems().is_empty(), "{:?}", ws.problems());
     Ok(())
 }

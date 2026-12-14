@@ -141,6 +141,7 @@ pub struct ReplyActions {
     pub epoch: u64,
     pub feedback: bool,
     pub voice: bool,
+    pub player_error: Option<&'static str>,
     pub working: bool,
     pub target: ReplyTarget,
 }

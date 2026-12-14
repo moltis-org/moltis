@@ -80,6 +80,11 @@ AppImage mounts at a temporary path on each launch, All-in-One mode copies its
 bundled daemon to `~/.moltis/bin/moltis` and installs the background service
 from there.
 
+Both AppImages use the host's `ffplay` for voice playback. Install FFmpeg
+with `ffplay` on your `PATH` and restart Moltis. Without a player, the
+reply toolbar shows installation help in place of the voice control.
+Other chat actions work without FFmpeg.
+
 ## Building & Development
 
 The desktop app lives in `apps/desktop`, a separate Cargo workspace pinned to
