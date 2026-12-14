@@ -1,7 +1,7 @@
 -- Native Settings window: Sheprd-inspired left pane with instant deep search,
--- All/Active filter strip, back/forward history, live status badges, and
--- OS-native styling for macOS (System Settings), Windows 11 (Fluent/WinUI 3),
--- and Linux (GNOME/Libadwaita).
+-- All/Active filter strip backed by live daemon status, back/forward history
+-- across pages/subsections/tabs, and OS-native styling for macOS (System
+-- Settings), Windows 11 (Fluent/WinUI 3), and Linux (GNOME/Libadwaita).
 
 local approval_banner = use "approval-banner"
 local nav_buttons = use "nav-buttons"
@@ -37,17 +37,29 @@ type SearchEntry = {
 type HistoryItem = {
 	page: string,
 	section: string?,
+	tab: string?,
+}
+
+type PageStatus = {
+	active: boolean,
+	badge: string?,
+	tone: string?,
 }
 
 type State = {
 	page: string,
 	section: string?,
+	tab: string?,
+	generation: number?,
+	connected: boolean,
 	window_revision: number,
 	skin_override: string, -- "auto" | "macos" | "windows" | "linux"
 	query: string,
 	focus_search: boolean,
 	search_cursor: number,
 	filter: string, -- "all" | "active"
+	page_status: { [string]: PageStatus },
+	probed_generation: number?,
 	history: { HistoryItem },
 	history_idx: number,
 }
@@ -205,10 +217,10 @@ local GROUPS: { NavGroup } = {
 
 -- Deep search entries for sub-sections and individual high-value settings
 -- buried inside pages so typing "tailscale", "api key", "toml", "graphql",
--- "heartbeat", "models", etc. jumps straight to the exact destination.
+-- "heartbeat", "models", "containers", etc. jumps straight to the destination.
 local DEEP_ENTRIES: { SearchEntry } = {
 	{
-		id = "settings:profile",
+		id = "settings_profile",
 		page = "settings",
 		section = "profile",
 		title = "Appearance & Profile",
@@ -219,7 +231,7 @@ local DEEP_ENTRIES: { SearchEntry } = {
 		keywords = "appearance theme dark light system window style macos windows linux identity assistant name emoji owner",
 	},
 	{
-		id = "settings:env",
+		id = "settings_env",
 		page = "settings",
 		section = "env",
 		title = "Environment Variables",
@@ -230,7 +242,7 @@ local DEEP_ENTRIES: { SearchEntry } = {
 		keywords = "environment variables secrets env keys tokens",
 	},
 	{
-		id = "settings:memory",
+		id = "settings_memory",
 		page = "settings",
 		section = "memory",
 		title = "Memory & QMD Search",
@@ -241,7 +253,7 @@ local DEEP_ENTRIES: { SearchEntry } = {
 		keywords = "memory qmd embeddings search memory.md chunks index",
 	},
 	{
-		id = "settings:security",
+		id = "settings_security",
 		page = "settings",
 		section = "security",
 		title = "Security & API Keys",
@@ -252,7 +264,7 @@ local DEEP_ENTRIES: { SearchEntry } = {
 		keywords = "security authentication password passkey api keys mint generate revoke scopes",
 	},
 	{
-		id = "settings:remote",
+		id = "settings_remote",
 		page = "settings",
 		section = "remote",
 		title = "Remote Access & Sheprd Relay",
@@ -263,7 +275,7 @@ local DEEP_ENTRIES: { SearchEntry } = {
 		keywords = "remote access sheprd relay pair device iphone qr code tailscale netbird ngrok cloudflare tunnel",
 	},
 	{
-		id = "settings:voice",
+		id = "settings_voice",
 		page = "settings",
 		section = "voice",
 		title = "Voice, TTS/STT & Imports",
@@ -274,7 +286,7 @@ local DEEP_ENTRIES: { SearchEntry } = {
 		keywords = "voice speech tts text to speech stt whisper audio import openclaw claude codex hermes",
 	},
 	{
-		id = "settings:system",
+		id = "settings_system",
 		page = "settings",
 		section = "system",
 		title = "GraphQL & Daemon Control",
@@ -285,7 +297,7 @@ local DEEP_ENTRIES: { SearchEntry } = {
 		keywords = "system graphql endpoint api instrumentation restart daemon gateway",
 	},
 	{
-		id = "settings:config",
+		id = "settings_config",
 		page = "settings",
 		section = "config",
 		title = "Raw moltis.toml Config",
@@ -296,7 +308,7 @@ local DEEP_ENTRIES: { SearchEntry } = {
 		keywords = "config moltis.toml toml raw editor validate schema configuration",
 	},
 	{
-		id = "providers:models",
+		id = "providers_models",
 		page = "providers",
 		tab = "models",
 		title = "Model Catalog",
@@ -307,7 +319,7 @@ local DEEP_ENTRIES: { SearchEntry } = {
 		keywords = "models catalog enable disable test reasoning vision tools detect",
 	},
 	{
-		id = "providers:local",
+		id = "providers_local",
 		page = "providers",
 		tab = "local",
 		title = "Local Models (llama.cpp / HF)",
@@ -318,7 +330,7 @@ local DEEP_ENTRIES: { SearchEntry } = {
 		keywords = "local models llama.cpp gguf huggingface download offline",
 	},
 	{
-		id = "agents:files",
+		id = "agents_files",
 		page = "agents",
 		tab = "files",
 		title = "Agent Workspace Files (SOUL.md)",
@@ -329,7 +341,7 @@ local DEEP_ENTRIES: { SearchEntry } = {
 		keywords = "soul.md agents.md identity.md tools.md prompt markdown editor",
 	},
 	{
-		id = "crons:heartbeat",
+		id = "crons_heartbeat",
 		page = "crons",
 		tab = "heartbeat",
 		title = "Proactive Heartbeat Loop",
@@ -340,15 +352,26 @@ local DEEP_ENTRIES: { SearchEntry } = {
 		keywords = "heartbeat proactive check interval prompt",
 	},
 	{
-		id = "nodes:sandboxes",
+		id = "nodes_containers",
 		page = "nodes",
-		tab = "sandboxes",
-		title = "Sandbox Containers & Images",
+		tab = "containers",
+		title = "Sandbox Containers",
 		parent = "Nodes & Sandboxes",
 		icon = "box",
 		color = "#4f46e5",
 		gradient = "180deg, #6366f1, #3730a3",
-		keywords = "docker apple container sandbox images disk usage prune clean",
+		keywords = "docker apple container sandbox running stop remove cleanup",
+	},
+	{
+		id = "nodes_images",
+		page = "nodes",
+		tab = "images",
+		title = "Sandbox Images & Disk Usage",
+		parent = "Nodes & Sandboxes",
+		icon = "box",
+		color = "#4f46e5",
+		gradient = "180deg, #6366f1, #3730a3",
+		keywords = "sandbox images cached prune disk usage docker",
 	},
 }
 
@@ -400,32 +423,159 @@ local function search_hits(query: string): { SearchEntry }
 		return true
 	end
 
-	local out: { SearchEntry } = {}
+	local title_hits: { SearchEntry } = {}
+	local keyword_hits: { SearchEntry } = {}
+	local function add_if_match(entry: SearchEntry, parent_text: string)
+		local lower_title = string.lower(entry.title)
+		if string.find(lower_title, q, 1, true) ~= nil then
+			table.insert(title_hits, entry)
+		elseif matches(entry.title .. " " .. parent_text .. " " .. entry.keywords) then
+			table.insert(keyword_hits, entry)
+		end
+	end
+
 	for _, group in GROUPS do
 		for _, item in group.items do
-			if matches(item.label .. " " .. group.title .. " " .. item.keywords) then
-				table.insert(out, {
-					id = item.id,
-					page = item.id,
-					title = item.label,
-					parent = group.title,
-					icon = item.icon,
-					color = item.color,
-					gradient = item.gradient,
-					keywords = item.keywords,
-				})
-			end
+			add_if_match({
+				id = item.id,
+				page = item.id,
+				title = item.label,
+				parent = group.title,
+				icon = item.icon,
+				color = item.color,
+				gradient = item.gradient,
+				keywords = item.keywords,
+			}, group.title)
 		end
 	end
 	for _, entry in DEEP_ENTRIES do
-		if matches(entry.title .. " " .. entry.parent .. " " .. entry.keywords) then
-			table.insert(out, entry)
-		end
+		add_if_match(entry, entry.parent)
+	end
+
+	local out: { SearchEntry } = {}
+	for _, hit in title_hits do
+		table.insert(out, hit)
+	end
+	for _, hit in keyword_hits do
+		table.insert(out, hit)
 	end
 	return out
 end
 
-local function live_badge(id: string, m: any): (string?, string?)
+local function list_count(data: any, field: string?): number
+	if type(data) ~= "table" then
+		return 0
+	end
+	local list = if field and type(data[field]) == "table" then data[field] else data
+	if type(list) ~= "table" then
+		return 0
+	end
+	return #list
+end
+
+local function probe_active_pages(state: State): { any }
+	if not state.connected or state.generation == nil or state.probed_generation == state.generation then
+		return {}
+	end
+	state.probed_generation = state.generation
+	local gen = state.generation
+	local function rpc_probe(method: string, name: string): any
+		return {
+			to = "provider:moltis",
+			msg = { rpc = method, params = {}, expected_generation = gen, id = { probe = name, generation = gen } },
+		}
+	end
+	local function http_probe(path: string, name: string): any
+		return {
+			to = "provider:moltis",
+			msg = { http = { method = "GET", path = path }, expected_generation = gen, id = { probe = name, generation = gen } },
+		}
+	end
+	return {
+		rpc_probe("agents.list", "agents"),
+		rpc_probe("projects.list", "projects"),
+		http_probe("/api/skills", "skills"),
+		rpc_probe("mcp.list", "mcp"),
+		rpc_probe("channels.status", "channels"),
+		rpc_probe("connectors.accounts.list", "connectors"),
+		rpc_probe("cron.list", "crons"),
+		rpc_probe("webhooks.list", "webhooks"),
+		rpc_probe("hooks.list", "hooks"),
+		rpc_probe("node.list", "nodes"),
+	}
+end
+
+local function apply_probe_reply(state: State, probe: string, data: any)
+	if probe == "agents" then
+		local n = list_count(data, "agents")
+		state.page_status.agents = { active = n > 0, badge = if n > 0 then tostring(n) else nil, tone = "muted" }
+	elseif probe == "projects" then
+		local n = list_count(data, "projects")
+		state.page_status.projects = { active = n > 0, badge = if n > 0 then tostring(n) else nil, tone = "muted" }
+	elseif probe == "skills" then
+		local list = if type(data) == "table" then (data.skills or data) else {}
+		local on = 0
+		if type(list) == "table" then
+			for _, sk in list do
+				if type(sk) == "table" and sk.enabled ~= false then
+					on += 1
+				end
+			end
+		end
+		state.page_status.skills = { active = on > 0, badge = if on > 0 then `{on} on` else nil, tone = "muted" }
+	elseif probe == "mcp" then
+		local n = list_count(data, "servers")
+		state.page_status.mcp = { active = n > 0, badge = if n > 0 then `{n} on` else nil, tone = "muted" }
+	elseif probe == "channels" then
+		local n = list_count(data, "channels")
+		state.page_status.channels = { active = n > 0, badge = if n > 0 then `{n} on` else nil, tone = if n > 0 then "live" else "muted" }
+	elseif probe == "connectors" then
+		local n = list_count(data, "accounts")
+		state.page_status.connectors = { active = n > 0, badge = if n > 0 then tostring(n) else nil, tone = "muted" }
+	elseif probe == "crons" then
+		local list = if type(data) == "table" then (data.jobs or data) else {}
+		local on = 0
+		if type(list) == "table" then
+			for _, j in list do
+				if type(j) == "table" and j.enabled ~= false then
+					on += 1
+				end
+			end
+		end
+		state.page_status.crons = { active = on > 0, badge = if on > 0 then `{on} on` else nil, tone = "muted" }
+	elseif probe == "webhooks" then
+		local list = if type(data) == "table" then (data.webhooks or data) else {}
+		local on = 0
+		if type(list) == "table" then
+			for _, w in list do
+				if type(w) == "table" and w.enabled ~= false then
+					on += 1
+				end
+			end
+		end
+		state.page_status.webhooks = { active = on > 0, badge = if on > 0 then `{on} on` else nil, tone = "muted" }
+	elseif probe == "hooks" then
+		local list = if type(data) == "table" then (data.hooks or data) else {}
+		local on = 0
+		if type(list) == "table" then
+			for _, h in list do
+				if type(h) == "table" and h.enabled ~= false then
+					on += 1
+				end
+			end
+		end
+		state.page_status.hooks = { active = on > 0, badge = if on > 0 then `{on} on` else nil, tone = "muted" }
+	elseif probe == "nodes" then
+		local n = list_count(data, "nodes")
+		state.page_status.nodes = { active = n > 0, badge = if n > 0 then tostring(n) else nil, tone = if n > 0 then "live" else "muted" }
+	end
+end
+
+local function live_badge(state: State, id: string, m: any): (string?, string?)
+	local reported = state.page_status[id]
+	if reported and reported.badge then
+		return reported.badge, reported.tone
+	end
 	if not m then
 		return nil, nil
 	end
@@ -462,50 +612,84 @@ local function live_badge(id: string, m: any): (string?, string?)
 	return nil, nil
 end
 
-local function is_item_active(id: string, m: any): boolean
-	if not m then
-		return id == "settings" or id == "servers"
-	end
+-- Returns true if confirmed active, false if confirmed inactive, or nil if
+-- this page's daemon state has not been loaded/probed yet (so active features
+-- are never hidden before their status is known).
+local function item_active_state(state: State, id: string, m: any): boolean?
 	if id == "settings" or id == "servers" then
 		return true
 	end
 	if id == "providers" then
-		return type(m.models) == "table" and #m.models > 0
+		if m and type(m.models) == "table" and #m.models > 0 then
+			return true
+		end
+		local rep = state.page_status.providers
+		if rep ~= nil then
+			return rep.active
+		end
+		return false
 	end
-	if id == "monitoring" then
-		return m.connected == true
+	if id == "monitoring" or id == "logs" then
+		return m ~= nil and m.connected == true
 	end
 	if id == "audit" then
-		return (m.approvals_count or 0) > 0
+		if m and (m.approvals_count or 0) > 0 then
+			return true
+		end
+		local rep = state.page_status.audit
+		if rep ~= nil then
+			return rep.active
+		end
+		return m ~= nil and m.connected == true
 	end
-	return false
+	local rep = state.page_status[id]
+	if rep ~= nil then
+		return rep.active
+	end
+	return nil
 end
 
-local function push_history(state: State, page: string, section: string?)
+local function push_history(state: State, page: string, section: string?, tab: string?)
 	local cur = state.history[state.history_idx]
-	if cur and cur.page == page and cur.section == section then
+	if cur and cur.page == page and cur.section == section and cur.tab == tab then
 		return
 	end
 	while #state.history > state.history_idx do
 		table.remove(state.history)
 	end
-	table.insert(state.history, { page = page, section = section })
+	table.insert(state.history, { page = page, section = section, tab = tab })
 	if #state.history > 40 then
 		table.remove(state.history, 1)
 	end
 	state.history_idx = #state.history
 end
 
-local function navigate_to(state: State, page: string, section: string?, tab: string?, create: boolean?, record_history: boolean?): { any }
+local function send_tab_effect(page: string, tab: string): any
+	if page == "providers" then
+		return { to = "providers", msg = { navigate_tab = tab } }
+	end
+	return { to = page, msg = { tab = tab } }
+end
+
+local function navigate_to(
+	state: State,
+	page: string,
+	section: string?,
+	tab: string?,
+	create: boolean?,
+	record_history: boolean?
+): { any }
 	local effects: { any } = {}
 	if state.page ~= page and (state.page == "channels" or state.page == "servers") then
 		table.insert(effects, { to = state.page, msg = "leave-workspace" })
 	end
 	state.page = page
 	state.section = section
+	state.tab = tab
 	if record_history ~= false then
-		push_history(state, page, section)
+		push_history(state, page, section, tab)
 	end
+	table.insert(effects, { to = page, msg = { skin_override = state.skin_override } })
 	if page ~= "servers" then
 		if section then
 			table.insert(effects, { to = page, msg = { section = section } })
@@ -513,7 +697,7 @@ local function navigate_to(state: State, page: string, section: string?, tab: st
 			table.insert(effects, { to = page, msg = "load" })
 		end
 		if tab then
-			table.insert(effects, { to = page, msg = { tab = tab } })
+			table.insert(effects, send_tab_effect(page, tab))
 		end
 		if page == "projects" and create then
 			table.insert(effects, { to = page, msg = "new-project" })
@@ -524,7 +708,7 @@ end
 
 return mod {
 	title = "Settings",
-	subscribe = { "app/window" },
+	subscribe = { "app/window", "provider/moltis" },
 	window = {
 		titlebar = "hidden",
 		traffic_lights = { x = 14, y = 14 },
@@ -606,14 +790,19 @@ return mod {
 	init = function(): State
 		return {
 			page = "settings",
-			section = nil,
+			section = "profile",
+			tab = nil,
+			generation = nil,
+			connected = false,
 			window_revision = 0,
 			skin_override = "auto",
 			query = "",
 			focus_search = false,
 			search_cursor = 1,
 			filter = "all",
-			history = { { page = "settings" } },
+			page_status = {},
+			probed_generation = nil,
+			history = { { page = "settings", section = "profile" } },
 			history_idx = 1,
 		}
 	end,
@@ -651,14 +840,14 @@ return mod {
 			if state.history_idx > 1 then
 				state.history_idx -= 1
 				local target = state.history[state.history_idx]
-				return state, navigate_to(state, target.page, target.section, nil, nil, false)
+				return state, navigate_to(state, target.page, target.section, target.tab, nil, false)
 			end
 			return state
 		elseif msg == "nav-forward" then
 			if state.history_idx < #state.history then
 				state.history_idx += 1
 				local target = state.history[state.history_idx]
-				return state, navigate_to(state, target.page, target.section, nil, nil, false)
+				return state, navigate_to(state, target.page, target.section, target.tab, nil, false)
 			end
 			return state
 		elseif msg == "reload-current" then
@@ -673,6 +862,50 @@ return mod {
 		end
 		if msg.topic == "app/window" then
 			state.window_revision += 1
+			return state
+		end
+		if msg.topic == "provider/moltis" then
+			local m = msg.value
+			local gen = m and m.generation
+			local conn = m ~= nil and m.connected == true
+			if gen ~= state.generation then
+				state.generation = gen
+				state.page_status = {}
+				state.probed_generation = nil
+			end
+			state.connected = conn
+			if conn and state.filter == "active" and state.probed_generation ~= gen then
+				return state, probe_active_pages(state)
+			end
+			return state
+		end
+		if type(msg.reply) == "table" and type(msg.reply.probe) == "string" then
+			if msg.reply.generation ~= state.generation then
+				return state
+			end
+			if msg.ok then
+				apply_probe_reply(state, msg.reply.probe, msg.data)
+			end
+			return state
+		end
+		if type(msg.page_status) == "table" and type(msg.page_status.page) == "string" then
+			local ps = msg.page_status
+			if ps.generation == nil or ps.generation == state.generation then
+				state.page_status[ps.page] = {
+					active = ps.active == true,
+					badge = ps.badge,
+					tone = ps.tone,
+				}
+			end
+			return state
+		end
+		if type(msg.sync_location) == "table" and type(msg.sync_location.page) == "string" then
+			local loc = msg.sync_location
+			if loc.page == state.page then
+				state.section = loc.section
+				state.tab = loc.tab
+				push_history(state, loc.page, loc.section, loc.tab)
+			end
 			return state
 		end
 		if msg.msg == "search-query" then
@@ -692,11 +925,18 @@ return mod {
 		end
 		if msg.set_filter == "all" or msg.set_filter == "active" then
 			state.filter = msg.set_filter
+			if state.filter == "active" then
+				return state, probe_active_pages(state)
+			end
 			return state
 		end
 		if msg.set_skin == "auto" or msg.set_skin == "macos" or msg.set_skin == "windows" or msg.set_skin == "linux" then
 			state.skin_override = msg.set_skin
-			return state, { { to = "settings", msg = { skin_override = state.skin_override } } }
+			local effects: { any } = { { to = state.page, msg = { skin_override = state.skin_override } } }
+			if state.page ~= "settings" then
+				table.insert(effects, { to = "settings", msg = { skin_override = state.skin_override } })
+			end
+			return state, effects
 		end
 		-- Focus and size changes reach the page before its props update.
 		-- Opening or closing a mod window rehomes the page after redraw,
@@ -741,7 +981,7 @@ return mod {
 		local active_count = 0
 		for _, group in GROUPS do
 			for _, item in group.items do
-				if is_item_active(item.id, m) then
+				if item_active_state(state, item.id, m) == true then
 					active_count += 1
 				end
 			end
@@ -821,7 +1061,8 @@ return mod {
 			for g_idx, group in GROUPS do
 				local items_to_show: { NavItem } = {}
 				for _, item in group.items do
-					if state.filter == "all" or is_item_active(item.id, m) or item.id == state.page then
+					local active_state = item_active_state(state, item.id, m)
+					if state.filter == "all" or active_state ~= false or item.id == state.page then
 						table.insert(items_to_show, item)
 					end
 				end
@@ -842,7 +1083,7 @@ return mod {
 					end
 					for _, item in items_to_show do
 						local selected = item.id == state.page
-						local badge_text, badge_tone = live_badge(item.id, m)
+						local badge_text, badge_tone = live_badge(state, item.id, m)
 						local badge_color = if badge_tone == "live"
 							then (if is_mac and selected then "st-mac-active-ink" else "st-live")
 							elseif badge_tone == "warning" then "warning"

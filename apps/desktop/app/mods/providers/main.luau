@@ -2,15 +2,29 @@
 -- custom OpenAI-compatible endpoints, enable/disable & test models in the
 -- catalog, auto-detect supported models, and browse local llama.cpp models.
 
-local segmented = use "segmented"
-local switch = use "switch"
+local settings_tabs = use "settings-tabs"
+local settings_switch = use "settings-switch"
 local status_pill = use "status-pill"
 local settings_hero = use "settings-hero"
 local settings_group = use "settings-group"
 local settings_item = use "settings-item"
 local settings_empty = use "settings-empty"
 
+local function resolve_skin(override: string?, window: any): string
+	if override == "macos" or override == "windows" or override == "linux" then
+		return override
+	end
+	local platform = window and window.platform
+	if platform == "windows" then
+		return "windows"
+	elseif platform == "linux" then
+		return "linux"
+	end
+	return "macos"
+end
+
 type State = {
+	skin_override: string,
 	generation: number?,
 	epoch: number?,
 	server_id: string?,
@@ -99,6 +113,7 @@ end
 
 local function initial_state(): State
 	return {
+		skin_override = "auto",
 		tab = "providers",
 		editor = 0,
 		sequence = 0,
@@ -144,6 +159,7 @@ return mod {
 			if server ~= state.server_id or generation ~= state.generation or epoch ~= state.epoch then
 				local previous = state
 				state = initial_state()
+				state.skin_override = previous.skin_override
 				state.editor = previous.editor + 1
 				state.sequence = previous.sequence
 				state.server_id = server
@@ -151,6 +167,17 @@ return mod {
 				state.epoch = epoch
 				if server and generation ~= nil and epoch ~= nil then return state, load_all(state) end
 			end
+			return state
+		end
+		if type(msg) == "table" and type(msg.skin_override) == "string" then
+			state.skin_override = msg.skin_override
+			return state
+		end
+		if type(msg) == "table" and (msg.navigate_tab == "providers" or msg.navigate_tab == "models" or msg.navigate_tab == "local") then
+			clear_form(state)
+			state.tab = msg.navigate_tab
+			state.notice = nil
+			state.error = nil
 			return state
 		end
 		if not state.server_id or state.generation == nil or state.epoch == nil then return state end
@@ -201,6 +228,7 @@ return mod {
 			state.tab = msg.tab
 			state.notice = nil
 			state.error = nil
+			return state, { { to = "settings-window", msg = { sync_location = { page = "providers", tab = state.tab } } } }
 		elseif msg.open_config then
 			clear_form(state)
 			state.config_provider = msg.open_config
@@ -357,6 +385,7 @@ return mod {
 	end,
 
 	view = function(state: State, app: any)
+		local skin = resolve_skin(state.skin_override, app.window)
 		local connected = app.moltis and app.moltis.connected == true
 		if not connected then
 			return ui.column {
@@ -369,11 +398,13 @@ return mod {
 					icon = "layers",
 					color = "#16a34a",
 					gradient = "180deg, #22c55e, #15803d",
+					skin = skin,
 				},
 				settings_empty {
 					icon = "layers",
 					title = "Connect to manage AI providers",
 					description = "Connect to a Moltis daemon to configure LLM providers and models.",
+					skin = skin,
 				},
 			}
 		end
@@ -423,7 +454,7 @@ return mod {
 					title = label,
 					description = `{id} · {table.concat(caps, " · ")}`,
 					ui.button { "Test", small = true, variant = "ghost", msg = action({ test_model = id }) },
-					switch { on = not disabled, msg = action({ toggle_model = id, disabled = disabled }) },
+					settings_switch { on = not disabled, skin = skin, msg = action({ toggle_model = id, disabled = disabled }) },
 				})
 			end
 		end
@@ -457,6 +488,7 @@ return mod {
 				icon = "layers",
 				color = "#16a34a",
 				gradient = "180deg, #22c55e, #15803d",
+				skin = skin,
 				ui.button { "Custom Provider", icon = "plus", small = true, variant = "outline", msg = action("toggle-custom") },
 				ui.button {
 					if state.detecting then "Detecting…" else "Detect Models",
@@ -470,9 +502,9 @@ return mod {
 			},
 			ui.row {
 				align = "center",
-				segmented {
+				settings_tabs {
 					selected = state.tab,
-					small = true,
+					skin = skin,
 					options = {
 						{ id = "providers", label = `Providers ({#state.providers})`, msg = action({ tab = "providers" }) },
 						{ id = "models", label = `Models ({#state.models})`, msg = action({ tab = "models" }) },
@@ -485,6 +517,7 @@ return mod {
 			state.config_provider and settings_group {
 				title = `Configure Provider: {state.config_provider}`,
 				padded = true,
+				skin = skin,
 				ui.input { secret = true, disabled = state.saving, value = if state.form_api_key == "" then "" else nil, placeholder = "API key (stored securely in provider_keys.json)", change = action("form-key") },
 				ui.row {
 					gap = "small",
@@ -500,6 +533,7 @@ return mod {
 			state.show_custom and settings_group {
 				title = "Add Custom OpenAI-Compatible Provider",
 				padded = true,
+				skin = skin,
 				ui.row {
 					gap = "small",
 					ui.input { id = "pr-cname", value = state.custom_name, placeholder = "Provider name (e.g. my-vllm)", change = action("custom-name"), width = 200 },
@@ -516,32 +550,34 @@ return mod {
 					ui.button { "Cancel", small = true, variant = "outline", msg = action("toggle-custom") },
 				},
 			},
-			state.tab == "providers" and (#provider_rows > 0 and settings_group { title = "Configured & Available Providers", table.unpack(provider_rows) }
-				or settings_empty { icon = "layers", title = if state.loading then "Loading providers…" else "No providers available" }),
+			state.tab == "providers" and (#provider_rows > 0 and settings_group { title = "Configured & Available Providers", skin = skin, table.unpack(provider_rows) }
+				or settings_empty { icon = "layers", skin = skin, title = if state.loading then "Loading providers…" else "No providers available" }),
 			state.tab == "models" and ui.column {
 				gap = "normal",
 				settings_group {
 					title = "Filter Catalog",
 					padded = true,
+					skin = skin,
 					ui.input { id = "pr-mfilter", value = state.model_filter, placeholder = "Filter models by name or provider…", change = action("model-filter") },
 				},
-				#model_rows > 0 and settings_group { title = `Models ({#model_rows})`, table.unpack(model_rows) }
-					or settings_empty { icon = "layers", title = "No matching models", description = "Try a different filter or run Detect Models above." },
+				#model_rows > 0 and settings_group { title = `Models ({#model_rows})`, skin = skin, table.unpack(model_rows) }
+					or settings_empty { icon = "layers", skin = skin, title = "No matching models", description = "Try a different filter or run Detect Models above." },
 			},
 			state.tab == "local" and ui.column {
 				gap = "normal",
 				settings_group {
 					title = "Search HuggingFace GGUF Models",
 					padded = true,
+					skin = skin,
 					ui.row {
 						gap = "small",
 						ui.input { id = "pr-hf-q", value = state.hf_query, placeholder = "Search HuggingFace GGUF models…", change = action("hf-query"), submit = action("hf-search"), grow = true },
 						ui.button { if state.hf_searching then "Searching…" else "Search HF", icon = "search", small = true, variant = "primary", disabled = state.hf_searching, msg = action("hf-search") },
 					},
 				},
-				#hf_rows > 0 and settings_group { title = "HuggingFace Results", table.unpack(hf_rows) },
-				#local_rows > 0 and settings_group { title = "Installed Local Models", table.unpack(local_rows) }
-					or settings_empty { icon = "cpu", title = "No local llama.cpp models installed", description = "Search HuggingFace GGUF models above to browse offline models." },
+				#hf_rows > 0 and settings_group { title = "HuggingFace Results", skin = skin, table.unpack(hf_rows) },
+				#local_rows > 0 and settings_group { title = "Installed Local Models", skin = skin, table.unpack(local_rows) }
+					or settings_empty { icon = "cpu", skin = skin, title = "No local llama.cpp models installed", description = "Search HuggingFace GGUF models above to browse offline models." },
 			},
 		}
 	end,

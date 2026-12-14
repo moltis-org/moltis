@@ -7,6 +7,7 @@ local settings_hero = use "settings-hero"
 local settings_empty = use "settings-empty"
 
 type State = {
+	skin_override: string?,
 	generation: number?,
 	loading: boolean,
 	webhooks: { any },
@@ -76,9 +77,14 @@ return mod {
 			state.loading = true
 			state.error = nil
 			return state, load_all()
+		elseif type(msg) == "table" and type(msg.skin_override) == "string" then
+			state.skin_override = msg.skin_override
+			return state
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
 			if msg.value and state.generation ~= msg.value.generation then
+				local skin_override = state.skin_override
 				state = initial_state()
+				state.skin_override = skin_override
 				state.generation = msg.value.generation
 				if not msg.value.connected then return state end
 			end
@@ -261,6 +267,11 @@ return mod {
 			})
 		end
 
+		local skin = if state.skin_override == "macos" or state.skin_override == "windows" or state.skin_override == "linux"
+			then state.skin_override
+			elseif app.window and app.window.platform == "windows" then "windows"
+			elseif app.window and app.window.platform == "linux" then "linux"
+			else "macos"
 		return ui.column {
 			class = "page-shell",
 			grow = true,
@@ -271,6 +282,7 @@ return mod {
 				icon = "webhook",
 				color = "#db2777",
 				gradient = "180deg, #f472b6, #be185d",
+				skin = skin,
 				ui.button { "New Webhook", icon = "plus", small = true, variant = "primary", msg = "new-webhook" },
 				ui.button { icon = "rotate-cw", small = true, variant = "outline", tooltip = "Refresh", msg = "load" },
 			},
@@ -306,6 +318,7 @@ return mod {
 			#cards > 0 and ui.column { gap = "small", table.unpack(cards) }
 				or settings_empty {
 					icon = "webhook",
+					skin = skin,
 					title = if state.loading then "Loading webhooks…" else "No webhooks configured yet",
 					description = "Create an inbound webhook endpoint to trigger agent turns from GitHub, Stripe, Linear, or custom HTTP POSTs.",
 				},

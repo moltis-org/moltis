@@ -2,14 +2,15 @@
 -- interval schedules, one-shot timestamps, agent turns / system events, run
 -- history, manual Run Now) and the proactive Heartbeat loop.
 
-local segmented = use "segmented"
-local switch = use "switch"
+local settings_tabs = use "settings-tabs"
+local settings_switch = use "settings-switch"
 local settings_hero = use "settings-hero"
 local settings_group = use "settings-group"
 local settings_item = use "settings-item"
 local settings_empty = use "settings-empty"
 
 type State = {
+	skin_override: string?,
 	generation: number?,
 	tab: string,
 	loading: boolean,
@@ -115,9 +116,14 @@ return mod {
 			state.loading = true
 			state.error = nil
 			return state, load_all()
+		elseif type(msg) == "table" and type(msg.skin_override) == "string" then
+			state.skin_override = msg.skin_override
+			return state
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
 			if msg.value and state.generation ~= msg.value.generation then
+				local skin_override = state.skin_override
 				state = initial_state()
+				state.skin_override = skin_override
 				state.generation = msg.value.generation
 				if not msg.value.connected then return state end
 			end
@@ -129,6 +135,9 @@ return mod {
 			state.tab = msg.tab
 			state.notice = nil
 			state.error = nil
+			if msg.sync then
+				return state, { { to = "settings-window", msg = { sync_location = { page = "crons", tab = state.tab } } } }
+			end
 		elseif msg == "new-job" then
 			state.tab = "crons"
 			state.show_form = true
@@ -422,6 +431,11 @@ return mod {
 			})
 		end
 
+		local skin = if state.skin_override == "macos" or state.skin_override == "windows" or state.skin_override == "linux"
+			then state.skin_override
+			elseif app.window and app.window.platform == "windows" then "windows"
+			elseif app.window and app.window.platform == "linux" then "linux"
+			else "macos"
 		return ui.column {
 			class = "page-shell",
 			grow = true,
@@ -432,17 +446,18 @@ return mod {
 				icon = "clock",
 				color = "#ea580c",
 				gradient = "180deg, #fb923c, #c2410c",
+				skin = skin,
 				ui.button { "New Cron Job", icon = "plus", small = true, variant = "primary", msg = "new-job" },
 				ui.button { icon = "rotate-cw", small = true, variant = "outline", tooltip = "Refresh", msg = "load" },
 			},
 			ui.row {
 				align = "center",
-				segmented {
+				settings_tabs {
 					selected = state.tab,
-					small = true,
+					skin = skin,
 					options = {
-						{ id = "crons", label = `Cron Jobs ({#state.jobs})`, msg = { tab = "crons" } },
-						{ id = "heartbeat", label = "Heartbeat", msg = { tab = "heartbeat" } },
+						{ id = "crons", label = `Cron Jobs ({#state.jobs})`, msg = { tab = "crons", sync = true } },
+						{ id = "heartbeat", label = "Heartbeat", msg = { tab = "heartbeat", sync = true } },
 					},
 				},
 			},
@@ -491,6 +506,7 @@ return mod {
 				#job_cards > 0 and ui.column { gap = "small", table.unpack(job_cards) }
 					or settings_empty {
 						icon = "clock",
+						skin = skin,
 						title = if state.loading then "Loading cron jobs…" else "No scheduled jobs yet",
 						description = "Create a cron job to run recurring agent turns or system events on a schedule.",
 					},
@@ -499,11 +515,12 @@ return mod {
 				gap = "normal",
 				settings_group {
 					title = "Heartbeat Loop",
+					skin = skin,
 					action = ui.button { "Run Heartbeat Now", icon = "play", small = true, variant = "outline", msg = "hb-run" },
 					settings_item {
 						title = "Enable Proactive Heartbeat",
 						description = "Periodically wake the assistant to check HEARTBEAT.md tasks.",
-						switch { on = state.hb_enabled, msg = "hb-toggle" },
+						settings_switch { on = state.hb_enabled, skin = skin, msg = "hb-toggle" },
 					},
 					settings_item {
 						title = "Check Interval",
@@ -536,6 +553,7 @@ return mod {
 					table.unpack(hb_rows),
 				} or settings_empty {
 					icon = "clock",
+					skin = skin,
 					title = "No heartbeat runs recorded yet",
 					description = "Enable the heartbeat loop above or click Run Heartbeat Now to trigger a check.",
 				},

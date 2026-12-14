@@ -16,6 +16,7 @@ type Review = {
 }
 
 type State = {
+	skin_override: string?,
 	generation: number?,
 	active_id: string?,
 	connected: boolean?,
@@ -117,6 +118,10 @@ return mod {
 			clear_gateway_key(state)
 			if not state.cloud_open and not state.cloud_error then return state end
 			msg = { cloud_action = "cancel", serial = state.cloud_serial }
+		end
+		if type(msg) == "table" and type(msg.skin_override) == "string" then
+			state.skin_override = msg.skin_override
+			return state
 		end
 		if type(msg) == "table" and msg.topic == "provider/moltis" then
 			local generation = msg.value and msg.value.generation
@@ -299,6 +304,11 @@ return mod {
 	end,
 
 	view = function(state: State, app: any)
+		local skin = if state.skin_override == "macos" or state.skin_override == "windows" or state.skin_override == "linux"
+			then state.skin_override
+			elseif app.window and app.window.platform == "windows" then "windows"
+			elseif app.window and app.window.platform == "linux" then "linux"
+			else "macos"
 		local m = app.moltis
 		local function cloud(action: string): any
 			return { cloud_action = action, serial = state.cloud_serial }
@@ -398,6 +408,7 @@ return mod {
 				icon = "server",
 				color = "#10b981",
 				gradient = "180deg, #22c55e, #0f9668",
+				skin = skin,
 				ui.button {
 					"Back to Chat",
 					icon = "arrow-left",
@@ -408,9 +419,10 @@ return mod {
 				},
 			},
 			state.server_error and ui.row { class = "error-box", ui.text { state.server_error, size = "small", wrap = true } },
-			#server_rows > 0 and settings_group { title = "Available Servers", table.unpack(server_rows) }
+			#server_rows > 0 and settings_group { title = "Available Servers", skin = skin, table.unpack(server_rows) }
 				or settings_empty {
 					icon = "server",
+					skin = skin,
 					title = "No servers saved yet",
 					description = "Add a remote server below or scan your local network to connect.",
 				},
@@ -418,6 +430,7 @@ return mod {
 				title = "Moltis Desktop",
 				description = "Start with the bundled Moltis on this Mac. Your current chats and settings stay separate.",
 				icon = "sparkles",
+				skin = skin,
 				actions = {
 					ui.button {
 						"Set up a new assistant",
@@ -433,6 +446,7 @@ return mod {
 				description = "Interactive in-memory playground with sample chats, streaming tool calls, approvals, channels, metrics, and settings — no daemon required.",
 				icon = "sparkles",
 				tone = if m and m.demo then "success" else "accent",
+				skin = skin,
 				actions = {
 					if m and m.demo
 						then ui.button {
@@ -455,6 +469,7 @@ return mod {
 			settings_group {
 				title = "DigitalOcean Deployment Review",
 				padded = true,
+				skin = skin,
 				ui.row {
 					gap = "small",
 					(not state.cloud_open or state.cloud_error) and ui.button { "Open saved review", small = true, variant = "outline", msg = cloud("open"), disabled = state.cloud_busy },
@@ -499,6 +514,7 @@ return mod {
 			},
 			supports_mdns and settings_group {
 				title = "Nearby on Local Network",
+				skin = skin,
 				action = ui.button {
 					if scanning then "Scanning…" else "Scan LAN",
 					icon = if scanning then "loader-circle" else "radar",
@@ -518,6 +534,7 @@ return mod {
 			settings_group {
 				title = "Add a Remote Server",
 				padded = true,
+				skin = skin,
 				ui.row {
 					gap = "small",
 					ui.button {

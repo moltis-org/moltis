@@ -5,6 +5,7 @@ local settings_hero = use "settings-hero"
 local settings_empty = use "settings-empty"
 
 type State = {
+	skin_override: string?,
 	generation: number?,
 	loading: boolean,
 	detecting: boolean,
@@ -89,9 +90,14 @@ return mod {
 			state.loading = true
 			state.error = nil
 			return state, { rpc("projects.list", {}, "proj-list") }
+		elseif type(msg) == "table" and type(msg.skin_override) == "string" then
+			state.skin_override = msg.skin_override
+			return state
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
 			if msg.value and state.generation ~= msg.value.generation then
+				local skin_override = state.skin_override
 				state = initial_state()
+				state.skin_override = skin_override
 				state.generation = msg.value.generation
 				if not msg.value.connected then return state end
 			end
@@ -281,6 +287,11 @@ return mod {
 			)
 		end
 
+		local skin = if state.skin_override == "macos" or state.skin_override == "windows" or state.skin_override == "linux"
+			then state.skin_override
+			elseif app.window and app.window.platform == "windows" then "windows"
+			elseif app.window and app.window.platform == "linux" then "linux"
+			else "macos"
 		return ui.column {
 			class = "page-shell",
 			grow = true,
@@ -291,6 +302,7 @@ return mod {
 				icon = "folder-git-2",
 				color = "#2563eb",
 				gradient = "180deg, #3b82f6, #1d4ed8",
+				skin = skin,
 				ui.button {
 					if state.detecting then "Detecting…" else "Auto-Detect",
 					icon = if state.detecting then "loader-circle" else "radar",
@@ -359,6 +371,7 @@ return mod {
 			#cards > 0 and ui.column { gap = "small", table.unpack(cards) }
 				or settings_empty {
 					icon = "folder-git-2",
+					skin = skin,
 					title = if state.loading then "Loading projects…" else "No projects configured yet",
 					description = "Click Auto-Detect to discover git repositories or Add Project to create one manually.",
 				},

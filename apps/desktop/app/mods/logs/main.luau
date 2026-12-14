@@ -1,12 +1,13 @@
 -- Logs workspace: live daemon log viewer with level filters, search query,
 -- manual refresh, and direct download link.
 
-local segmented = use "segmented"
+local settings_tabs = use "settings-tabs"
 local settings_hero = use "settings-hero"
 local settings_group = use "settings-group"
 local settings_empty = use "settings-empty"
 
 type State = {
+	skin_override: string?,
 	generation: number?,
 	loading: boolean,
 	level: string,
@@ -70,9 +71,14 @@ return mod {
 			state.loading = true
 			state.error = nil
 			return state, fetch_logs(state)
+		elseif type(msg) == "table" and type(msg.skin_override) == "string" then
+			state.skin_override = msg.skin_override
+			return state
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
 			if msg.value and state.generation ~= msg.value.generation then
+				local skin_override = state.skin_override
 				state = initial_state()
+				state.skin_override = skin_override
 				state.generation = msg.value.generation
 				if not msg.value.connected then return state end
 			end
@@ -104,6 +110,11 @@ return mod {
 	end,
 
 	view = function(state: State, app: any)
+		local skin = if state.skin_override == "macos" or state.skin_override == "windows" or state.skin_override == "linux"
+			then state.skin_override
+			elseif app.window and app.window.platform == "windows" then "windows"
+			elseif app.window and app.window.platform == "linux" then "linux"
+			else "macos"
 		local connected = app.moltis and app.moltis.connected == true
 		local web_url = app.moltis and app.moltis.web_url
 		if not connected then
@@ -117,9 +128,11 @@ return mod {
 					icon = "scroll-text",
 					color = "#57534e",
 					gradient = "180deg, #78716c, #44403c",
+					skin = skin,
 				},
 				settings_empty {
 					icon = "scroll-text",
+					skin = skin,
 					title = "Connect to inspect daemon logs",
 					description = "Live tracing entries will appear here once connected to a Moltis server.",
 				},
@@ -157,17 +170,19 @@ return mod {
 				icon = "scroll-text",
 				color = "#57534e",
 				gradient = "180deg, #78716c, #44403c",
+				skin = skin,
 				web_url and ui.button { "Download", icon = "download", small = true, variant = "outline", to = "app:open", msg = web_url .. "/api/logs/download" },
 				ui.button { if state.loading then "Loading…" else "Refresh", icon = "rotate-cw", small = true, variant = "outline", msg = "load" },
 			},
 			settings_group {
 				title = "Filter Buffer",
 				padded = true,
+				skin = skin,
 				ui.row {
 					gap = "small",
 					align = "center",
 					wrap = true,
-					segmented { selected = state.level, small = true, options = level_options },
+					settings_tabs { selected = state.level, skin = skin, options = level_options },
 					ui.input {
 						id = "lg-search",
 						value = state.search,
@@ -182,6 +197,7 @@ return mod {
 			#rows > 0 and ui.column { gap = "small", table.unpack(rows) }
 				or settings_empty {
 					icon = "scroll-text",
+					skin = skin,
 					title = if state.loading then "Loading logs…" else "No log entries match",
 					description = "Try switching the log level to ALL or clearing the search filter.",
 				},
