@@ -10,6 +10,7 @@ local settings_item = use "settings-item"
 local settings_empty = use "settings-empty"
 
 type State = {
+	skin_override: string?,
 	generation: number?,
 	loading: boolean,
 	metrics: any,
@@ -87,9 +88,14 @@ return mod {
 			state.loading = true
 			state.error = nil
 			return state, load_all()
+		elseif type(msg) == "table" and type(msg.skin_override) == "string" then
+			state.skin_override = msg.skin_override
+			return state
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
 			if msg.value and state.generation ~= msg.value.generation then
+				local skin_override = state.skin_override
 				state = initial_state()
+				state.skin_override = skin_override
 				state.generation = msg.value.generation
 				if not msg.value.connected then return state end
 			end
@@ -122,6 +128,11 @@ return mod {
 	end,
 
 	view = function(state: State, app: any)
+		local skin = if state.skin_override == "macos" or state.skin_override == "windows" or state.skin_override == "linux"
+			then state.skin_override
+			elseif app.window and app.window.platform == "windows" then "windows"
+			elseif app.window and app.window.platform == "linux" then "linux"
+			else "macos"
 		local connected = app.moltis and app.moltis.connected == true
 		if not connected then
 			return ui.column {
@@ -134,9 +145,11 @@ return mod {
 					icon = "activity",
 					color = "#0891b2",
 					gradient = "180deg, #22d3ee, #0e7490",
+					skin = skin,
 				},
 				settings_empty {
 					icon = "activity",
+					skin = skin,
 					title = "Connect to view live metrics",
 					description = "Connect to a Moltis daemon to inspect completion counts, tokens, and estimated cost.",
 				},
@@ -179,6 +192,7 @@ return mod {
 				icon = "activity",
 				color = "#0891b2",
 				gradient = "180deg, #22d3ee, #0e7490",
+				skin = skin,
 				ui.button {
 					if state.loading then "Refreshing…" else "Refresh",
 					icon = if state.loading then "loader-circle" else "rotate-cw",
@@ -224,6 +238,7 @@ return mod {
 			},
 			#provider_rows > 0 and settings_group {
 				title = "Usage by Provider",
+				skin = skin,
 				table.unpack(provider_rows),
 			},
 		}

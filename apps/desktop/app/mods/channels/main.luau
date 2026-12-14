@@ -120,6 +120,7 @@ local function def_for(kind: string): ChannelDef
 end
 
 type State = {
+	skin_override: string?,
 	generation: number?,
 	server_id: string?,
 	server_address: string?,
@@ -256,6 +257,10 @@ return mod {
 		if type(msg) == "table" and msg.generation ~= nil and msg.generation ~= state.generation then
 			return state
 		end
+		if type(msg) == "table" and type(msg.skin_override) == "string" then
+			state.skin_override = msg.skin_override
+			return state
+		end
 		if type(msg) == "table" and msg.test_telegram then
 			for _, ch in state.channels do
 				local bot = telegram_bot(ch)
@@ -277,6 +282,7 @@ return mod {
 				-- reuse an editor revision or request ID from the discarded form.
 				local previous = state
 				state = initial_state()
+				state.skin_override = previous.skin_override
 				state.form_revision = previous.form_revision + 1
 				state.status_request = previous.status_request + 1
 				state.sender_request = previous.sender_request + 1
@@ -621,6 +627,11 @@ return mod {
 			)
 		end
 
+		local skin = if state.skin_override == "macos" or state.skin_override == "windows" or state.skin_override == "linux"
+			then state.skin_override
+			elseif app.window and app.window.platform == "windows" then "windows"
+			elseif app.window and app.window.platform == "linux" then "linux"
+			else "macos"
 		return ui.column {
 			class = "page-shell",
 			grow = true,
@@ -631,6 +642,7 @@ return mod {
 				icon = "radio",
 				color = "#9333ea",
 				gradient = "180deg, #a855f7, #7e22ce",
+				skin = skin,
 				choose_server,
 				ui.button { "Add to " .. server.name, icon = "plus", small = true, variant = "primary", disabled = state.saving, msg = { action = "new-channel", generation = app.moltis.generation } },
 				ui.button { icon = "rotate-cw", small = true, variant = "outline", tooltip = "Refresh", msg = "load" },
@@ -710,6 +722,7 @@ return mod {
 			#cards > 0 and ui.column { gap = "small", table.unpack(cards) }
 				or settings_empty {
 					icon = "radio",
+					skin = skin,
 					title = if state.loading then "Loading channels…" else "No channels configured yet",
 					description = "Add Telegram, Discord, Slack, Matrix, WhatsApp, Signal, MS Teams, or Nostr.",
 				},

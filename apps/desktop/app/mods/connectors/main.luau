@@ -1,11 +1,12 @@
 -- Connectors workspace: manage CalDAV, Gmail, Himalaya and other data
 -- connectors, their accounts, synced datasets, and recent sync runs.
 
-local segmented = use "segmented"
+local settings_tabs = use "settings-tabs"
 local settings_hero = use "settings-hero"
 local settings_empty = use "settings-empty"
 
 type State = {
+	skin_override: string?,
 	generation: number?,
 	tab: string,
 	loading: boolean,
@@ -64,9 +65,14 @@ return mod {
 			state.loading = true
 			state.error = nil
 			return state, load_all()
+		elseif type(msg) == "table" and type(msg.skin_override) == "string" then
+			state.skin_override = msg.skin_override
+			return state
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
 			if msg.value and state.generation ~= msg.value.generation then
+				local skin_override = state.skin_override
 				state = initial_state()
+				state.skin_override = skin_override
 				state.generation = msg.value.generation
 				if not msg.value.connected then return state end
 			end
@@ -76,6 +82,9 @@ return mod {
 			end
 		elseif type(msg) == "table" and msg.tab then
 			state.tab = msg.tab
+			if msg.sync then
+				return state, { { to = "settings-window", msg = { sync_location = { page = "connectors", tab = state.tab } } } }
+			end
 		elseif msg == "toggle-form" then
 			state.show_form = not state.show_form
 			state.error = nil
@@ -257,6 +266,11 @@ return mod {
 			end
 		end
 
+		local skin = if state.skin_override == "macos" or state.skin_override == "windows" or state.skin_override == "linux"
+			then state.skin_override
+			elseif app.window and app.window.platform == "windows" then "windows"
+			elseif app.window and app.window.platform == "linux" then "linux"
+			else "macos"
 		return ui.column {
 			class = "page-shell",
 			grow = true,
@@ -267,18 +281,19 @@ return mod {
 				icon = "cable",
 				color = "#0284c7",
 				gradient = "180deg, #38bdf8, #0369a1",
+				skin = skin,
 				ui.button { if state.show_form then "Close Form" else "Add Account", icon = "plus", small = true, variant = "primary", msg = "toggle-form" },
 				ui.button { icon = "rotate-cw", small = true, variant = "outline", tooltip = "Refresh", msg = "load" },
 			},
 			ui.row {
 				align = "center",
-				segmented {
+				settings_tabs {
 					selected = state.tab,
-					small = true,
+					skin = skin,
 					options = {
-						{ id = "accounts", label = `Accounts ({#state.accounts})`, msg = { tab = "accounts" } },
-						{ id = "datasets", label = `Datasets ({#state.datasets})`, msg = { tab = "datasets" } },
-						{ id = "runs", label = `Sync Runs ({#state.runs})`, msg = { tab = "runs" } },
+						{ id = "accounts", label = `Accounts ({#state.accounts})`, msg = { tab = "accounts", sync = true } },
+						{ id = "datasets", label = `Datasets ({#state.datasets})`, msg = { tab = "datasets", sync = true } },
+						{ id = "runs", label = `Sync Runs ({#state.runs})`, msg = { tab = "runs", sync = true } },
 					},
 				},
 			},
@@ -306,6 +321,7 @@ return mod {
 			#body > 0 and ui.column { gap = "small", table.unpack(body) }
 				or settings_empty {
 					icon = "cable",
+					skin = skin,
 					title = if state.loading then "Loading connectors…" else "Nothing configured in this tab yet",
 					description = "Add a CalDAV, Gmail, or Himalaya connector account to start syncing data.",
 				},

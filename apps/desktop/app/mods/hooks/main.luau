@@ -1,7 +1,7 @@
 -- Hooks workspace: inspect, enable/disable, reload, and edit Moltis
 -- lifecycle hooks (shell commands triggered on gateway/agent events).
 
-local switch = use "switch"
+local settings_switch = use "settings-switch"
 local status_pill = use "status-pill"
 local settings_hero = use "settings-hero"
 local settings_group = use "settings-group"
@@ -9,6 +9,7 @@ local settings_item = use "settings-item"
 local settings_empty = use "settings-empty"
 
 type State = {
+	skin_override: string?,
 	generation: number?,
 	loading: boolean,
 	hooks: { any },
@@ -52,9 +53,14 @@ return mod {
 			state.loading = true
 			state.error = nil
 			return state, { rpc("hooks.list", {}, "hk-list") }
+		elseif type(msg) == "table" and type(msg.skin_override) == "string" then
+			state.skin_override = msg.skin_override
+			return state
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
 			if msg.value and state.generation ~= msg.value.generation then
+				local skin_override = state.skin_override
 				state = initial_state()
+				state.skin_override = skin_override
 				state.generation = msg.value.generation
 				if not msg.value.connected then return state end
 			end
@@ -108,6 +114,11 @@ return mod {
 	end,
 
 	view = function(state: State, app: any)
+		local skin = if state.skin_override == "macos" or state.skin_override == "windows" or state.skin_override == "linux"
+			then state.skin_override
+			elseif app.window and app.window.platform == "windows" then "windows"
+			elseif app.window and app.window.platform == "linux" then "linux"
+			else "macos"
 		local connected = app.moltis and app.moltis.connected == true
 		if not connected then
 			return ui.column {
@@ -120,9 +131,11 @@ return mod {
 					icon = "wrench",
 					color = "#7c3aed",
 					gradient = "180deg, #8b5cf6, #6d28d9",
+					skin = skin,
 				},
 				settings_empty {
 					icon = "wrench",
+					skin = skin,
 					title = "Connect to manage lifecycle hooks",
 					description = "Discovered project, user, and bundled hooks will appear here once connected.",
 				},
@@ -143,7 +156,7 @@ return mod {
 				icon = "wrench",
 				badge = hk.source and status_pill { label = hk.source },
 				has_hook_file(hk) and ui.button { "Edit", small = true, variant = "outline", msg = { edit_hook = hk } },
-				switch { on = enabled, msg = { toggle_hook = hk.name, enabled = not enabled } },
+				settings_switch { on = enabled, skin = skin, msg = { toggle_hook = hk.name, enabled = not enabled } },
 			})
 		end
 
@@ -157,6 +170,7 @@ return mod {
 				icon = "wrench",
 				color = "#7c3aed",
 				gradient = "180deg, #8b5cf6, #6d28d9",
+				skin = skin,
 				ui.button { "Reload", icon = "refresh-cw", small = true, variant = "outline", msg = "reload" },
 			},
 			state.notice and ui.row { class = "notice-ok", ui.text { state.notice, size = "small" } },
@@ -164,6 +178,7 @@ return mod {
 			state.show_form and settings_group {
 				title = state.form_name .. " / HOOK.md",
 				padded = true,
+				skin = skin,
 				ui.input { id = "hk-content", value = state.content, multiline = true, mono = true, rows = 8, change = "edit-content" },
 				ui.row {
 					gap = "small",
@@ -171,9 +186,10 @@ return mod {
 					ui.button { "Cancel", small = true, variant = "outline", msg = "cancel" },
 				},
 			},
-			#rows > 0 and settings_group { title = `Discovered Hooks ({#rows})`, table.unpack(rows) }
+			#rows > 0 and settings_group { title = `Discovered Hooks ({#rows})`, skin = skin, table.unpack(rows) }
 				or settings_empty {
 					icon = "wrench",
+					skin = skin,
 					title = if state.loading then "Loading hooks…" else "No lifecycle hooks discovered yet",
 					description = "Add HOOK.md scripts in your workspace or user directory to intercept gateway events.",
 				},

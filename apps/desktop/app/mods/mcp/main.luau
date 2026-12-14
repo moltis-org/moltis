@@ -8,6 +8,7 @@ local settings_item = use "settings-item"
 local settings_empty = use "settings-empty"
 
 type State = {
+	skin_override: string?,
 	generation: number?,
 	loading: boolean,
 	servers: { any },
@@ -91,9 +92,14 @@ return mod {
 			state.loading = true
 			state.error = nil
 			return state, load_all()
+		elseif type(msg) == "table" and type(msg.skin_override) == "string" then
+			state.skin_override = msg.skin_override
+			return state
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
 			if msg.value and state.generation ~= msg.value.generation then
+				local skin_override = state.skin_override
 				state = initial_state()
+				state.skin_override = skin_override
 				state.generation = msg.value.generation
 				if not msg.value.connected then return state end
 			end
@@ -304,6 +310,11 @@ return mod {
 			)
 		end
 
+		local skin = if state.skin_override == "macos" or state.skin_override == "windows" or state.skin_override == "linux"
+			then state.skin_override
+			elseif app.window and app.window.platform == "windows" then "windows"
+			elseif app.window and app.window.platform == "linux" then "linux"
+			else "macos"
 		return ui.column {
 			class = "page-shell",
 			grow = true,
@@ -314,6 +325,7 @@ return mod {
 				icon = "plug",
 				color = "#0d9488",
 				gradient = "180deg, #14b8a6, #0f766e",
+				skin = skin,
 				ui.button { if state.show_form then "Close Form" else "Add Server", icon = "plus", small = true, variant = "primary", msg = "toggle-form" },
 				ui.button { icon = "rotate-cw", small = true, variant = "outline", tooltip = "Refresh", msg = "load" },
 			},
@@ -322,6 +334,7 @@ return mod {
 			state.show_form and settings_group {
 				title = "Add MCP Server",
 				padded = true,
+				skin = skin,
 				ui.row {
 					gap = "small",
 					ui.button { "stdio", small = true, variant = if state.form_transport == "stdio" then "primary" else "outline", msg = { transport = "stdio" } },
@@ -354,11 +367,13 @@ return mod {
 			#cards > 0 and ui.column { gap = "small", table.unpack(cards) }
 				or settings_empty {
 					icon = "plug",
+					skin = skin,
 					title = if state.loading then "Loading MCP servers…" else "No MCP servers configured yet",
 					description = "Add a stdio, SSE, or Streamable HTTP server to expose external tools to your agents.",
 				},
 			settings_group {
 				title = "Global MCP Settings",
+				skin = skin,
 				settings_item {
 					title = "Tool Call Timeout",
 					description = "Maximum seconds to wait for an MCP server tool invocation.",

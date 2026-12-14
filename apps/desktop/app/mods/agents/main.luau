@@ -3,11 +3,12 @@
 -- preview, browse presets & modes, and inspect external ACP coding agents.
 
 local markdown = use "markdown"
-local segmented = use "segmented"
+local settings_tabs = use "settings-tabs"
 local settings_hero = use "settings-hero"
 local settings_empty = use "settings-empty"
 
 type State = {
+	skin_override: string?,
 	generation: number?,
 	tab: string,
 	loading: boolean,
@@ -472,11 +473,16 @@ return mod {
 			state.loading = true
 			state.error = nil
 			return state, load_all(state)
+		elseif type(msg) == "table" and type(msg.skin_override) == "string" then
+			state.skin_override = msg.skin_override
+			return state
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
 			if msg.value and state.generation ~= msg.value.generation then
 				local tab = state.tab
+				local skin_override = state.skin_override
 				state = initial_state()
 				state.tab = tab
+				state.skin_override = skin_override
 				state.generation = msg.value.generation
 				if not msg.value.connected then return state end
 			end
@@ -488,8 +494,15 @@ return mod {
 			state.tab = msg.tab
 			state.notice = nil
 			state.error = nil
+			local effects: { any } = {}
 			if msg.tab == "files" then
-				return state, { rpc("agents.files.list", { agent_id = state.files_agent }, `ag-files-list:{state.files_agent}`) }
+				table.insert(effects, rpc("agents.files.list", { agent_id = state.files_agent }, `ag-files-list:{state.files_agent}`))
+			end
+			if msg.sync then
+				table.insert(effects, { to = "settings-window", msg = { sync_location = { page = "agents", tab = state.tab } } })
+			end
+			if #effects > 0 then
+				return state, effects
 			end
 		elseif msg == "new-agent" then
 			state.tab = "agents"
@@ -657,6 +670,11 @@ return mod {
 	end,
 
 	view = function(state: State, app: any)
+		local skin = if state.skin_override == "macos" or state.skin_override == "windows" or state.skin_override == "linux"
+			then state.skin_override
+			elseif app.window and app.window.platform == "windows" then "windows"
+			elseif app.window and app.window.platform == "linux" then "linux"
+			else "macos"
 		local connected = app.moltis and app.moltis.connected == true
 		if not connected then
 			return ui.column {
@@ -669,9 +687,11 @@ return mod {
 					icon = "bot",
 					color = "#6366f1",
 					gradient = "180deg, #818cf8, #4f46e5",
+					skin = skin,
 				},
 				settings_empty {
 					icon = "bot",
+					skin = skin,
 					title = "Connect to manage agents",
 					description = "Connect to a Moltis daemon to edit personas and workspace prompt files.",
 				},
@@ -694,19 +714,20 @@ return mod {
 				icon = "bot",
 				color = "#6366f1",
 				gradient = "180deg, #818cf8, #4f46e5",
+				skin = skin,
 				ui.button { "New Agent", icon = "plus", small = true, variant = "primary", msg = "new-agent" },
 				ui.button { icon = "rotate-cw", small = true, variant = "outline", tooltip = "Refresh", msg = "load" },
 			},
 			ui.row {
 				align = "center",
-				segmented {
+				settings_tabs {
 					selected = state.tab,
-					small = true,
+					skin = skin,
 					options = {
-						{ id = "agents", label = `Personas ({#state.agents})`, msg = { tab = "agents" } },
-						{ id = "files", label = "Workspace Files", msg = { tab = "files" } },
-						{ id = "presets", label = `Presets & Modes ({#state.presets})`, msg = { tab = "presets" } },
-						{ id = "external", label = `External ACP ({#state.external_agents})`, msg = { tab = "external" } },
+						{ id = "agents", label = `Personas ({#state.agents})`, msg = { tab = "agents", sync = true } },
+						{ id = "files", label = "Workspace Files", msg = { tab = "files", sync = true } },
+						{ id = "presets", label = `Presets & Modes ({#state.presets})`, msg = { tab = "presets", sync = true } },
+						{ id = "external", label = `External ACP ({#state.external_agents})`, msg = { tab = "external", sync = true } },
 					},
 				},
 			},

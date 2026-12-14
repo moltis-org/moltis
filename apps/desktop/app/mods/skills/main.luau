@@ -3,11 +3,12 @@
 -- run security scans, and search/install skills from ClawHub.
 
 local markdown = use "markdown"
-local segmented = use "segmented"
+local settings_tabs = use "settings-tabs"
 local settings_hero = use "settings-hero"
 local settings_empty = use "settings-empty"
 
 type State = {
+	skin_override: string?,
 	generation: number?,
 	tab: string,
 	loading: boolean,
@@ -313,11 +314,16 @@ return mod {
 			state.loading = true
 			state.error = nil
 			return state, load_all()
+		elseif type(msg) == "table" and type(msg.skin_override) == "string" then
+			state.skin_override = msg.skin_override
+			return state
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
 			if msg.value and state.generation ~= msg.value.generation then
 				local tab = state.tab
+				local skin_override = state.skin_override
 				state = initial_state()
 				state.tab = tab
+				state.skin_override = skin_override
 				state.generation = msg.value.generation
 				if not msg.value.connected then return state end
 			end
@@ -329,6 +335,9 @@ return mod {
 			state.tab = msg.tab
 			state.notice = nil
 			state.error = nil
+			if msg.sync then
+				return state, { { to = "settings-window", msg = { sync_location = { page = "skills", tab = state.tab } } } }
+			end
 		elseif type(msg) == "table" and msg.msg == "filter" then
 			state.filter = msg.value or ""
 		elseif type(msg) == "table" and msg.toggle_skill then
@@ -435,6 +444,11 @@ return mod {
 	end,
 
 	view = function(state: State, app: any)
+		local skin = if state.skin_override == "macos" or state.skin_override == "windows" or state.skin_override == "linux"
+			then state.skin_override
+			elseif app.window and app.window.platform == "windows" then "windows"
+			elseif app.window and app.window.platform == "linux" then "linux"
+			else "macos"
 		local connected = app.moltis and app.moltis.connected == true
 		if not connected then
 			return ui.column {
@@ -447,9 +461,11 @@ return mod {
 					icon = "sparkles",
 					color = "#d97706",
 					gradient = "180deg, #f59e0b, #c2610c",
+					skin = skin,
 				},
 				settings_empty {
 					icon = "sparkles",
+					skin = skin,
 					title = "Connect to manage skills",
 					description = "Connect to a Moltis daemon to browse bundled skills and repositories.",
 				},
@@ -471,6 +487,7 @@ return mod {
 				icon = "sparkles",
 				color = "#d97706",
 				gradient = "180deg, #f59e0b, #c2610c",
+				skin = skin,
 				ui.button {
 					if state.scanning then "Scanning…" else "Security Scan",
 					icon = "shield-check",
@@ -483,13 +500,13 @@ return mod {
 			},
 			ui.row {
 				align = "center",
-				segmented {
+				settings_tabs {
 					selected = state.tab,
-					small = true,
+					skin = skin,
 					options = {
-						{ id = "installed", label = `Skills ({#state.skills})`, msg = { tab = "installed" } },
-						{ id = "repos", label = `Repositories ({#state.repos})`, msg = { tab = "repos" } },
-						{ id = "clawhub", label = "ClawHub Registry", msg = { tab = "clawhub" } },
+						{ id = "installed", label = `Skills ({#state.skills})`, msg = { tab = "installed", sync = true } },
+						{ id = "repos", label = `Repositories ({#state.repos})`, msg = { tab = "repos", sync = true } },
+						{ id = "clawhub", label = "ClawHub Registry", msg = { tab = "clawhub", sync = true } },
 					},
 				},
 			},

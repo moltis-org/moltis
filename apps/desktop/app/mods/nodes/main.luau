@@ -2,11 +2,12 @@
 -- approvals, plus sandbox containers (Docker / Apple Container), cached
 -- sandbox images, disk usage, and container cleanup.
 
-local segmented = use "segmented"
+local settings_tabs = use "settings-tabs"
 local settings_hero = use "settings-hero"
 local settings_empty = use "settings-empty"
 
 type State = {
+	skin_override: string?,
 	generation: number?,
 	tab: string,
 	loading: boolean,
@@ -64,9 +65,14 @@ return mod {
 			state.loading = true
 			state.error = nil
 			return state, load_all()
+		elseif type(msg) == "table" and type(msg.skin_override) == "string" then
+			state.skin_override = msg.skin_override
+			return state
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
 			if msg.value and state.generation ~= msg.value.generation then
+				local skin_override = state.skin_override
 				state = initial_state()
+				state.skin_override = skin_override
 				state.generation = msg.value.generation
 				if not msg.value.connected then return state end
 			end
@@ -79,6 +85,9 @@ return mod {
 			state.tab = msg.tab
 			state.notice = nil
 			state.error = nil
+			if msg.sync then
+				return state, { { to = "settings-window", msg = { sync_location = { page = "nodes", tab = state.tab } } } }
+			end
 		elseif type(msg) == "table" and msg.approve_pair then
 			return state, { rpc("node.pair.approve", { id = msg.approve_pair }, "nd-mutated") }
 		elseif type(msg) == "table" and msg.reject_pair then
@@ -234,6 +243,11 @@ return mod {
 			})
 		end
 
+		local skin = if state.skin_override == "macos" or state.skin_override == "windows" or state.skin_override == "linux"
+			then state.skin_override
+			elseif app.window and app.window.platform == "windows" then "windows"
+			elseif app.window and app.window.platform == "linux" then "linux"
+			else "macos"
 		return ui.column {
 			class = "page-shell",
 			grow = true,
@@ -244,17 +258,18 @@ return mod {
 				icon = "box",
 				color = "#4f46e5",
 				gradient = "180deg, #6366f1, #3730a3",
+				skin = skin,
 				ui.button { "Refresh", icon = "rotate-cw", small = true, variant = "outline", msg = "load" },
 			},
 			ui.row {
 				align = "center",
-				segmented {
+				settings_tabs {
 					selected = state.tab,
-					small = true,
+					skin = skin,
 					options = {
-						{ id = "nodes", label = `Nodes ({#state.nodes})`, msg = { tab = "nodes" } },
-						{ id = "containers", label = `Containers ({#state.containers})`, msg = { tab = "containers" } },
-						{ id = "images", label = `Sandbox Images ({#state.images})`, msg = { tab = "images" } },
+						{ id = "nodes", label = `Nodes ({#state.nodes})`, msg = { tab = "nodes", sync = true } },
+						{ id = "containers", label = `Containers ({#state.containers})`, msg = { tab = "containers", sync = true } },
+						{ id = "images", label = `Sandbox Images ({#state.images})`, msg = { tab = "images", sync = true } },
 					},
 				},
 			},
@@ -266,6 +281,7 @@ return mod {
 				#node_cards > 0 and ui.column { gap = "small", table.unpack(node_cards) }
 					or settings_empty {
 						icon = "server",
+						skin = skin,
 						title = if state.loading then "Loading nodes…" else "No companion nodes connected",
 						description = "Paired remote execution nodes and pending device requests will appear here.",
 					},
@@ -285,6 +301,7 @@ return mod {
 				#container_cards > 0 and ui.column { gap = "small", table.unpack(container_cards) }
 					or settings_empty {
 						icon = "box",
+						skin = skin,
 						title = "No active sandbox containers",
 						description = "Containers started by Docker or Apple Container for tool sandboxing will appear here.",
 					},
@@ -297,6 +314,7 @@ return mod {
 				#image_cards > 0 and ui.column { gap = "small", table.unpack(image_cards) }
 					or settings_empty {
 						icon = "layers",
+						skin = skin,
 						title = "No cached sandbox images found",
 						description = "Pre-built sandbox images are cached automatically when agents execute sandboxed commands.",
 					},

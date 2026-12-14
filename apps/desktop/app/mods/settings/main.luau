@@ -6,13 +6,35 @@
 local qr_code = use "qr-code"
 local segmented = use "segmented"
 local secret_field = use "secret-field"
-local switch = use "switch"
+local settings_switch = use "settings-switch"
 local status_pill = use "status-pill"
 local settings_hero = use "settings-hero"
 local settings_group = use "settings-group"
 local settings_item = use "settings-item"
 local settings_callout = use "settings-callout"
 local settings_empty = use "settings-empty"
+
+local function resolve_skin(override: string?, window: any): string
+	if override == "macos" or override == "windows" or override == "linux" then
+		return override
+	end
+	local platform = window and window.platform
+	if platform == "windows" then
+		return "windows"
+	elseif platform == "linux" then
+		return "linux"
+	end
+	return "macos"
+end
+
+local function skin_prefix(skin: string): string
+	if skin == "windows" then
+		return "st-win"
+	elseif skin == "linux" then
+		return "st-lin"
+	end
+	return "st-mac"
+end
 
 type State = {
 	generation: number?,
@@ -172,7 +194,7 @@ local function relay_request(state: State, action: string?, wait: boolean?): any
 	return http_req(if action then "POST" else "GET", path, body, "st-relay-" .. tostring(state.relay_request), state.generation)
 end
 
-local function relay_card(relay: any): any
+local function relay_card(relay: any, skin: string): any
 	local phase = relay and relay.phase
 	local descriptions = {
 		unavailable = "This gateway needs the Moltis relay helper.",
@@ -219,6 +241,7 @@ local function relay_card(relay: any): any
 		description = descriptions[phase] or "Checking relay…",
 		icon = "smartphone",
 		tone = if phase == "online" then "success" elseif phase == "failed" or phase == "denied" then "warning" else "accent",
+		skin = skin,
 		actions = buttons,
 		phase == "inviting" and type(relay.invitation) == "string" and qr_code { text = relay.invitation, level = "L", size = 320 },
 		phase == "confirm" and ui.text { relay.code or "", size = "large", weight = "semibold" },
@@ -304,10 +327,11 @@ local function initial_state(): State
 	}
 end
 
-local function appearance_group(state: State, app: any): any
+local function appearance_group(state: State, app: any, skin: string): any
 	local skin_override = state.skin_override or "auto"
 	return settings_group {
 		title = "Appearance & Native Style",
+		skin = skin,
 		settings_item {
 			title = "Theme",
 			description = "Match your operating system or lock Moltis Desktop to Light or Dark mode.",
@@ -346,9 +370,7 @@ return mod {
 
 	styles = {
 		[".st-subnav"] = {
-			background = "st-mac-hero",
 			border = true,
-			border_color = "st-mac-border",
 			radius = 10,
 			padding = 3,
 			gap = 2,
@@ -359,9 +381,21 @@ return mod {
 			radius = 7,
 			color = "st-muted",
 		},
-		[".st-subtab:hover"] = { background = "st-mac-hover", color = "st-ink" },
-		[".st-subtab:selected"] = {
+		[".st-subtab-mac:hover"] = { background = "st-mac-hover", color = "st-ink" },
+		[".st-subtab-win:hover"] = { background = "st-win-hover", color = "st-ink" },
+		[".st-subtab-lin:hover"] = { background = "st-lin-hover", color = "st-ink" },
+		[".st-subtab-mac:selected"] = {
 			background = "st-mac-card",
+			color = "st-ink",
+			shadow = "0 1px 2px #00000014",
+		},
+		[".st-subtab-win:selected"] = {
+			background = "st-win-card",
+			color = "st-ink",
+			shadow = "0 1px 2px #00000014",
+		},
+		[".st-subtab-lin:selected"] = {
+			background = "st-lin-card",
 			color = "st-ink",
 			shadow = "0 1px 2px #00000014",
 		},
@@ -396,7 +430,11 @@ return mod {
 			state.relay = nil
 			state.notice = nil
 			state.error = nil
-			return state, load_section(state)
+			local effects = load_section(state)
+			if msg.sync then
+				table.insert(effects, { to = "settings-window", msg = { sync_location = { page = "settings", section = state.section } } })
+			end
+			return state, effects
 		-- Profile
 		elseif type(msg) == "table" and msg.msg == "agent-name" then
 			state.agent_name = msg.value or ""
@@ -597,6 +635,8 @@ return mod {
 	end,
 
 	view = function(state: State, app: any)
+		local skin = resolve_skin(state.skin_override, app.window)
+		local pfx = skin_prefix(skin)
 		local connected = app.moltis and app.moltis.connected == true
 		local meta = section_meta(state.section)
 
@@ -611,10 +651,12 @@ return mod {
 					icon = "settings",
 					color = "#64748b",
 					gradient = "180deg, #7c8ca3, #526074",
+					skin = skin,
 				},
-				appearance_group(state, app),
+				appearance_group(state, app, skin),
 				settings_empty {
 					icon = "server",
+					skin = skin,
 					title = "Not connected to a Moltis daemon",
 					description = "Connect to a local or remote Moltis server to edit daemon profile, secrets, memory, and configuration.",
 					ui.button {
@@ -629,16 +671,20 @@ return mod {
 			}
 		end
 
+		local subtab_cls = "st-subtab st-subtab-" .. if skin == "windows" then "win" elseif skin == "linux" then "lin" else "mac"
 		local subtabs: { any } = {}
 		for _, sec in SECTIONS do
 			local active = state.section == sec.id
 			table.insert(subtabs, ui.row {
 				key = "sub_" .. sec.id,
-				class = "st-subtab",
+				class = subtab_cls,
 				selected = active,
 				align = "center",
 				shrink = false,
-				msg = { section = sec.id },
+				msg = { section = sec.id, sync = true },
+				style = {
+					radius = if skin == "windows" then 5 else 7,
+				},
 				ui.icon { name = sec.icon :: any, size = "small" },
 				ui.text { sec.label, style = { font_size = 12 }, weight = if active then "semibold" else "normal" },
 			})
@@ -692,9 +738,10 @@ return mod {
 		if state.section == "profile" then
 			content = ui.column {
 				gap = "normal",
-				appearance_group(state, app),
+				appearance_group(state, app, skin),
 				settings_group {
 					title = "Identity & User Profile",
+					skin = skin,
 					settings_item {
 						title = "Assistant Name & Emoji",
 						description = "Shown in chat headers, welcome screens, and notifications.",
@@ -721,6 +768,7 @@ return mod {
 				settings_group {
 					title = "Add Environment Variable",
 					padded = true,
+					skin = skin,
 					ui.row {
 						gap = "small",
 						ui.input { id = "st-ekey", value = state.new_env_key, placeholder = "KEY_NAME", change = "env-key", width = 220 },
@@ -728,9 +776,10 @@ return mod {
 						ui.button { "Add", icon = "plus", variant = "primary", msg = "add-env" },
 					},
 				},
-				#env_rows > 0 and settings_group { title = `Stored Variables ({#env_rows})`, table.unpack(env_rows) }
+				#env_rows > 0 and settings_group { title = `Stored Variables ({#env_rows})`, skin = skin, table.unpack(env_rows) }
 					or settings_empty {
 						icon = "terminal",
+						skin = skin,
 						title = "No custom environment variables",
 						description = "Add API tokens or tool secrets above to make them available to the daemon.",
 					},
@@ -741,15 +790,17 @@ return mod {
 				settings_group {
 					title = "Search Indexed Memory",
 					padded = true,
+					skin = skin,
 					ui.row {
 						gap = "small",
 						ui.input { id = "st-mq", value = state.memory_query, placeholder = "Search agent memory (Enter)…", change = "mem-query", submit = "mem-search", grow = true },
 						ui.button { "Search", icon = "search", variant = "primary", msg = "mem-search" },
 					},
 				},
-				#mem_rows > 0 and settings_group { title = `Matches ({#mem_rows})`, table.unpack(mem_rows) }
+				#mem_rows > 0 and settings_group { title = `Matches ({#mem_rows})`, skin = skin, table.unpack(mem_rows) }
 					or settings_empty {
 						icon = "database",
+						skin = skin,
 						title = "Search indexed MEMORY.md chunks",
 						description = "Enter a query above to inspect matching facts and workspace notes.",
 					},
@@ -762,6 +813,7 @@ return mod {
 					description = "This secret is shown only once. Store it in your password manager or remote client.",
 					icon = "key",
 					tone = "success",
+					skin = skin,
 					ui.column {
 						class = "code-box",
 						ui.text { state.created_key, size = "small", wrap = true },
@@ -770,15 +822,17 @@ return mod {
 				settings_group {
 					title = "Create Scoped API Key",
 					padded = true,
+					skin = skin,
 					ui.row {
 						gap = "small",
 						ui.input { id = "st-klabel", value = state.new_key_label, placeholder = "Key label (e.g. Laptop Remote)", change = "key-label", grow = true },
 						ui.button { "Generate Key", icon = "key", variant = "primary", msg = "create-key" },
 					},
 				},
-				#key_rows > 0 and settings_group { title = `Active API Keys ({#key_rows})`, table.unpack(key_rows) }
+				#key_rows > 0 and settings_group { title = `Active API Keys ({#key_rows})`, skin = skin, table.unpack(key_rows) }
 					or settings_empty {
 						icon = "key",
+						skin = skin,
 						title = "No API keys minted yet",
 						description = "Generate a scoped key to authenticate CLI clients, mobile apps, or remote desktops.",
 					},
@@ -786,9 +840,10 @@ return mod {
 		elseif state.section == "remote" then
 			content = ui.column {
 				gap = "normal",
-				relay_card(state.relay),
+				relay_card(state.relay, skin),
 				settings_group {
 					title = "Tunnels & Mesh Networks",
+					skin = skin,
 					tunnel_row("Tailscale", "Private WireGuard tailnet access.", state.tailscale),
 					tunnel_row("NetBird", "Zero-trust peer-to-peer mesh.", state.netbird),
 					tunnel_row("ngrok", "Managed public HTTPS ingress.", state.ngrok),
@@ -800,6 +855,7 @@ return mod {
 				gap = "normal",
 				settings_group {
 					title = "Speech Backends",
+					skin = skin,
 					settings_item {
 						title = "Text-to-Speech (TTS)",
 						description = "Synthesize spoken assistant replies.",
@@ -822,6 +878,7 @@ return mod {
 				settings_group {
 					title = "Import from Other Assistants",
 					padded = true,
+					skin = skin,
 					ui.text { "Scan the daemon host for existing configurations you can migrate into Moltis.", size = "small", tone = "muted", wrap = true },
 					ui.row {
 						gap = "small",
@@ -839,10 +896,11 @@ return mod {
 				gap = "normal",
 				settings_group {
 					title = "Service",
+					skin = skin,
 					settings_item {
 						title = "GraphQL Endpoint",
 						description = "Expose /graphql API on the Moltis daemon.",
-						switch { on = state.graphql_enabled, msg = "toggle-graphql" },
+						settings_switch { on = state.graphql_enabled, skin = skin, msg = "toggle-graphql" },
 					},
 					settings_item {
 						title = "Restart the Daemon",
@@ -856,6 +914,7 @@ return mod {
 				title = "moltis.toml",
 				subtitle = if state.config_path ~= "" then state.config_path else nil,
 				padded = true,
+				skin = skin,
 				ui.input {
 					id = "st-cfg-toml",
 					value = state.config_toml,
@@ -891,9 +950,21 @@ return mod {
 				icon = meta.icon,
 				color = meta.color,
 				gradient = meta.gradient,
+				skin = skin,
 				ui.button { icon = "rotate-cw", small = true, variant = "outline", tooltip = "Refresh", msg = "load" },
 			},
-			ui.row { class = "st-subnav", wrap = true, align = "center", shrink = false, table.unpack(subtabs) },
+			ui.row {
+				class = "st-subnav",
+				wrap = true,
+				align = "center",
+				shrink = false,
+				style = {
+					background = pfx .. "-hero",
+					border_color = pfx .. "-border",
+					radius = if skin == "windows" then 6 else 10,
+				},
+				table.unpack(subtabs),
+			},
 			state.notice and ui.row { class = "notice-ok", ui.text { state.notice, size = "small" } },
 			state.error and ui.row { class = "error-box", ui.text { state.error, size = "small", wrap = true } },
 			content,

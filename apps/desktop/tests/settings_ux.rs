@@ -69,7 +69,7 @@ fn connected_host() -> Data {
 }
 
 #[test]
-fn settings_left_pane_deep_search_jumps_to_pages_and_subsections()
+fn settings_left_pane_deep_search_jumps_to_pages_subsections_and_tabs()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut ws = desktop()?;
     ws.set_host("moltis", connected_host());
@@ -109,6 +109,76 @@ fn settings_left_pane_deep_search_jumps_to_pages_and_subsections()
         "{remote}"
     );
 
+    // Search for "sandbox containers" opens Nodes on the real `containers` tab.
+    ws.send(
+        "settings-window",
+        "settings-window",
+        Data::map([
+            ("msg", "search-query".into()),
+            ("value", "sandbox containers".into()),
+        ]),
+    );
+    ws.send("settings-window", "settings-window", "search-open".into());
+    let containers = ws
+        .view_tree("settings-window", &|_| true, &|_, _| None)?
+        .lines();
+    assert!(
+        containers.contains("No active sandbox containers")
+            && containers.contains("Restart Sandbox Daemon"),
+        "{containers}"
+    );
+
+    // Search for "sandbox images" opens Nodes on the real `images` tab.
+    ws.send(
+        "settings-window",
+        "settings-window",
+        Data::map([
+            ("msg", "search-query".into()),
+            ("value", "sandbox images".into()),
+        ]),
+    );
+    ws.send("settings-window", "settings-window", "search-open".into());
+    let images = ws
+        .view_tree("settings-window", &|_| true, &|_, _| None)?
+        .lines();
+    assert!(
+        images.contains("No cached sandbox images found"),
+        "{images}"
+    );
+
+    // Search for "local models" switches AI Providers to the `local` tab via `navigate_tab`.
+    ws.send(
+        "settings-window",
+        "settings-window",
+        Data::map([
+            ("msg", "search-query".into()),
+            ("value", "local models".into()),
+        ]),
+    );
+    ws.send("settings-window", "settings-window", "search-open".into());
+    let local_models = ws
+        .view_tree("settings-window", &|_| true, &|_, _| None)?
+        .lines();
+    assert!(
+        local_models.contains("Search HuggingFace GGUF Models"),
+        "{local_models}"
+    );
+
+    // Search for "model catalog" switches AI Providers to the `models` tab.
+    ws.send(
+        "settings-window",
+        "settings-window",
+        Data::map([
+            ("msg", "search-query".into()),
+            ("value", "model catalog".into()),
+        ]),
+    );
+    ws.send("settings-window", "settings-window", "search-open".into());
+    let model_catalog = ws
+        .view_tree("settings-window", &|_| true, &|_, _| None)?
+        .lines();
+    assert!(model_catalog.contains("Filter Catalog"), "{model_catalog}");
+
     // Search for "toml" jumps straight into raw moltis.toml config editor.
     ws.send(
         "settings-window",
@@ -132,52 +202,121 @@ fn settings_left_pane_deep_search_jumps_to_pages_and_subsections()
 }
 
 #[test]
-fn settings_history_and_active_filter_work() -> Result<(), Box<dyn std::error::Error>> {
+fn settings_history_tracks_subsections_and_tabs_and_active_filter_uses_real_state()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut ws = desktop()?;
     ws.set_host("moltis", connected_host());
     ws.set_mod_window("settings-window", Some(WindowState::default()));
 
-    // Navigate General -> Network Audit -> AI Providers, then Back & Forward.
+    // Open Remote Access through search, then click Profile inside General,
+    // navigate to Network Audit, then press Back: must land on Profile (not Remote Access).
+    ws.send(
+        "settings-window",
+        "settings-window",
+        Data::map([
+            ("msg", "search-query".into()),
+            ("value", "tailscale".into()),
+        ]),
+    );
+    ws.send("settings-window", "settings-window", "search-open".into());
+    ws.send("settings-window", "settings-window", "clear-search".into());
+    ws.send(
+        "settings",
+        "settings",
+        Data::map([("section", "profile".into()), ("sync", true.into())]),
+    );
     ws.send(
         "settings-window",
         "settings-window",
         Data::map([("page", "audit".into())]),
     );
+    ws.send("settings-window", "settings-window", "nav-back".into());
+    let back_to_profile = ws
+        .view_tree("settings-window", &|_| true, &|_, _| None)?
+        .lines();
+    assert!(
+        back_to_profile.contains("Appearance & Native Style")
+            && !back_to_profile.contains("Tunnels & Mesh Networks"),
+        "{back_to_profile}"
+    );
+
+    // Tab history: switch AI Providers to `local`, leave to `audit`, go Back -> still on `local`.
     ws.send(
         "settings-window",
         "settings-window",
-        Data::map([("page", "providers".into())]),
+        Data::map([("page", "providers".into()), ("tab", "local".into())]),
     );
-    assert!(
-        ws.view_tree("settings-window", &|_| true, &|_, _| None)?
-            .owners
-            .contains("providers")
+    ws.send(
+        "settings-window",
+        "settings-window",
+        Data::map([("page", "audit".into())]),
     );
-
     ws.send("settings-window", "settings-window", "nav-back".into());
+    let back_to_local = ws
+        .view_tree("settings-window", &|_| true, &|_, _| None)?
+        .lines();
     assert!(
-        ws.view_tree("settings-window", &|_| true, &|_, _| None)?
-            .owners
-            .contains("audit")
+        back_to_local.contains("Search HuggingFace GGUF Models"),
+        "{back_to_local}"
     );
 
-    ws.send("settings-window", "settings-window", "nav-forward".into());
-    assert!(
-        ws.view_tree("settings-window", &|_| true, &|_, _| None)?
-            .owners
-            .contains("providers")
-    );
-
-    // Switch sidebar filter to Active: hides inactive pages like Webhooks while keeping AI Providers.
+    // Clicking Active probes live daemon state rather than hardcoding features inactive.
+    ws.take_outbox();
     ws.send(
         "settings-window",
         "settings-window",
         Data::map([("set_filter", "active".into())]),
     );
+    let probes = ws.take_outbox();
+    assert!(
+        probes.iter().any(|(_, from, msg)| {
+            from == "settings-window"
+                && msg.get("rpc").and_then(Data::as_str) == Some("channels.status")
+        }),
+        "expected channels.status probe in {probes:?}"
+    );
+
+    // Reply with 1 active channel and 0 webhooks: Channels stays visible with "1 on", Webhooks hides.
+    ws.send(
+        "provider:moltis",
+        "settings-window",
+        Data::map([
+            (
+                "reply",
+                Data::map([
+                    ("probe", "channels".into()),
+                    ("generation", Data::Integer(1)),
+                ]),
+            ),
+            ("ok", true.into()),
+            (
+                "data",
+                Data::map([(
+                    "channels",
+                    Data::List(vec![Data::map([("type", "telegram".into())])]),
+                )]),
+            ),
+        ]),
+    );
+    ws.send(
+        "provider:moltis",
+        "settings-window",
+        Data::map([
+            (
+                "reply",
+                Data::map([
+                    ("probe", "webhooks".into()),
+                    ("generation", Data::Integer(1)),
+                ]),
+            ),
+            ("ok", true.into()),
+            ("data", Data::map([("webhooks", Data::List(vec![]))])),
+        ]),
+    );
     let active_only = ws
         .view_tree("settings-window", &|_| true, &|_, _| None)?
         .lines();
-    assert!(active_only.contains("AI Providers"), "{active_only}");
+    assert!(active_only.contains("Channels 1 on"), "{active_only}");
     assert!(!active_only.contains("Webhooks"), "{active_only}");
 
     Ok(())
@@ -213,7 +352,7 @@ fn settings_adapts_to_macos_windows_and_linux_and_renders_all_pages()
         );
     }
 
-    // Preview override works on macOS too.
+    // Preview override propagates OS style into both window chrome and mounted page cards.
     ws.set_mod_window(
         "settings-window",
         Some(WindowState {
@@ -235,6 +374,14 @@ fn settings_adapts_to_macos_windows_and_linux_and_renders_all_pages()
     assert!(
         preview.contains("Core") && preview.contains("Workspace"),
         "{preview}"
+    );
+    let settings_state = ws
+        .slot("settings")
+        .and_then(|slot| slot.state())
+        .ok_or("missing settings state")??;
+    assert_eq!(
+        settings_state.get("skin_override").and_then(Data::as_str),
+        Some("windows")
     );
     ws.send(
         "settings-window",

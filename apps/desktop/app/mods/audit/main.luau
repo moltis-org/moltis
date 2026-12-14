@@ -1,7 +1,7 @@
 -- Network Audit workspace: inspect outbound sandbox/proxy network requests,
 -- allowed/denied decisions, and filter by domain or decision.
 
-local segmented = use "segmented"
+local settings_tabs = use "settings-tabs"
 local status_pill = use "status-pill"
 local settings_hero = use "settings-hero"
 local settings_group = use "settings-group"
@@ -9,6 +9,7 @@ local settings_item = use "settings-item"
 local settings_empty = use "settings-empty"
 
 type State = {
+	skin_override: string?,
 	generation: number?,
 	loading: boolean,
 	filter_decision: string,
@@ -58,9 +59,14 @@ return mod {
 			state.loading = true
 			state.error = nil
 			return state, load_all(state)
+		elseif type(msg) == "table" and type(msg.skin_override) == "string" then
+			state.skin_override = msg.skin_override
+			return state
 		elseif type(msg) == "table" and msg.topic == "provider/moltis" then
 			if msg.value and state.generation ~= msg.value.generation then
+				local skin_override = state.skin_override
 				state = initial_state()
+				state.skin_override = skin_override
 				state.generation = msg.value.generation
 				if not msg.value.connected then return state end
 			end
@@ -92,6 +98,11 @@ return mod {
 	end,
 
 	view = function(state: State, app: any)
+		local skin = if state.skin_override == "macos" or state.skin_override == "windows" or state.skin_override == "linux"
+			then state.skin_override
+			elseif app.window and app.window.platform == "windows" then "windows"
+			elseif app.window and app.window.platform == "linux" then "linux"
+			else "macos"
 		local connected = app.moltis and app.moltis.connected == true
 		if not connected then
 			return ui.column {
@@ -104,9 +115,11 @@ return mod {
 					icon = "shield-check",
 					color = "#e11d48",
 					gradient = "180deg, #fb7185, #be123c",
+					skin = skin,
 				},
 				settings_empty {
 					icon = "shield-check",
+					skin = skin,
 					title = "Connect to inspect network audit logs",
 					description = "Outbound sandbox traffic decisions appear here once connected to a daemon.",
 				},
@@ -139,10 +152,12 @@ return mod {
 				icon = "shield-check",
 				color = "#e11d48",
 				gradient = "180deg, #fb7185, #be123c",
+				skin = skin,
 				ui.button { "Refresh", icon = "rotate-cw", small = true, variant = "outline", msg = "load" },
 			},
 			type(state.stats) == "table" and settings_group {
 				title = "Overview",
+				skin = skin,
 				settings_item {
 					title = "Proxy Decisions",
 					description = "Totals recorded by the outbound sandbox filter.",
@@ -154,12 +169,13 @@ return mod {
 			settings_group {
 				title = "Filter Traffic",
 				padded = true,
+				skin = skin,
 				ui.row {
 					gap = "small",
 					align = "center",
-					segmented {
+					settings_tabs {
 						selected = state.filter_decision,
-						small = true,
+						skin = skin,
 						options = {
 							{ id = "all", label = "All", msg = { decision = "all" } },
 							{ id = "allowed", label = "Allowed", msg = { decision = "allowed" } },
@@ -177,9 +193,10 @@ return mod {
 				},
 			},
 			state.error and ui.row { class = "error-box", ui.text { state.error, size = "small", wrap = true } },
-			#rows > 0 and settings_group { title = `Audit Entries ({#rows})`, table.unpack(rows) }
+			#rows > 0 and settings_group { title = `Audit Entries ({#rows})`, skin = skin, table.unpack(rows) }
 				or settings_empty {
 					icon = "shield-check",
+					skin = skin,
 					title = if state.loading then "Loading audit entries…" else "No network audit entries recorded",
 					description = "When sandboxed agents make outbound requests, allowed and denied domains will be logged here.",
 				},
