@@ -67,7 +67,7 @@ sha2                 = "0.10"
 tempfile             = "3"
 thiserror            = "2"
 time                 = { features = ["formatting", "local-offset", "macros"], version = "0.3" }
-tokio                = { features = ["macros", "rt-multi-thread", "sync", "time"], version = "1" }
+tokio                = { features = ["macros", "process", "rt-multi-thread", "sync", "time"], version = "1" }
 tracing              = "0.1"
 uuid                 = { features = ["v4"], version = "1" }
 
@@ -87,6 +87,7 @@ secrecy              = { workspace = true }
 serde                = { workspace = true }
 serde_json           = { workspace = true }
 sha2                 = { workspace = true }
+tempfile             = { workspace = true }
 thiserror            = { workspace = true }
 time                 = { workspace = true }
 tokio                = { workspace = true }
@@ -103,9 +104,8 @@ keyring = { features = ["sync-secret-service"], workspace = true }
 keyring = { features = ["windows-native"], workspace = true }
 
 [dev-dependencies]
-rcgen    = { features = ["x509-parser"], workspace = true }
-rustls   = { workspace = true }
-tempfile = { workspace = true }
+rcgen  = { features = ["x509-parser"], workspace = true }
+rustls = { workspace = true }
 
 [features]
 # Offscreen window screenshot capture for visual QA & E2E verification.

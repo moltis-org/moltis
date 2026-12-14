@@ -17,6 +17,8 @@ use {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Reply {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actions: Option<Box<ReplyActions>>,
     author: String,
     body: String,
     parts: Vec<Part>,
@@ -131,6 +133,26 @@ fn card(style: &str, title: &str, lines: &[&str]) -> Part {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ReplyActions {
+    pub id: String,
+    pub session: String,
+    pub generation: u64,
+    pub epoch: u64,
+    pub feedback: bool,
+    pub voice: bool,
+    pub working: bool,
+    pub target: ReplyTarget,
+}
+
+/// Server identifiers for a finalized answer. Display row numbers are never storage offsets.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, serde::Deserialize)]
+pub struct ReplyTarget {
+    pub run_id: Option<String>,
+    pub index: Option<usize>,
+    pub audio: Option<String>,
+}
+
 impl Reply {
     pub fn new(
         session: &str,
@@ -141,6 +163,7 @@ impl Reply {
         latest: bool,
     ) -> Self {
         let mut reply = Self {
+            actions: None,
             author: author.into(),
             body: body.into(),
             parts: Vec::new(),

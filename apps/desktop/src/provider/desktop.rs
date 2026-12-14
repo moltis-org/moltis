@@ -43,6 +43,7 @@ pub struct MoltisProvider {
     client: Arc<Mutex<Option<moltis_client::ManagedClient>>>,
     demo: Arc<Mutex<demo::DemoBackend>>,
     task: Option<ConnectionTask>,
+    playback: crate::provider::voice::Playback,
     guest_serial: Arc<tokio::sync::Semaphore>,
 }
 
@@ -54,6 +55,7 @@ impl MoltisProvider {
             client: Arc::new(Mutex::new(None)),
             demo: Arc::new(Mutex::new(demo::DemoBackend::new())),
             task: None,
+            playback: Default::default(),
             guest_serial: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
@@ -1146,6 +1148,24 @@ impl AsyncNative for MoltisProvider {
             return;
         };
 
+        if let Some(expected) = obj.get("expected_generation").and_then(Value::as_u64) {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.generation != expected
+                || obj.get("reply_epoch").is_some_and(|epoch| {
+                    epoch.as_u64() != Some(state.data_epoch)
+                        || !state.is_connected()
+                        || obj.get("chat").and_then(Value::as_str)
+                            != Some(state.sessions.selected().unwrap_or(MAIN_SESSION))
+                })
+            {
+                return;
+            }
+        }
+        if obj.contains_key("voice") {
+            let ctx = self.ctx(host);
+            self.playback.receive(ctx, from, &msg);
+            return;
+        }
         if from == "chat"
             && let Some(link) = obj.get("action_link")
         {
@@ -1186,16 +1206,6 @@ impl AsyncNative for MoltisProvider {
         }
         if obj.contains_key("tool_output") {
             self.handle_tool_output(host, from, &msg).await;
-            return;
-        }
-        if let Some(expected) = obj.get("expected_generation").and_then(Value::as_u64)
-            && self
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .generation
-                != expected
-        {
             return;
         }
         if matches!(from, "providers" | "onboarding")

@@ -142,6 +142,8 @@ pub struct ProviderState {
     pub projects_revision: u64,
     pub active_model: Option<String>,
     pub contexts: HashMap<String, ContextTokenUsage>,
+    pub voice_enabled: bool,
+    pub feedback_enabled: bool,
     pub identity: Option<AgentIdentity>,
     pub local_setup: bool,
     pub approvals: Vec<ExecApprovalRequest>,
@@ -188,6 +190,8 @@ impl ProviderState {
             projects_revision: 0,
             active_model: None,
             contexts: HashMap::new(),
+            voice_enabled: false,
+            feedback_enabled: false,
             identity: None,
             local_setup: false,
             approvals: Vec::new(),
@@ -214,6 +218,8 @@ impl ProviderState {
 
     pub fn invalidate_data(&mut self) {
         self.data_epoch += 1;
+        self.voice_enabled = false;
+        self.feedback_enabled = false;
         self.cloud_tickets = Default::default();
         self.transcripts.invalidate();
     }
@@ -355,6 +361,10 @@ impl ProviderState {
             .unwrap_or(crate::sessions::MAIN_SESSION)
             .to_string();
         let active_chat = project(&ProjectInput {
+            generation: self.generation,
+            epoch: self.data_epoch,
+            feedback: self.feedback_enabled,
+            voice: self.voice_enabled,
             session_key: &selected_key,
             connected,
             reconnecting,

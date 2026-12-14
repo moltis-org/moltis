@@ -498,6 +498,17 @@ interactive answer offline. Choose **Open card**, switch channels, then use
 also replace the draft. You decide whether to send it. The copy control
 copies the original Markdown, including any component source.
 
+Use **Retry** under a finished answer to send **Try again**, **Add details**
+or **More concise** as a follow-up in the current chat. Your draft stays in
+the composer. **Fork into new session** opens a copy through the selected
+answer when the gateway supplies its history position.
+
+With speech enabled, **Voice it** generates and plays audio. Use **Stop voice**
+to interrupt playback or **Play voice** to replay a saved clip. Desktop uses
+the system audio player on macOS and `ffplay` on other platforms.
+When the server collects feedback, use the thumbs to rate a reply. Click the
+selected thumb again to withdraw the rating.
+
 Desktop advertises `richReplies: true` on each `chat.send` request. The
 daemon includes formatting instructions for that turn without modifying the
 user's text. Older daemons can still display replies written in this format.

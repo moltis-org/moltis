@@ -943,15 +943,19 @@ return mod {
 				state.error = msg.error or "Could not switch agent"
 			end
 		elseif type(msg) == "table" and msg.fork_session then
+			if msg.fork_point and (msg.fork_session ~= state.session_key or msg.generation ~= state.generation) then return state end
 			state.notice = nil
 			state.error = nil
 			return state, {
 				{
 					to = "provider:moltis",
-					msg = { rpc = "sessions.fork", params = { key = msg.fork_session }, id = "chat-fork" },
+					msg = { rpc = "sessions.fork", params = { key = msg.fork_session, forkPoint = msg.fork_point },
+						chat = msg.fork_session, expected_generation = msg.generation, reply_epoch = msg.epoch,
+						id = { fork = msg.fork_session } },
 				},
 			}
-		elseif type(msg) == "table" and msg.reply == "chat-fork" then
+		elseif type(msg) == "table" and type(msg.reply) == "table" and msg.reply.fork then
+			if msg.reply.fork ~= state.session_key then return state end
 			if msg.ok then
 				local new_key = type(msg.data) == "table" and (msg.data.key or msg.data.sessionKey)
 				state.notice = "Created branched session"
