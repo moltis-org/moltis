@@ -85,6 +85,10 @@ apps, rename one in Finder before dragging the other into Applications.</p>
 AppImage mounts at a temporary path on each launch, All-in-One mode copies its
 bundled daemon to <code>~/.moltis/bin/moltis</code> and installs the background service
 from there.</p>
+<p>Both AppImages use the host’s <code>ffplay</code> for voice playback. Install FFmpeg
+with <code>ffplay</code> on your <code>PATH</code> and restart Moltis. Without a player, the
+reply toolbar shows installation help in place of the voice control.
+Other chat actions work without FFmpeg.</p>
 <h2 id="building--development">Building &#x26; Development</h2>
 <p>The desktop app lives in <code>apps/desktop</code>, a separate Cargo workspace pinned to
 Rust 1.100.1 like Moonframe and Sheprd. The gateway and formatting tools
@@ -438,6 +442,15 @@ interactive answer offline. Choose <strong>Open card</strong>, switch channels, 
 <strong>Add to draft</strong> to review a selection in the composer. Suggested follow-ups
 also replace the draft. You decide whether to send it. The copy control
 copies the original Markdown, including any component source.</p>
+<p>Use <strong>Retry</strong> under a finished answer to send <strong>Try again</strong>, <strong>Add details</strong>
+or <strong>More concise</strong> as a follow-up in the current chat. Your draft stays in
+the composer. <strong>Fork into new session</strong> opens a copy through the selected
+answer when the gateway supplies its history position.</p>
+<p>With speech enabled, <strong>Voice it</strong> generates and plays audio. Use <strong>Stop voice</strong>
+to interrupt playback or <strong>Play voice</strong> to replay a saved clip. Desktop uses
+the system audio player on macOS and <code>ffplay</code> on other platforms.
+When the server collects feedback, use the thumbs to rate a reply. Click the
+selected thumb again to withdraw the rating.</p>
 <p>Desktop advertises <code>richReplies: true</code> on each <code>chat.send</code> request. The
 daemon includes formatting instructions for that turn without modifying the
 user’s text. Older daemons can still display replies written in this format.
