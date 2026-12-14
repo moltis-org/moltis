@@ -3,6 +3,9 @@
 -- preview, browse presets & modes, and inspect external ACP coding agents.
 
 local markdown = use "markdown"
+local segmented = use "segmented"
+local settings_hero = use "settings-hero"
+local settings_empty = use "settings-empty"
 
 type State = {
 	generation: number?,
@@ -659,9 +662,19 @@ return mod {
 			return ui.column {
 				class = "page-shell",
 				grow = true,
-				align = "center",
-				justify = "center",
-				ui.text { "Connect to a Moltis daemon to manage agents.", tone = "muted" },
+				scroll = true,
+				settings_hero {
+					title = "Agents",
+					description = "Manage personas, workspace prompt files, presets, and external ACP coding agents.",
+					icon = "bot",
+					color = "#6366f1",
+					gradient = "180deg, #818cf8, #4f46e5",
+				},
+				settings_empty {
+					icon = "bot",
+					title = "Connect to manage agents",
+					description = "Connect to a Moltis daemon to edit personas and workspace prompt files.",
+				},
 			}
 		end
 
@@ -675,24 +688,27 @@ return mod {
 			class = "page-shell",
 			grow = true,
 			scroll = state.tab ~= "files",
-			ui.row {
-				align = "center",
-				gap = "small",
-				ui.column {
-					grow = true,
-					gap = "none",
-					ui.text { "Agents", size = "title", weight = "semibold" },
-					ui.text { "Manage personas, workspace prompt files, presets, and external ACP coding agents.", size = "small", tone = "muted" },
-				},
-				ui.button { "New Agent", icon = "plus", variant = "primary", msg = "new-agent" },
-				ui.button { icon = "rotate-cw", variant = "outline", tooltip = "Refresh", msg = "load" },
+			settings_hero {
+				title = "Agents",
+				description = "Manage personas, workspace prompt files, presets, and external ACP coding agents.",
+				icon = "bot",
+				color = "#6366f1",
+				gradient = "180deg, #818cf8, #4f46e5",
+				ui.button { "New Agent", icon = "plus", small = true, variant = "primary", msg = "new-agent" },
+				ui.button { icon = "rotate-cw", small = true, variant = "outline", tooltip = "Refresh", msg = "load" },
 			},
 			ui.row {
-				gap = "small",
-				ui.button { `Personas ({#state.agents})`, small = true, variant = if state.tab == "agents" then "primary" else "outline", msg = { tab = "agents" } },
-				ui.button { "Workspace Files", icon = "file-text", small = true, variant = if state.tab == "files" then "primary" else "outline", msg = { tab = "files" } },
-				ui.button { `Presets & Modes ({#state.presets})`, small = true, variant = if state.tab == "presets" then "primary" else "outline", msg = { tab = "presets" } },
-				ui.button { `External ACP ({#state.external_agents})`, small = true, variant = if state.tab == "external" then "primary" else "outline", msg = { tab = "external" } },
+				align = "center",
+				segmented {
+					selected = state.tab,
+					small = true,
+					options = {
+						{ id = "agents", label = `Personas ({#state.agents})`, msg = { tab = "agents" } },
+						{ id = "files", label = "Workspace Files", msg = { tab = "files" } },
+						{ id = "presets", label = `Presets & Modes ({#state.presets})`, msg = { tab = "presets" } },
+						{ id = "external", label = `External ACP ({#state.external_agents})`, msg = { tab = "external" } },
+					},
+				},
 			},
 			state.notice and ui.row { class = "notice-ok", ui.text { state.notice, size = "small" } },
 			state.error and ui.row { class = "error-box", ui.text { state.error, size = "small", wrap = true } },

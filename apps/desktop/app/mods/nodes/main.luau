@@ -2,6 +2,10 @@
 -- approvals, plus sandbox containers (Docker / Apple Container), cached
 -- sandbox images, disk usage, and container cleanup.
 
+local segmented = use "segmented"
+local settings_hero = use "settings-hero"
+local settings_empty = use "settings-empty"
+
 type State = {
 	generation: number?,
 	tab: string,
@@ -234,30 +238,37 @@ return mod {
 			class = "page-shell",
 			grow = true,
 			scroll = true,
-			ui.row {
-				align = "center",
-				gap = "small",
-				ui.column {
-					grow = true,
-					gap = "none",
-					ui.text { "Nodes & Sandboxes", size = "title", weight = "semibold" },
-					ui.text { "Remote execution nodes, pairing requests, sandbox containers, and cached images.", size = "small", tone = "muted" },
-				},
-				ui.button { "Refresh", icon = "rotate-cw", variant = "outline", msg = "load" },
+			settings_hero {
+				title = "Nodes & Sandboxes",
+				description = "Remote execution nodes, pairing requests, sandbox containers, and cached images.",
+				icon = "box",
+				color = "#4f46e5",
+				gradient = "180deg, #6366f1, #3730a3",
+				ui.button { "Refresh", icon = "rotate-cw", small = true, variant = "outline", msg = "load" },
 			},
 			ui.row {
-				gap = "small",
-				ui.button { `Nodes ({#state.nodes})`, icon = "server", small = true, variant = if state.tab == "nodes" then "primary" else "outline", msg = { tab = "nodes" } },
-				ui.button { `Containers ({#state.containers})`, icon = "box", small = true, variant = if state.tab == "containers" then "primary" else "outline", msg = { tab = "containers" } },
-				ui.button { `Sandbox Images ({#state.images})`, icon = "layers", small = true, variant = if state.tab == "images" then "primary" else "outline", msg = { tab = "images" } },
+				align = "center",
+				segmented {
+					selected = state.tab,
+					small = true,
+					options = {
+						{ id = "nodes", label = `Nodes ({#state.nodes})`, msg = { tab = "nodes" } },
+						{ id = "containers", label = `Containers ({#state.containers})`, msg = { tab = "containers" } },
+						{ id = "images", label = `Sandbox Images ({#state.images})`, msg = { tab = "images" } },
+					},
+				},
 			},
 			state.notice and ui.row { class = "notice-ok", ui.text { state.notice, size = "small" } },
 			state.error and ui.row { class = "error-box", ui.text { state.error, size = "small", wrap = true } },
 			state.tab == "nodes" and ui.column {
 				gap = "normal",
-				#pending_pairs > 0 and ui.column { gap = "small", ui.text { "Pending Pairing Requests", weight = "semibold" }, table.unpack(pending_pairs) },
+				#pending_pairs > 0 and ui.column { gap = "small", ui.text { "Pending Pairing Requests", class = "st-section-label" }, table.unpack(pending_pairs) },
 				#node_cards > 0 and ui.column { gap = "small", table.unpack(node_cards) }
-					or ui.text { if state.loading then "Loading nodes…" else "No companion nodes connected.", size = "small", tone = "muted" },
+					or settings_empty {
+						icon = "server",
+						title = if state.loading then "Loading nodes…" else "No companion nodes connected",
+						description = "Paired remote execution nodes and pending device requests will appear here.",
+					},
 			},
 			state.tab == "containers" and ui.column {
 				gap = "normal",
@@ -272,7 +283,11 @@ return mod {
 					ui.button { "Restart Sandbox Daemon", icon = "rotate-cw", small = true, variant = "outline", msg = "restart-sandbox" },
 				},
 				#container_cards > 0 and ui.column { gap = "small", table.unpack(container_cards) }
-					or ui.text { "No active sandbox containers.", size = "small", tone = "muted" },
+					or settings_empty {
+						icon = "box",
+						title = "No active sandbox containers",
+						description = "Containers started by Docker or Apple Container for tool sandboxing will appear here.",
+					},
 			},
 			state.tab == "images" and ui.column {
 				gap = "normal",
@@ -280,7 +295,11 @@ return mod {
 					ui.button { "Prune Cached Images", icon = "trash-2", small = true, variant = "outline", msg = "prune-images" },
 				},
 				#image_cards > 0 and ui.column { gap = "small", table.unpack(image_cards) }
-					or ui.text { "No cached sandbox images found.", size = "small", tone = "muted" },
+					or settings_empty {
+						icon = "layers",
+						title = "No cached sandbox images found",
+						description = "Pre-built sandbox images are cached automatically when agents execute sandboxed commands.",
+					},
 			},
 		}
 	end,

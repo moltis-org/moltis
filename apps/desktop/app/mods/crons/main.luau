@@ -2,6 +2,13 @@
 -- interval schedules, one-shot timestamps, agent turns / system events, run
 -- history, manual Run Now) and the proactive Heartbeat loop.
 
+local segmented = use "segmented"
+local switch = use "switch"
+local settings_hero = use "settings-hero"
+local settings_group = use "settings-group"
+local settings_item = use "settings-item"
+local settings_empty = use "settings-empty"
+
 type State = {
 	generation: number?,
 	tab: string,
@@ -419,22 +426,25 @@ return mod {
 			class = "page-shell",
 			grow = true,
 			scroll = true,
-			ui.row {
-				align = "center",
-				gap = "small",
-				ui.column {
-					grow = true,
-					gap = "none",
-					ui.text { "Crons & Heartbeat", size = "title", weight = "semibold" },
-					ui.text { "Scheduled agent turns, system events, and proactive periodic heartbeat checks.", size = "small", tone = "muted" },
-				},
-				ui.button { "New Cron Job", icon = "plus", variant = "primary", msg = "new-job" },
-				ui.button { icon = "rotate-cw", variant = "outline", tooltip = "Refresh", msg = "load" },
+			settings_hero {
+				title = "Crons & Heartbeat",
+				description = "Scheduled agent turns, system events, and proactive periodic heartbeat checks.",
+				icon = "clock",
+				color = "#ea580c",
+				gradient = "180deg, #fb923c, #c2410c",
+				ui.button { "New Cron Job", icon = "plus", small = true, variant = "primary", msg = "new-job" },
+				ui.button { icon = "rotate-cw", small = true, variant = "outline", tooltip = "Refresh", msg = "load" },
 			},
 			ui.row {
-				gap = "small",
-				ui.button { `Cron Jobs ({#state.jobs})`, icon = "clock", small = true, variant = if state.tab == "crons" then "primary" else "outline", msg = { tab = "crons" } },
-				ui.button { "Heartbeat", icon = "heart-pulse", small = true, variant = if state.tab == "heartbeat" then "primary" else "outline", msg = { tab = "heartbeat" } },
+				align = "center",
+				segmented {
+					selected = state.tab,
+					small = true,
+					options = {
+						{ id = "crons", label = `Cron Jobs ({#state.jobs})`, msg = { tab = "crons" } },
+						{ id = "heartbeat", label = "Heartbeat", msg = { tab = "heartbeat" } },
+					},
+				},
 			},
 			state.notice and ui.row { class = "notice-ok", ui.text { state.notice, size = "small" } },
 			state.error and ui.row { class = "error-box", ui.text { state.error, size = "small", wrap = true } },
@@ -479,45 +489,56 @@ return mod {
 					},
 				},
 				#job_cards > 0 and ui.column { gap = "small", table.unpack(job_cards) }
-					or ui.text { if state.loading then "Loading cron jobs…" else "No scheduled jobs yet.", size = "small", tone = "muted" },
+					or settings_empty {
+						icon = "clock",
+						title = if state.loading then "Loading cron jobs…" else "No scheduled jobs yet",
+						description = "Create a cron job to run recurring agent turns or system events on a schedule.",
+					},
 			},
 			state.tab == "heartbeat" and ui.column {
 				gap = "normal",
-				ui.column {
-					class = "page-form",
-					ui.row {
-						align = "center",
-						gap = "small",
-						ui.text { "Heartbeat Configuration", weight = "semibold" },
-						ui.spacer(),
-						ui.button { "Run Heartbeat Now", icon = "play", small = true, variant = "outline", msg = "hb-run" },
+				settings_group {
+					title = "Heartbeat Loop",
+					action = ui.button { "Run Heartbeat Now", icon = "play", small = true, variant = "outline", msg = "hb-run" },
+					settings_item {
+						title = "Enable Proactive Heartbeat",
+						description = "Periodically wake the assistant to check HEARTBEAT.md tasks.",
+						switch { on = state.hb_enabled, msg = "hb-toggle" },
 					},
-					ui.row {
-						gap = "small",
-						align = "center",
-						ui.button {
-							if state.hb_enabled then "Heartbeat: Enabled" else "Heartbeat: Disabled",
-							variant = if state.hb_enabled then "primary" else "outline",
-							msg = "hb-toggle",
+					settings_item {
+						title = "Check Interval",
+						description = "How often the heartbeat loop fires (e.g. 30m, 1h).",
+						ui.input { id = "hb-every", value = state.hb_every, placeholder = "30m", change = "hb-every", width = 160 },
+					},
+					settings_item {
+						title = "Custom Prompt",
+						description = "Optional prompt override (defaults to HEARTBEAT.md when empty).",
+						stacked = true,
+						ui.input {
+							id = "hb-prompt",
+							value = state.hb_prompt,
+							placeholder = "Custom heartbeat prompt (optional; defaults to HEARTBEAT.md)",
+							multiline = true,
+							rows = 4,
+							change = "hb-prompt",
+							grow = true,
 						},
-						ui.input { id = "hb-every", value = state.hb_every, placeholder = "Interval (e.g. 30m, 1h)", change = "hb-every", width = 180 },
 					},
-					ui.input {
-						id = "hb-prompt",
-						value = state.hb_prompt,
-						placeholder = "Custom heartbeat prompt (optional; defaults to HEARTBEAT.md)",
-						multiline = true,
-						rows = 4,
-						change = "hb-prompt",
-					},
-					ui.row {
-						gap = "small",
-						ui.button { if state.saving then "Saving…" else "Save Heartbeat", icon = "check", variant = "primary", disabled = state.saving, msg = "hb-save" },
+					settings_item {
+						title = "Save Configuration",
+						description = "Apply heartbeat schedule and prompt on the daemon.",
+						ui.button { if state.saving then "Saving…" else "Save Heartbeat", icon = "check", small = true, variant = "primary", disabled = state.saving, msg = "hb-save" },
 					},
 				},
-				ui.text { `Recent Heartbeat Runs ({#state.heartbeat_runs})`, weight = "semibold" },
-				#hb_rows > 0 and ui.column { gap = "small", table.unpack(hb_rows) }
-					or ui.text { "No heartbeat runs recorded yet.", size = "small", tone = "muted" },
+				#hb_rows > 0 and ui.column {
+					gap = "small",
+					ui.text { `Recent Heartbeat Runs ({#state.heartbeat_runs})`, class = "st-section-label" },
+					table.unpack(hb_rows),
+				} or settings_empty {
+					icon = "clock",
+					title = "No heartbeat runs recorded yet",
+					description = "Enable the heartbeat loop above or click Run Heartbeat Now to trigger a check.",
+				},
 			},
 		}
 	end,

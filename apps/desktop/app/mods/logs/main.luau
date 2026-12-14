@@ -1,6 +1,11 @@
 -- Logs workspace: live daemon log viewer with level filters, search query,
 -- manual refresh, and direct download link.
 
+local segmented = use "segmented"
+local settings_hero = use "settings-hero"
+local settings_group = use "settings-group"
+local settings_empty = use "settings-empty"
+
 type State = {
 	generation: number?,
 	loading: boolean,
@@ -105,20 +110,25 @@ return mod {
 			return ui.column {
 				class = "page-shell",
 				grow = true,
-				align = "center",
-				justify = "center",
-				ui.text { "Connect to a Moltis daemon to inspect logs.", tone = "muted" },
+				scroll = true,
+				settings_hero {
+					title = "Logs",
+					description = "Daemon tracing log buffer with level and text filtering.",
+					icon = "scroll-text",
+					color = "#57534e",
+					gradient = "180deg, #78716c, #44403c",
+				},
+				settings_empty {
+					icon = "scroll-text",
+					title = "Connect to inspect daemon logs",
+					description = "Live tracing entries will appear here once connected to a Moltis server.",
+				},
 			}
 		end
 
-		local level_chips: { any } = {}
+		local level_options: { any } = {}
 		for _, lv in LEVELS do
-			table.insert(level_chips, ui.button {
-				lv,
-				small = true,
-				variant = if state.level == lv then "primary" else "outline",
-				msg = { set_level = lv },
-			})
+			table.insert(level_options, { id = lv, label = lv, msg = { set_level = lv } })
 		end
 
 		local rows: { any } = {}
@@ -140,39 +150,41 @@ return mod {
 		return ui.column {
 			class = "page-shell",
 			grow = true,
-			ui.row {
-				align = "center",
-				gap = "small",
-				ui.column {
-					grow = true,
-					gap = "none",
-					ui.text { "Logs", size = "title", weight = "semibold" },
-					ui.text { "Daemon tracing log buffer with level and text filtering.", size = "small", tone = "muted" },
-				},
-				web_url and ui.button { "Download", icon = "download", variant = "outline", to = "app:open", msg = web_url .. "/api/logs/download" },
-				ui.button { if state.loading then "Loading…" else "Refresh", icon = "rotate-cw", variant = "outline", msg = "load" },
+			scroll = true,
+			settings_hero {
+				title = "Logs",
+				description = "Daemon tracing log buffer with level and text filtering.",
+				icon = "scroll-text",
+				color = "#57534e",
+				gradient = "180deg, #78716c, #44403c",
+				web_url and ui.button { "Download", icon = "download", small = true, variant = "outline", to = "app:open", msg = web_url .. "/api/logs/download" },
+				ui.button { if state.loading then "Loading…" else "Refresh", icon = "rotate-cw", small = true, variant = "outline", msg = "load" },
 			},
-			ui.row {
-				gap = "small",
-				align = "center",
-				wrap = true,
-				ui.row { gap = "small", table.unpack(level_chips) },
-				ui.input {
-					id = "lg-search",
-					value = state.search,
-					placeholder = "Filter target or message (Enter)…",
-					change = "search",
-					submit = "submit-search",
-					grow = true,
+			settings_group {
+				title = "Filter Buffer",
+				padded = true,
+				ui.row {
+					gap = "small",
+					align = "center",
+					wrap = true,
+					segmented { selected = state.level, small = true, options = level_options },
+					ui.input {
+						id = "lg-search",
+						value = state.search,
+						placeholder = "Filter target or message (Enter)…",
+						change = "search",
+						submit = "submit-search",
+						grow = true,
+					},
 				},
 			},
 			state.error and ui.row { class = "error-box", ui.text { state.error, size = "small", wrap = true } },
-			ui.column {
-				grow = true,
-				scroll = true,
-				gap = "small",
-				#rows > 0 and ui.column { gap = "none", table.unpack(rows) } or ui.text { if state.loading then "Loading logs…" else "No log entries match.", size = "small", tone = "muted" },
-			},
+			#rows > 0 and ui.column { gap = "small", table.unpack(rows) }
+				or settings_empty {
+					icon = "scroll-text",
+					title = if state.loading then "Loading logs…" else "No log entries match",
+					description = "Try switching the log level to ALL or clearing the search filter.",
+				},
 		}
 	end,
 }

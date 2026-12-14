@@ -1,6 +1,13 @@
 -- Network Audit workspace: inspect outbound sandbox/proxy network requests,
 -- allowed/denied decisions, and filter by domain or decision.
 
+local segmented = use "segmented"
+local status_pill = use "status-pill"
+local settings_hero = use "settings-hero"
+local settings_group = use "settings-group"
+local settings_item = use "settings-item"
+local settings_empty = use "settings-empty"
+
 type State = {
 	generation: number?,
 	loading: boolean,
@@ -90,9 +97,19 @@ return mod {
 			return ui.column {
 				class = "page-shell",
 				grow = true,
-				align = "center",
-				justify = "center",
-				ui.text { "Connect to a Moltis daemon to inspect network audit logs.", tone = "muted" },
+				scroll = true,
+				settings_hero {
+					title = "Network Audit",
+					description = "Outbound sandbox proxy audit trail showing allowed and blocked domains.",
+					icon = "shield-check",
+					color = "#e11d48",
+					gradient = "180deg, #fb7185, #be123c",
+				},
+				settings_empty {
+					icon = "shield-check",
+					title = "Connect to inspect network audit logs",
+					description = "Outbound sandbox traffic decisions appear here once connected to a daemon.",
+				},
 			}
 		end
 
@@ -100,64 +117,72 @@ return mod {
 		for idx, e in state.entries do
 			local dec = string.lower(e.decision or e.action or "")
 			local allowed = dec == "allow" or dec == "allowed"
-			table.insert(rows, ui.row {
-				key = tostring(e.id or idx),
-				class = "page-card",
-				align = "center",
-				gap = "small",
-				ui.row {
-					class = "tag-pill",
-					state = if allowed then "success" else "danger",
-					ui.text { if allowed then "Allowed" else (e.decision or "Denied"), size = "small" },
+			local target = `{e.method or "CONNECT"} {e.domain or e.host or ""}{if e.port then ":" .. tostring(e.port) else ""}`
+			table.insert(rows, settings_item {
+				title = target,
+				description = e.reason or (if allowed then "Permitted by proxy policy" else "Blocked by proxy policy"),
+				badge = status_pill {
+					label = if allowed then "Allowed" else (e.decision or "Denied"),
+					tone = if allowed then "success" else "danger",
+					dot = true,
 				},
-				ui.text { `{e.method or "CONNECT"} {e.domain or e.host or ""}{if e.port then ":" .. tostring(e.port) else ""}`, size = "small", weight = "medium", truncate = true },
-				ui.spacer(),
-				e.reason and ui.text { e.reason, size = "small", tone = "muted" },
 			})
 		end
 
 		return ui.column {
 			class = "page-shell",
 			grow = true,
-			ui.row {
-				align = "center",
-				gap = "small",
-				ui.column {
-					grow = true,
-					gap = "none",
-					ui.text { "Network Audit", size = "title", weight = "semibold" },
-					ui.text { "Outbound sandbox proxy audit trail showing allowed and blocked domains.", size = "small", tone = "muted" },
+			scroll = true,
+			settings_hero {
+				title = "Network Audit",
+				description = "Outbound sandbox proxy audit trail showing allowed and blocked domains.",
+				icon = "shield-check",
+				color = "#e11d48",
+				gradient = "180deg, #fb7185, #be123c",
+				ui.button { "Refresh", icon = "rotate-cw", small = true, variant = "outline", msg = "load" },
+			},
+			type(state.stats) == "table" and settings_group {
+				title = "Overview",
+				settings_item {
+					title = "Proxy Decisions",
+					description = "Totals recorded by the outbound sandbox filter.",
+					status_pill { label = `Total: {state.stats.total or 0}` },
+					status_pill { label = `Allowed: {state.stats.allowed or 0}`, tone = "success", dot = true },
+					status_pill { label = `Denied: {state.stats.denied or 0}`, tone = "danger", dot = true },
 				},
-				ui.button { "Refresh", icon = "rotate-cw", variant = "outline", msg = "load" },
 			},
-			type(state.stats) == "table" and ui.row {
-				gap = "small",
-				ui.row { class = "tag-pill", ui.text { `Total: {state.stats.total or 0}`, size = "small" } },
-				ui.row { class = "tag-pill", state = "success", ui.text { `Allowed: {state.stats.allowed or 0}`, size = "small" } },
-				ui.row { class = "tag-pill", state = "danger", ui.text { `Denied: {state.stats.denied or 0}`, size = "small" } },
-			},
-			ui.row {
-				gap = "small",
-				align = "center",
-				ui.button { "All", small = true, variant = if state.filter_decision == "all" then "primary" else "outline", msg = { decision = "all" } },
-				ui.button { "Allowed", small = true, variant = if state.filter_decision == "allowed" then "primary" else "outline", msg = { decision = "allowed" } },
-				ui.button { "Denied", small = true, variant = if state.filter_decision == "denied" then "primary" else "outline", msg = { decision = "denied" } },
-				ui.input {
-					id = "na-search",
-					value = state.search,
-					placeholder = "Filter by domain (Enter)…",
-					change = "search",
-					submit = "submit-search",
-					grow = true,
+			settings_group {
+				title = "Filter Traffic",
+				padded = true,
+				ui.row {
+					gap = "small",
+					align = "center",
+					segmented {
+						selected = state.filter_decision,
+						small = true,
+						options = {
+							{ id = "all", label = "All", msg = { decision = "all" } },
+							{ id = "allowed", label = "Allowed", msg = { decision = "allowed" } },
+							{ id = "denied", label = "Denied", msg = { decision = "denied" } },
+						},
+					},
+					ui.input {
+						id = "na-search",
+						value = state.search,
+						placeholder = "Filter by domain (Enter)…",
+						change = "search",
+						submit = "submit-search",
+						grow = true,
+					},
 				},
 			},
 			state.error and ui.row { class = "error-box", ui.text { state.error, size = "small", wrap = true } },
-			ui.column {
-				grow = true,
-				scroll = true,
-				gap = "small",
-				#rows > 0 and ui.column { gap = "none", table.unpack(rows) } or ui.text { if state.loading then "Loading audit entries…" else "No network audit entries recorded.", size = "small", tone = "muted" },
-			},
+			#rows > 0 and settings_group { title = `Audit Entries ({#rows})`, table.unpack(rows) }
+				or settings_empty {
+					icon = "shield-check",
+					title = if state.loading then "Loading audit entries…" else "No network audit entries recorded",
+					description = "When sandboxed agents make outbound requests, allowed and denied domains will be logged here.",
+				},
 		}
 	end,
 }

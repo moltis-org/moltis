@@ -4,6 +4,10 @@
 
 local stat_tile = use "stat-tile"
 local sparkline = use "sparkline"
+local settings_hero = use "settings-hero"
+local settings_group = use "settings-group"
+local settings_item = use "settings-item"
+local settings_empty = use "settings-empty"
 
 type State = {
 	generation: number?,
@@ -123,9 +127,19 @@ return mod {
 			return ui.column {
 				class = "page-shell",
 				grow = true,
-				align = "center",
-				justify = "center",
-				ui.text { "Connect to a Moltis daemon to view live metrics.", tone = "muted" },
+				scroll = true,
+				settings_hero {
+					title = "Monitoring & Metrics",
+					description = "LLM completions, token usage, tool executions, and historical telemetry.",
+					icon = "activity",
+					color = "#0891b2",
+					gradient = "180deg, #22d3ee, #0e7490",
+				},
+				settings_empty {
+					icon = "activity",
+					title = "Connect to view live metrics",
+					description = "Connect to a Moltis daemon to inspect completion counts, tokens, and estimated cost.",
+				},
 			}
 		end
 
@@ -143,15 +157,10 @@ return mod {
 		if type(by_provider) == "table" then
 			for prov, entry in by_provider do
 				if type(entry) == "table" then
-					table.insert(provider_rows, ui.row {
-						key = string.sub(string.gsub("prov_" .. tostring(prov), "[^%w_%-]", "_"), 1, 64),
-						class = "page-card",
-						align = "center",
-						gap = "small",
-						ui.text { tostring(prov), weight = "semibold" },
-						ui.spacer(),
-						ui.text { `In: {fmt_num(entry.input_tokens or entry.inputTokens)}`, size = "small", tone = "muted" },
-						ui.text { `Out: {fmt_num(entry.output_tokens or entry.outputTokens)}`, size = "small", tone = "muted" },
+					table.insert(provider_rows, settings_item {
+						title = tostring(prov),
+						description = `In: {fmt_num(entry.input_tokens or entry.inputTokens)} · Out: {fmt_num(entry.output_tokens or entry.outputTokens)}`,
+						icon = "layers",
 						entry.completions and ui.text { `{fmt_num(entry.completions)} calls`, size = "small", tone = "muted" },
 					})
 				end
@@ -164,18 +173,16 @@ return mod {
 			class = "page-shell",
 			grow = true,
 			scroll = true,
-			ui.row {
-				align = "center",
-				gap = "small",
-				ui.column {
-					grow = true,
-					gap = "none",
-					ui.text { "Monitoring & Metrics", size = "title", weight = "semibold" },
-					ui.text { "LLM completions, token usage, tool executions, and historical telemetry.", size = "small", tone = "muted" },
-				},
+			settings_hero {
+				title = "Monitoring & Metrics",
+				description = "LLM completions, token usage, tool executions, and historical telemetry.",
+				icon = "activity",
+				color = "#0891b2",
+				gradient = "180deg, #22d3ee, #0e7490",
 				ui.button {
 					if state.loading then "Refreshing…" else "Refresh",
 					icon = if state.loading then "loader-circle" else "rotate-cw",
+					small = true,
 					variant = "outline",
 					msg = "load",
 				},
@@ -189,7 +196,7 @@ return mod {
 					value = fmt_num(llm.completions_total),
 					icon = "sparkles",
 					detail = if llm.errors and llm.errors > 0 then `{llm.errors} errors` else "Healthy",
-					width = 210,
+					width = 200,
 					#req_series > 1 and sparkline { values = req_series, samples = math.min(#req_series, 24), height = 18 },
 				},
 				stat_tile {
@@ -197,7 +204,7 @@ return mod {
 					value = fmt_num(total_tokens),
 					icon = "cpu",
 					detail = `In {fmt_num(llm.input_tokens)} · Out {fmt_num(llm.output_tokens)}`,
-					width = 210,
+					width = 200,
 					#tok_series > 1 and sparkline { values = tok_series, samples = math.min(#tok_series, 24), height = 18 },
 				},
 				stat_tile {
@@ -205,19 +212,18 @@ return mod {
 					value = fmt_num(tools.total),
 					icon = "wrench",
 					detail = if tools.errors and tools.errors > 0 then `{tools.errors} failed` else "No failures",
-					width = 210,
+					width = 200,
 				},
 				stat_tile {
 					label = "Active Sessions",
 					value = fmt_num(sessions_stat.active or #(app.moltis and app.moltis.sessions or {})),
 					icon = "message-square",
 					detail = if total_cost then string.format("Est. cost $%.4f", tonumber(total_cost) or 0) else "Connected",
-					width = 210,
+					width = 200,
 				},
 			},
-			#provider_rows > 0 and ui.column {
-				gap = "small",
-				ui.text { "Usage by Provider", weight = "semibold" },
+			#provider_rows > 0 and settings_group {
+				title = "Usage by Provider",
 				table.unpack(provider_rows),
 			},
 		}

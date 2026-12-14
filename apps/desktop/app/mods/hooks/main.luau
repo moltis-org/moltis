@@ -1,6 +1,13 @@
 -- Hooks workspace: inspect, enable/disable, reload, and edit Moltis
 -- lifecycle hooks (shell commands triggered on gateway/agent events).
 
+local switch = use "switch"
+local status_pill = use "status-pill"
+local settings_hero = use "settings-hero"
+local settings_group = use "settings-group"
+local settings_item = use "settings-item"
+local settings_empty = use "settings-empty"
+
 type State = {
 	generation: number?,
 	loading: boolean,
@@ -106,43 +113,37 @@ return mod {
 			return ui.column {
 				class = "page-shell",
 				grow = true,
-				align = "center",
-				justify = "center",
-				ui.text { "Connect to a Moltis daemon to manage hooks.", tone = "muted" },
+				scroll = true,
+				settings_hero {
+					title = "Hooks",
+					description = "Lifecycle event hooks that inspect, modify, or react to tool calls and messages.",
+					icon = "wrench",
+					color = "#7c3aed",
+					gradient = "180deg, #8b5cf6, #6d28d9",
+				},
+				settings_empty {
+					icon = "wrench",
+					title = "Connect to manage lifecycle hooks",
+					description = "Discovered project, user, and bundled hooks will appear here once connected.",
+				},
 			}
 		end
 
-		local cards: { any } = {}
+		local rows: { any } = {}
 		for _, hk in state.hooks do
 			local enabled = hk.enabled ~= false
 			local events_str = if type(hk.events) == "table" then table.concat(hk.events, ", ") else ""
-			table.insert(cards, ui.row {
-				key = hk.name or "",
-				class = "page-card",
-				align = "center",
-				gap = "small",
-				ui.icon { name = "wrench", size = "normal" },
-				ui.column {
-					grow = true,
-					gap = "none",
-					ui.row {
-						align = "center",
-						gap = "small",
-						ui.text { hk.name or "hook", weight = "semibold" },
-						ui.row { class = "tag-pill", state = if enabled then "success" else "warning", ui.text { if enabled then "Enabled" else "Disabled", size = "small" } },
-						events_str ~= "" and ui.row { class = "tag-pill", ui.text { events_str, size = "small" } },
-						hk.source and ui.row { class = "tag-pill", ui.text { hk.source, size = "small" } },
-					},
-					hk.description and ui.text { hk.description, size = "small", tone = "muted", wrap = true },
-					hk.command and ui.text { hk.command, size = "small", tone = "muted", truncate = true },
-				},
+			local desc_parts: { string } = {}
+			if hk.description and hk.description ~= "" then table.insert(desc_parts, hk.description) end
+			if events_str ~= "" then table.insert(desc_parts, "Events: " .. events_str) end
+			if hk.command and hk.command ~= "" then table.insert(desc_parts, hk.command) end
+			table.insert(rows, settings_item {
+				title = hk.name or "hook",
+				description = if #desc_parts > 0 then table.concat(desc_parts, " · ") else nil,
+				icon = "wrench",
+				badge = hk.source and status_pill { label = hk.source },
 				has_hook_file(hk) and ui.button { "Edit", small = true, variant = "outline", msg = { edit_hook = hk } },
-				ui.button {
-					if enabled then "Disable" else "Enable",
-					small = true,
-					variant = if enabled then "outline" else "primary",
-					msg = { toggle_hook = hk.name, enabled = not enabled },
-				},
+				switch { on = enabled, msg = { toggle_hook = hk.name, enabled = not enabled } },
 			})
 		end
 
@@ -150,31 +151,32 @@ return mod {
 			class = "page-shell",
 			grow = true,
 			scroll = true,
-			ui.row {
-				align = "center",
-				gap = "small",
-				ui.column {
-					grow = true,
-					gap = "none",
-					ui.text { "Hooks", size = "title", weight = "semibold" },
-					ui.text { "Lifecycle event hooks that inspect, modify, or react to tool calls and messages.", size = "small", tone = "muted" },
-				},
-				ui.button { "Reload", icon = "refresh-cw", variant = "outline", msg = "reload" },
+			settings_hero {
+				title = "Hooks",
+				description = "Lifecycle event hooks that inspect, modify, or react to tool calls and messages.",
+				icon = "wrench",
+				color = "#7c3aed",
+				gradient = "180deg, #8b5cf6, #6d28d9",
+				ui.button { "Reload", icon = "refresh-cw", small = true, variant = "outline", msg = "reload" },
 			},
 			state.notice and ui.row { class = "notice-ok", ui.text { state.notice, size = "small" } },
 			state.error and ui.row { class = "error-box", ui.text { state.error, size = "small", wrap = true } },
-			state.show_form and ui.column {
-				class = "page-form",
-				ui.text { state.form_name .. " / HOOK.md", weight = "semibold" },
-				ui.input { id = "hk-content", value = state.content, multiline = true, rows = 8, change = "edit-content" },
+			state.show_form and settings_group {
+				title = state.form_name .. " / HOOK.md",
+				padded = true,
+				ui.input { id = "hk-content", value = state.content, multiline = true, mono = true, rows = 8, change = "edit-content" },
 				ui.row {
 					gap = "small",
-					ui.button { if state.saving then "Saving…" else "Save Hook", icon = "check", variant = "primary", disabled = state.saving, msg = "save-hook" },
-					ui.button { "Cancel", variant = "outline", msg = "cancel" },
+					ui.button { if state.saving then "Saving…" else "Save Hook", icon = "check", small = true, variant = "primary", disabled = state.saving, msg = "save-hook" },
+					ui.button { "Cancel", small = true, variant = "outline", msg = "cancel" },
 				},
 			},
-			#cards > 0 and ui.column { gap = "small", table.unpack(cards) }
-				or ui.text { if state.loading then "Loading hooks…" else "No lifecycle hooks discovered yet.", size = "small", tone = "muted" },
+			#rows > 0 and settings_group { title = `Discovered Hooks ({#rows})`, table.unpack(rows) }
+				or settings_empty {
+					icon = "wrench",
+					title = if state.loading then "Loading hooks…" else "No lifecycle hooks discovered yet",
+					description = "Add HOOK.md scripts in your workspace or user directory to intercept gateway events.",
+				},
 		}
 	end,
 }

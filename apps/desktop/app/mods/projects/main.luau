@@ -1,6 +1,9 @@
 -- Projects workspace: list, auto-detect, add/edit/delete Moltis projects,
 -- configure worktree/sandbox settings, and inspect detected project context.
 
+local settings_hero = use "settings-hero"
+local settings_empty = use "settings-empty"
+
 type State = {
 	generation: number?,
 	loading: boolean,
@@ -282,24 +285,22 @@ return mod {
 			class = "page-shell",
 			grow = true,
 			scroll = true,
-			ui.row {
-				align = "center",
-				gap = "small",
-				ui.column {
-					grow = true,
-					gap = "none",
-					ui.text { "Projects", size = "title", weight = "semibold" },
-					ui.text { "Group chats by name. Link a directory for code context and worktrees.", size = "small", tone = "muted" },
-				},
+			settings_hero {
+				title = "Projects",
+				description = "Group chats by name. Link a directory for code context and worktrees.",
+				icon = "folder-git-2",
+				color = "#2563eb",
+				gradient = "180deg, #3b82f6, #1d4ed8",
 				ui.button {
 					if state.detecting then "Detecting…" else "Auto-Detect",
 					icon = if state.detecting then "loader-circle" else "radar",
+					small = true,
 					variant = "outline",
 					disabled = state.detecting,
 					msg = "detect",
 				},
-				ui.button { "Add Project", icon = "plus", variant = "primary", msg = "new-project" },
-				ui.button { icon = "rotate-cw", variant = "outline", tooltip = "Refresh", msg = "load" },
+				ui.button { "Add Project", icon = "plus", small = true, variant = "primary", msg = "new-project" },
+				ui.button { icon = "rotate-cw", small = true, variant = "outline", tooltip = "Refresh", msg = "load" },
 			},
 			state.notice and ui.row { class = "notice-ok", ui.text { state.notice, size = "small" } },
 			state.error and ui.row { class = "error-box", ui.text { state.error, size = "small", wrap = true } },
@@ -356,10 +357,10 @@ return mod {
 				},
 			},
 			#cards > 0 and ui.column { gap = "small", table.unpack(cards) }
-				or ui.text {
-					if state.loading then "Loading projects…" else "No projects configured yet. Click Auto-Detect or Add Project.",
-					size = "small",
-					tone = "muted",
+				or settings_empty {
+					icon = "folder-git-2",
+					title = if state.loading then "Loading projects…" else "No projects configured yet",
+					description = "Click Auto-Detect to discover git repositories or Add Project to create one manually.",
 				},
 		}
 	end,
