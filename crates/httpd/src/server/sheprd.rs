@@ -28,9 +28,9 @@ use {
     serde_json::json,
     time::{OffsetDateTime, format_description::well_known::Rfc3339},
     tokio::{
-        io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+        io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines},
         net::TcpListener,
-        process::{Child, ChildStdout, Command},
+        process::Command,
         sync::{mpsc, watch},
         time::{sleep, timeout},
     },
@@ -202,30 +202,36 @@ pub(crate) async fn attach(
 ) -> Router<AppState> {
     let helper = std::env::current_exe()
         .ok()
-        .map(|p| p.with_file_name("moltis-relay"));
-    let (tx, receiver) = watch::channel(Status::new(Phase::Unavailable));
-    let (commands, rx) = mpsc::channel(1);
-    if let Some(helper) = helper
-        && cfg!(unix)
-        && helper.is_file()
-    {
-        let host = Host {
-            app: state.clone(),
-            helper,
-            identity: dir.join("sheprd-relay.key"),
-            tx,
-            rx,
-        };
+        .map(|p| p.with_file_name("moltis-relay"))
+        .filter(|path| cfg!(unix) && path.is_file());
+    let (routes, host) = controls(state, dir, helper);
+    if let Some(host) = host {
         tokio::spawn(host.run());
     }
-    app.merge(
-        Router::new()
-            .route("/api/sheprd-relay/status", get(status).post(change))
-            .layer(Extension(Controller {
-                status: receiver,
-                commands,
-            })),
-    )
+    app.merge(routes)
+}
+
+fn controls(
+    state: &AppState,
+    dir: &Path,
+    helper: Option<PathBuf>,
+) -> (Router<AppState>, Option<Host>) {
+    let (tx, receiver) = watch::channel(Status::new(Phase::Unavailable));
+    let (commands, rx) = mpsc::channel(1);
+    let host = helper.map(|helper| Host {
+        app: state.clone(),
+        helper,
+        identity: dir.join("sheprd-relay.key"),
+        tx,
+        rx,
+    });
+    let routes = Router::new()
+        .route("/api/sheprd-relay/status", get(status).post(change))
+        .layer(Extension(Controller {
+            status: receiver,
+            commands,
+        }));
+    (routes, host)
 }
 
 struct Host {
@@ -236,19 +242,26 @@ struct Host {
     rx: mpsc::Receiver<Change>,
 }
 
-struct Pipe {
-    child: Child,
-    lines: Lines<BufReader<ChildStdout>>,
+struct Pipe<R, W> {
+    lines: Lines<BufReader<R>>,
+    input: W,
 }
 
-impl Pipe {
+impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Pipe<R, W> {
+    fn new(output: R, input: W) -> Self {
+        Self {
+            lines: BufReader::new(output).lines(),
+            input,
+        }
+    }
+
     async fn read<T: serde::de::DeserializeOwned>(&mut self) -> Result<T> {
         let line = self.lines.next_line().await?.context("transport ended")?;
         Ok(serde_json::from_str(&line)?)
     }
 
     async fn write(&mut self, value: impl Serialize) -> Result<()> {
-        let input = self.child.stdin.as_mut().context("transport input")?;
+        let input = &mut self.input;
         let bytes = Secret::new(serde_json::to_vec(&value)?);
         input.write_all(bytes.expose_secret()).await?;
         input.write_all(b"\n").await?;
@@ -334,15 +347,19 @@ impl Host {
             if self.rx.is_closed() {
                 return;
             }
-            let mut status = Status::new(if let Err(error) = result {
-                record_failure(&error);
-                Phase::Failed
-            } else {
-                Phase::Off
-            });
-            status.device = grant.as_ref().map(|g| g.peer.device_id());
-            self.publish(status);
+            self.finish(result, grant.as_ref());
         }
+    }
+
+    fn finish(&self, result: Result<()>, grant: Option<&RelayGrant>) {
+        let mut status = Status::new(if let Err(error) = result {
+            record_failure(&error);
+            Phase::Failed
+        } else {
+            Phase::Off
+        });
+        status.device = grant.map(|g| g.peer.device_id());
+        self.publish(status);
     }
 
     async fn next_idle(&mut self, grant: &mut Option<RelayGrant>) -> Option<Action> {
@@ -392,12 +409,6 @@ impl Host {
             status.phase = Phase::Connecting;
         }
         self.publish(status);
-        let store = self
-            .app
-            .gateway
-            .pairing_store
-            .clone()
-            .context(Failure::Store)?;
         let mut child = Command::new(&self.helper)
             .arg(&self.identity)
             .env_clear()
@@ -407,8 +418,26 @@ impl Host {
             .kill_on_drop(true)
             .spawn()
             .context(Failure::Launch)?;
-        let lines = BufReader::new(child.stdout.take().context(Failure::Launch)?).lines();
-        let mut pipe = Pipe { child, lines };
+        let pipe = Pipe::new(
+            child.stdout.take().context(Failure::Launch)?,
+            child.stdin.take().context(Failure::Launch)?,
+        );
+        // Keep the kill-on-drop child alive until the protocol or listener ends.
+        self.exchange(resume, grant, pipe).await
+    }
+
+    async fn exchange(
+        &mut self,
+        resume: bool,
+        grant: &mut Option<RelayGrant>,
+        mut pipe: Pipe<impl AsyncRead + Unpin, impl AsyncWrite + Unpin>,
+    ) -> Result<()> {
+        let store = self
+            .app
+            .gateway
+            .pairing_store
+            .clone()
+            .context(Failure::Store)?;
         let host: Identity = timeout(Duration::from_secs(4), pipe.read())
             .await
             .context(Failure::Identity)?
@@ -489,7 +518,11 @@ impl Host {
         Ok(())
     }
 
-    async fn enroll(&mut self, pipe: &mut Pipe, host: &Identity) -> Result<Option<RelayGrant>> {
+    async fn enroll(
+        &mut self,
+        pipe: &mut Pipe<impl AsyncRead + Unpin, impl AsyncWrite + Unpin>,
+        host: &Identity,
+    ) -> Result<Option<RelayGrant>> {
         let store = self
             .app
             .gateway
@@ -600,13 +633,341 @@ fn ingress(app: AppState, key: i64) -> Router {
 
 #[cfg(test)]
 mod tests {
-    use crate::server::sheprd::{Action, Change, Phase, Status, allowed};
+    use {
+        crate::server::{
+            build_gateway_base, finalize_gateway_app,
+            sheprd::{Action, Change, Host, Phase, Pipe, Status, allowed, controls},
+            sheprd_wire::Serve,
+        },
+        anyhow::{Context, Result, ensure},
+        axum::{
+            Router,
+            body::{Body, to_bytes},
+            extract::ConnectInfo,
+            http::{Request, StatusCode, header},
+            response::Response,
+        },
+        base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD},
+        moltis_auth::{AuthMode, CredentialStore, ResolvedAuth},
+        moltis_gateway::{
+            methods::MethodRegistry, pairing::PairingStore, services::GatewayServices,
+            state::GatewayState,
+        },
+        secrecy::{ExposeSecret, Secret},
+        serde::Deserialize,
+        serde_json::json,
+        sqlx::{SqlitePool, sqlite::SqliteConnectOptions},
+        std::{
+            net::{Ipv4Addr, SocketAddr},
+            sync::Arc,
+            time::Duration,
+        },
+        tokio::{
+            io::{duplex, split},
+            sync::watch,
+            time::timeout,
+        },
+        tower::ServiceExt,
+        uuid::Uuid,
+    };
+
+    struct Admin {
+        router: Router,
+        key: Secret<String>,
+        status: watch::Receiver<Status>,
+        auth: Arc<CredentialStore>,
+        store: Arc<PairingStore>,
+        _dir: tempfile::TempDir,
+    }
+
+    #[derive(Deserialize)]
+    struct Snapshot {
+        id: Uuid,
+        phase: String,
+        invitation: Option<String>,
+        qr: Option<String>,
+        code: Option<String>,
+        device: Option<String>,
+    }
+
+    impl Admin {
+        async fn open() -> Result<(Self, Host)> {
+            let dir = tempfile::tempdir()?;
+            let pool = SqlitePool::connect_with(
+                SqliteConnectOptions::new()
+                    .filename(dir.path().join("relay.db"))
+                    .create_if_missing(true),
+            )
+            .await?;
+            moltis_gateway::run_migrations(&pool).await?;
+            let store = Arc::new(PairingStore::new(pool.clone()));
+            let auth = Arc::new(CredentialStore::with_config(pool, &Default::default()).await?);
+            auth.set_initial_password(&Uuid::new_v4().to_string())
+                .await?;
+            let (_, key) = auth
+                .create_api_key("test admin", Some(&["operator.admin".into()]))
+                .await?;
+            let mut gateway = GatewayState::new(
+                ResolvedAuth {
+                    mode: AuthMode::Token,
+                    token: None,
+                    password: None,
+                },
+                GatewayServices::noop(),
+            );
+            let state = Arc::get_mut(&mut gateway).context("shared gateway")?;
+            state.pairing_store = Some(store.clone());
+            state.credential_store = Some(auth.clone());
+            let (_, app) = build_gateway_base(
+                gateway,
+                Arc::new(MethodRegistry::new()),
+                #[cfg(feature = "push-notifications")]
+                None,
+                None,
+            );
+            let (routes, host) = controls(&app, dir.path(), Some(dir.path().join("moltis-relay")));
+            let host = host.context("missing relay host")?;
+            let router = finalize_gateway_app(routes, app, false);
+            Ok((
+                Self {
+                    router,
+                    key: Secret::new(key),
+                    status: host.tx.subscribe(),
+                    auth,
+                    store,
+                    _dir: dir,
+                },
+                host,
+            ))
+        }
+
+        async fn request(&self, action: Option<(&str, Uuid)>, forwarded: bool) -> Result<Response> {
+            let mut request = Request::builder()
+                .uri("/api/sheprd-relay/status")
+                .extension(ConnectInfo(SocketAddr::from((Ipv4Addr::LOCALHOST, 8080))))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", self.key.expose_secret()),
+                );
+            if forwarded {
+                request = request.header("x-forwarded-for", "192.0.2.1");
+            }
+            let request = if let Some((action, id)) = action {
+                request
+                    .method("POST")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"action":action,"id":id}).to_string()))?
+            } else {
+                request.body(Body::empty())?
+            };
+            Ok(self.router.clone().oneshot(request).await?)
+        }
+
+        async fn status(&mut self, phase: Phase) -> Result<Snapshot> {
+            self.status.wait_for(|s| s.phase == phase).await?;
+            let response = self.request(None, false).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            Ok(serde_json::from_slice(
+                &to_bytes(response.into_body(), 128 * 1024).await?,
+            )?)
+        }
+
+        async fn change(&self, action: &str, id: Uuid, expected: StatusCode) -> Result<()> {
+            let response = self.request(Some((action, id)), false).await?;
+            assert_eq!(response.status(), expected, "{action}");
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn control_rejects_forwarding_and_recovers_from_launch_failure() -> Result<()> {
+        let (mut admin, host) = Admin::open().await?;
+        let task = tokio::spawn(host.run());
+        timeout(Duration::from_secs(10), async {
+            let off = admin.status(Phase::Off).await?;
+            assert_eq!(
+                admin.request(None, true).await?.status(),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                admin.request(Some(("pair", off.id)), true).await?.status(),
+                StatusCode::FORBIDDEN
+            );
+            admin.change("pair", off.id, StatusCode::OK).await?;
+            let failed = admin.status(Phase::Failed).await?;
+            assert_eq!(failed.phase, "failed");
+            assert!(
+                failed.invitation.is_none() && failed.code.is_none() && failed.device.is_none()
+            );
+            admin.change("pair", off.id, StatusCode::CONFLICT).await?;
+            admin.change("pair", failed.id, StatusCode::OK).await?;
+            assert_ne!(admin.status(Phase::Failed).await?.id, failed.id);
+            drop(admin);
+            task.await?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Grant {
+        grant_id: String,
+        bearer: String,
+        token: String,
+        device: String,
+        scopes: Vec<String>,
+    }
+
+    // Exercise both ends of the daemon's line protocol without requiring the
+    // optional Sheprd executable or an external relay in a Cargo test.
+    async fn enrollment() -> Result<()> {
+        let (mut admin, mut host) = Admin::open().await?;
+        let identity = json!({"fingerprint":vec![1u8;32],"x":vec![2u8;32],"route":vec![3u8;32]});
+        let (daemon, peer) = duplex(4096);
+        let (r, w) = split(daemon);
+        let (pr, pw) = split(peer);
+        let mut remote = Pipe::new(pr, pw);
+        let session = async {
+            let mut grant = None;
+            let result = host.exchange(false, &mut grant, Pipe::new(r, w)).await;
+            ensure!(
+                result.is_err() && grant.is_some(),
+                "expected interruption after enrollment"
+            );
+            host.finish(result, grant.as_ref());
+            Ok::<_, anyhow::Error>(())
+        };
+        let phone = async {
+            remote.write(&identity).await?;
+            let secret: [u8; 32] = remote.read().await?;
+            remote.write(true).await?;
+            let invite = admin.status(Phase::Inviting).await?;
+            let url = invite.invitation.context("missing invitation")?;
+            let payload = URL_SAFE_NO_PAD
+                .decode(url.strip_prefix("moltis-pair:").context("wrong scheme")?)?;
+            let fields: serde_json::Value = serde_json::from_slice(&payload)?;
+            ensure!(fields["secret"] == URL_SAFE_NO_PAD.encode(secret));
+            assert!(invite.qr.is_some() && invite.code.is_none());
+            remote
+                .write(json!({"peer":vec![4u8;32],"dial":vec![3u8;33],"code":"012345"}))
+                .await?;
+            let confirm = admin.status(Phase::Confirm).await?;
+            assert!(confirm.invitation.is_none() && confirm.qr.is_none());
+            assert_eq!(confirm.code.as_deref(), Some("012345"));
+            admin
+                .change("approve", invite.id, StatusCode::CONFLICT)
+                .await?;
+            admin.change("approve", confirm.id, StatusCode::OK).await?;
+            let grant: Grant = remote.read().await?;
+            assert_eq!(grant.scopes, ["operator.read", "operator.write"]);
+            assert!(admin.auth.verify_api_key(&grant.bearer).await?.is_none());
+            assert!(
+                admin
+                    .store
+                    .verify_device_token(&grant.token)
+                    .await?
+                    .is_none()
+            );
+            remote.write(&grant.grant_id).await?;
+            ensure!(remote.read::<String>().await? == grant.grant_id);
+            let config: Serve = remote.read().await?;
+            assert_eq!(config.peer, [4; 32]);
+            assert_eq!(config.dial, [3; 33]);
+            remote.write(true).await?;
+            let online = admin.status(Phase::Online).await?;
+            assert_eq!(online.device.as_ref(), Some(&grant.device));
+            assert!(online.invitation.is_none() && online.code.is_none());
+            let client = reqwest::Client::builder().no_proxy().build()?;
+            let url = format!("http://127.0.0.1:{}/api/sessions/main/upload", config.port);
+            assert_eq!(
+                client.post(&url).send().await?.status(),
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(
+                client
+                    .post(&url)
+                    .bearer_auth(admin.key.expose_secret())
+                    .send()
+                    .await?
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            // No selected chat. A large attachment must pass body extraction
+            // but still fail the per-session authorization check.
+            assert_eq!(
+                client
+                    .post(&url)
+                    .bearer_auth(&grant.bearer)
+                    .body(vec![0u8; 2 * 1024 * 1024 + 1])
+                    .send()
+                    .await?
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            drop(remote);
+            Ok::<_, anyhow::Error>(grant)
+        };
+        let (_, grant) = tokio::try_join!(session, phone)?;
+        assert_eq!(
+            admin.status(Phase::Failed).await?.device.as_ref(),
+            Some(&grant.device)
+        );
+        assert!(admin.auth.verify_api_key(&grant.bearer).await?.is_some());
+        assert!(
+            admin
+                .store
+                .verify_device_token(&grant.token)
+                .await?
+                .is_some()
+        );
+
+        let (daemon, peer) = duplex(4096);
+        let (r, w) = split(daemon);
+        let (pr, pw) = split(peer);
+        let mut remote = Pipe::new(pr, pw);
+        let resume = async {
+            let mut restored = None;
+            host.exchange(true, &mut restored, Pipe::new(r, w)).await?;
+            assert!(restored.is_none());
+            host.finish(Ok(()), None);
+            Ok::<_, anyhow::Error>(())
+        };
+        let revoke = async {
+            remote.write(&identity).await?;
+            let config: Serve = remote.read().await?;
+            assert_eq!(config.peer, [4; 32]);
+            remote.write(true).await?;
+            let online = admin.status(Phase::Online).await?;
+            assert_eq!(online.device.as_ref(), Some(&grant.device));
+            admin.change("revoke", online.id, StatusCode::OK).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(resume, revoke)?;
+        assert!(admin.status(Phase::Off).await?.device.is_none());
+        assert!(admin.auth.verify_api_key(&grant.bearer).await?.is_none());
+        assert!(
+            admin
+                .store
+                .verify_device_token(&grant.token)
+                .await?
+                .is_none()
+        );
+        assert!(admin.store.relay_grants([1; 32]).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pairing_requires_receipt_recovers_and_revokes_both_credentials() -> Result<()> {
+        timeout(Duration::from_secs(30), enrollment()).await?
+    }
 
     #[test]
-    fn serve_requires_an_exact_destination_and_keys() -> anyhow::Result<()> {
+    fn serve_requires_an_exact_destination_and_keys() -> Result<()> {
         let mut config =
             serde_json::json!({"port": 9000, "peer": vec![1u8; 32], "dial": vec![2u8; 33]});
-        let parsed: crate::server::sheprd_wire::Serve = serde_json::from_value(config.clone())?;
+        let parsed: Serve = serde_json::from_value(config.clone())?;
         assert_eq!(serde_json::to_value(parsed)?, config);
         for (field, value) in [
             ("dial", serde_json::json!(vec![2u8; 32])),
@@ -616,13 +977,13 @@ mod tests {
         ] {
             let mut invalid = config.clone();
             invalid[field] = value;
-            assert!(serde_json::from_value::<crate::server::sheprd_wire::Serve>(invalid).is_err());
+            assert!(serde_json::from_value::<Serve>(invalid).is_err());
         }
         config
             .as_object_mut()
             .ok_or_else(|| anyhow::anyhow!("expected object"))?
             .remove("port");
-        assert!(serde_json::from_value::<crate::server::sheprd_wire::Serve>(config).is_err());
+        assert!(serde_json::from_value::<Serve>(config).is_err());
         Ok(())
     }
 
