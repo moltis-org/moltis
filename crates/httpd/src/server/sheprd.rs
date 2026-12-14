@@ -40,7 +40,7 @@ use {
 use crate::{
     auth_middleware::RequireAdmin,
     relay::Operator,
-    server::{AppState, finalize_gateway_app, handlers::ws_upgrade_handler},
+    server::{AppState, finalize_gateway_app, handlers::ws_upgrade_handler, sheprd_wire::Serve},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -270,6 +270,39 @@ struct Confirmation {
     code: String,
 }
 
+// Only report these fixed categories. Neither helper stderr nor error chains
+// are safe to emit: they can contain raw protocol fields and private paths.
+#[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    #[error("helper_launch")]
+    Launch,
+    #[error("helper_identity")]
+    Identity,
+    #[error("grant_store")]
+    Store,
+    #[error("enrollment")]
+    Enrollment,
+    #[error("local_listener")]
+    Listener,
+    #[error("relay_transport")]
+    Transport,
+}
+
+fn record_failure(error: &anyhow::Error) {
+    let cause = error
+        .downcast_ref::<Failure>()
+        .copied()
+        .unwrap_or(Failure::Transport);
+    let io_kind = error
+        .downcast_ref::<std::io::Error>()
+        .map(std::io::Error::kind);
+    let timed_out = error.is::<tokio::time::error::Elapsed>();
+    tracing::warn!(%cause, ?io_kind, timed_out, "Sheprd relay session failed");
+    #[cfg(feature = "metrics")]
+    moltis_metrics::counter!("moltis_sheprd_relay_failures_total", "cause" => cause.to_string())
+        .increment(1);
+}
+
 impl Host {
     fn publish(&self, status: Status) {
         self.tx.send_replace(status);
@@ -284,6 +317,7 @@ impl Host {
         None
     }
 
+    #[tracing::instrument(skip_all, name = "sheprd_relay_host")]
     async fn run(mut self) {
         let mut resume = self.identity.is_file() && ready(&self.app);
         let mut grant = None;
@@ -300,7 +334,8 @@ impl Host {
             if self.rx.is_closed() {
                 return;
             }
-            let mut status = Status::new(if result.is_err() {
+            let mut status = Status::new(if let Err(error) = result {
+                record_failure(&error);
                 Phase::Failed
             } else {
                 Phase::Off
@@ -318,18 +353,27 @@ impl Host {
         if action == Action::Revoke
             && let Some(active) = grant
         {
-            if self.revoke(active).await.is_ok() {
-                *grant = None;
-                self.publish(Status::new(Phase::Off));
-            } else {
-                self.tx.send_modify(|s| s.phase = Phase::Failed);
+            match self.revoke(active).await.context(Failure::Store) {
+                Ok(()) => {
+                    *grant = None;
+                    self.publish(Status::new(Phase::Off));
+                },
+                Err(error) => {
+                    record_failure(&error);
+                    self.tx.send_modify(|s| s.phase = Phase::Failed);
+                },
             }
         }
         Some(action)
     }
 
     async fn revoke(&self, grant: &RelayGrant) -> Result<()> {
-        let store = self.app.gateway.pairing_store.as_ref().context("pairing")?;
+        let store = self
+            .app
+            .gateway
+            .pairing_store
+            .as_ref()
+            .context(Failure::Store)?;
         if store
             .recover_relay_grant(grant.peer, &grant.grant_id)
             .await?
@@ -340,6 +384,7 @@ impl Host {
         Ok(())
     }
 
+    #[tracing::instrument(skip_all, fields(resume = resume))]
     async fn session(&mut self, resume: bool, grant: &mut Option<RelayGrant>) -> Result<()> {
         let mut status = Status::new(Phase::Starting);
         if let Some(active) = grant.as_ref() {
@@ -347,7 +392,12 @@ impl Host {
             status.phase = Phase::Connecting;
         }
         self.publish(status);
-        let store = self.app.gateway.pairing_store.clone().context("pairing")?;
+        let store = self
+            .app
+            .gateway
+            .pairing_store
+            .clone()
+            .context(Failure::Store)?;
         let mut child = Command::new(&self.helper)
             .arg(&self.identity)
             .env_clear()
@@ -355,12 +405,19 @@ impl Host {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
-            .spawn()?;
-        let lines = BufReader::new(child.stdout.take().context("transport output")?).lines();
+            .spawn()
+            .context(Failure::Launch)?;
+        let lines = BufReader::new(child.stdout.take().context(Failure::Launch)?).lines();
         let mut pipe = Pipe { child, lines };
-        let host: Identity = timeout(Duration::from_secs(4), pipe.read()).await??;
-        let mut grants = store.relay_grants(host.fingerprint).await?;
-        ensure!(grants.len() <= 1, "ambiguous host");
+        let host: Identity = timeout(Duration::from_secs(4), pipe.read())
+            .await
+            .context(Failure::Identity)?
+            .context(Failure::Identity)?;
+        let mut grants = store
+            .relay_grants(host.fingerprint)
+            .await
+            .context(Failure::Store)?;
+        ensure!(grants.len() <= 1, Failure::Store);
         *grant = grants.pop();
         if grant.is_none() {
             if resume {
@@ -380,11 +437,14 @@ impl Host {
         let active = grant.as_ref().context("grant")?;
         let (_, lease) = store
             .recover_relay_grant(active.peer, &active.grant_id)
-            .await?
-            .context("grant revoked")?;
+            .await
+            .context(Failure::Store)?
+            .context(Failure::Store)?;
         let key = active.api_key_id;
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let port = listener.local_addr()?.port();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .context(Failure::Listener)?;
+        let port = listener.local_addr().context(Failure::Listener)?.port();
         let router = ingress(self.app.clone(), key);
         let server = axum::serve(
             listener,
@@ -392,9 +452,11 @@ impl Host {
         )
         .into_future();
         tokio::pin!(server);
-        pipe.write(
-            json!({"port":port,"dial":active.peer.dial_key.as_slice(),"peer":active.peer.x25519}),
-        )
+        pipe.write(Serve {
+            port: std::num::NonZeroU16::new(port).context("unbound listener")?,
+            dial: active.peer.dial_key,
+            peer: active.peer.x25519,
+        })
         .await?;
         let mut status = Status::new(Phase::Connecting);
         status.device = Some(active.peer.device_id());
@@ -404,11 +466,11 @@ impl Host {
         loop {
             tokio::select! {
                 result = &mut server => {
-                    result?;
-                    anyhow::bail!("listener ended");
+                    result.context(Failure::Listener)?;
+                    anyhow::bail!(Failure::Listener);
                 },
                 result = &mut revoked => {
-                    result?;
+                    result.context(Failure::Store)?;
                     break;
                 },
                 online = pipe.read::<bool>() => {
@@ -417,7 +479,7 @@ impl Host {
                 },
                 action = self.next() => {
                     if action == Some(Action::Revoke) {
-                        self.revoke(active).await?;
+                        self.revoke(active).await.context(Failure::Store)?;
                     }
                     break;
                 },
@@ -428,12 +490,17 @@ impl Host {
     }
 
     async fn enroll(&mut self, pipe: &mut Pipe, host: &Identity) -> Result<Option<RelayGrant>> {
-        let store = self.app.gateway.pairing_store.clone().context("pairing")?;
+        let store = self
+            .app
+            .gateway
+            .pairing_store
+            .clone()
+            .context(Failure::Store)?;
         let secret = Secret::new(rand::random::<[u8; 32]>());
         let expiry = (OffsetDateTime::now_utc() + time::Duration::minutes(2)).format(&Rfc3339)?;
         pipe.write(secret.expose_secret()).await?;
         tokio::select! {
-            online = pipe.read::<bool>() => ensure!(online?, "relay unavailable"),
+            online = pipe.read::<bool>() => ensure!(online.context(Failure::Enrollment)?, Failure::Enrollment),
             _ = self.next() => return Ok(None),
         }
         let encode = |value: &[u8]| URL_SAFE_NO_PAD.encode(value);
@@ -453,7 +520,7 @@ impl Host {
         )));
         self.publish(status);
         let confirmation: Confirmation = tokio::select! {
-            result = pipe.read() => result?,
+            result = pipe.read() => result.context(Failure::Enrollment)?,
             _ = self.next() => return Ok(None),
         };
         ensure!(
@@ -474,7 +541,10 @@ impl Host {
             return Ok(None);
         }
         self.publish(Status::new(Phase::Activating));
-        let pending = store.prepare_relay_grant(peer, RelayAccess::Chat).await?;
+        let pending = store
+            .prepare_relay_grant(peer, RelayAccess::Chat)
+            .await
+            .context(Failure::Store)?;
         pipe.write(json!({
             "grantId": pending.grant_id(),
             "device": peer.device_id(),
@@ -486,7 +556,12 @@ impl Host {
         .await?;
         let ack: String = pipe.read().await?;
         ensure!(ready(&self.app));
-        Ok(Some(store.activate_relay_grant(peer, &ack, pending).await?))
+        Ok(Some(
+            store
+                .activate_relay_grant(peer, &ack, pending)
+                .await
+                .context(Failure::Store)?,
+        ))
     }
 }
 
@@ -498,7 +573,7 @@ fn ingress(app: AppState, key: i64) -> Router {
         .route("/ws/chat", get(ws_upgrade_handler))
         .route(
             "/api/sessions/{session_key}/upload",
-            post(crate::upload_routes::session_upload),
+            crate::upload_routes::session_upload_route(),
         );
     #[cfg(feature = "graphql")]
     let router = router.route("/graphql", post(crate::graphql_routes::graphql_handler));
@@ -526,6 +601,30 @@ fn ingress(app: AppState, key: i64) -> Router {
 #[cfg(test)]
 mod tests {
     use crate::server::sheprd::{Action, Change, Phase, Status, allowed};
+
+    #[test]
+    fn serve_requires_an_exact_destination_and_keys() -> anyhow::Result<()> {
+        let mut config =
+            serde_json::json!({"port": 9000, "peer": vec![1u8; 32], "dial": vec![2u8; 33]});
+        let parsed: crate::server::sheprd_wire::Serve = serde_json::from_value(config.clone())?;
+        assert_eq!(serde_json::to_value(parsed)?, config);
+        for (field, value) in [
+            ("dial", serde_json::json!(vec![2u8; 32])),
+            ("peer", serde_json::json!(vec![1u8; 31])),
+            ("port", serde_json::json!(0)),
+            ("host", serde_json::json!("example.org")),
+        ] {
+            let mut invalid = config.clone();
+            invalid[field] = value;
+            assert!(serde_json::from_value::<crate::server::sheprd_wire::Serve>(invalid).is_err());
+        }
+        config
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("expected object"))?
+            .remove("port");
+        assert!(serde_json::from_value::<crate::server::sheprd_wire::Serve>(config).is_err());
+        Ok(())
+    }
 
     #[test]
     fn relay_actions_are_bound_to_the_current_phase_and_invitation() {

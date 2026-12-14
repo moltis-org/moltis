@@ -19,7 +19,8 @@ just ios-open       # Open in Xcode
 
 ## Key Conventions
 
-- No external dependencies — use `URLSession` for all networking
+- Use `URLSession` for all outbound networking, including relay WebSockets. Do not add external networking dependencies.
+- Only `RelayProxy` may use Network.framework to accept local URLSession connections. Bind `NWListener` to an ephemeral port on `127.0.0.1` with the loopback interface required. Only use `NWConnection` for those accepted streams and stop the listener on disconnect.
 - Store API keys in Keychain via `KeychainHelper`
 - Use `@EnvironmentObject` for store injection (ConnectionStore, ChatStore, etc.)
 - Live Activities via ActivityKit — shared `MoltisActivityAttributes` between app and widget

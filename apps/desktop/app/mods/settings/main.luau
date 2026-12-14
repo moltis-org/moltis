@@ -32,6 +32,7 @@ type State = {
 	-- Remote access
 	relay: any,
 	relay_request: number,
+	relay_pending_action: boolean,
 	tailscale: any,
 	netbird: any,
 	ngrok: any,
@@ -74,6 +75,7 @@ end
 
 local function relay_request(state: State, action: string?, wait: boolean?): any
 	state.relay_request += 1
+	state.relay_pending_action = action ~= nil
 	local body = if action then { action = action, id = state.relay and state.relay.id } else nil
 	local path = if wait then "/api/sheprd-relay/status?wait=true" else "/api/sheprd-relay/status"
 	return http_req(if action then "POST" else "GET", path, body, "st-relay-" .. tostring(state.relay_request), state.generation)
@@ -92,6 +94,7 @@ local function relay_card(relay: any): any
 		connecting = "Connecting to Sheprd…",
 		online = "Listening for your paired device.",
 		failed = "Relay connection failed. Check your network and try again.",
+		request_error = "Couldn’t check relay status. Refresh to try again.",
 		denied = "Sign in as an administrator on the gateway host.",
 	}
 	local function action(label: string, name: string): any
@@ -175,6 +178,7 @@ local function initial_state(): State
 		new_key_label = "",
 		created_key = nil,
 		relay_request = 0,
+		relay_pending_action = false,
 		tailscale = nil,
 		netbird = nil,
 		ngrok = nil,
@@ -363,8 +367,13 @@ return mod {
 			state.relay = nil
 			return state, { request }
 		elseif type(msg) == "table" and msg.reply == "st-relay-" .. tostring(state.relay_request) and state.section == "remote" then
-			if not msg.ok or type(msg.data) ~= "table" then
-				state.relay = { phase = if msg.status == 401 or msg.status == 403 then "denied" else "unavailable" }
+			if msg.status == 409 and state.connected and state.relay_pending_action then
+				-- A newer invitation or phase won the race. Never replay the action.
+				state.relay = nil
+				return state, { relay_request(state, nil, true) }
+			end
+			if not msg.ok or type(msg.data) ~= "table" or type(msg.data.phase) ~= "string" then
+				state.relay = { phase = if msg.status == 401 or msg.status == 403 then "denied" else "request_error" }
 				return state
 			end
 			state.relay = msg.data

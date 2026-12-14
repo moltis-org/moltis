@@ -171,11 +171,24 @@ def exercise(daemon, helper, root, hosted, ios):
                 assert receive() == "ok"
                 send("chat")
                 assert receive() == "ok"
+                send("upload")
+                assert receive() == "ok"
                 host.request(API, {"id": restored["id"], "action": "revoke"})
                 wait(host, "off")
                 send("revoked")
                 assert receive() == "offline"
                 assert peer.wait(timeout=5) == 0
+
+                # A corrupt identity must be diagnosable without logging its contents.
+                marker = secrets.token_hex(16)
+                (data / "sheprd-relay.key").write_text(marker)
+                off = wait(host, "off")
+                host.request(API, {"id": off["id"], "action": "pair"})
+                failed = wait(host, "failed")
+                assert not failed["invitation"] and not failed["code"]
+            logs = (root / "gateway.log").read_bytes()
+            assert b"helper_identity" in logs
+            assert marker.encode() not in logs
         finally:
             peer.terminate()
 

@@ -35,6 +35,11 @@ pub struct UploadQuery {
 
 /// Maximum upload size: 25 MB (also used as the route-level body limit).
 pub const MAX_UPLOAD_SIZE: usize = 25 * 1024 * 1024;
+
+/// Both the browser and paired-device listeners accept the same attachment sizes.
+pub fn session_upload_route() -> axum::routing::MethodRouter<crate::server::AppState> {
+    axum::routing::post(session_upload).layer(axum::extract::DefaultBodyLimit::max(MAX_UPLOAD_SIZE))
+}
 const UPLOAD_EMPTY_BODY: &str = "UPLOAD_EMPTY_BODY";
 const UPLOAD_BODY_TOO_LARGE: &str = "UPLOAD_BODY_TOO_LARGE";
 const UPLOAD_SESSION_STORE_UNAVAILABLE: &str = "UPLOAD_SESSION_STORE_UNAVAILABLE";
