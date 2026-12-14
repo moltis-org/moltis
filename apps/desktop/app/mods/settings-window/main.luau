@@ -51,6 +51,7 @@ type State = {
 	section: string?,
 	tab: string?,
 	generation: number?,
+	data_epoch: number?,
 	connected: boolean,
 	window_revision: number,
 	skin_override: string, -- "auto" | "macos" | "windows" | "linux"
@@ -59,7 +60,8 @@ type State = {
 	search_cursor: number,
 	filter: string, -- "all" | "active"
 	page_status: { [string]: PageStatus },
-	probed_generation: number?,
+	probe_floor: { [string]: number },
+	probe_seq: number,
 	history: { HistoryItem },
 	history_idx: number,
 }
@@ -473,22 +475,50 @@ local function list_count(data: any, field: string?): number
 	return #list
 end
 
+local function enabled_count(data: any, field: string?): number
+	if type(data) ~= "table" then
+		return 0
+	end
+	local list = if field and type(data[field]) == "table" then data[field] else data
+	if type(list) ~= "table" then
+		return 0
+	end
+	local on = 0
+	for _, entry in list do
+		if type(entry) == "table" and entry.enabled ~= false then
+			on += 1
+		end
+	end
+	return on
+end
+
 local function probe_active_pages(state: State): { any }
-	if not state.connected or state.generation == nil or state.probed_generation == state.generation then
+	if not state.connected or state.generation == nil then
 		return {}
 	end
-	state.probed_generation = state.generation
+	state.probe_seq += 1
 	local gen = state.generation
+	local epoch = state.data_epoch
+	local seq = state.probe_seq
 	local function rpc_probe(method: string, name: string): any
 		return {
 			to = "provider:moltis",
-			msg = { rpc = method, params = {}, expected_generation = gen, id = { probe = name, generation = gen } },
+			msg = {
+				rpc = method,
+				params = {},
+				expected_generation = gen,
+				id = { probe = name, generation = gen, data_epoch = epoch, seq = seq },
+			},
 		}
 	end
 	local function http_probe(path: string, name: string): any
 		return {
 			to = "provider:moltis",
-			msg = { http = { method = "GET", path = path }, expected_generation = gen, id = { probe = name, generation = gen } },
+			msg = {
+				http = { method = "GET", path = path },
+				expected_generation = gen,
+				id = { probe = name, generation = gen, data_epoch = epoch, seq = seq },
+			},
 		}
 	end
 	return {
@@ -513,19 +543,11 @@ local function apply_probe_reply(state: State, probe: string, data: any)
 		local n = list_count(data, "projects")
 		state.page_status.projects = { active = n > 0, badge = if n > 0 then tostring(n) else nil, tone = "muted" }
 	elseif probe == "skills" then
-		local list = if type(data) == "table" then (data.skills or data) else {}
-		local on = 0
-		if type(list) == "table" then
-			for _, sk in list do
-				if type(sk) == "table" and sk.enabled ~= false then
-					on += 1
-				end
-			end
-		end
+		local on = enabled_count(data, "skills")
 		state.page_status.skills = { active = on > 0, badge = if on > 0 then `{on} on` else nil, tone = "muted" }
 	elseif probe == "mcp" then
-		local n = list_count(data, "servers")
-		state.page_status.mcp = { active = n > 0, badge = if n > 0 then `{n} on` else nil, tone = "muted" }
+		local on = enabled_count(data, "servers")
+		state.page_status.mcp = { active = on > 0, badge = if on > 0 then `{on} on` else nil, tone = "muted" }
 	elseif probe == "channels" then
 		local n = list_count(data, "channels")
 		state.page_status.channels = { active = n > 0, badge = if n > 0 then `{n} on` else nil, tone = if n > 0 then "live" else "muted" }
@@ -533,37 +555,13 @@ local function apply_probe_reply(state: State, probe: string, data: any)
 		local n = list_count(data, "accounts")
 		state.page_status.connectors = { active = n > 0, badge = if n > 0 then tostring(n) else nil, tone = "muted" }
 	elseif probe == "crons" then
-		local list = if type(data) == "table" then (data.jobs or data) else {}
-		local on = 0
-		if type(list) == "table" then
-			for _, j in list do
-				if type(j) == "table" and j.enabled ~= false then
-					on += 1
-				end
-			end
-		end
+		local on = enabled_count(data, "jobs")
 		state.page_status.crons = { active = on > 0, badge = if on > 0 then `{on} on` else nil, tone = "muted" }
 	elseif probe == "webhooks" then
-		local list = if type(data) == "table" then (data.webhooks or data) else {}
-		local on = 0
-		if type(list) == "table" then
-			for _, w in list do
-				if type(w) == "table" and w.enabled ~= false then
-					on += 1
-				end
-			end
-		end
+		local on = enabled_count(data, "webhooks")
 		state.page_status.webhooks = { active = on > 0, badge = if on > 0 then `{on} on` else nil, tone = "muted" }
 	elseif probe == "hooks" then
-		local list = if type(data) == "table" then (data.hooks or data) else {}
-		local on = 0
-		if type(list) == "table" then
-			for _, h in list do
-				if type(h) == "table" and h.enabled ~= false then
-					on += 1
-				end
-			end
-		end
+		local on = enabled_count(data, "hooks")
 		state.page_status.hooks = { active = on > 0, badge = if on > 0 then `{on} on` else nil, tone = "muted" }
 	elseif probe == "nodes" then
 		local n = list_count(data, "nodes")
@@ -793,6 +791,7 @@ return mod {
 			section = "profile",
 			tab = nil,
 			generation = nil,
+			data_epoch = nil,
 			connected = false,
 			window_revision = 0,
 			skin_override = "auto",
@@ -801,7 +800,8 @@ return mod {
 			search_cursor = 1,
 			filter = "all",
 			page_status = {},
-			probed_generation = nil,
+			probe_floor = {},
+			probe_seq = 0,
 			history = { { page = "settings", section = "profile" } },
 			history_idx = 1,
 		}
@@ -851,8 +851,17 @@ return mod {
 			end
 			return state
 		elseif msg == "reload-current" then
+			local effects: { any } = {}
 			if state.page ~= "servers" then
-				return state, { { to = state.page, msg = "load" } }
+				table.insert(effects, { to = state.page, msg = "load" })
+			end
+			if state.filter == "active" then
+				for _, eff in probe_active_pages(state) do
+					table.insert(effects, eff)
+				end
+			end
+			if #effects > 0 then
+				return state, effects
 			end
 			return state
 		end
@@ -867,20 +876,32 @@ return mod {
 		if msg.topic == "provider/moltis" then
 			local m = msg.value
 			local gen = m and m.generation
+			local epoch = m and m.data_epoch
 			local conn = m ~= nil and m.connected == true
-			if gen ~= state.generation then
+			local changed = gen ~= state.generation or epoch ~= state.data_epoch
+			local became_connected = conn and not state.connected
+			if changed then
 				state.generation = gen
+				state.data_epoch = epoch
 				state.page_status = {}
-				state.probed_generation = nil
+				state.probe_floor = {}
+				state.probe_seq += 1
+			elseif not conn and state.connected then
+				state.probe_seq += 1
 			end
 			state.connected = conn
-			if conn and state.filter == "active" and state.probed_generation ~= gen then
+			if conn and state.filter == "active" and (changed or became_connected) then
 				return state, probe_active_pages(state)
 			end
 			return state
 		end
 		if type(msg.reply) == "table" and type(msg.reply.probe) == "string" then
-			if msg.reply.generation ~= state.generation then
+			if
+				msg.reply.generation ~= state.generation
+				or msg.reply.data_epoch ~= state.data_epoch
+				or msg.reply.seq ~= state.probe_seq
+				or msg.reply.seq <= (state.probe_floor[msg.reply.probe] or 0)
+			then
 				return state
 			end
 			if msg.ok then
@@ -888,14 +909,19 @@ return mod {
 			end
 			return state
 		end
-		if type(msg.page_status) == "table" and type(msg.page_status.page) == "string" then
+		if type(msg.page_status) == "table" and type(msg.page_status.page) == "string" and ITEM_BY_ID[msg.page_status.page] then
 			local ps = msg.page_status
-			if ps.generation == nil or ps.generation == state.generation then
+			local valid_gen = ps.generation == nil or ps.generation == state.generation
+			local valid_epoch = ps.data_epoch == nil or ps.data_epoch == state.data_epoch
+			if valid_gen and valid_epoch then
 				state.page_status[ps.page] = {
 					active = ps.active == true,
-					badge = ps.badge,
-					tone = ps.tone,
+					badge = if type(ps.badge) == "string" then ps.badge else nil,
+					tone = if ps.tone == "live" or ps.tone == "muted" or ps.tone == "accent" or ps.tone == "warning"
+						then ps.tone
+						else "muted",
 				}
+				state.probe_floor[ps.page] = state.probe_seq
 			end
 			return state
 		end

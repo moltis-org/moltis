@@ -293,6 +293,26 @@ return mod {
 			state.loading = false
 			if msg.ok and type(msg.data) == "table" then
 				state.jobs = msg.data.jobs or msg.data
+				local on = 0
+				for _, j in state.jobs do
+					if type(j) == "table" and j.enabled ~= false then
+						on += 1
+					end
+				end
+				return state, {
+					{
+						to = "settings-window",
+						msg = {
+							page_status = {
+								page = "crons",
+								active = on > 0,
+								badge = if on > 0 then `{on} on` else nil,
+								tone = "muted",
+								generation = state.generation,
+							},
+						},
+					},
+				}
 			elseif not msg.ok then
 				state.error = msg.error or "Failed to load cron jobs"
 			end

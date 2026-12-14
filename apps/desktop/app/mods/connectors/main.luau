@@ -132,6 +132,21 @@ return mod {
 		elseif type(msg) == "table" and msg.reply == "conn-accts" then
 			if msg.ok and type(msg.data) == "table" then
 				state.accounts = msg.data.accounts or msg.data
+				local n = #state.accounts
+				return state, {
+					{
+						to = "settings-window",
+						msg = {
+							page_status = {
+								page = "connectors",
+								active = n > 0,
+								badge = if n > 0 then tostring(n) else nil,
+								tone = "muted",
+								generation = state.generation,
+							},
+						},
+					},
+				}
 			end
 		elseif type(msg) == "table" and msg.reply == "conn-ds" then
 			if msg.ok and type(msg.data) == "table" then

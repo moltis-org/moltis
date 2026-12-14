@@ -203,7 +203,22 @@ return mod {
 						table.insert(folders, { id = project.id, label = project.label or project.id })
 					end
 				end
-				return state, { { to = "sidebar", msg = { folders = folders, generation = state.generation } } }
+				local n = #state.projects
+				return state, {
+					{ to = "sidebar", msg = { folders = folders, generation = state.generation } },
+					{
+						to = "settings-window",
+						msg = {
+							page_status = {
+								page = "projects",
+								active = n > 0,
+								badge = if n > 0 then tostring(n) else nil,
+								tone = "muted",
+								generation = state.generation,
+							},
+						},
+					},
+				}
 			elseif not msg.ok then
 				state.error = msg.error or "Failed to load projects"
 			end

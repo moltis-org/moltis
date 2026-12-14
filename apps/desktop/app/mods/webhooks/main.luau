@@ -164,6 +164,26 @@ return mod {
 			state.loading = false
 			if msg.ok and type(msg.data) == "table" then
 				state.webhooks = msg.data.webhooks or msg.data
+				local on = 0
+				for _, w in state.webhooks do
+					if type(w) == "table" and w.enabled ~= false then
+						on += 1
+					end
+				end
+				return state, {
+					{
+						to = "settings-window",
+						msg = {
+							page_status = {
+								page = "webhooks",
+								active = on > 0,
+								badge = if on > 0 then `{on} on` else nil,
+								tone = "muted",
+								generation = state.generation,
+							},
+						},
+					},
+				}
 			elseif not msg.ok then
 				state.error = msg.error or "Failed to load webhooks"
 			end

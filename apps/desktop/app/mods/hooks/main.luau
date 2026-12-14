@@ -89,6 +89,26 @@ return mod {
 			state.loading = false
 			if msg.ok and type(msg.data) == "table" then
 				state.hooks = msg.data.hooks or msg.data
+				local on = 0
+				for _, h in state.hooks do
+					if type(h) == "table" and h.enabled ~= false then
+						on += 1
+					end
+				end
+				return state, {
+					{
+						to = "settings-window",
+						msg = {
+							page_status = {
+								page = "hooks",
+								active = on > 0,
+								badge = if on > 0 then `{on} on` else nil,
+								tone = "muted",
+								generation = state.generation,
+							},
+						},
+					},
+				}
 			elseif not msg.ok then
 				state.error = msg.error or "Failed to load hooks"
 			end
