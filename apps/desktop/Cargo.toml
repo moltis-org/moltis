@@ -39,15 +39,16 @@ name = "ca_distrust"
 path = "../../crates/client/tests/ca_distrust.rs"
 
 [workspace.dependencies]
-anyhow               = "1"
-base64               = "0.22"
-futures              = "0.3"
-gethostname          = "1"
-image                = { default-features = false, features = ["jpeg"], version = "0.25" }
-keyring              = "3"
-moonframe-frames     = { git = "https://github.com/moonframehq/moonframe", rev = "97be218773cb35e0d574e526e3bb65a67ccb2b41" }
-sheprd-chat-protocol = { git = "https://github.com/sheprd-labs/sheprd", rev = "cd41b563a26bc71f5b88707a7a8c5a4714fe7536" }
-sheprd-mods          = { git = "https://github.com/sheprd-labs/sheprd", rev = "cd41b563a26bc71f5b88707a7a8c5a4714fe7536" }
+anyhow                = "1"
+base64                = "0.22"
+futures               = "0.3"
+gethostname           = "1"
+image                 = { default-features = false, features = ["jpeg"], version = "0.25" }
+keyring               = "3"
+moonframe-frames      = { git = "https://github.com/moonframehq/moonframe", rev = "97be218773cb35e0d574e526e3bb65a67ccb2b41" }
+sheprd-chat-protocol  = { git = "https://github.com/sheprd-labs/sheprd", rev = "cd41b563a26bc71f5b88707a7a8c5a4714fe7536" }
+sheprd-machine-screen = { git = "https://github.com/sheprd-labs/sheprd", rev = "76796a45822d8733fe8f9e75754484c061507c99" }
+sheprd-mods           = { git = "https://github.com/sheprd-labs/sheprd", rev = "cd41b563a26bc71f5b88707a7a8c5a4714fe7536" }
 # Moonframe: the native GPUI + Luau desktop framework. Pinned to a commit of
 # https://github.com/moonframehq/moonframe; to hack on both locally, add:
 #   [patch."https://github.com/moonframehq/moonframe"]
@@ -97,10 +98,10 @@ tracing              = { optional = true, workspace = true }
 uuid                 = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-image                = { optional = true, workspace = true }
-keyring              = { features = ["apple-native"], workspace = true }
-moonframe-frames     = { optional = true, workspace = true }
-sheprd-chat-protocol = { optional = true, workspace = true }
+image                 = { optional = true, workspace = true }
+keyring               = { features = ["apple-native"], workspace = true }
+moonframe-frames      = { optional = true, workspace = true }
+sheprd-machine-screen = { optional = true, workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { features = ["sync-secret-service"], workspace = true }
@@ -121,7 +122,7 @@ default = ["local-daemon", "mdns", "metrics", "ssh", "studio", "tracing"]
 local-daemon = [
   "dep:image",
   "dep:moonframe-frames",
-  "dep:sheprd-chat-protocol",
+  "dep:sheprd-machine-screen",
   "moltis-client/local",
   "moonframe/acp",
   "moonframe/alacritty",
