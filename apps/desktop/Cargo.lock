@@ -5230,7 +5230,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "sheprd-chat-protocol 0.1.0 (git+https://github.com/sheprd-labs/sheprd?rev=cd41b563a26bc71f5b88707a7a8c5a4714fe7536)",
+ "sheprd-machine-screen",
  "tempfile",
  "thiserror 2.0.21",
  "time",
@@ -8591,6 +8591,15 @@ dependencies = [
  "base64 0.23.1",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "sheprd-machine-screen"
+version = "0.1.0"
+source = "git+https://github.com/sheprd-labs/sheprd?rev=76796a45822d8733fe8f9e75754484c061507c99#76796a45822d8733fe8f9e75754484c061507c99"
+dependencies = [
+ "serde",
  "thiserror 2.0.21",
 ]
 

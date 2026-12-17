@@ -6,7 +6,7 @@ use {
     image::{ImageFormat, ImageReader, Limits, RgbaImage},
     moonframe_frames::{Format, Pattern, Writer},
     serde_json::Value,
-    sheprd_chat_protocol::screen,
+    sheprd_machine_screen as screen,
     std::io::Cursor,
 };
 
