@@ -698,6 +698,7 @@ fn watch_controls_send_only_bound_commands_and_keep_setup_local()
                                     ),
                                     ("generation", "lease-generation".into()),
                                     ("installerAttached", media.into()),
+                                    ("privateConsole", true.into()),
                                     ("setupOpen", private.into()),
                                 ]),
                             ),
@@ -731,6 +732,11 @@ fn watch_controls_send_only_bound_commands_and_keep_setup_local()
     for (local, media) in [(false, true), (true, false), (true, true)] {
         show(&mut ws, true, local, true, media, false);
         command(&ws, "Return control", "return")?;
+        if local && !media {
+            command(&ws, "Open private console", "console")?;
+        } else {
+            assert!(click(&ws, "Open private console").is_err());
+        }
         if local && media {
             command(&ws, "Open setup console", "setup")?;
         } else {
@@ -739,7 +745,7 @@ fn watch_controls_send_only_bound_commands_and_keep_setup_local()
     }
     show(&mut ws, true, true, true, true, true);
     let tree = ws.view_tree("chat", &|_| true, &|_, _| None)?;
-    assert!(tree.lines().contains("Setup is private"));
+    assert!(tree.lines().contains("The console is private"));
     assert!(!tree.nodes.iter().any(|node| node.role == "image"));
     assert!(click(&ws, "Return control").is_err());
     assert!(click(&ws, "Open setup console").is_err());
@@ -1026,6 +1032,32 @@ fn watch_target() -> Data {
             ]),
         ),
     ])
+}
+
+#[test]
+fn watch_video_replaces_the_still_and_disappears_during_private_control()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut ws = desktop()?;
+    for private in [false, true] {
+        let mut model = watch_target();
+        let Data::Map(root) = &mut model else {
+            return Err("missing model".into());
+        };
+        let Some(Data::Map(guest)) = root.get_mut("guest") else {
+            return Err("missing guest".into());
+        };
+        guest.insert("video".into(), "vm-synthetic".into());
+        guest.insert("frame".into(), "/unused.png".into());
+        let Some(Data::Map(status)) = guest.get_mut("status") else {
+            return Err("missing status".into());
+        };
+        status.insert("setupOpen".into(), private.into());
+        ws.set_host("moltis", model);
+        let tree = ws.view_tree("chat", &|_| true, &|_, _| None)?;
+        assert_eq!(tree.nodes.iter().any(|node| node.role == "video"), !private);
+        assert!(!tree.nodes.iter().any(|node| node.role == "image"));
+    }
+    Ok(())
 }
 
 fn guest_edit(ws: &Workspace, text: &str) -> Result<Data, String> {

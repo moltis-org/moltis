@@ -15,6 +15,8 @@ mod guest;
 mod guest_media;
 mod guest_policy;
 mod guest_turn;
+#[cfg(all(target_os = "macos", feature = "local-daemon"))]
+mod guest_video;
 mod http;
 mod onboarding;
 pub mod state;

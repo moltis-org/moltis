@@ -70,6 +70,7 @@ fn session_dir(data: &Path, session: &str) -> Result<PathBuf> {
 
 #[cfg(all(target_os = "macos", feature = "local-daemon"))]
 pub async fn setup(
+    action: super::guest_policy::Action,
     session: &str,
     generation: &str,
     current: impl FnOnce() -> bool + Send + 'static,
@@ -81,7 +82,7 @@ pub async fn setup(
     let helper = std::env::current_exe()?.with_file_name("moltis-virtual-mac");
     let dir = session_dir(&moltis_config::data_dir(), session)?;
     let request = serde_json::to_vec(
-        &serde_json::json!({"session":session,"action":"setup","generation":generation}),
+        &serde_json::json!({"session":session,"action":action,"generation":generation}),
     )?;
     tokio::task::spawn_blocking(move || {
         let verified = Command::new("/usr/bin/codesign")
@@ -109,15 +110,20 @@ pub async fn setup(
             .write_all(&request);
         let exit = child.wait()?;
         sent?;
-        ensure!(exit.success(), "Guest setup refused");
+        ensure!(exit.success(), "Private guest console refused");
         Ok(())
     })
     .await?
 }
 
 #[cfg(not(all(target_os = "macos", feature = "local-daemon")))]
-pub async fn setup(_: &str, _: &str, _: impl FnOnce() -> bool + Send + 'static) -> Result<()> {
-    anyhow::bail!("Setup requires the local Mac")
+pub async fn setup(
+    _: super::guest_policy::Action,
+    _: &str,
+    _: &str,
+    _: impl FnOnce() -> bool + Send + 'static,
+) -> Result<()> {
+    anyhow::bail!("The private guest console requires the local Mac")
 }
 
 #[cfg(all(test, unix))]

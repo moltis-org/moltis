@@ -1,5 +1,5 @@
 import XCTest
-@testable import VirtualMac
+@testable import MachineHost
 
 final class ToolBindingTests: XCTestCase {
     func testQueuedInputsAndObservationsExpire() throws {

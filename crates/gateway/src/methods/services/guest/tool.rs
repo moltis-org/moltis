@@ -32,7 +32,7 @@ struct Turn {
     message: String,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) struct Binding {
     #[serde(rename = "supervisorID")]
     supervisor_id: Uuid,
@@ -69,6 +69,14 @@ enum Owner {
 }
 
 impl Binding {
+    fn check_delivery(&self, status: Value) -> Result<()> {
+        ensure!(
+            *self == Self::capture(status, self.generation)?,
+            "Guest changed during capture"
+        );
+        Ok(())
+    }
+
     fn capture(status: Value, expected: Uuid) -> Result<Self> {
         let Running {
             phase: Phase::Running,
@@ -239,6 +247,18 @@ impl VirtualMac {
             binding: Some(self.binding),
         };
         let reply = rpc(&self.helper, &self.dir, &request).await?;
+        if matches!(input, Input::Screenshot | Input::Hello) {
+            // Control can change while a large reply is still on its way.
+            let status = rpc(&self.helper, &self.dir, &Request {
+                action: Action::Status,
+                input: None,
+                binding: None,
+                ..request
+            })
+            .await?;
+            self.binding.check_delivery(status)?;
+            self.authorize().await?;
+        }
         result(&input, reply)
     }
 }
@@ -369,6 +389,10 @@ mod tests {
         assert_eq!(wire["input"]["op"], "click");
         for field in ["generation", "supervisorID", "bootID", "leaseID"] {
             assert_eq!(wire["binding"][field], live[field]);
+            binding.check_delivery(live.clone())?;
+            let mut replaced = live.clone();
+            replaced[field] = json!(Uuid::new_v4());
+            assert!(binding.check_delivery(replaced).is_err());
             let mut missing = live.clone();
             missing[field] = Value::Null;
             assert!(Binding::capture(missing, generation).is_err());

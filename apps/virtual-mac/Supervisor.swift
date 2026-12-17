@@ -14,6 +14,8 @@ private struct Status: Encodable {
     let phase: Phase
     let installed: Bool
     let installerAttached: Bool
+    let privateConsole = true
+    let watchFrames = true
     let setupOpen: Bool
     let inputUncertain: Bool
     let installationProgress: Double?
@@ -43,13 +45,16 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
     private var console: SetupConsole?
     private var installerAttached = false
 
-    init(root: URL, resources: Resources, restoreImage: URL?, id: UUID?) throws {
+    private let host: MachineHost
+
+    init(root: URL, host: MachineHost, id: UUID?) throws {
+        self.host = host
         self.id = id
-        session = try GuestSession(root: root, memory: resources.memory)
+        session = try GuestSession(root: root, host: host)
         guest = GuestBundle(folder: root.appendingPathComponent("guest"))
         staging = GuestBundle(folder: root.appendingPathComponent("guest.installing"))
-        self.resources = resources
-        self.restoreImage = restoreImage
+        self.resources = host.resources
+        self.restoreImage = host.restore
     }
 
     private var installed: Bool { FileManager.default.fileExists(atPath: guest.folder.path) }
@@ -68,15 +73,19 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
             return
         }
         guard let request = decoded,
-              ["agentInput", "humanInput", "observe", "agentTool"].contains(action) else {
+              ["agentInput", "humanInput", "observe", "preview", "agentTool"].contains(action) else {
             reply(handle(action, request: decoded))
             return
         }
         do {
             guard phase == .running, let vm,
                   let device = vm.socketDevices.first as? VZVirtioSocketDevice,
-                  let input = request.input else { throw HelperError("Session guest unavailable") }
-            try session.control.requireRemoteAccess(action: request.action, operation: input.op)
+                  let input = action == "preview" ? GuestInput.preview : request.input else { throw HelperError("Session guest unavailable") }
+            if action == "preview" {
+                try session.control.requirePreview(request)
+            } else {
+                try session.control.requireRemoteAccess(action: request.action, operation: input.op)
+            }
             // The guest emits Unicode key events individually. Bound each batch so
             // typing can finish within the acknowledgement deadline.
             if input.op == .type, let text = input.text, text.count > 512 {
@@ -87,7 +96,7 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
                       ToolBinding(supervisorID: id, bootID: bootID, leaseID: leaseID, generation: session.generation)
                         .permits(request, owner: session.owner, uncertain: session.control.inputUncertain)
                 else { throw HelperError("Guest tool authorization expired") }
-            } else if request.action != "observe" {
+            } else if request.action != "observe" && request.action != "preview" {
                 let required: ControlOwner = request.action == "humanInput" ? .human : .agent
                 guard session.owner == required, request.generation == session.generation,
                       input.op.changesGuest else { throw HelperError("Guest input ownership changed") }
@@ -154,7 +163,7 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
                 try session.reserve()
                 let machine: VZVirtualMachine
                 do {
-                    let media = try InstallerMedia.device()
+                    let media = try host.media()
                     machine = try guest.machine(resources: resources, installer: media)
                     installerAttached = media != nil
                 } catch { session.release(); throw error }
@@ -172,19 +181,18 @@ final class Supervisor: NSObject, VZVirtualMachineDelegate {
                     case .failure(let error): self.fail(error)
                     }
                 }
-            case "setup":
+            case "setup", "console":
                 // Only a local helper client can request a window. There is no
                 // remote gateway method that can surface UI on the host.
-                guard phase == .running, let vm, installerAttached else {
-                    throw HelperError("Boot a virtual Mac with Moltis Guest Agent media first")
-                }
-                try session.control.openSetup(expected: request?.generation)
+                guard phase == .running, let vm else { throw HelperError("Guest is not running") }
+                let purpose: ConsolePurpose = action == "setup" ? .setup : .control
+                try session.control.openConsole(purpose, media: installerAttached, expected: request?.generation)
                 let window = SetupConsole { [weak self] in
                     self?.console = nil
-                    self?.session.control.closeSetup()
+                    self?.session.control.closeConsole()
                 }
                 console = window
-                window.show(machine: vm)
+                window.show(machine: vm, purpose: purpose, setupGuide: host.setupGuide)
             case "takeControl", "returnControl":
                 guard phase == .running else { throw HelperError("Guest is not running") }
                 try session.transfer(to: request?.action == "takeControl" ? .human : .agent, expected: request?.generation)

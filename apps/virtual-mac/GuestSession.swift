@@ -6,7 +6,7 @@ enum ControlOwner: String, Codable { case agent, human }
 extension GuestInput.Operation {
     var changesGuest: Bool {
         switch self {
-        case .hello, .screenshot: return false
+        case .hello, .screenshot, .frame: return false
         case .click, .key, .type: return true
         }
     }
@@ -51,19 +51,12 @@ final class GuestSession {
     var owner: ControlOwner { control.owner }
     var generation: UUID { control.generation }
 
-    init(root: URL, memory: UInt64) throws {
-        let env = ProcessInfo.processInfo.environment
-        managed = env["MOLTIS_GUEST_SESSION"] != nil
-        id = env["MOLTIS_GUEST_SESSION"] ?? root.path
+    init(root: URL, host: MachineHost) throws {
+        managed = host.session != nil
+        id = host.session ?? root.path
         self.root = root
-        self.memory = memory
-        let defaultData = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".moltis")
-        let data = env["MOLTIS_GUEST_DATA_DIR"].map { URL(fileURLWithPath: $0) } ?? defaultData
-        let headroom = UInt64(env["MOLTIS_GUEST_HEADROOM_MIB"] ?? "2048")
-        guard let headroom, headroom > 0, headroom <= UInt64.max >> 20 else {
-            throw HelperError("Invalid host memory headroom")
-        }
-        store = try GuestLeaseStore(directory: data.appendingPathComponent("guest-capacity"), headroomBytes: headroom << 20)
+        memory = host.resources.memory
+        store = try GuestLeaseStore(directory: host.ledger, headroomBytes: host.headroom)
     }
 
     func reserve(installing media: ValidatedRestore? = nil) throws {
@@ -123,31 +116,47 @@ struct GuestControl {
         }
     }
 
-    mutating func openSetup(expected: UUID?) throws {
+    mutating func openConsole(_ purpose: ConsolePurpose, media: Bool, expected: UUID?) throws {
+        if purpose == .setup && !media {
+            throw HelperError("Boot a virtual Mac with guest agent media first")
+        }
         try requireAcknowledgedInput()
         guard !setupOpen, owner == .human, expected == generation else {
-            throw HelperError("Take control before opening local guest setup")
+            throw HelperError("Take control before opening the private console")
         }
         setupOpen = true
         generation = UUID()
     }
 
-    mutating func closeSetup() {
+    mutating func closeConsole() {
         guard setupOpen else { return }
         setupOpen = false
         generation = UUID()
     }
 
+    func requirePreview(_ request: SessionCommand) throws {
+        guard request.generation == generation, request.input == nil, request.binding == nil else {
+            throw HelperError("Stale or invalid preview request")
+        }
+        try requireRemoteAccess(action: request.action, operation: .frame)
+    }
+
     func requireRemoteAccess(action: String, operation: GuestInput.Operation) throws {
+        if operation == .frame || action == "preview" {
+            guard operation == .frame && action == "preview" && !setupOpen else {
+                throw HelperError("Invalid preview")
+            }
+            return
+        }
         if action != "observe" { try requireAcknowledgedInput() }
         guard !setupOpen || (action == "observe" && operation == .hello) else {
-            throw HelperError("Local guest setup is private")
+            throw HelperError("Local guest console is private")
         }
     }
 
     mutating func transfer(to next: ControlOwner, expected: UUID?) throws {
         try requireAcknowledgedInput()
-        guard !setupOpen else { throw HelperError("Close local guest setup before transferring control") }
+        guard !setupOpen else { throw HelperError("Close the private console before transferring control") }
         guard expected == generation else { throw HelperError("Stale guest control generation") }
         if owner != next {
             owner = next

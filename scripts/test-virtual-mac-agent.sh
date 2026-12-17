@@ -29,6 +29,6 @@ mkdir -p "$work/Contents/MacOS" "$work/Contents/Resources"
 cp "$1" "$work/Contents/Resources/MoltisGuestAgent.img"
 probe="$work/Contents/MacOS/test"
 xcrun swiftc -swift-version 6 -target arm64-apple-macos14.0 -parse-as-library \
-    "$root/apps/virtual-mac/"{GuestInput,InstallerMedia}.swift "$agent"/{Actions,Transport,Tests}.swift -o "$probe"
+    "$root/apps/virtual-mac/"{GuestInput,CLI/InstallerMedia}.swift "$agent"/{Actions,Transport,Tests}.swift -o "$probe"
 codesign --force --sign - --entitlements "$root/apps/virtual-mac/helper.entitlements" "$probe"
 "$probe"

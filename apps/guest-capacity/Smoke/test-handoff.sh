@@ -17,13 +17,12 @@ fi
 xcrun swiftc -j 1 -target arm64-apple-macos14 -emit-library -static -emit-module \
     -emit-module-path "$out/GuestCapacity.swiftmodule" -module-name GuestCapacity \
     "$here"/../Sources/GuestCapacity/*.swift -o "$out/libGuestCapacity.a"
-xcrun swiftc -j 1 -target arm64-apple-macos14 -parse-as-library -I "$out" -L "$out" -lGuestCapacity \
+xcrun swiftc -j 1 -target arm64-apple-macos14 -parse-as-library -package-name VirtualMac -I "$out" -L "$out" -lGuestCapacity \
     "$here/SessionHandoff.swift" "$supervisor/GuestSession.swift" "$supervisor/ControlSocket.swift" \
     "$supervisor/GuestInput.swift" "$supervisor/GuestOperation.swift" \
-    "$supervisor/Prerequisites.swift" "$supervisor/Guest.swift" -o "$out/handoff"
+    "$supervisor/Prerequisites.swift" "$supervisor/Guest.swift" "$supervisor"/{MachineHost,Supervisor,GuestAgent,SetupConsole}.swift -o "$out/handoff"
 if [[ $# -eq 1 ]]; then
     exit 0
 fi
 codesign --force --sign - --options runtime --entitlements "$2/entitlements.plist" "$out/handoff"
-MOLTIS_GUEST_SESSION=linux-offline MOLTIS_GUEST_DATA_DIR="$out" MOLTIS_GUEST_HEADROOM_MIB=16384 \
-    "$out/handoff" "$out" "$1"
+"$out/handoff" "$out" "$1"

@@ -2,6 +2,23 @@
 
 On Apple silicon, `moltis-virtual-mac` owns one Virtualization.framework machine. Desktop and daemon clients can exit independently. The guest and IPC endpoint live for the lifetime of the supervisor process. This executable is the local backend for the desktop integration under development.
 
+## Embedding the host
+
+The Swift package exports `MachineHost`. Link it into a dedicated, signed
+macOS helper. The executable in `CLI/` is the Moltis adapter. It owns
+`MOLTIS_*` values, restore media discovery, guest installer location, and
+the setup instructions. The host library accepts an explicit resource
+profile, private directory, session, capacity ledger and network policy.
+Moltis uses `.nat`. A host that selects `.none` gets no virtual network
+device during installation or boot. There is no guest or model switch for
+changing that policy.
+
+Call `preflight` or `serve` on the main thread. Use a short-lived client
+process for `request` or `setup`. These entry points enter the checked
+guest directory to support long socket paths. They change the process
+working directory and must stay out of the desktop and gateway processes.
+The wrapper sets a private umask and ignores SIGPIPE before handling IPC.
+
 ## Build and exercise the helper
 
 ```sh
@@ -59,6 +76,7 @@ An authenticated operator with admin scope selects a session with `sessions.swit
 - `guest.status`, `guest.install`, `guest.cancelInstall`, `guest.boot`, `guest.shutdown`, and `guest.poweroff` return lifecycle state. A refusal can include `requestError` and `waitReason`.
 - `guest.takeControl` and `guest.returnControl` also take the current `generation` UUID and return the new owner and generation.
 - `guest.observe` takes `{"expectedSession":"work","input":{"op":"hello"}}` or `{"expectedSession":"work","input":{"op":"screenshot"}}`. The guest-side v1 agent listens on virtio port 7470. It needs guest Accessibility permission for input and Screen Recording permission for screenshots.
+- `guest.preview` accepts only `expectedSession` and the current `generation` on the admin WebSocket. The local desktop uses it when the supervisor advertises `watchFrames` and guest v1 hello advertises `preview`. The helper creates a read-only `frame` request, bounded to 960 pixels on the longest edge at quality 70. The reply carries full display dimensions, a hash and a scaled JPEG. Watch validates the encoded size and JPEG dimensions before decoding, then confirms the same owner and generation before publishing. No preview enters the model tool schema. An unsupported peer keeps PNG observation. Refusal or corrupt data stops the refresh loop.
 - `guest.humanInput` and `guest.agentInput` accept the owner's current generation and an `input` object with a `click`, `key`, or `type` operation. Send text in batches of up to 512 characters. Example payload: `{"expectedSession":"work","generation":"<uuid>","input":{"op":"type","text":"hello"}}`. The host sends only to the selected VM's virtio socket. An unreachable guest agent returns an error.
 
 ### One guest-only chat turn
@@ -72,6 +90,12 @@ The private helper command `agentTool` checks the original supervisor, boot, lea
 Run `swift test --package-path apps/virtual-mac --jobs 2 --filter ToolBindingTests` and `cargo test --locked -p moltis-gateway --lib --jobs 2 methods::services::guest` without starting a VM.
 
 ## First login and guest-only permissions
+
+The helper advertises `privateConsole=true`. A local client can send the
+session-bound `console` command with the current human generation even
+without media. The `setup` command still requires installer media. Both
+use `setupOpen` for privacy and rotate the generation on open and close.
+Neither has a gateway method.
 
 An Apple restore stops at Setup Assistant. The local setup view works before the guest has an account, a browser, or an agent. It uses the VM's virtual display and input devices. The supervisor does not open a window on install, boot, reconnect or a remote control transfer.
 
@@ -122,6 +146,12 @@ With one macOS slot and sufficient memory reserved, use a shut-down Sheprd base 
 ```sh
 python3 apps/virtual-mac/test_boot.py "$helper" "$base_image_dir"
 ```
+
+For a clean disposable base with the current restricted agent and both guest
+permissions, append `--require-preview`. The smoke checks preview dimensions
+and JPEG framing without writing images to disk, takes and returns control,
+and verifies that both earlier generations are refused. It exercises the
+signed supervisor directly. Test the gateway and Watch separately.
 
 For a disposable base with the v1 guest agent installed and Accessibility already granted inside the VM, append `--require-agent`. This waits up to 90 seconds for the guest agent and sends Escape from each owner through the guest socket. The default smoke covers lifecycle, exclusive lease retention, takeover and stale generation rejection.
 

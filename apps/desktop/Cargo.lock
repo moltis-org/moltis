@@ -5044,6 +5044,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "metal"
+version = "0.33.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c7047791b5bc903b8cd963014b355f71dc9864a9a0b727057676c1dcae5cbc15"
+dependencies = [
+ "bitflags 2.13.2",
+ "block",
+ "core-graphics-types 0.2.0",
+ "foreign-types",
+ "log",
+ "objc",
+ "paste",
+]
+
+[[package]]
 name = "metrics"
 version = "0.24.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5199,6 +5214,7 @@ dependencies = [
  "base64 0.22.1",
  "futures",
  "gethostname",
+ "image",
  "keyring",
  "moltis-client",
  "moltis-config",
@@ -5206,6 +5222,7 @@ dependencies = [
  "moltis-desktop-cloud",
  "moltis-protocol",
  "moonframe",
+ "moonframe-frames",
  "rcgen",
  "reqwest",
  "rustls",
@@ -5213,6 +5230,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sheprd-chat-protocol 0.1.0 (git+https://github.com/sheprd-labs/sheprd?rev=cd41b563a26bc71f5b88707a7a8c5a4714fe7536)",
  "tempfile",
  "thiserror 2.0.21",
  "time",
@@ -5287,6 +5305,7 @@ dependencies = [
  "anstream",
  "anstyle",
  "block2 0.6.2",
+ "core-graphics-types 0.2.0",
  "futures",
  "gpui-kit",
  "gpui-pre",
@@ -5295,12 +5314,14 @@ dependencies = [
  "image",
  "imagesize 0.15.0",
  "markdown",
+ "metal",
  "moonframe-acp",
  "moonframe-chat",
  "moonframe-core",
  "moonframe-diagram",
  "moonframe-diagrams",
  "moonframe-docs",
+ "moonframe-frames",
  "moonframe-history",
  "moonframe-mux",
  "moonframe-packages",
@@ -5417,6 +5438,14 @@ dependencies = [
  "moonframe-core",
  "moonframe-providers",
  "rustix",
+]
+
+[[package]]
+name = "moonframe-frames"
+version = "1.10.0"
+source = "git+https://github.com/moonframehq/moonframe?rev=97be218773cb35e0d574e526e3bb65a67ccb2b41#97be218773cb35e0d574e526e3bb65a67ccb2b41"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

@@ -347,7 +347,11 @@ Security** or sign out from the **Servers** page.
 
 With an admin connection to a gateway that supports session-bound guest
 controls, select a chat and choose **Watch**. The panel checks the selected
-session's guest and refreshes its screen every few seconds while running.
+session's guest. On the local All-in-One Mac, compatible guest agents and
+helpers provide a scaled preview in memory. Watch requests the next
+frame a quarter second after each completed refresh. Remote connections
+and older guests keep the slower PNG view. Neither view sends a continuous
+feed to the model.
 Screen capture requires the guest agent and Screen Recording permission
 inside the virtual Mac. **Refresh** checks again after a failure. **Close
 Watch** stops observation without changing who has control.
@@ -378,7 +382,14 @@ agent resume. These buttons transfer ownership. They do not send host
 keystrokes or pointer events. Changing chats or servers, or reconnecting,
 closes the panel. Open Watch again for the new connection.
 
-On the local Mac, when you have control and the guest booted with the
+On a local Mac with a current helper, choose **Take control** and then
+**Open private console** to interact directly with a running guest. This
+works without the guest agent or installer. Watch hides the display while
+the console is open. Close the window to resume Watch. You still have
+control until you choose **Return control**. Authorize a new turn to let
+the model act again. Remote connections cannot open a local window.
+
+When you have local control and the guest booted with the
 diagnostic installer attached, **Open setup console** opens a separate
 private window. Complete setup and grant permissions inside the guest.
 While that window is open, Watch hides the screen and handback is blocked.
@@ -621,7 +632,7 @@ For a new Mac, plan for 32 GiB of additional guest storage and 10 GiB of tempora
 
 If `guest.status` reports `waitReason=helperUnavailable`, check that the running gateway and its signed helper belong to the same current desktop bundle. For `diskCapacityUnknown`, check storage access on the host. If `inputUncertain=true`, a previous input may have reached the guest. Keep watching, stop the guest and restart it before attempting another turn or control transfer. Never replay the input automatically.
 
-On Apple silicon, the gateway can start a separately signed virtual Mac helper for the current session. Every gateway `guest.*` request requires `expectedSession` matching the selected key. A reconnecting client selects the same session and calls `guest.status` to recover its boot ID, lease and input owner. Taking control rotates the input generation. Returning control keeps the guest running with the same apps and tabs. Browser and native-app input require an available agent inside the guest. [Helper build and RPC reference](https://github.com/moltis-org/moltis/tree/main/apps/virtual-mac)
+On Apple silicon, the gateway can start a separately signed virtual Mac helper for the current session. Every gateway `guest.*` request requires `expectedSession` matching the selected key. A reconnecting client selects the same session and calls `guest.status` to recover its boot ID, lease and input owner. Taking control rotates the input generation. Returning control keeps the guest running with the same apps and tabs. Model input requires an agent inside the guest. The local private console uses the virtual keyboard and pointer directly. On supported hosts, Watch calls `guest.preview` with the selected `expectedSession` and current `generation` for each scaled frame. Closing Watch stops those calls. [Helper build and RPC reference](https://github.com/moltis-org/moltis/tree/main/apps/virtual-mac)
 
 After guest setup, an administrator can authorize one native chat turn on the active WebSocket with `guest.send`. Send `{"expectedSession":"work","generation":"<current UUID>","message":"Open Preview inside this Mac"}` using the generation from `guest.status`. The agent needs both guest permissions and control of the running Mac. Keep the private session selected. This turn exposes only the policy-filtered `virtual_mac` tool. Choose a vision-capable model to receive guest screenshots and keep sensitive content out of the guest. Text-only models receive a notice to stop.
 
