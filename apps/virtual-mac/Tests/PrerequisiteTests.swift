@@ -1,8 +1,17 @@
 import GuestCapacity
 import XCTest
-@testable import VirtualMac
+import Virtualization
+@testable import MachineHost
 
 final class PrerequisiteTests: XCTestCase {
+    func testOfflineHostOmitsNetworkDevices() throws {
+        let id = Data("synthetic".utf8)
+        XCTAssertTrue(try GuestBundle.devices(for: .none, identity: id).isEmpty)
+        let devices = try GuestBundle.devices(for: .nat, identity: id)
+        XCTAssertEqual(devices.count, 1)
+        XCTAssertTrue(devices.first?.attachment is VZNATNetworkDeviceAttachment)
+    }
+
     func testBootRechecksAReservationMadeAfterPreflight() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)

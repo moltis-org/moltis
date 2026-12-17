@@ -6,6 +6,7 @@ struct Resources {
     let cpus: Int
     let memory: UInt64
     let disk: UInt64
+    let network: MachineHost.Network
 }
 
 struct GuestBundle {
@@ -51,6 +52,13 @@ struct GuestBundle {
         config.keyboards = [VZUSBKeyboardConfiguration()]
         config.pointingDevices = [VZUSBScreenCoordinatePointingDeviceConfiguration()]
         config.socketDevices = [VZVirtioSocketDeviceConfiguration()]
+        config.networkDevices = try Self.devices(for: resources.network, identity: identity)
+        try config.validate()
+        return VZVirtualMachine(configuration: config)
+    }
+
+    static func devices(for policy: MachineHost.Network, identity: Data) throws -> [VZNetworkDeviceConfiguration] {
+        guard policy == .nat else { return [] }
         let network = VZVirtioNetworkDeviceConfiguration()
         network.attachment = VZNATNetworkDeviceAttachment()
         var mac = Array(SHA256.hash(data: identity).prefix(6))
@@ -59,8 +67,6 @@ struct GuestBundle {
             throw HelperError("Invalid guest MAC address")
         }
         network.macAddress = address
-        config.networkDevices = [network]
-        try config.validate()
-        return VZVirtualMachine(configuration: config)
+        return [network]
     }
 }

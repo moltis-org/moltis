@@ -46,6 +46,7 @@ pub(super) enum Action {
     Take,
     Return,
     Setup,
+    Console,
     Install,
     Start,
     Stop,
@@ -94,6 +95,10 @@ pub(super) struct Status {
     pub(super) boot_id: Option<String>,
     #[serde(default)]
     pub(super) installer_attached: bool,
+    #[serde(default)]
+    private_console: bool,
+    #[serde(default, skip_serializing)]
+    pub(super) watch_frames: bool,
     #[serde(default, skip_serializing)]
     input_uncertain: bool,
     pub(super) setup_open: Option<bool>,
@@ -152,6 +157,12 @@ impl Status {
                 Action::Send | Action::CheckPermissions => self.agent_turn(),
                 Action::Take => self.owner == Some(Owner::Agent),
                 Action::Return => self.owner == Some(Owner::Human),
+                Action::Console => {
+                    local
+                        && self.private_console
+                        && self.setup_open == Some(false)
+                        && self.owner == Some(Owner::Human)
+                },
                 Action::Setup => {
                     local && self.installer_attached && self.owner == Some(Owner::Human)
                 },
@@ -274,6 +285,8 @@ impl Status {
             && self.input_uncertain == other.input_uncertain
             && self.setup_open == other.setup_open
             && self.installer_attached == other.installer_attached
+            && self.private_console == other.private_console
+            && self.watch_frames == other.watch_frames
     }
 
     pub(super) fn refused(&self) -> bool {
@@ -674,6 +687,12 @@ mod tests {
         assert!(!status.permits(Action::Setup, Some("g"), true));
         status.owner = Some(Owner::Human);
         assert!(!status.permits(Action::Setup, Some("g"), true));
+        status.setup_open = Some(false);
+        assert!(!status.permits(Action::Console, Some("g"), true));
+        status.private_console = true;
+        assert!(status.permits(Action::Console, Some("g"), true));
+        assert!(!status.permits(Action::Console, Some("old"), true));
+        assert!(!status.permits(Action::Console, Some("g"), false));
         status.installer_attached = true;
         assert!(!status.permits(Action::Setup, Some("g"), false));
         assert!(!status.permits(Action::Setup, Some("old"), true));
@@ -709,9 +728,10 @@ mod tests {
             ("agent", Action::Take),
             ("human", Action::Return),
             ("human", Action::Setup),
+            ("human", Action::Console),
         ] {
             let mut wire = json!({"phase":"running","installed":true,"owner":owner,"bootID":"b",
-                "generation":"g","installerAttached":true,"setupOpen":false});
+                "generation":"g","installerAttached":true,"privateConsole":true,"setupOpen":false});
             let legacy: Status = serde_json::from_value(wire.clone())?;
             assert!(legacy.permits(action, Some("g"), true));
             wire["inputUncertain"] = json!(true);

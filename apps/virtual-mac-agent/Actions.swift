@@ -1,4 +1,5 @@
 import ApplicationServices
+import CryptoKit
 import Foundation
 import ImageIO
 import ScreenCaptureKit
@@ -14,6 +15,10 @@ struct Reply: Encodable {
     var accessibility: Bool?
     var screen_recording: Bool?
     var png: Data?
+    var jpeg: Data?
+    var hash: String?
+    var preview: Bool?
+    var profile: String?
 }
 
 struct Display {
@@ -29,20 +34,39 @@ struct Display {
         scale = Double(mode.pixelWidth) / Double(mode.width)
     }
 
-    func screenshot() async throws -> Data {
+    static func previewSize(width: Int, height: Int, edge: Int) throws -> (Int, Int) {
+        guard (1...16384).contains(width), (1...16384).contains(height) else { throw AgentError.invalid }
+        let longest = max(width, height)
+        let size = min(longest, min(960, max(160, edge)))
+        return (max(1, width * size / longest), max(1, height * size / longest))
+    }
+
+    func capture(preview: GuestInput? = nil) async throws -> Data {
         guard CGPreflightScreenCaptureAccess() else { throw AgentError.screen_recording }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let screen = content.displays.first(where: { $0.displayID == id }) else { throw AgentError.failed }
         let filter = SCContentFilter(display: screen, excludingWindows: [])
         let config = SCStreamConfiguration()
-        config.width = width
-        config.height = height
+        if let preview {
+            let size = try Self.previewSize(width: width, height: height, edge: preview.width ?? 960)
+            config.width = size.0
+            config.height = size.1
+            config.scalesToFit = true
+        } else {
+            config.width = width
+            config.height = height
+        }
         config.showsCursor = true
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         let data = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil)
+        let type = preview == nil ? UTType.png : UTType.jpeg
+        guard let destination = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil)
         else { throw AgentError.failed }
-        CGImageDestinationAddImage(destination, image, nil)
+        var options: [CFString: Any] = [:]
+        if let preview {
+            options[kCGImageDestinationLossyCompressionQuality] = Double(min(95, max(20, preview.quality ?? 70))) / 100
+        }
+        CGImageDestinationAddImage(destination, image, options as CFDictionary)
         guard CGImageDestinationFinalize(destination) else { throw AgentError.failed }
         return data as Data
     }
@@ -131,6 +155,8 @@ func perform(_ input: GuestInput) async throws -> Data {
     switch input.op {
     case .hello:
         result.version = 1
+        result.preview = true
+        result.profile = "restricted"
         result.width = screen.width
         result.height = screen.height
         result.scale = screen.scale
@@ -139,7 +165,14 @@ func perform(_ input: GuestInput) async throws -> Data {
     case .screenshot:
         result.width = screen.width
         result.height = screen.height
-        result.png = try await screen.screenshot()
+        result.png = try await screen.capture()
+    case .frame:
+        let jpeg = try await screen.capture(preview: input)
+        guard jpeg.count <= 4 << 20 else { throw AgentError.failed }
+        result.width = screen.width
+        result.height = screen.height
+        result.jpeg = jpeg
+        result.hash = Data(SHA256.hash(data: jpeg)).base64EncodedString()
     default:
         try Gesture(input, width: screen.width, height: screen.height, scale: screen.scale).post()
     }

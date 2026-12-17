@@ -11,7 +11,11 @@ struct SessionHandoff {
         let args = CommandLine.arguments
         guard args.count == 3 else { throw HelperError("Supply the test data directory and Linux bundle") }
         let root = URL(fileURLWithPath: args[1])
-        let session = try GuestSession(root: root, memory: 2 << 30)
+        let host = try MachineHost(directory: root.path, session: "linux-offline",
+            ledger: root.appendingPathComponent("guest-capacity"), headroom: 16 << 30,
+            cpus: 2, memory: 2 << 30, disk: 64 << 30, network: .none,
+            restore: nil, media: { nil }, setupGuide: "")
+        let session = try GuestSession(root: root, host: host)
         guard session.managed, session.id == "linux-offline" else { throw HelperError("Unexpected session binding") }
         let store = try GuestLeaseStore(directory: root.appendingPathComponent("guest-capacity"),
                                         headroomBytes: 16 << 30)

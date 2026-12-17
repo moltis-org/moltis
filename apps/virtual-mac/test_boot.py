@@ -1,6 +1,7 @@
 """Run with HELPER and a shut-down Sheprd macOS base image after reserving a host slot."""
 
 import argparse
+import base64
 from contextlib import ExitStack, contextmanager
 import ctypes
 import fcntl
@@ -52,10 +53,13 @@ if __name__ == "__main__":
     parser.add_argument("helper", type=Path)
     parser.add_argument("base", type=Path)
     parser.add_argument("--require-agent", action="store_true", help="wait for the agent and test guest input")
+    parser.add_argument("--require-preview", action="store_true", help="require guest agent and private Watch previews")
     parser.add_argument("--browser-proof", type=Path, metavar="NEW_DIRECTORY",
                         help="exercise Safari, takeover and Preview, saving guest screenshots")
     parser.add_argument("--fixture-host", default="192.168.64.1", help="host IPv4 address on the VM NAT bridge")
     args = parser.parse_args()
+    if args.require_preview:
+        args.require_agent = True
     if args.browser_proof:
         from Smoke.browser import browser_proof
 
@@ -130,6 +134,14 @@ try VZMacMachineIdentifier().dataRepresentation.write(to: URL(fileURLWithPath: C
                     break
                 time.sleep(1)
             print("Guest agent probe:", probe, flush=True)
+            if args.require_preview:
+                assert probe.get("preview") and probe.get("screen_recording")
+                assert running.get("watchFrames") and running.get("privateConsole")
+                frame = status("preview", generation=running["generation"])
+                assert frame["ok"] and (frame["width"], frame["height"]) == (probe["width"], probe["height"])
+                jpeg = base64.b64decode(frame["jpeg"], validate=True)
+                assert 4 <= len(jpeg) <= 4 << 20 and jpeg.startswith(b"\xff\xd8") and jpeg.endswith(b"\xff\xd9")
+                del jpeg, frame
             human = status("takeControl", generation=running["generation"])
             assert human["owner"] == "human"
             assert human["generation"] != running["generation"]
@@ -143,6 +155,10 @@ try VZMacMachineIdentifier().dataRepresentation.write(to: URL(fileURLWithPath: C
             assert resumed["owner"] == "agent" and resumed["leaseID"] == running["leaseID"]
             assert status("humanInput", generation=human["generation"], input=key, check=False)["requestError"]
             assert resumed["bootID"] == running["bootID"]
+            if args.require_preview:
+                for old in (running, human):
+                    assert status("preview", generation=old["generation"], check=False)["requestError"]
+                assert status("preview", generation=resumed["generation"])["ok"]
             if args.require_agent:
                 assert status("agentInput", generation=resumed["generation"], input=press)["ok"]
             print("Fresh client reattached; tested exclusive lease and takeover", running, flush=True)

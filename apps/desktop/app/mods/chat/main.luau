@@ -505,7 +505,7 @@ local function guest_panel(state: State, guest: any): any
 	if guest.pending then
 		label = "Checking this session’s virtual Mac…"
 	elseif private then
-		label = "Setup is private. Close the console to resume Watch."
+		label = "The console is private. Close it to resume Watch."
 	elseif running then
 		label = if not guest.control then "Virtual Mac is running" elseif human then "You have control" else "Moltis has control"
 	elseif status and status.phase == "stopped" then
@@ -539,6 +539,11 @@ local function guest_panel(state: State, guest: any): any
 				"Take control", small = true, variant = "primary",
 				to = "provider:moltis", msg = guest_action(guest, "take"),
 			},
+			control and human and guest.local_setup and status.privateConsole and not status.installerAttached and status.setupOpen == false and ui.button {
+				"Open private console", small = true, variant = "outline",
+				tooltip = "Use the guest keyboard and pointer while Watch is hidden",
+				to = "provider:moltis", msg = guest_action(guest, "console"),
+			},
 			control and human and guest.local_setup and status.installerAttached and ui.button {
 				"Open setup console", small = true, variant = "outline",
 				tooltip = "Open the virtual Mac’s display on this Mac for private setup",
@@ -568,7 +573,10 @@ local function guest_panel(state: State, guest: any): any
 		},
 		not guest.pending and lifecycle and lifecycle.hint and ui.text { lifecycle.hint, size = "small", wrap = true },
 		guest.error and ui.text { guest.error, size = "small", wrap = true },
-		running and not private and guest.frame and ui.image {
+		running and not private and guest.video and ui.video {
+			source = guest.video, height = if state.guest_draft ~= nil then 140 else 260,
+		},
+		running and not private and not guest.video and guest.frame and ui.image {
 			src = guest.frame, height = if state.guest_draft ~= nil then 140 else 260, fit = "contain",
 		},
 		guest.turn_sent and ui.text {
