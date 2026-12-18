@@ -138,6 +138,28 @@ for example on Debian or Ubuntu:</p>
 <pre class="astro-code astro-code-themes min-light github-dark" style="background-color:#ffffff;--shiki-dark-bg:#24292e;color:#24292eff;--shiki-dark:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="bash" data-code="sudo apt-get install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
   libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan-dev"><code><span class="line"><span style="color:#6F42C1;--shiki-dark:#B392F0">sudo</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> apt-get</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> install</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> libxkbcommon-dev</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> libxkbcommon-x11-dev</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> libwayland-dev</span><span style="color:#24292EFF;--shiki-dark:#79B8FF"> \</span></span>
 <span class="line"><span style="color:#2B5581;--shiki-dark:#9ECBFF">  libx11-xcb-dev</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> libxcb1-dev</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> libfontconfig-dev</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> libfreetype-dev</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> libvulkan-dev</span></span></code></pre>
+<h3 id="bringing-in-moonframe-and-moonbase-improvements">Bringing in Moonframe and Moonbase improvements</h3>
+<p>From the Moltis repo root (Python 3.11+), use the same Moonframe checkout for
+the desktop framework, Watch frames and Moonbase, the Knowledge app:</p>
+<pre class="astro-code astro-code-themes min-light github-dark" style="background-color:#ffffff;--shiki-dark-bg:#24292e;color:#24292eff;--shiki-dark:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="bash" data-code="just moonframe-local          # run Desktop against ../moonframe, including uncommitted edits
+just moonframe-local test     # Knowledge, replies and sidebar tests against that checkout
+just moonframe-local check    # validate the desktop UI without opening a window
+just moonframe-update         # after pushing, pin all three crates to GitHub main
+just moonframe-update my-branch  # or pass a published branch or full commit SHA"><code><span class="line"><span style="color:#6F42C1;--shiki-dark:#B392F0">just</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> moonframe-local</span><span style="color:#C2C3C5;--shiki-dark:#6A737D">          # run Desktop against ../moonframe, including uncommitted edits</span></span>
+<span class="line"><span style="color:#6F42C1;--shiki-dark:#B392F0">just</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> moonframe-local</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> test</span><span style="color:#C2C3C5;--shiki-dark:#6A737D">     # Knowledge, replies and sidebar tests against that checkout</span></span>
+<span class="line"><span style="color:#6F42C1;--shiki-dark:#B392F0">just</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> moonframe-local</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> check</span><span style="color:#C2C3C5;--shiki-dark:#6A737D">    # validate the desktop UI without opening a window</span></span>
+<span class="line"><span style="color:#6F42C1;--shiki-dark:#B392F0">just</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> moonframe-update</span><span style="color:#C2C3C5;--shiki-dark:#6A737D">         # after pushing, pin all three crates to GitHub main</span></span>
+<span class="line"><span style="color:#6F42C1;--shiki-dark:#B392F0">just</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> moonframe-update</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> my-branch</span><span style="color:#C2C3C5;--shiki-dark:#6A737D">  # or pass a published branch or full commit SHA</span></span></code></pre>
+<p>Set <code>MOONFRAME_DIR</code> to use another local checkout. Local runs use Cargo path
+patches and a separate lockfile under <code>apps/desktop/target/moonframe-local/</code>.
+Rerun after changing embedded Luau or Rust. Ordinary builds still use the
+committed pins.</p>
+<p>The update command uses the desktop toolchain, tests the new revision and
+restores the manifest on failure. On success, review and commit <strong>both</strong>
+<code>apps/desktop/Cargo.toml</code> and <code>apps/desktop/Cargo.lock</code>. It never pushes.
+Moonbase’s editor, index, Journal and Workspace come from upstream. For changes
+to <code>components/library-view.luau</code> or <code>provider/provider.toml</code>, compare the
+upstream changes with the Moltis overrides under <code>apps/desktop/knowledge/</code>.</p>
 <h3 id="verifying-ssh-reconnect-on-macos">Verifying SSH reconnect on macOS</h3>
 <p>To test a staged app’s daemon without launching its UI, run the following
 from the repository root with OpenSSH, <code>jq</code>, Python 3 and OpenSSL available.</p>
@@ -446,6 +468,28 @@ ID. Send <code>sessions.organize</code> with a chat <code>key</code> and <code>p
 both. Set <code>projectId</code> to <code>null</code> to remove membership. This method requires
 operator write access. The chat list and session events include both fields.</p>
 <p>Open <strong>Settings</strong> at the bottom of the session list or press <strong>⌘,</strong>. Workspace management, integrations, servers, and diagnostics share this window. Closing it returns you to your conversation. <strong>⌘6</strong> opens Terminal in its own window.</p>
+<h2 id="knowledge">Knowledge</h2>
+<p>Open <strong>Knowledge</strong> in the sidebar, command palette, or <strong>Workspace → Knowledge</strong>
+menu—including when the local daemon is stopped or before signing in. Library
+searches and edits Markdown and shows backlinks, unlinked mentions and an
+outline. Journal has daily notes and quick capture; Workspace has a file tree
+and tabs. <strong>Back to chat</strong> (or <strong>Back</strong>) returns to the previous view.</p>
+<p>The personal vault lives in <code>Knowledge/</code> under the desktop’s Moltis data directory,
+not on the selected gateway. All profiles on this computer share this vault. Back
+up the files, not the rebuildable search index. Knowledge is separate from agent
+Memory. Selecting a remote server does not sync the vault.</p>
+<p>Choose <strong>Save to Knowledge</strong> below a completed answer or the book in the chat
+header. Review the summary, reply or loaded conversation, edit the title, Markdown,
+folder and tags, then choose <strong>Save note</strong>. The reply and transcript modes use
+local text, excluding reasoning and tool output. A duplicate name gets a numeric
+suffix. <strong>Open note</strong> shows the result. The optional conversation link works when
+the original server is selected and the chat is still listed there.</p>
+<p><strong>Generate summary</strong> sends the loaded conversation to the displayed server and
+selected model. <strong>Ask Moltis</strong> uses the open note, not the whole vault: review the
+question, target server and model, and Markdown, then choose <strong>Send</strong>. Both
+actions stream their answer in a separate chat on that server, which may retain
+the content. Cancel before sending to keep it local, or stop waiting to cancel an
+in-flight run. Neither action automatically writes an answer to the vault.</p>
 <h2 id="interactive-replies">Interactive replies</h2>
 <p>Open <strong>⌘K → Enter Demo Mode → Morning Engineering Digest</strong> to try an
 interactive answer offline. Choose <strong>Open card</strong>, switch channels, then use
