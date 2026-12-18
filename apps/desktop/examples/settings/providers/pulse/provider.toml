@@ -1,0 +1,3 @@
+command = ["sh", "tick.sh"]
+kind    = "process"
+start   = "always"
