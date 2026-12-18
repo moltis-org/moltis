@@ -368,6 +368,7 @@ fn knowledge_summary_is_opt_in_and_cancel_discards_draft() -> Result<(), Box<dyn
     );
     let draft = json!({"reply":"knowledge-draft", "draft":{
         "id":"draft2", "session":"work", "generation":9, "epoch":4,
+        "model":"ollama::qwen3:32b", "model_label":"Qwen 3 32B",
         "source":"abc", "title":"Design", "server":"Studio", "created":"2026-01-01",
         "full":"## You\n\nQuestion", "single":"Hello", "mode":"full"
     }});
@@ -375,6 +376,11 @@ fn knowledge_summary_is_opt_in_and_cancel_discards_draft() -> Result<(), Box<dyn
     ws.flush();
     press(&mut ws, "Summary")?;
     assert!(ws.take_outbox().is_empty());
+    assert!(
+        ws.view_tree("chat", &|_| true, &|_, _| None)?
+            .lines()
+            .contains("Studio (Qwen 3 32B)")
+    );
     press(&mut ws, "Generate summary")?;
     let outbox = ws.take_outbox();
     let [(provider, owner, request)] = outbox.as_slice() else {
@@ -382,6 +388,7 @@ fn knowledge_summary_is_opt_in_and_cancel_discards_draft() -> Result<(), Box<dyn
     };
     assert_eq!(provider, "moltis");
     let request = moltis_desktop_chat::data_conv::data_to_json(request);
+    assert_eq!(request["model"], "ollama::qwen3:32b");
     assert!(
         request["knowledge_prompt"]
             .as_str()

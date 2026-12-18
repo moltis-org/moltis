@@ -534,10 +534,11 @@ Open **Settings** at the bottom of the session list or press **⌘,**. Workspace
 
 ## Knowledge
 
-Open **Knowledge** in the sidebar or command palette. Library searches and edits
-Markdown and shows backlinks, unlinked mentions and an outline. Journal has daily
-notes and quick capture; Workspace has a file tree and tabs. **Back to chat**
-returns to the selected conversation.
+Open **Knowledge** in the sidebar, command palette, or **Workspace → Knowledge**
+menu—including when the local daemon is stopped or before signing in. Library
+searches and edits Markdown and shows backlinks, unlinked mentions and an
+outline. Journal has daily notes and quick capture; Workspace has a file tree
+and tabs. **Back to chat** (or **Back**) returns to the previous view.
 
 The personal vault lives in `Knowledge/` under the desktop's Moltis data directory,
 not on the selected gateway. All profiles on this computer share this vault. Back
@@ -552,10 +553,11 @@ suffix. **Open note** shows the result. The optional conversation link works whe
 the original server is selected and the chat is still listed there.
 
 **Generate summary** sends the loaded conversation to the displayed server and
-its model. **Ask Moltis** uses the open note, not the whole vault: review the
-question and Markdown, then choose **Send**. Both actions create a separate chat
-on that server, which may retain the content. Cancel before sending to keep it
-local. Neither action automatically writes an answer to the vault.
+selected model. **Ask Moltis** uses the open note, not the whole vault: review the
+question, target server and model, and Markdown, then choose **Send**. Both
+actions stream their answer in a separate chat on that server, which may retain
+the content. Cancel before sending to keep it local, or stop waiting to cancel an
+in-flight run. Neither action automatically writes an answer to the vault.
 
 ## Interactive replies
 
