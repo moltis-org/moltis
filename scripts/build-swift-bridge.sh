@@ -6,7 +6,10 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BRIDGE_CRATE_DIR="${REPO_ROOT}/crates/swift-bridge"
 MACOS_APP_DIR="${REPO_ROOT}/apps/macos"
 OUTPUT_DIR="${MACOS_APP_DIR}/Generated"
-UNIVERSAL_DIR="${REPO_ROOT}/target/universal-macos/release"
+# The WASM precompiler, include_bytes! and Xcode all read this checkout's
+# target tree. Do not let an inherited shared Cargo cache split those paths.
+export CARGO_TARGET_DIR="${REPO_ROOT}/target"
+UNIVERSAL_DIR="${CARGO_TARGET_DIR}/universal-macos/release"
 MACOS_DEPLOYMENT_TARGET="${MACOS_DEPLOYMENT_TARGET:-14.0}"
 SWIFT_BRIDGE_TARGETS_CSV="${MOLTIS_SWIFT_BRIDGE_TARGETS:-x86_64-apple-darwin,aarch64-apple-darwin}"
 SWIFT_BRIDGE_PROFILE="${MOLTIS_SWIFT_BRIDGE_PROFILE:-release}"
