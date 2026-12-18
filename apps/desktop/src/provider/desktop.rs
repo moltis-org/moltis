@@ -915,6 +915,22 @@ impl MoltisProvider {
         let state = Arc::clone(&self.state);
         let (generation, epoch, demo, client) = {
             let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(target) = msg.get("knowledge_target")
+                && (!guard.is_connected()
+                    || guard.demo
+                    || !super::knowledge::matches_target(
+                        target,
+                        guard.generation,
+                        guard.data_epoch,
+                    ))
+            {
+                Self::reply_json(
+                    host,
+                    from,
+                    &json!({"reply":reply_id, "ok":false, "error":"Server changed. Review again."}),
+                );
+                return;
+            }
             if matches!(from, "providers" | "onboarding")
                 && (!guard.is_connected()
                     || (from == "onboarding" && !guard.local_setup)
@@ -1160,6 +1176,53 @@ impl AsyncNative for MoltisProvider {
             {
                 return;
             }
+        }
+        if from == "chat" && obj.contains_key("knowledge_draft") {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let draft = super::knowledge::draft(&state, msg["knowledge_draft"].as_str());
+            Self::reply_json(
+                host,
+                from,
+                &json!({"reply":"knowledge-draft", "draft": draft}),
+            );
+            return;
+        }
+        if let Some(source) = msg["knowledge_source"].as_str() {
+            let session = {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                super::knowledge::resolve(&state, source)
+            };
+            if let Some(key) = session {
+                self.select_session(host, &key).await;
+                host.send("shell", json_to_data(&json!({"page":"chat"})));
+            } else {
+                Self::reply_json(
+                    host,
+                    from,
+                    &json!({"reply":"missing-source", "ok":false, "error":"Select the original server and check that the conversation still exists."}),
+                );
+            }
+            return;
+        }
+        if obj.contains_key("knowledge_review") {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let server = state
+                .active
+                .as_ref()
+                .filter(|_| state.is_connected() && !state.demo);
+            host.send_to_origin(
+                host.origin(),
+                from,
+                json_to_data(&json!({
+                    "reply":"knowledge-review", "server":server.map(|s| &s.name),
+                    "generation":state.generation, "epoch":state.data_epoch, "key":new_session_key()
+                })),
+            );
+            return;
+        }
+        if let Some(prompt) = msg["knowledge_prompt"].as_str() {
+            self.handle_generic_rpc(host, from, &super::knowledge::prompt_request(&msg, prompt));
+            return;
         }
         if obj.contains_key("voice") {
             let ctx = self.ctx(host);

@@ -410,6 +410,16 @@ ui-e2e-headed:
 # Build all Linux packages (deb + rpm + arch + appimage) for all architectures
 packages-all: deb-all rpm-all arch-pkg-all
 
+# Try ../moonframe (or MOONFRAME_DIR) without changing tracked pins: run, test or check.
+[positional-arguments]
+moonframe-local action="run":
+    python3 scripts/desktop-moonframe.py local "$1"
+
+# Advance Moonframe and Moonbase together to a published branch or full commit SHA.
+[positional-arguments]
+moonframe-update ref="main":
+    python3 scripts/desktop-moonframe.py update "$1"
+
 # Build the native Moonframe desktop app (All-in-One mode, apps/desktop).
 desktop-build: build-web-assets
     MOLTIS_BUILD_FEATURES=portable,embedded-assets ./scripts/cargo-build-moltis.sh --locked

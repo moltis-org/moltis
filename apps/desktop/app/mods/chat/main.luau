@@ -6,6 +6,7 @@
 -- Local Daemon / TLS TOFU / Sign-in flows.
 
 local agent_chat = use "agent-chat"
+local knowledge_draft = use "knowledge-draft"
 local menu = use "menu"
 
 type GuestTurn = {
@@ -19,6 +20,11 @@ type GuestTurn = {
 }
 
 type State = {
+	draft: any?,
+	saving: boolean?,
+	note_error: string?,
+	saved_path: string?,
+	epoch: number?,
 	guest_turn: GuestTurn?,
 	guest_draft: string?,
 	guest_editor: number,
@@ -663,6 +669,8 @@ local function session_header(state: State, m: any, app: any, empty: boolean): a
 				tooltip = "Watch this session’s virtual Mac",
 				to = "provider:moltis", msg = guest_action(m.guest, "watch"),
 			},
+			not empty and ui.button { icon = "book-open", variant = "ghost", tooltip = "Save conversation to Knowledge",
+				msg = { save_knowledge = true, session = session_key, generation = m.generation, epoch = m.data_epoch } },
 			if empty then ui.button { icon = "lock", variant = "ghost", tooltip = "Privacy and security",
 				to = "shell", msg = { page = "settings" } }
 			else ui.button { icon = "share", variant = "ghost", tooltip = "Create share link",
@@ -829,6 +837,10 @@ return mod {
 				if not msg.value.connected then return state end
 			end
 			local m = msg.value
+			if not m or m.selected_session ~= state.session_key or m.data_epoch ~= state.epoch then
+				state.draft, state.saving, state.saved_path, state.note_error = nil, nil, nil, nil
+			end
+			state.epoch = m and m.data_epoch
 			local target = guest_target(m)
 			local same = same_turn(state.guest_turn, target)
 			if target and target.token == state.consumed_turn then
@@ -1017,7 +1029,29 @@ return mod {
 			else
 				state.error = msg.error or "Failed to share session"
 			end
+		elseif type(msg) == "table" and msg.save_knowledge then
+			if state.draft or (msg.session and msg.session ~= state.session_key) or (msg.generation and msg.generation ~= state.generation)
+				or (msg.epoch and msg.epoch ~= state.epoch) then return state end
+			state.saved_path, state.note_error = nil, nil
+			return state, { { to = "provider:moltis", msg = { knowledge_draft = msg.save_knowledge,
+				expected_generation = state.generation, reply_epoch = state.epoch, chat = state.session_key } } }
+		elseif type(msg) == "table" and msg.reply == "knowledge-draft" then
+			local d = msg.draft
+			if not d then state.note_error = "No completed reply available to save." return state end
+			if d.session ~= state.session_key or d.generation ~= state.generation or d.epoch ~= state.epoch then return state end
+			state.inspector_open, state.draft = false, d
+		elseif msg == "cancel-note" and not state.saving then
+			state.draft, state.note_error = nil, nil
+		elseif type(msg) == "table" and msg.create_note and state.draft and msg.create_note == state.draft.id and not state.saving then
+			state.saving, state.note_error = true, nil
+			return state, { { to = "provider:moonbase:app", msg = { id = state.draft.id,
+				create = { path = msg.path, text = msg.text, unique = true } } } }
+		elseif type(msg) == "table" and state.saving and state.draft and msg.reply == state.draft.id then
+			state.saving = false
+			if msg.ok and msg.path then state.saved_path, state.draft = msg.path, nil
+			else state.note_error = msg.error or "Could not save note." end
 		elseif type(msg) == "table" and msg.toggle_inspector then
+			if state.draft then return state end
 			state.inspector_open = not state.inspector_open
 			if state.inspector_open then
 				state.inspector_loading = true
@@ -1156,12 +1190,15 @@ return mod {
 				},
 			},
 			session_header(state, m, app, empty),
+			state.saved_path and ui.row { align = "center", class = "notice-ok", ui.icon { "check" }, ui.text { "Saved to Knowledge" },
+				ui.button { "Open note", small = true, variant = "ghost", to = "shell", msg = { page = "knowledge", path = state.saved_path } } },
+			state.note_error and not state.draft and ui.text { state.note_error, tone = "danger" },
 			m.guest and m.guest.open and guest_panel(state, m.guest),
 			ui.row {
 				grow = true,
 				gap = "none",
 				ui.spacer(),
-				ui.column { width = if state.inspector_open then nil else 720, grow = state.inspector_open, gap = "none",
+				ui.column { width = if state.inspector_open or state.draft then nil else 720, grow = state.inspector_open or state.draft ~= nil, gap = "none",
 					empty and ui.spacer(),
 					empty and ui.column { align = "center", style = { gap = 15 },
 						ui.row { align = "center", gap = "none",
@@ -1185,6 +1222,7 @@ return mod {
 					empty and ui.spacer() },
 				ui.spacer(),
 				state.inspector_open and inspector_drawer(state, session_key),
+				state.draft and knowledge_draft { id = state.draft.id, draft = state.draft, saving = state.saving == true, error = state.note_error },
 			},
 		}
 	end,

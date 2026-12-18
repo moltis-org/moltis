@@ -6,7 +6,18 @@ use {
     std::{path::Path, process::Command as Process},
 };
 
+#[path = "../src/knowledge.rs"]
+mod knowledge;
+#[path = "support/knowledge.rs"]
+mod knowledge_flow;
+
 fn desktop() -> Result<Workspace, Box<dyn std::error::Error>> {
+    desktop_with_entries(None)
+}
+
+fn desktop_with_entries(
+    entries: Option<&moonframe::Entries>,
+) -> Result<Workspace, Box<dyn std::error::Error>> {
     // Use the same toolbox the executable resolved for this checkout.
     let check = Process::new(env!("CARGO_BIN_EXE_moltis-desktop"))
         .args(["--no-user", "--check"])
@@ -28,6 +39,11 @@ fn desktop() -> Result<Workspace, Box<dyn std::error::Error>> {
         path: app,
         keep: vec![],
     });
+    let roots = if let Some(entries) = entries {
+        entries.apply(roots)
+    } else {
+        roots
+    };
     let mut workspace = Workspace::open_with_capabilities(
         roots,
         false,

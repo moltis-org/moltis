@@ -18,6 +18,7 @@ mod guest_turn;
 #[cfg(all(target_os = "macos", feature = "local-daemon"))]
 mod guest_video;
 mod http;
+mod knowledge;
 mod onboarding;
 pub mod state;
 mod voice;

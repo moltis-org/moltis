@@ -32,7 +32,6 @@ impl Sessions {
         self.selected.as_deref()
     }
 
-    #[cfg(test)]
     #[must_use]
     pub fn selected_entry(&self) -> Option<&SessionEntry> {
         let key = self.selected.as_deref()?;

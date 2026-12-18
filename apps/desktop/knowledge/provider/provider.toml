@@ -1,0 +1,7 @@
+interval = 0.25
+kind     = "native"
+start    = "on-demand"
+
+[settings]
+editors = ["moonbase:app"]
+writers = ["chat", "moonbase:app"]

@@ -312,6 +312,104 @@ fn action(ws: &mut Workspace, label: &str) -> Result<(String, serde_json::Value)
 }
 
 #[test]
+fn knowledge_save_reviews_before_write_and_returns_to_chat() -> Result<(), Box<dyn Error>> {
+    let mut ws = desktop()?;
+    ws.set_host("moltis", json_to_data(&action_chat()));
+    ws.flush();
+    let (_, request) = action(&mut ws, "Save to Knowledge")?;
+    assert_eq!(request["knowledge_draft"], "Hello **there**");
+    let draft = json!({"reply":"knowledge-draft", "draft":{
+        "id":"draft1", "session":"work", "generation":9, "epoch":4,
+        "source":"abc", "title":"../Design", "server":"Studio", "created":"2026-01-01",
+        "full":"## You\n\nQuestion", "single":"Hello **there**", "mode":"summary"
+    }});
+    ws.send("provider:moltis", "chat", json_to_data(&draft));
+    ws.flush();
+    press(&mut ws, "This reply")?;
+    assert!(ws.take_outbox().is_empty());
+    press(&mut ws, "Save note")?;
+    let outbox = ws.take_outbox();
+    let [(provider, owner, create)] = outbox.as_slice() else {
+        return Err(format!("unexpected sends {outbox:?}").into());
+    };
+    assert_eq!(
+        (provider.as_str(), owner.as_str()),
+        ("moonbase:app", "chat")
+    );
+    let msg = moltis_desktop_chat::data_conv::data_to_json(create);
+    assert_eq!(msg["create"]["path"], "notes/-Design.md");
+    assert_eq!(msg["create"]["unique"], true);
+    assert!(msg["create"]["text"].as_str().is_some_and(
+        |text| text.contains("moltis_source_id: abc") && text.ends_with("Hello **there**")
+    ));
+    ws.send(
+        "provider:moonbase:app",
+        "chat",
+        json_to_data(&json!({"reply":"draft1","ok":true,"path":"notes/-Design.md"})),
+    );
+    ws.flush();
+    assert!(
+        ws.view_tree("chat", &|_| true, &|_, _| None)?
+            .lines()
+            .contains("Open note")
+    );
+    assert!(ws.problems().is_empty(), "{:?}", ws.problems());
+    Ok(())
+}
+
+#[test]
+fn knowledge_summary_is_opt_in_and_cancel_discards_draft() -> Result<(), Box<dyn Error>> {
+    let mut ws = desktop()?;
+    ws.set_host("moltis", json_to_data(&action_chat()));
+    ws.flush();
+    assert_eq!(
+        action(&mut ws, "Save conversation to Knowledge")?.1["knowledge_draft"],
+        true
+    );
+    let draft = json!({"reply":"knowledge-draft", "draft":{
+        "id":"draft2", "session":"work", "generation":9, "epoch":4,
+        "source":"abc", "title":"Design", "server":"Studio", "created":"2026-01-01",
+        "full":"## You\n\nQuestion", "single":"Hello", "mode":"full"
+    }});
+    ws.send("provider:moltis", "chat", json_to_data(&draft));
+    ws.flush();
+    press(&mut ws, "Summary")?;
+    assert!(ws.take_outbox().is_empty());
+    press(&mut ws, "Generate summary")?;
+    let outbox = ws.take_outbox();
+    let [(provider, owner, request)] = outbox.as_slice() else {
+        return Err(format!("unexpected sends {outbox:?}").into());
+    };
+    assert_eq!(provider, "moltis");
+    let request = moltis_desktop_chat::data_conv::data_to_json(request);
+    assert!(
+        request["knowledge_prompt"]
+            .as_str()
+            .is_some_and(|text| text.contains("Question"))
+    );
+    ws.send(
+        "provider:moltis",
+        owner,
+        json_to_data(&json!({"reply":"draft2","ok":true,"data":{"text":"Generated text"}})),
+    );
+    ws.flush();
+    assert!(
+        ws.view_tree("chat", &|_| true, &|_, _| None)?
+            .lines()
+            .contains("Generated text")
+    );
+    press(&mut ws, "Cancel")?;
+    assert!(ws.take_outbox().is_empty());
+    assert!(
+        !ws.view_tree("chat", &|_| true, &|_, _| None)?
+            .lines()
+            .contains("Generated text")
+    );
+    assert!(ws.problems().is_empty(), "{:?}", ws.problems());
+    Ok(())
+}
+
+#[test]
 fn rich_reply_toolbar_targets_the_selected_answer() -> Result<(), Box<dyn Error>> {
     let mut ws = desktop()?;
     ws.set_host("moltis", json_to_data(&action_chat()));

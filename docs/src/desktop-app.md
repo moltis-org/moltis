@@ -126,6 +126,31 @@ sudo apt-get install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
   libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan-dev
 ```
 
+### Bringing in Moonframe and Moonbase improvements
+
+From the Moltis repo root (Python 3.11+), use the same Moonframe checkout for
+the desktop framework, Watch frames and Moonbase, the Knowledge app:
+
+```bash
+just moonframe-local          # run Desktop against ../moonframe, including uncommitted edits
+just moonframe-local test     # Knowledge, replies and sidebar tests against that checkout
+just moonframe-local check    # validate the desktop UI without opening a window
+just moonframe-update         # after pushing, pin all three crates to GitHub main
+just moonframe-update my-branch  # or pass a published branch or full commit SHA
+```
+
+Set `MOONFRAME_DIR` to use another local checkout. Local runs use Cargo path
+patches and a separate lockfile under `apps/desktop/target/moonframe-local/`.
+Rerun after changing embedded Luau or Rust. Ordinary builds still use the
+committed pins.
+
+The update command uses the desktop toolchain, tests the new revision and
+restores the manifest on failure. On success, review and commit **both**
+`apps/desktop/Cargo.toml` and `apps/desktop/Cargo.lock`. It never pushes.
+Moonbase's editor, index, Journal and Workspace come from upstream. For changes
+to `components/library-view.luau` or `provider/provider.toml`, compare the
+upstream changes with the Moltis overrides under `apps/desktop/knowledge/`.
+
 ### Verifying SSH reconnect on macOS
 
 To test a staged app's daemon without launching its UI, run the following
@@ -506,6 +531,31 @@ both. Set `projectId` to `null` to remove membership. This method requires
 operator write access. The chat list and session events include both fields.
 
 Open **Settings** at the bottom of the session list or press **⌘,**. Workspace management, integrations, servers, and diagnostics share this window. Closing it returns you to your conversation. **⌘6** opens Terminal in its own window.
+
+## Knowledge
+
+Open **Knowledge** in the sidebar or command palette. Library searches and edits
+Markdown and shows backlinks, unlinked mentions and an outline. Journal has daily
+notes and quick capture; Workspace has a file tree and tabs. **Back to chat**
+returns to the selected conversation.
+
+The personal vault lives in `Knowledge/` under the desktop's Moltis data directory,
+not on the selected gateway. All profiles on this computer share this vault. Back
+up the files, not the rebuildable search index. Knowledge is separate from agent
+Memory. Selecting a remote server does not sync the vault.
+
+Choose **Save to Knowledge** below a completed answer or the book in the chat
+header. Review the summary, reply or loaded conversation, edit the title, Markdown,
+folder and tags, then choose **Save note**. The reply and transcript modes use
+local text, excluding reasoning and tool output. A duplicate name gets a numeric
+suffix. **Open note** shows the result. The optional conversation link works when
+the original server is selected and the chat is still listed there.
+
+**Generate summary** sends the loaded conversation to the displayed server and
+its model. **Ask Moltis** uses the open note, not the whole vault: review the
+question and Markdown, then choose **Send**. Both actions create a separate chat
+on that server, which may retain the content. Cancel before sending to keep it
+local. Neither action automatically writes an answer to the vault.
 
 ## Interactive replies
 
