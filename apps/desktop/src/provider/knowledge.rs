@@ -301,7 +301,7 @@ async fn run_streamed_prompt(
     params: Value,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Option<Result<String, String>> {
-    let Some(connection) = client.connection().filter(|conn| !conn.is_closed()) else {
+    let Some(mut connection) = client.connection().filter(|conn| !conn.is_closed()) else {
         return Some(Err("Not connected to a Moltis daemon".to_string()));
     };
     // Subscribe before sending so fast answers or errors cannot be missed.
@@ -337,11 +337,12 @@ async fn run_streamed_prompt(
             let _ = client.chat_abort(session_key).await;
             return None;
         }
-        tokio::select! {
+        let disconnected = tokio::select! {
             _ = cancel_rx.changed() => {
                 let _ = client.chat_abort(session_key).await;
                 return None;
             },
+            _ = connection.closed() => true,
             recv = events.recv() => match recv {
                 Ok(frame) if frame.event == events::CHAT => {
                     if let Some(payload) = frame.payload
@@ -350,35 +351,17 @@ async fn run_streamed_prompt(
                     {
                         return Some(result);
                     }
+                    false
                 },
-                Ok(_) => {},
+                Ok(_) => false,
                 Err(RecvError::Lagged(_)) => {
                     match recover_outcome(client, session_key, &collector.streamed_text).await {
                         Ok(Some(text)) => return Some(Ok(text)),
-                        Ok(None) => {},
+                        Ok(None) => false,
                         Err(error) => return Some(Err(error)),
                     }
                 },
-                Err(RecvError::Closed) => {
-                    let reconnected = wait_for_reconnect(
-                        ctx,
-                        client,
-                        generation,
-                        cancel_rx,
-                        RECONNECT_WAIT,
-                    )
-                    .await?;
-                    let new_conn = match reconnected {
-                        Ok(conn) => conn,
-                        Err(error) => return Some(Err(error)),
-                    };
-                    events = new_conn.events();
-                    match recover_outcome(client, session_key, &collector.streamed_text).await {
-                        Ok(Some(text)) => return Some(Ok(text)),
-                        Ok(None) => {},
-                        Err(error) => return Some(Err(error)),
-                    }
-                },
+                Err(RecvError::Closed) => true,
             },
             () = tokio::time::sleep(LIVENESS_POLL) => {
                 if !same_generation(ctx, generation) {
@@ -386,10 +369,34 @@ async fn run_streamed_prompt(
                 }
                 match recover_outcome(client, session_key, &collector.streamed_text).await {
                     Ok(Some(text)) => return Some(Ok(text)),
-                    Ok(None) => {},
+                    Ok(None) => false,
                     Err(error) => return Some(Err(error)),
                 }
             },
+        };
+        if disconnected {
+            // Drain any buffered chat frames that arrived right before socket close.
+            while let Ok(frame) = events.try_recv() {
+                if frame.event == events::CHAT
+                    && let Some(payload) = frame.payload
+                    && let Ok(chat_event) = serde_json::from_value::<ChatEvent>(payload)
+                    && let StreamOutcome::Done(result) = collector.apply(&chat_event)
+                {
+                    return Some(result);
+                }
+            }
+            let reconnected =
+                wait_for_reconnect(ctx, client, generation, cancel_rx, RECONNECT_WAIT).await?;
+            connection = match reconnected {
+                Ok(conn) => conn,
+                Err(error) => return Some(Err(error)),
+            };
+            events = connection.events();
+            match recover_outcome(client, session_key, &collector.streamed_text).await {
+                Ok(Some(text)) => return Some(Ok(text)),
+                Ok(None) => {},
+                Err(error) => return Some(Err(error)),
+            }
         }
     }
 }
