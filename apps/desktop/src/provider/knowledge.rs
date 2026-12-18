@@ -25,7 +25,13 @@ use {
         },
         time::Duration,
     },
-    tokio::sync::{broadcast::error::RecvError, watch},
+    tokio::sync::{
+        broadcast::{
+            Receiver,
+            error::{RecvError, TryRecvError},
+        },
+        watch,
+    },
 };
 
 const LIVENESS_POLL: Duration = Duration::from_secs(30);
@@ -376,14 +382,8 @@ async fn run_streamed_prompt(
         };
         if disconnected {
             // Drain any buffered chat frames that arrived right before socket close.
-            while let Ok(frame) = events.try_recv() {
-                if frame.event == events::CHAT
-                    && let Some(payload) = frame.payload
-                    && let Ok(chat_event) = serde_json::from_value::<ChatEvent>(payload)
-                    && let StreamOutcome::Done(result) = collector.apply(&chat_event)
-                {
-                    return Some(result);
-                }
+            if let Some(result) = drain_buffered_events(&mut events, &mut collector) {
+                return Some(result);
             }
             let reconnected =
                 wait_for_reconnect(ctx, client, generation, cancel_rx, RECONNECT_WAIT).await?;
@@ -397,6 +397,27 @@ async fn run_streamed_prompt(
                 Ok(None) => {},
                 Err(error) => return Some(Err(error)),
             }
+        }
+    }
+}
+
+fn drain_buffered_events(
+    events: &mut Receiver<moltis_client::protocol::EventFrame>,
+    collector: &mut StreamCollector,
+) -> Option<Result<String, String>> {
+    loop {
+        match events.try_recv() {
+            Ok(frame) => {
+                if frame.event == events::CHAT
+                    && let Some(payload) = frame.payload
+                    && let Ok(chat_event) = serde_json::from_value::<ChatEvent>(payload)
+                    && let StreamOutcome::Done(result) = collector.apply(&chat_event)
+                {
+                    return Some(result);
+                }
+            },
+            Err(TryRecvError::Lagged(_)) => continue,
+            Err(TryRecvError::Empty | TryRecvError::Closed) => return None,
         }
     }
 }
@@ -798,6 +819,44 @@ mod tests {
             Some("Recovered slow summary")
         );
         assert_eq!(extract_history_answer(&[]), None);
+    }
+
+    #[test]
+    fn knowledge_drain_recovers_buffered_final_after_lag() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(2);
+        let noise = moltis_client::protocol::EventFrame {
+            r#type: "event".into(),
+            event: "tick".into(),
+            payload: None,
+            seq: None,
+            state_version: None,
+            stream: None,
+            done: None,
+            channel: None,
+        };
+        let _ = tx.send(noise.clone());
+        let _ = tx.send(noise.clone());
+        let _ = tx.send(noise);
+        let _ = tx.send(moltis_client::protocol::EventFrame {
+            r#type: "event".into(),
+            event: events::CHAT.into(),
+            payload: Some(json!({
+                "sessionKey": "sess-lag",
+                "runId": "run-lag",
+                "state": "final",
+                "text": "Buffered answer"
+            })),
+            seq: None,
+            state_version: None,
+            stream: None,
+            done: None,
+            channel: None,
+        });
+        let mut collector = StreamCollector::new("sess-lag".into(), Some("run-lag".into()));
+        assert_eq!(
+            drain_buffered_events(&mut rx, &mut collector),
+            Some(Ok("Buffered answer".into()))
+        );
     }
 
     #[test]
