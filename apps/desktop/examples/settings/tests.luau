@@ -1,4 +1,28 @@
 -- Run with preview.sh --test in the actual Moonframe runtime.
+local function testTheme()
+	local state = initial()
+	local function background(windowDark, systemDark)
+		local tree = view(state, {
+			dark = windowDark,
+			appearance = { system_dark = systemDark },
+			window = { width = 1160, height = 820 },
+		})
+		return tree.style.background
+	end
+
+	assert(background(true, nil) == dark.bg, "A fresh preview should follow a dark host")
+	assert(background(false, nil) == light.bg)
+	assert(background(false, true) == dark.bg)
+	assert(background(true, false) == light.bg)
+	update(state, { set = "Theme", choice = "Light" })
+	assert(background(true, true) == light.bg)
+	update(state, { set = "Theme", choice = "Dark" })
+	assert(background(false, false) == dark.bg)
+	update(state, { set = "Theme", choice = "System" })
+	assert(background(false, true) == dark.bg)
+	assert(background(true, false) == light.bg)
+end
+
 local function testRoutes()
 	assert(#screens==52)
 	local state = initial()
@@ -91,6 +115,7 @@ local function testTail()
 	for _=1,320 do update(state,{topic="provider/pulse"}) end
 	assert(#state.logs==300)
 end
+testTheme()
 testRoutes()
 testData()
 testEditor()

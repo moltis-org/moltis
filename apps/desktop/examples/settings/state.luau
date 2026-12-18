@@ -22,7 +22,7 @@ local function initial()
 	config = string.gsub(config, "# %[identity%]\n# name = \"moltis\"", "[identity]\nname = \"Moltis\"")
 	local s = {
 		current = byName.Nodes.tabs[1].id, drawer = true, full = false, panel = 206,
-		nav = "", history = {}, last = {}, query = "", data = fixtures(), values = {}, approved = {}, notes = {},
+		nav = "", history = {}, last = {}, query = "", data = fixtures(), values = { Theme = "System" }, approved = {}, notes = {},
 		sequence = 0, pending = 0, logs = {}, level = levels[1], filter = "", paused = false, jump = 1,
 		saved = config, draft = config, find = "", line = 1, file = "SOUL.md",
 		files = {
