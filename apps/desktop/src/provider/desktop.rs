@@ -44,6 +44,7 @@ pub struct MoltisProvider {
     demo: Arc<Mutex<demo::DemoBackend>>,
     task: Option<ConnectionTask>,
     playback: crate::provider::voice::Playback,
+    knowledge_runs: crate::provider::knowledge::KnowledgeRuns,
     guest_serial: Arc<tokio::sync::Semaphore>,
 }
 
@@ -56,6 +57,7 @@ impl MoltisProvider {
             demo: Arc::new(Mutex::new(demo::DemoBackend::new())),
             task: None,
             playback: Default::default(),
+            knowledge_runs: Default::default(),
             guest_serial: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
@@ -66,6 +68,7 @@ impl MoltisProvider {
 
     fn enter_demo(&mut self, host: &Handle) {
         self.task = None;
+        self.knowledge_runs.cancel_all();
         *self.demo.lock().unwrap_or_else(|e| e.into_inner()) = demo::DemoBackend::new();
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -107,6 +110,7 @@ impl MoltisProvider {
 
     fn start_connection(&mut self, host: &Handle) {
         self.task = None;
+        self.knowledge_runs.cancel_all();
         let (profile, generation) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.generation += 1;
@@ -915,22 +919,6 @@ impl MoltisProvider {
         let state = Arc::clone(&self.state);
         let (generation, epoch, demo, client) = {
             let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(target) = msg.get("knowledge_target")
-                && (!guard.is_connected()
-                    || guard.demo
-                    || !super::knowledge::matches_target(
-                        target,
-                        guard.generation,
-                        guard.data_epoch,
-                    ))
-            {
-                Self::reply_json(
-                    host,
-                    from,
-                    &json!({"reply":reply_id, "ok":false, "error":"Server changed. Review again."}),
-                );
-                return;
-            }
             if matches!(from, "providers" | "onboarding")
                 && (!guard.is_connected()
                     || (from == "onboarding" && !guard.local_setup)
@@ -1206,22 +1194,20 @@ impl AsyncNative for MoltisProvider {
         }
         if obj.contains_key("knowledge_review") {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let server = state
-                .active
-                .as_ref()
-                .filter(|_| state.is_connected() && !state.demo);
             host.send_to_origin(
                 host.origin(),
                 from,
-                json_to_data(&json!({
-                    "reply":"knowledge-review", "server":server.map(|s| &s.name),
-                    "generation":state.generation, "epoch":state.data_epoch, "key":new_session_key()
-                })),
+                json_to_data(&super::knowledge::review(&state)),
             );
             return;
         }
+        if let Some(cancel_id) = obj.get("knowledge_cancel") {
+            self.knowledge_runs.cancel(from, cancel_id);
+            return;
+        }
         if let Some(prompt) = msg["knowledge_prompt"].as_str() {
-            self.handle_generic_rpc(host, from, &super::knowledge::prompt_request(&msg, prompt));
+            self.knowledge_runs
+                .send_prompt(self.ctx(host), from, &msg, prompt);
             return;
         }
         if obj.contains_key("voice") {

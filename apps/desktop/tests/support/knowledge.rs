@@ -107,9 +107,11 @@ fn knowledge_opens_saved_note_and_reviews_before_sending() -> Result<(), Box<dyn
         moltis_desktop_chat::data_conv::data_to_json(review),
         json!({"knowledge_review":true})
     );
-    ws.send("provider:moltis", owner, json_to_data(&json!({"reply":"knowledge-review","server":"Remote","generation":4,"epoch":2,"key":"once"})));
+    ws.send("provider:moltis", owner, json_to_data(&json!({"reply":"knowledge-review","server":"Remote","model":"ollama::qwen3:32b","model_label":"Qwen 3 32B","generation":4,"epoch":2,"key":"once"})));
     ws.flush();
     assert!(ws.take_outbox().is_empty());
+    let review_view = ws.view_tree(entry, &|_| true, &|_, _| None)?.lines();
+    assert!(review_view.contains("Remote (Qwen 3 32B)"), "{review_view}");
     click(&mut ws, "Send")?;
     let sent = ws.take_outbox();
     let [(_, owner, prompt)] = sent.as_slice() else {
@@ -117,6 +119,7 @@ fn knowledge_opens_saved_note_and_reviews_before_sending() -> Result<(), Box<dyn
     };
     let prompt = moltis_desktop_chat::data_conv::data_to_json(prompt);
     assert_eq!(prompt["generation"], 4);
+    assert_eq!(prompt["model"], "ollama::qwen3:32b");
     assert!(
         prompt["knowledge_prompt"]
             .as_str()
@@ -133,6 +136,105 @@ fn knowledge_opens_saved_note_and_reviews_before_sending() -> Result<(), Box<dyn
             .lines()
             .contains("Answer [1]")
     );
+    // Stop waiting cancels an in-flight prompt.
+    click(&mut ws, "Review before sending")?;
+    let second = ws.take_outbox();
+    let [(_, owner, _)] = second.as_slice() else {
+        return Err("missing second review request".into());
+    };
+    let owner = owner.clone();
+    ws.send("provider:moltis", &owner, json_to_data(&json!({"reply":"knowledge-review","server":"Remote","model":"ollama::qwen3:32b","model_label":"Qwen 3 32B","generation":4,"epoch":2,"key":"second"})));
+    ws.flush();
+    click(&mut ws, "Send")?;
+    ws.take_outbox();
+    click(&mut ws, "Stop waiting")?;
+    let cancelled = ws.take_outbox();
+    assert!(
+        cancelled.iter().any(|(to, _, msg)| to == "moltis"
+            && moltis_desktop_chat::data_conv::data_to_json(msg)["knowledge_cancel"] == "second"),
+        "{cancelled:?}"
+    );
+    assert!(ws.problems().is_empty(), "{:?}", ws.problems());
+    Ok(())
+}
+
+#[test]
+fn knowledge_vault_is_reachable_without_a_gateway_connection()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let entries = knowledge::install(Moonframe::new("test-offline-library")).entry_handle();
+    assert!(entries.set_files_dir(dir.path()).is_empty());
+    let mut ws = desktop_with_entries(Some(&entries))?;
+    let entry = moonbase::ENTRY_NAME;
+    ws.set_host(
+        entry,
+        json_to_data(&json!({"available":true,"vault":{"name":"Knowledge"},"counts":{"all":1}})),
+    );
+
+    for phase in ["local_not_running", "needs_login", "onboarding"] {
+        ws.set_host(
+            "moltis",
+            json_to_data(&json!({
+                "connected": false,
+                "allows_local": true,
+                "active_server": {"id": "local", "name": "This Mac", "is_local": true},
+                "phase": {"kind": phase, "can_install": true, "starting": false}
+            })),
+        );
+        ws.flush();
+        let shell_tree = ws.view_tree("shell", &|_| true, &|_, _| None)?;
+        assert!(
+            shell_tree.owners.contains("palette"),
+            "palette missing during {phase}: {:?}",
+            shell_tree.owners
+        );
+        let open = shell_tree
+            .nodes
+            .iter()
+            .find(|node| node.name == "Knowledge" && !node.disabled)
+            .ok_or_else(|| {
+                format!(
+                    "Knowledge link missing during {phase}: {}",
+                    shell_tree.lines()
+                )
+            })?;
+        let Acting::Send { owner, action } =
+            ws.view_act("shell", &|_| true, &open.reference, &ViewAct::Click)?
+        else {
+            return Err(format!("Knowledge not clickable during {phase}").into());
+        };
+        ws.dispatch(&owner, &action);
+        ws.flush();
+        let open_tree = ws.view_tree("shell", &|_| true, &|_, _| None)?;
+        assert!(
+            open_tree.owners.contains(entry),
+            "Knowledge view not mounted during {phase}: {:?}",
+            open_tree.owners
+        );
+        assert!(
+            open_tree.lines().contains("Personal vault"),
+            "{}",
+            open_tree.lines()
+        );
+        let back = open_tree
+            .nodes
+            .iter()
+            .find(|node| node.name == "Back" && !node.disabled)
+            .ok_or_else(|| format!("Back button missing during {phase}: {}", open_tree.lines()))?;
+        let Acting::Send { owner, action } =
+            ws.view_act("shell", &|_| true, &back.reference, &ViewAct::Click)?
+        else {
+            return Err(format!("Back not clickable during {phase}").into());
+        };
+        ws.dispatch(&owner, &action);
+        ws.flush();
+        assert!(
+            !ws.view_tree("shell", &|_| true, &|_, _| None)?
+                .owners
+                .contains(entry),
+            "Knowledge stayed open after Back during {phase}"
+        );
+    }
     assert!(ws.problems().is_empty(), "{:?}", ws.problems());
     Ok(())
 }
