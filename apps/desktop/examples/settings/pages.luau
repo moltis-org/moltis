@@ -114,7 +114,7 @@ local function pageView(s,c,screen,window)
 	elseif t=="Appearance" then
 		local modes={}
 		for _,name in {"System","Light","Dark"} do
-			local selected=(s.values.Theme or "System")==name
+			local selected = s.values.Theme == name
 			table.insert(modes,ui.column{align="center",msg={set="Theme",choice=name},gap="small",
 				ui.row{width=74,height=48,style={padding=6,radius=8,gradient="125deg, #9fd2fc, #859de6",border=selected,border_color="#1674eb"},
 					ui.row{grow=true,style={radius=4,gradient=if name=="Dark" then "90deg, #313843, #151f30"

@@ -55,7 +55,9 @@ end
 
 local function view(s,app)
 	local theme = s.values.Theme
-	local c = if theme=="Dark" or (theme=="System" and app.dark) then dark else light
+	local systemDark = app.appearance.system_dark
+	if systemDark == nil then systemDark = app.dark end
+	local c = if theme == "Dark" or (theme == "System" and systemDark) then dark else light
 	local screen = screens[s.current]
 	local p = screen.parent
 	local content,action = pageView(s,c,screen,app.window)
