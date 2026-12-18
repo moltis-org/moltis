@@ -151,6 +151,9 @@ return component {
 				class = "reply-footer", align = "center", wrap = true,
 				ui.button { icon = "copy", copy = reply.body, tooltip = "Copy reply as Markdown", small = true, variant = "ghost" },
 				reply.actions and reply_actions(reply.actions),
+				ui.button { "Save to Knowledge", icon = "bookmark", small = true, variant = "ghost", to = "chat",
+					msg = { save_knowledge = reply.body, session = reply.actions and reply.actions.session,
+						generation = reply.actions and reply.actions.generation, epoch = reply.actions and reply.actions.epoch } },
 				#reply.suggestions > 0 and choices(reply.suggestions, "corner-down-right"),
 			})
 		end

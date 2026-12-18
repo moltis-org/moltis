@@ -68,6 +68,7 @@ local MENUS: { { title: string, items: { any } } } = {
 
 type State = {
 	sidebar: boolean,
+	knowledge: boolean?,
 	before_welcome: { width: number, height: number }?,
 }
 
@@ -113,6 +114,7 @@ return mod {
 		elseif msg == "toggle-sidebar" then
 			state.sidebar = not state.sidebar
 		elseif msg == "new-chat" then
+			state.knowledge = false
 			return state, {
 				LEAVE_CHANNELS,
 				LEAVE_SERVERS,
@@ -128,7 +130,18 @@ return mod {
 				{ to = "sidebar", msg = "focus-search" },
 			}
 		elseif type(msg) == "table" and type(msg.page) == "string" then
-			if msg.page == "chat" then
+			if msg.page == "knowledge" then
+				state.knowledge = true
+				if msg.path then
+					return state, {
+						{ to = "moonbase:app", msg = { layout = "library" } },
+						{ to = "moonbase:app", msg = { section = "all" } },
+						{ to = "moonbase:app", msg = { open = msg.path } },
+					}
+				end
+				return state
+			elseif msg.page == "chat" then
+				state.knowledge = false
 				return state, { LEAVE_CHANNELS, LEAVE_SERVERS, { to = "app:command", msg = "activate" } }
 			elseif msg.page == "terminal" then
 				return state, { LEAVE_CHANNELS, LEAVE_SERVERS, { to = "app:window", msg = { open = "terminal" } } }
@@ -172,7 +185,14 @@ return mod {
 				},
 				ui.pane {
 					class = "moltis-main-pane",
-					ui.mount "chat",
+					if state.knowledge then ui.column {
+						grow = true, gap = "none",
+						ui.row { height = 42, drag = true, align = "center", padding = "small",
+							ui.icon { "book-open" }, ui.text { "Knowledge", weight = "semibold" },
+							ui.spacer(), ui.text { "Personal vault · This computer", tone = "muted" },
+							ui.button { "Back to chat", icon = "arrow-left", small = true, variant = "ghost", msg = { page = "chat" } } },
+						ui.mount "moonbase:app",
+					} else ui.mount "chat",
 				},
 			},
 			ui.mount "palette",

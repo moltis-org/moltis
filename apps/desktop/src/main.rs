@@ -11,6 +11,7 @@ mod chat_view;
 mod executable;
 mod history;
 mod keychain;
+mod knowledge;
 #[cfg(feature = "local-daemon")]
 mod local_daemon;
 mod logging;
@@ -87,7 +88,8 @@ fn main() -> ExitCode {
         app
     };
 
-    app.view("setup-window", setup_window::SetupWindow::new)
+    knowledge::install(app)
+        .view("setup-window", setup_window::SetupWindow::new)
         .native("reply-cards", rich_reply::Cards::default)
         .native_async("moltis", move || MoltisProvider::new(mode))
         .run()
