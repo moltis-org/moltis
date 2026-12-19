@@ -1,4 +1,4 @@
-import ApolloAPI
+@_spi(Internal) import ApolloAPI
 @testable import Moltis
 import XCTest
 
@@ -121,7 +121,50 @@ final class AssistantAndSpacesTests: XCTestCase {
         XCTAssertEqual(mapped.heartbeat.channel, "telegram")
     }
 
-    func testGraphQLRoutinesMapping() async throws {
+    func testCreateSpaceByChattingDoesNotOverwriteCollidingTitles() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = AssistantStore(connectionStore: nil, defaults: defaults)
+        store.configure(serverId: UUID())
+
+        let first = await store.createSpaceByChatting(
+            title: "Trip Planner",
+            emoji: "✈️",
+            goal: "Japan trip",
+            routineContexts: [.travel],
+            starterChecklist: ["Book flights"]
+        )
+        let second = await store.createSpaceByChatting(
+            title: "Trip-Planner",
+            emoji: "🧳",
+            goal: "Europe trip",
+            routineContexts: [.travel],
+            starterChecklist: ["Reserve train", "Pack adapter"]
+        )
+
+        XCTAssertNotEqual(first.space.id, second.space.id)
+        XCTAssertEqual(store.spaces.count, 2)
+        XCTAssertEqual(store.spaces.first(where: { $0.id == first.space.id })?.checklist.count, 1)
+        XCTAssertEqual(store.spaces.first(where: { $0.id == second.space.id })?.checklist.count, 2)
+    }
+
+    func testJSONCustomScalarEncodesRealJSONObjectNotString() throws {
+        let scalar = MoltisAPI.JSON.object([
+            "id": .string("job-1"),
+            "patch": .object(["enabled": .bool(true)])
+        ])
+        let encoded = scalar._jsonValue
+        XCTAssertFalse(encoded is String)
+        let data = try JSONSerialization.data(withJSONObject: encoded)
+        let parsed = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(parsed["id"] as? String, "job-1")
+        let patch = try XCTUnwrap(parsed["patch"] as? [String: Any])
+        XCTAssertEqual(patch["enabled"] as? Bool, true)
+    }
+
+    func testGraphQLRoutinesAndRPCChannelMapping() async throws {
         let json = try parseJSON(Self.sampleRoutinesJSONString)
         let data = try await MoltisAPI.FetchRoutinesQuery.Data(data: json)
         let mapped = AssistantModelMapper.mapRoutines(data)
@@ -129,12 +172,38 @@ final class AssistantAndSpacesTests: XCTestCase {
         XCTAssertTrue(mapped.cronStatus.running)
         XCTAssertEqual(mapped.cronJobs.count, 1)
         XCTAssertEqual(mapped.cronJobs.first?.name, "Morning Digest")
-        XCTAssertEqual(mapped.channels.first?.isOnline, true)
-        XCTAssertEqual(mapped.pendingSenders.first?.otpCode, "482910")
-        XCTAssertEqual(mapped.pendingSenders.first?.hasPendingOtp, true)
-        XCTAssertEqual(mapped.pendingSenders.first?.accountId, "tg-main")
         XCTAssertEqual(mapped.mcpServers.first?.toolCount, 12)
         XCTAssertEqual(mapped.mcpServers.first?.isRunning, true)
+
+        let channelsPayload: [String: Any] = [
+            "channels": [[
+                "name": "Personal Bot",
+                "type": "telegram",
+                "status": "connected",
+                "account_id": "tg-main"
+            ]]
+        ]
+        let channels = AssistantModelMapper.mapChannelsRPC(channelsPayload)
+        XCTAssertEqual(channels.count, 1)
+        XCTAssertEqual(channels.first?.isOnline, true)
+        XCTAssertEqual(channels.first?.accountId, "tg-main")
+
+        let channel = try XCTUnwrap(channels.first)
+        let sendersPayload: [String: Any] = [
+            "senders": [[
+                "peer_id": "123456",
+                "sender_name": "Alice",
+                "username": "alice_dev",
+                "message_count": 3,
+                "last_seen": 1_700_000_000,
+                "allowed": false,
+                "otp_pending": ["code": "482910", "expires_at": 1_700_000_900]
+            ]]
+        ]
+        let senders = AssistantModelMapper.mapSendersRPC(sendersPayload, channel: channel)
+        XCTAssertEqual(senders.first?.otpCode, "482910")
+        XCTAssertEqual(senders.first?.hasPendingOtp, true)
+        XCTAssertEqual(senders.first?.accountId, "tg-main")
     }
 
     func testGraphQLVoiceMapping() async throws {
@@ -248,33 +317,6 @@ private extension AssistantAndSpacesTests {
           "jobCount": 1,
           "enabledCount": 1,
           "nextRunAtMs": 1700000120000
-        }
-      },
-      "channels": {
-        "__typename": "ChannelQuery",
-        "list": [{
-          "__typename": "ChannelInfo",
-          "name": "Personal Bot",
-          "type": "telegram",
-          "status": "connected",
-          "accountId": "tg-main"
-        }],
-        "senders": {
-          "__typename": "ChannelSendersResult",
-          "senders": [{
-            "__typename": "ChannelSender",
-            "peerId": "123456",
-            "senderName": "Alice",
-            "username": "alice_dev",
-            "messageCount": 3,
-            "lastSeen": 1700000000,
-            "allowed": false,
-            "otpPending": {
-              "__typename": "ChannelOtpPending",
-              "code": "482910",
-              "expiresAt": 1700000900
-            }
-          }]
         }
       },
       "mcp": {

@@ -11,6 +11,9 @@ enum MoltisCloudInit {
     static let moltisImage = "ghcr.io/moltis-org/moltis:latest"
     static let sandboxImage = "ubuntu:25.10"
     static let browserImage = "docker.io/browserless/chrome"
+    static let dockerNetworkSubnet = "172.28.0.0/24"
+    static let caddyStaticIP = "172.28.0.2"
+    static let trustedProxies = "172.28.0.2/32,127.0.0.1/32"
 
     enum ValidationError: Error, LocalizedError, Equatable {
         case invalidServerName(String)
@@ -179,9 +182,12 @@ enum MoltisCloudInit {
             environment:
               MOLTIS_NO_TLS: "true"
               MOLTIS_BEHIND_PROXY: "true"
+              MOLTIS_TRUSTED_PROXIES: "\(trustedProxies)"
               MOLTIS_DEPLOY_PLATFORM: "digitalocean"
               MOLTIS_CONFIG_DIR: "/data/config"
               MOLTIS_DATA_DIR: "/data"
+            networks:
+              - moltis-net
             volumes:
               - moltis-data:/data
               - /var/run/docker.sock:/var/run/docker.sock
@@ -198,6 +204,9 @@ enum MoltisCloudInit {
             environment:
               MOLTIS_DOMAIN: ${MOLTIS_DOMAIN:?set MOLTIS_DOMAIN}
               BOOTSTRAP_SECRET: ${BOOTSTRAP_SECRET:?set BOOTSTRAP_SECRET}
+            networks:
+              moltis-net:
+                ipv4_address: \(caddyStaticIP)
             volumes:
               - ./Caddyfile:/etc/caddy/Caddyfile:ro
               - ./bootstrap:/bootstrap:ro
@@ -206,6 +215,13 @@ enum MoltisCloudInit {
             cap_drop: [ALL]
             cap_add: [NET_BIND_SERVICE]
             security_opt: ["no-new-privileges:true"]
+
+        networks:
+          moltis-net:
+            driver: bridge
+            ipam:
+              config:
+                - subnet: \(dockerNetworkSubnet)
 
         volumes:
           moltis-data:

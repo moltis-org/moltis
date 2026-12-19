@@ -1,6 +1,7 @@
 import Foundation
 import LocalAuthentication
 import SwiftUI
+import UIKit
 
 /// Manages biometric (Face ID / Touch ID) app lock and privacy name hiding.
 @MainActor
@@ -189,6 +190,94 @@ struct AppLockOverlayView: View {
         .accessibilityElement(children: .contain)
         .task {
             await lockManager.unlock()
+        }
+    }
+}
+
+/// Presents `AppLockOverlayView` in a dedicated top-level `UIWindow` above all
+/// sheets, full-screen covers, and alerts so presented views can never bypass App Lock.
+struct AppLockWindowHost: UIViewRepresentable {
+    @ObservedObject var lockManager: AppLockManager
+    var assistantEmoji: String
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> HostView {
+        let view = HostView()
+        view.isHidden = true
+        view.isUserInteractionEnabled = false
+        view.onWindowChange = { [weak coordinator = context.coordinator] scene in
+            coordinator?.update(scene: scene, lockManager: lockManager, assistantEmoji: assistantEmoji)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: HostView, context: Context) {
+        uiView.onWindowChange = { [weak coordinator = context.coordinator] scene in
+            coordinator?.update(scene: scene, lockManager: lockManager, assistantEmoji: assistantEmoji)
+        }
+        context.coordinator.update(
+            scene: uiView.window?.windowScene,
+            lockManager: lockManager,
+            assistantEmoji: assistantEmoji
+        )
+    }
+
+    static func dismantleUIView(_ uiView: HostView, coordinator: Coordinator) {
+        coordinator.teardown()
+    }
+
+    final class HostView: UIView {
+        var onWindowChange: ((UIWindowScene?) -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            onWindowChange?(window?.windowScene)
+        }
+    }
+
+    @MainActor
+    final class Coordinator {
+        private var lockWindow: UIWindow?
+
+        func update(scene: UIWindowScene?, lockManager: AppLockManager, assistantEmoji: String) {
+            guard lockManager.isLocked else {
+                teardown()
+                return
+            }
+            guard let targetScene = scene ?? activeWindowScene() else { return }
+            let rootView = AppLockOverlayView(lockManager: lockManager, assistantEmoji: assistantEmoji)
+            if let existing = lockWindow {
+                if let host = existing.rootViewController as? UIHostingController<AppLockOverlayView> {
+                    host.rootView = rootView
+                }
+                existing.isHidden = false
+                existing.makeKeyAndVisible()
+                return
+            }
+            let window = UIWindow(windowScene: targetScene)
+            window.windowLevel = .alert + 1
+            window.backgroundColor = .clear
+            let host = UIHostingController(rootView: rootView)
+            host.view.backgroundColor = .clear
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            lockWindow = window
+        }
+
+        func teardown() {
+            lockWindow?.isHidden = true
+            lockWindow?.rootViewController = nil
+            lockWindow = nil
+        }
+
+        private func activeWindowScene() -> UIWindowScene? {
+            UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first { $0.activationState == .foregroundActive }
+                ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         }
     }
 }

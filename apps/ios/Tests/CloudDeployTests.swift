@@ -102,6 +102,9 @@ final class CloudDeployTests: XCTestCase {
         XCTAssertTrue(compose.contains("ghcr.io/moltis-org/moltis:latest"))
         XCTAssertTrue(compose.contains("MOLTIS_NO_TLS: \"true\""))
         XCTAssertTrue(compose.contains("MOLTIS_BEHIND_PROXY: \"true\""))
+        XCTAssertTrue(compose.contains("MOLTIS_TRUSTED_PROXIES: \"\(MoltisCloudInit.trustedProxies)\""))
+        XCTAssertTrue(compose.contains("ipv4_address: \(MoltisCloudInit.caddyStaticIP)"))
+        XCTAssertTrue(compose.contains("subnet: \(MoltisCloudInit.dockerNetworkSubnet)"))
         XCTAssertTrue(compose.contains("MOLTIS_DEPLOY_PLATFORM: \"digitalocean\""))
         XCTAssertTrue(compose.contains("/var/run/docker.sock:/var/run/docker.sock"))
         XCTAssertTrue(compose.contains("moltis-data:/data"))
@@ -199,6 +202,43 @@ final class CloudDeployTests: XCTestCase {
         XCTAssertEqual(patAuth.bearer, "dop_v1_example_token")
 
         XCTAssertNil(DigitalOceanStoredAuth.decodeStored("   "))
+    }
+
+    @MainActor
+    func testCancellationDetectionCoversURLSessionAndSwiftCancellation() {
+        XCTAssertTrue(CloudDeployModel.isCancellationError(CancellationError()))
+        XCTAssertTrue(CloudDeployModel.isCancellationError(URLError(.cancelled)))
+        XCTAssertTrue(CloudDeployModel.isCancellationError(
+            NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
+        ))
+        XCTAssertFalse(CloudDeployModel.isCancellationError(URLError(.timedOut)))
+    }
+
+    func testPendingCloudDeploymentRoundTripAndServerURL() throws {
+        let withDomain = PendingCloudDeployment(
+            dropletID: 42,
+            serverName: "moltis-nyc3-ab12",
+            region: "nyc3",
+            customDomain: "ai.example.com",
+            publicIP: "203.0.113.10",
+            bootstrapSecret: "secret_0123456789abcdef",
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        let data = try JSONEncoder().encode(withDomain)
+        let decoded = try JSONDecoder().decode(PendingCloudDeployment.self, from: data)
+        XCTAssertEqual(decoded, withDomain)
+        XCTAssertEqual(decoded.resolvedServerURL, "https://ai.example.com")
+
+        let withSslip = PendingCloudDeployment(
+            dropletID: 43,
+            serverName: "moltis-sfo3-cd34",
+            region: "sfo3",
+            customDomain: nil,
+            publicIP: "203.0.113.10",
+            bootstrapSecret: "secret_0123456789abcdef",
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        XCTAssertEqual(withSslip.resolvedServerURL, "https://203-0-113-10.sslip.io")
     }
 
     // MARK: - Droplet Presets & Sizing

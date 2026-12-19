@@ -16,6 +16,9 @@ final class AssistantStore: ObservableObject {
     @Published var projects: [ProjectSummary] = []
     @Published var voice: VoiceSummary = .empty
     @Published var soulText = ""
+    @Published var soulLoaded = false
+    @Published var isLoadingSoul = false
+    @Published var soulLoadError: String?
     @Published var spaces: [SpaceItem] = []
     @Published var selectedRoutineFilter: SpaceRoutineContext = .all
 
@@ -82,6 +85,9 @@ final class AssistantStore: ObservableObject {
         projects = []
         voice = .empty
         soulText = ""
+        soulLoaded = false
+        isLoadingSoul = false
+        soulLoadError = nil
         spaces = []
         customizations = [:]
         statusMessage = nil
@@ -132,14 +138,13 @@ final class AssistantStore: ObservableObject {
             let routines = try await client.fetchRoutines()
             cronStatus = routines.cronStatus
             cronJobs = routines.cronJobs
-            channels = routines.channels
-            pendingSenders = routines.pendingSenders
             mcpServers = routines.mcpServers
             restrictedCapabilities = false
-            persistCache()
         } catch {
             handleQueryError(error, scope: "routines")
         }
+        await refreshChannelsAndSenders()
+        persistCache()
     }
 
     func refreshSpaces() async {
@@ -271,6 +276,76 @@ final class AssistantStore: ObservableObject {
     func persistCustomizations() {
         if let data = try? JSONEncoder().encode(customizations) {
             defaults.set(data, forKey: "moltis.assistant.spaces.\(activeServerKey)")
+        }
+    }
+}
+
+extension AssistantStore {
+    func refreshChannelsAndSenders() async {
+        guard let connectionStore, connectionStore.state.isConnected else { return }
+        do {
+            let statusResp = try await connectionStore.wsClient.send(method: "channels.status")
+            guard statusResp.ok == true, let payload = statusResp.payload?.value as? [String: Any] else {
+                return
+            }
+            let loadedChannels = AssistantModelMapper.mapChannelsRPC(payload)
+            channels = loadedChannels
+
+            var aggregatedSenders: [PendingChannelSender] = []
+            for channel in loadedChannels {
+                guard let accountId = channel.accountId, !accountId.isEmpty else { continue }
+                var params: [String: AnyCodable] = ["account_id": AnyCodable(accountId)]
+                if !channel.type.isEmpty {
+                    params["type"] = AnyCodable(channel.type)
+                }
+                if let sendersResp = try? await connectionStore.wsClient.send(
+                    method: "channels.senders.list",
+                    params: params
+                ),
+                   sendersResp.ok == true,
+                   let sendersPayload = sendersResp.payload?.value as? [String: Any] {
+                    aggregatedSenders.append(
+                        contentsOf: AssistantModelMapper.mapSendersRPC(sendersPayload, channel: channel)
+                    )
+                }
+            }
+            pendingSenders = aggregatedSenders
+        } catch {
+            handleQueryError(error, scope: "channels")
+        }
+    }
+
+    func refreshSoul() async {
+        guard let connectionStore, connectionStore.state.isConnected else {
+            soulLoadError = "Connect to your gateway to load SOUL.md."
+            return
+        }
+        isLoadingSoul = true
+        soulLoadError = nil
+        defer { isLoadingSoul = false }
+        do {
+            let response = try await connectionStore.wsClient.send(method: "agent.identity.get")
+            guard response.ok == true, let dict = response.payload?.value as? [String: Any] else {
+                soulLoadError = response.error?.message ?? "Could not load SOUL.md from gateway."
+                return
+            }
+            soulText = dict["soul"] as? String ?? ""
+            if let name = dict["name"] as? String, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                identity.name = name
+                connectionStore.agentName = name
+            }
+            if let emoji = dict["emoji"] as? String, !emoji.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                identity.emoji = emoji
+                connectionStore.agentEmoji = emoji
+            }
+            if let theme = dict["theme"] as? String, !theme.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                identity.theme = theme
+            }
+            soulLoaded = true
+            persistCache()
+        } catch {
+            soulLoadError = "Could not load SOUL.md: \(error.localizedDescription)"
+            logger.debug("Could not fetch SOUL.md: \(error.localizedDescription)")
         }
     }
 }

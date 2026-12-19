@@ -87,16 +87,57 @@ enum AssistantModelMapper {
     static func mapRoutines(_ data: MoltisAPI.FetchRoutinesQuery.Data) -> RoutinesSnapshot {
         let cronStatus = mapCronStatus(data.cron)
         let cronJobs = mapCronJobs(data.cron.list)
-        let channels = mapChannels(data.channels.list)
-        let pendingSenders = mapSenders(data.channels.senders.senders, defaultChannel: channels.first)
         let mcpServers = mapMcpServers(data.mcp.list)
         return RoutinesSnapshot(
             cronStatus: cronStatus,
             cronJobs: cronJobs,
-            channels: channels,
-            pendingSenders: pendingSenders,
+            channels: [],
+            pendingSenders: [],
             mcpServers: mcpServers
         )
+    }
+
+    static func mapChannelsRPC(_ payload: [String: Any]) -> [ChannelSummary] {
+        let rawList = payload["channels"] as? [[String: Any]] ?? []
+        return rawList.enumerated().map { idx, item in
+            let type = nonEmpty(item["type"] as? String) ?? "channel"
+            let name = nonEmpty(item["name"] as? String) ?? type.capitalized
+            let accountId = nonEmpty(item["account_id"] as? String) ?? nonEmpty(item["accountId"] as? String)
+            let status = nonEmpty(item["status"] as? String) ?? "unknown"
+            return ChannelSummary(
+                id: accountId ?? "\(type)-\(name)-\(idx)",
+                name: name,
+                type: type,
+                status: status,
+                accountId: accountId
+            )
+        }
+    }
+
+    static func mapSendersRPC(_ payload: [String: Any], channel: ChannelSummary) -> [PendingChannelSender] {
+        let rawList = payload["senders"] as? [[String: Any]] ?? []
+        return rawList.compactMap { item in
+            let peerId = nonEmpty(item["peer_id"] as? String)
+                ?? nonEmpty(item["peerId"] as? String)
+                ?? nonEmpty(item["username"] as? String)
+                ?? ""
+            guard !peerId.isEmpty else { return nil }
+            let otp = item["otp_pending"] as? [String: Any] ?? item["otpPending"] as? [String: Any]
+            let accountId = channel.accountId ?? channel.id
+            return PendingChannelSender(
+                id: "\(accountId):\(peerId)",
+                peerId: peerId,
+                senderName: nonEmpty(item["sender_name"] as? String) ?? nonEmpty(item["senderName"] as? String),
+                username: nonEmpty(item["username"] as? String),
+                messageCount: (item["message_count"] as? Int) ?? (item["messageCount"] as? Int) ?? 0,
+                lastSeen: date(fromEpochSeconds: (item["last_seen"] as? Int) ?? (item["lastSeen"] as? Int)),
+                allowed: item["allowed"] as? Bool ?? false,
+                otpCode: nonEmpty(otp?["code"] as? String),
+                otpExpiresAt: date(fromEpochSeconds: (otp?["expires_at"] as? Int) ?? (otp?["expiresAt"] as? Int)),
+                accountId: channel.accountId,
+                channelType: channel.type
+            )
+        }
     }
 
     static func mapSkills(_ data: MoltisAPI.FetchSkillsQuery.Data) -> [SkillSummary] {
@@ -199,43 +240,6 @@ enum AssistantModelMapper {
                 sessionTarget: nonEmpty(job.sessionTarget),
                 createdAt: date(fromEpochMs: job.createdAtMs),
                 updatedAt: date(fromEpochMs: job.updatedAtMs)
-            )
-        }
-    }
-
-    private static func mapChannels(_ list: [MoltisAPI.FetchRoutinesQuery.Data.Channels.List]) -> [ChannelSummary] {
-        list.enumerated().map { idx, channel in
-            let name = nonEmpty(channel.name) ?? nonEmpty(channel.type) ?? "Channel \(idx + 1)"
-            let accountId = nonEmpty(channel.accountId)
-            return ChannelSummary(
-                id: accountId ?? "\(channel.type ?? "ch")-\(name)-\(idx)",
-                name: name,
-                type: nonEmpty(channel.type) ?? "channel",
-                status: nonEmpty(channel.status) ?? "unknown",
-                accountId: accountId
-            )
-        }
-    }
-
-    private static func mapSenders(
-        _ list: [MoltisAPI.FetchRoutinesQuery.Data.Channels.Senders.Sender],
-        defaultChannel: ChannelSummary?
-    ) -> [PendingChannelSender] {
-        list.compactMap { sender in
-            let peerId = nonEmpty(sender.peerId) ?? nonEmpty(sender.username) ?? ""
-            guard !peerId.isEmpty else { return nil }
-            return PendingChannelSender(
-                id: peerId,
-                peerId: peerId,
-                senderName: nonEmpty(sender.senderName),
-                username: nonEmpty(sender.username),
-                messageCount: sender.messageCount ?? 0,
-                lastSeen: date(fromEpochSeconds: sender.lastSeen),
-                allowed: sender.allowed ?? false,
-                otpCode: nonEmpty(sender.otpPending?.code),
-                otpExpiresAt: date(fromEpochSeconds: sender.otpPending?.expiresAt),
-                accountId: defaultChannel?.accountId,
-                channelType: defaultChannel?.type
             )
         }
     }
