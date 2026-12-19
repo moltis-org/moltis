@@ -45,9 +45,9 @@ final class SessionStore: ObservableObject {
 
     /// Queries the gateway for sessions matching `query` without mutating
     /// `sessions` or retaining a search filter on the Home inbox.
-    func querySessions(query: String) async -> [ChatSession] {
+    func querySessions(query: String) async -> [ChatSession]? {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let connectionStore, connectionStore.server != nil else { return [] }
+        guard let connectionStore, connectionStore.server != nil else { return nil }
         do {
             let client = connectionStore.graphqlClient
             let results = try await trimmed.isEmpty
@@ -64,7 +64,7 @@ final class SessionStore: ObservableObject {
                 }
         } catch {
             logger.error("Failed to search chats: \(error.localizedDescription)")
-            return []
+            return nil
         }
     }
 

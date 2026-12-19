@@ -41,9 +41,7 @@ extension CloudDeployModel {
             try await client.destroyDroplet(token: bearer, id: droplet.id)
             if accountGeneration == gen {
                 catalog.droplets.removeAll { $0.id == droplet.id }
-                if pendingDeployment?.dropletID == droplet.id {
-                    clearPendingDeployment()
-                }
+                removePendingDeployment(for: droplet.id)
             }
         } catch is CancellationError {
             // Account changed while destroying.
@@ -210,7 +208,6 @@ private extension CloudDeployModel {
         } catch {
             if Self.isCancellationError(error) {
                 cleanupCancelledDroplet(createdDroplet, bearer: bearerForCleanup)
-                if createdDroplet == nil { clearPendingDeployment() }
                 finishDeploy(for: generation)
             } else if deployGeneration == generation {
                 deployErrorMessage = error.localizedDescription
@@ -361,7 +358,7 @@ extension CloudDeployModel {
             activate: false
         )
         upsertDroplet(droplet)
-        clearPendingDeployment()
+        removePendingDeployment(for: droplet.id)
         if deployGeneration == generation {
             completedServer = saved
             completedServerName = info.serverName
@@ -380,9 +377,7 @@ extension CloudDeployModel {
             if (try? await apiClient.destroyDroplet(token: bearer, id: dropletID)) != nil {
                 await MainActor.run { [weak self] in
                     self?.catalog.droplets.removeAll { $0.id == dropletID }
-                    if self?.pendingDeployment?.dropletID == dropletID {
-                        self?.clearPendingDeployment()
-                    }
+                    self?.removePendingDeployment(for: dropletID)
                 }
             }
         }

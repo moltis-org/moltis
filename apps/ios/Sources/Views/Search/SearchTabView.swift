@@ -15,7 +15,24 @@ struct SearchableRoutine: Identifiable, Equatable {
     let symbol: String
 }
 
+struct RemoteSearchResult: Equatable {
+    let query: String
+    let sessions: [ChatSession]
+}
+
 enum UnifiedSearchMatcher {
+    static func resolveSessions(
+        local: [ChatSession],
+        remote: RemoteSearchResult?,
+        query: String
+    ) -> [ChatSession] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !needle.isEmpty, let remote, remote.query == needle {
+            return remote.sessions.filter { !$0.archived }
+        }
+        return filterSessions(local, query: needle)
+    }
+
     static func filterSessions(_ sessions: [ChatSession], query: String) -> [ChatSession] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !needle.isEmpty else { return sessions.filter { !$0.archived } }
@@ -63,7 +80,7 @@ struct SearchTabView: View {
     var onSelectRoutine: (SearchableRoutine) -> Void
 
     @State private var debounceTask: Task<Void, Never>?
-    @State private var remoteSessions: [ChatSession]?
+    @State private var remoteResult: RemoteSearchResult?
     @State private var isSearching = false
 
     private var trimmedQuery: String {
@@ -80,10 +97,11 @@ struct SearchTabView: View {
     }
 
     private var matchingSessions: [ChatSession] {
-        if !trimmedQuery.isEmpty, let remoteSessions {
-            return remoteSessions.filter { !$0.archived }
-        }
-        return UnifiedSearchMatcher.filterSessions(sessionStore.sessions, query: trimmedQuery)
+        UnifiedSearchMatcher.resolveSessions(
+            local: sessionStore.sessions,
+            remote: remoteResult,
+            query: trimmedQuery
+        )
     }
 
     private var matchingSpaces: [SearchableSpace] {
@@ -102,11 +120,21 @@ struct SearchTabView: View {
         listContent
             .navigationTitle("Search")
             .navigationBarTitleDisplayMode(.large)
+            .onAppear {
+                resumeServerSearchIfNeeded()
+            }
             .onChange(of: query) { _, updated in
                 scheduleServerSearch(for: updated)
             }
+            .onChange(of: connectionStore.state.isConnected) { _, isConnected in
+                if isConnected {
+                    resumeServerSearchIfNeeded()
+                }
+            }
             .onDisappear {
                 debounceTask?.cancel()
+                debounceTask = nil
+                isSearching = false
             }
     }
 
@@ -227,22 +255,40 @@ struct SearchTabView: View {
         }
     }
 
+    private func resumeServerSearchIfNeeded() {
+        let cleaned = trimmedQuery
+        guard !cleaned.isEmpty, remoteResult?.query != cleaned else { return }
+        scheduleServerSearch(for: cleaned)
+    }
+
     private func scheduleServerSearch(for rawQuery: String) {
         debounceTask?.cancel()
+        debounceTask = nil
         let cleaned = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if remoteResult?.query != cleaned {
+            remoteResult = nil
+        }
         guard !cleaned.isEmpty else {
-            remoteSessions = nil
             isSearching = false
             return
         }
+        if remoteResult?.query == cleaned {
+            isSearching = false
+            return
+        }
+        guard connectionStore.state.isConnected else {
+            isSearching = false
+            return
+        }
+        isSearching = true
         debounceTask = Task {
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled else { return }
-            guard connectionStore.state.isConnected else { return }
-            isSearching = true
             let results = await sessionStore.querySessions(query: cleaned)
-            guard !Task.isCancelled else { return }
-            remoteSessions = results
+            guard !Task.isCancelled, trimmedQuery == cleaned else { return }
+            if let results {
+                remoteResult = RemoteSearchResult(query: cleaned, sessions: results)
+            }
             isSearching = false
         }
     }
