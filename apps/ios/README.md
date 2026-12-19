@@ -100,5 +100,5 @@ This covers native pairing, restoration from Keychain, GraphQL, the chat WebSock
 - **Build number:** UTC timestamp `YYYYMMDDHHMM`, or one higher than the highest build App Store Connect already has (`apps/ios/tools/next-build.py`). Override with `BUILD_NUMBER`.
 - **What to Test:** Generated from commits touching `apps/ios`, `crates/graphql`, or `crates/schema-export` since the `Source: <sha>` recorded in the previous build's notes (`apps/ios/tools/testflight_notes.py`).
 - **External groups:** After processing completes, `apps/ios/tools/testflight_distribution.py` adds the build to every existing external TestFlight group and submits it for Beta App Review.
-- **Local upload:** Run `just ios-testflight` (reads unset `ASC_ISSUER_ID` and `ASC_KEY_P8` from `pass`, and uses the local login keychain for the Apple Development certificate).
+- **Local upload:** Run `just ios-testflight` (sources `.envrc.local` if present, reads unset `ASC_ISSUER_ID` and `ASC_KEY_P8` from `pass`, and uses the local login keychain for the Apple Development certificate — or falls back to `herdr-gpui/ios-ci-development-p12-*` from `pass` when the login keychain is locked/headless).
 - **Tooling tests:** Run `just ios-tools-test`.

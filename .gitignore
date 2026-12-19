@@ -3,6 +3,7 @@
 memory
 prompts
 .envrc
+.envrc.local
 .env
 .env.*
 .DS_Store
