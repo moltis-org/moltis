@@ -84,3 +84,21 @@ python3 -B scripts/relay-smoke/test_host.py "$MOLTIS_BINARY" --hosted --ios \
 ```
 
 This covers native pairing, restoration from Keychain, GraphQL, the chat WebSocket, multi-record document uploads, live revocation and rejected redial. The simulator does not exercise a physical camera or cellular network.
+
+## TestFlight
+
+`.github/workflows/ios.yml` uploads every change to `main` that touches the iOS app or its GraphQL schema, once the `testflight` GitHub Actions environment holds these secrets:
+
+| Secret | What |
+| --- | --- |
+| `APPLE_TEAM_ID` | Ten-character Apple Developer team ID |
+| `ASC_KEY_ID`, `ASC_ISSUER_ID` | App Store Connect API key with the App Manager role |
+| `ASC_KEY_P8` | Contents of the key's `.p8` file |
+| `IOS_SIGNING_P12_BASE64`, `IOS_SIGNING_P12_PASSWORD` | Apple Development certificate + private key as base64 `.p12` and its passphrase |
+
+- **Signing:** Xcode signs automatically using the App Store Connect API key. In CI, `apps/ios/tools/signing.sh` imports the stored Apple Development `.p12` into a temporary keychain so Xcode does not create a new certificate on every run; the export re-signs with the team's cloud-managed distribution certificate and uploads directly.
+- **Build number:** UTC timestamp `YYYYMMDDHHMM`, or one higher than the highest build App Store Connect already has (`apps/ios/tools/next-build.py`). Override with `BUILD_NUMBER`.
+- **What to Test:** Generated from commits touching `apps/ios`, `crates/graphql`, or `crates/schema-export` since the `Source: <sha>` recorded in the previous build's notes (`apps/ios/tools/testflight_notes.py`).
+- **External groups:** After processing completes, `apps/ios/tools/testflight_distribution.py` adds the build to every existing external TestFlight group and submits it for Beta App Review.
+- **Local upload:** Run `just ios-testflight` (reads unset `ASC_ISSUER_ID` and `ASC_KEY_P8` from `pass`, and uses the local login keychain for the Apple Development certificate).
+- **Tooling tests:** Run `just ios-tools-test`.
