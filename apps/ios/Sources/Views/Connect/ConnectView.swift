@@ -139,22 +139,12 @@ struct ConnectView: View {
     }
 
     private var brandGlyph: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [MoltisTokens.Brand.accent, MoltisTokens.Brand.accentSolid],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-                .shadow(color: MoltisTokens.Brand.accent.opacity(0.32), radius: 16, y: 8)
-            Image(systemName: "sparkles")
-                .font(.system(size: 28, weight: .semibold))
-                .foregroundStyle(.white)
-        }
-        .frame(width: 64, height: 64)
-        .accessibilityHidden(true)
+        Image("MoltisMascot")
+            .resizable()
+            .scaledToFit()
+            .frame(width: 116, height: 116)
+            .shadow(color: MoltisTokens.Brand.accent.opacity(0.22), radius: 18, y: 8)
+            .accessibilityHidden(true)
     }
 
     @ViewBuilder
