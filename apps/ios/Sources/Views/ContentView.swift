@@ -11,36 +11,42 @@ struct ContentView: View {
     var onExitDemo: (() -> Void)?
 
     var body: some View {
-        RootView(onPairInvitation: onPairInvitation)
-            .environmentObject(connectionStore.chatStore)
-            .environmentObject(appLockManager)
-            .environment(\.moltisExitDemo, onExitDemo.map { MoltisExitDemo(perform: $0) })
-            .safeAreaInset(edge: .top, spacing: 0) {
-                if connectionStore.isDemoMode {
-                    DemoModeBar(
-                        onEnd: { onExitDemo?() },
-                        onConnect: { onExitDemo?() }
-                    )
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                } else if !connectionStore.state.isConnected {
-                    connectionBanner
-                        .padding(.horizontal, MoltisTokens.Space.lg)
-                        .padding(.top, MoltisTokens.Space.sm)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                }
-            }
-            .background {
-                AppLockWindowHost(
-                    lockManager: appLockManager,
-                    assistantEmoji: connectionStore.agentEmoji
-                        ?? authManager.activeServer?.displayEmoji
-                        ?? "\u{1F916}"
+        VStack(spacing: 0) {
+            if connectionStore.isDemoMode {
+                DemoModeBar(
+                    onEnd: { onExitDemo?() },
+                    onConnect: { onExitDemo?() }
                 )
+                .padding(.bottom, MoltisTokens.Space.xs)
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
-            .onChange(of: scenePhase) { _, phase in
-                appLockManager.handleScenePhase(phase)
-            }
-            .animation(.easeInOut(duration: MoltisTokens.Motion.quick), value: connectionStore.state.isConnected)
+
+            RootView(onPairInvitation: onPairInvitation)
+                .environmentObject(connectionStore.chatStore)
+                .environmentObject(appLockManager)
+                .environment(\.moltisExitDemo, onExitDemo.map { MoltisExitDemo(perform: $0) })
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if !connectionStore.isDemoMode, !connectionStore.state.isConnected {
+                        connectionBanner
+                            .padding(.horizontal, MoltisTokens.Space.lg)
+                            .padding(.top, MoltisTokens.Space.sm)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                }
+        }
+        .background(Color(uiColor: .systemBackground).ignoresSafeArea())
+        .background {
+            AppLockWindowHost(
+                lockManager: appLockManager,
+                assistantEmoji: connectionStore.agentEmoji
+                    ?? authManager.activeServer?.displayEmoji
+                    ?? "\u{1F916}"
+            )
+        }
+        .onChange(of: scenePhase) { _, phase in
+            appLockManager.handleScenePhase(phase)
+        }
+        .animation(.easeInOut(duration: MoltisTokens.Motion.quick), value: connectionStore.state.isConnected)
     }
 
     private var connectionBanner: some View {
