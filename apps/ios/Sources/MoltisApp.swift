@@ -5,15 +5,21 @@ struct MoltisApp: App {
     @UIApplicationDelegateAdaptor(SessionNotifications.self) private var notifications
     @StateObject private var authManager = AuthManager()
     @StateObject private var settingsStore = SettingsStore()
+    @StateObject private var cloudDeployModel = CloudDeployModel()
+    @AppStorage(MoltisAppearance.storageKey) private var appearanceRaw = MoltisAppearance.system.rawValue
 
     @State private var invitation: PairingInvitation?
     @State private var invitationError: String?
+
+    private var appearance: MoltisAppearance {
+        MoltisAppearance(rawValue: appearanceRaw) ?? .system
+    }
 
     var body: some Scene {
         WindowGroup {
             Group {
                 if let server = authManager.activeServer {
-                    ServerChatView(server: server)
+                    ServerChatView(server: server, onPairInvitation: reviewInvitation)
                         .id(server.id)
                 } else {
                     ConnectView(reviewInvitation: reviewInvitation)
@@ -22,6 +28,8 @@ struct MoltisApp: App {
             .environmentObject(authManager)
             .environmentObject(settingsStore)
             .environmentObject(notifications)
+            .environmentObject(cloudDeployModel)
+            .preferredColorScheme(appearance.colorScheme)
             .onOpenURL { url in
                 guard url.scheme == "moltis-pair" else { return }
                 reviewInvitation(url.absoluteString)
@@ -62,6 +70,7 @@ struct MoltisApp: App {
 
 private struct ServerChatView: View {
     let server: ServerConnection
+    let onPairInvitation: (String) -> Void
 
     @EnvironmentObject private var authManager: AuthManager
     @EnvironmentObject private var settingsStore: SettingsStore
@@ -71,10 +80,11 @@ private struct ServerChatView: View {
     @StateObject private var locationSharingStore = LocationSharingStore()
 
     var body: some View {
-        ContentView()
+        ContentView(onPairInvitation: onPairInvitation)
             .environmentObject(connectionStore)
             .environmentObject(connectionStore.sessionStore)
             .environmentObject(connectionStore.modelStore)
+            .environmentObject(connectionStore.assistantStore)
             .environmentObject(locationSharingStore)
             .task {
                 locationSharingStore.configure(connectionStore: connectionStore)

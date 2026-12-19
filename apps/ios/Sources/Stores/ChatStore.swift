@@ -26,6 +26,8 @@ final class ChatStore: ObservableObject {
     private var currentRunId: String?
     private(set) var streamingMessageId: UUID?
     private var restoringEvents: [ChatEventPayload]?
+    private var pendingTurnToolCalls: [ToolCallInfo] = []
+    private var pendingThinkingText: String?
 
     init(connectionStore: ConnectionStore) {
         self.connectionStore = connectionStore
@@ -126,6 +128,10 @@ final class ChatStore: ObservableObject {
 
     private func resetReply() {
         if let index = replyIndex {
+            let now = Date()
+            for toolIdx in messages[index].toolCalls.indices where messages[index].toolCalls[toolIdx].endedAt == nil {
+                messages[index].toolCalls[toolIdx].endedAt = now
+            }
             messages[index].isStreaming = false
             if messages[index].text.isEmpty { messages.remove(at: index) }
         }
@@ -134,6 +140,59 @@ final class ChatStore: ObservableObject {
         currentRunId = nil
         currentThinkingText = nil
         activeToolCalls.removeAll()
+        pendingTurnToolCalls.removeAll()
+        pendingThinkingText = nil
+    }
+
+    // MARK: - Slash command actions
+
+    func sendQuickText(_ text: String) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !sending else { return }
+        draftMessage = trimmed
+        await sendMessage()
+    }
+
+    func compactSession() async {
+        guard let wsClient = connectionStore?.wsClient, sessionReady else { return }
+        let revision = selectionRevision
+        do {
+            let params: [String: AnyCodable] = ["sessionKey": AnyCodable(currentSessionKey)]
+            let response = try await wsClient.send(method: "chat.compact", params: params)
+            guard revision == selectionRevision else { return }
+            if response.ok == true {
+                messages.append(ChatMessage(role: .system, text: "Conversation context compacted."))
+            } else {
+                let errText = response.error?.message ?? "Could not compact session."
+                messages.append(ChatMessage(role: .error, text: errText))
+            }
+        } catch {
+            guard revision == selectionRevision else { return }
+            logger.error("Failed to compact session: \(error.localizedDescription)")
+            messages.append(ChatMessage(role: .error, text: error.localizedDescription))
+        }
+    }
+
+    func clearSession() async {
+        guard let wsClient = connectionStore?.wsClient, sessionReady else { return }
+        let revision = selectionRevision
+        do {
+            let params: [String: AnyCodable] = ["sessionKey": AnyCodable(currentSessionKey)]
+            let response = try await wsClient.send(method: "chat.clear", params: params)
+            guard revision == selectionRevision else { return }
+            if response.ok == true {
+                historyIncomplete = false
+                messages.removeAll()
+                finishReply(success: false)
+            } else {
+                let errText = response.error?.message ?? "Could not clear session."
+                messages.append(ChatMessage(role: .error, text: errText))
+            }
+        } catch {
+            guard revision == selectionRevision else { return }
+            logger.error("Failed to clear session: \(error.localizedDescription)")
+            messages.append(ChatMessage(role: .error, text: error.localizedDescription))
+        }
     }
 }
 
@@ -182,15 +241,17 @@ extension ChatStore {
             beginReply(payload)
             liveActivityManager.updateStep(.thinking, stepNumber: 1)
         case .thinkingText:
-            currentThinkingText = payload.text
+            recordThinkingText(payload.text)
             liveActivityManager.updateStep(.reasoning, stepNumber: 1)
         case .toolCallStart:
             guard let id = payload.toolCallId, let name = payload.name else { return }
             let tool = ToolCallInfo.from(toolCallId: id, name: name, input: payload.input?.value)
             activeToolCalls.append(tool)
+            recordToolCallStart(tool)
             liveActivityManager.updateStep(.tool, stepNumber: activeToolCalls.count + 1)
         case .toolCallEnd:
             activeToolCalls.removeAll { $0.id == payload.toolCallId }
+            recordToolCallEnd(id: payload.toolCallId)
         case .notice:
             if let title = payload.title, let message = payload.message {
                 messages.append(ChatMessage(role: .system, text: "\(title): \(message)"))
@@ -257,13 +318,61 @@ extension ChatStore {
            let index = messages.lastIndex(where: { $0.role == .assistant && $0.runID == runID }) {
             streamingMessageId = messages[index].id
             messages[index].isStreaming = true
+            flushPendingTurnData(into: index)
         } else {
             let message = ChatMessage(
                 runID: payload.runId, role: .assistant, text: "", isStreaming: true,
-                provider: payload.provider, model: payload.model
+                provider: payload.provider, model: payload.model,
+                toolCalls: pendingTurnToolCalls, thinkingText: pendingThinkingText
             )
+            pendingTurnToolCalls.removeAll()
+            pendingThinkingText = nil
             streamingMessageId = message.id
             messages.append(message)
+        }
+    }
+
+    private func recordThinkingText(_ text: String?) {
+        currentThinkingText = text
+        guard let text, !text.isEmpty else { return }
+        if let index = replyIndex {
+            messages[index].thinkingText = text
+        } else {
+            pendingThinkingText = text
+        }
+    }
+
+    private func recordToolCallStart(_ tool: ToolCallInfo) {
+        if let index = replyIndex {
+            if !messages[index].toolCalls.contains(where: { $0.id == tool.id }) {
+                messages[index].toolCalls.append(tool)
+            }
+        } else if !pendingTurnToolCalls.contains(where: { $0.id == tool.id }) {
+            pendingTurnToolCalls.append(tool)
+        }
+    }
+
+    private func recordToolCallEnd(id: String?) {
+        guard let id else { return }
+        let now = Date()
+        if let index = replyIndex,
+           let toolIdx = messages[index].toolCalls.lastIndex(where: { $0.id == id }) {
+            messages[index].toolCalls[toolIdx].endedAt = now
+        } else if let toolIdx = pendingTurnToolCalls.lastIndex(where: { $0.id == id }) {
+            pendingTurnToolCalls[toolIdx].endedAt = now
+        }
+    }
+
+    private func flushPendingTurnData(into index: Int) {
+        if !pendingTurnToolCalls.isEmpty {
+            for tool in pendingTurnToolCalls where !messages[index].toolCalls.contains(where: { $0.id == tool.id }) {
+                messages[index].toolCalls.append(tool)
+            }
+            pendingTurnToolCalls.removeAll()
+        }
+        if let thinking = pendingThinkingText {
+            messages[index].thinkingText = thinking
+            pendingThinkingText = nil
         }
     }
 

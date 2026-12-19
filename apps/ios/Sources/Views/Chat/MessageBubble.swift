@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // MARK: - Theme (matching macOS app / web UI)
 
@@ -55,6 +56,9 @@ private let shortTimeFormatter: DateFormatter = {
 struct MessageBubble: View {
     let message: ChatMessage
     var agentName: String?
+    var agentEmoji: String?
+    var showToolCalls: Bool = true
+    var liveThinkingText: String?
 
     private var isUser: Bool { message.role == .user }
 
@@ -64,40 +68,19 @@ struct MessageBubble: View {
         return message.role.title
     }
 
-    private var metadataText: String? {
-        guard message.role == .assistant, !message.isStreaming else { return nil }
-        var parts: [String] = []
-        if let provider = message.provider {
-            if let model = message.model {
-                parts.append("\(provider) / \(model)")
-            } else {
-                parts.append(provider)
-            }
-        }
-        if let inTok = message.inputTokens, let outTok = message.outputTokens {
-            parts.append("\(inTok) in / \(outTok) out")
-        }
-        if let outTok = message.outputTokens, let ms = message.durationMs, ms > 0 {
-            let tokPerSec = Double(outTok) / (Double(ms) / 1000.0)
-            if tokPerSec >= 100 {
-                parts.append(String(format: "%.0f tok/s", tokPerSec))
-            } else if tokPerSec >= 10 {
-                parts.append(String(format: "%.1f tok/s", tokPerSec))
-            } else {
-                parts.append(String(format: "%.2f tok/s", tokPerSec))
-            }
-        }
-        return parts.isEmpty ? nil : parts.joined(separator: " \u{00B7} ")
+    private var displayBodyText: String {
+        guard message.role == .assistant else { return message.text }
+        return NextStepParser.extract(from: message.text).cleanedText
     }
 
-    private func speedColor(for message: ChatMessage) -> Color {
-        guard let outTok = message.outputTokens, let ms = message.durationMs, ms > 0 else {
-            return MoltisTheme.muted
+    private var effectiveThinkingText: String? {
+        if let stored = message.thinkingText, !stored.isEmpty {
+            return stored
         }
-        let tokPerSec = Double(outTok) / (Double(ms) / 1000.0)
-        if tokPerSec >= 25 { return MoltisTheme.ok }
-        if tokPerSec < 10 { return MoltisTheme.error }
-        return MoltisTheme.muted
+        if message.isStreaming, let live = liveThinkingText, !live.isEmpty {
+            return live
+        }
+        return nil
     }
 
     var body: some View {
@@ -106,8 +89,10 @@ struct MessageBubble: View {
             systemBadge
         case .error:
             errorBadge
-        case .user, .assistant:
-            chatBubble
+        case .user:
+            userBubble
+        case .assistant:
+            assistantTurn
         }
     }
 
@@ -118,83 +103,185 @@ struct MessageBubble: View {
             .font(.caption)
             .foregroundStyle(.secondary)
             .multilineTextAlignment(.center)
+            .padding(.horizontal, MoltisTokens.Space.lg)
+            .padding(.vertical, MoltisTokens.Space.xs)
+            .background(.quaternary.opacity(0.45), in: Capsule())
             .frame(maxWidth: .infinity, alignment: .center)
-            .padding(.vertical, 4)
+            .padding(.vertical, MoltisTokens.Space.xs)
     }
 
     // MARK: - Error badge
 
     private var errorBadge: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: MoltisTokens.Space.md) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.caption)
-                .foregroundStyle(MoltisTheme.error)
+                .foregroundStyle(MoltisTokens.StatusInk.blocked)
             Text(message.text)
                 .font(.caption)
-                .foregroundStyle(MoltisTheme.error)
+                .foregroundStyle(MoltisTokens.StatusInk.blocked)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 4)
-        .background(MoltisTheme.error.opacity(0.08), in: Capsule())
+        .padding(.horizontal, MoltisTokens.Space.lg)
+        .padding(.vertical, MoltisTokens.Space.sm)
+        .background(
+            MoltisTokens.Status.blocked.opacity(MoltisTokens.Opacity.bannerFill),
+            in: RoundedRectangle(cornerRadius: MoltisTokens.Radius.sm, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: MoltisTokens.Radius.sm, style: .continuous)
+                .stroke(MoltisTokens.Status.blocked.opacity(MoltisTokens.Opacity.bannerBorder), lineWidth: 0.75)
+        }
         .frame(maxWidth: .infinity, alignment: .center)
-        .padding(.vertical, 4)
+        .padding(.vertical, MoltisTokens.Space.xs)
     }
 
-    // MARK: - Chat bubble
+    // MARK: - User bubble
 
-    private var chatBubble: some View {
+    private var userBubble: some View {
         HStack {
-            if isUser { Spacer(minLength: 60) }
+            Spacer(minLength: 48)
 
-            VStack(alignment: .leading, spacing: 6) {
-                // Role + time header
-                HStack {
+            VStack(alignment: .leading, spacing: MoltisTokens.Space.sm) {
+                HStack(spacing: MoltisTokens.Space.xs) {
                     Text(roleLabel)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Spacer()
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(MoltisTokens.Brand.accentInk)
+                    Spacer(minLength: MoltisTokens.Space.md)
                     Text(shortTimeFormatter.string(from: message.createdAt))
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }
 
-                ForEach(message.attachments.indices, id: \.self) { index in
-                    Label(message.attachments[index], systemImage: "paperclip")
-                        .font(.callout)
+                if !message.attachments.isEmpty {
+                    attachmentStrip
                 }
 
-                // Message text
-                if message.isStreaming && message.text.isEmpty {
-                    StreamingIndicator()
-                        .frame(height: 20)
-                } else {
+                if !message.text.isEmpty {
                     Text(message.text)
                         .font(.body)
+                        .foregroundStyle(.primary)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-
-                // Metadata footer
-                if let metadata = metadataText {
-                    Text(metadata)
-                        .font(.caption2)
-                        .foregroundStyle(speedColor(for: message))
-                        .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            .padding(.horizontal, MoltisTokens.Space.lg)
+            .padding(.vertical, MoltisTokens.Space.md + 2)
+            .background(
+                MoltisTokens.Brand.accent.opacity(0.11),
+                in: RoundedRectangle(cornerRadius: MoltisTokens.Radius.md, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: MoltisTokens.Radius.md, style: .continuous)
+                    .stroke(MoltisTokens.Brand.accent.opacity(0.24), lineWidth: 0.75)
+            }
+            .contextMenu {
+                Button("Copy", systemImage: "doc.on.doc") {
+                    UIPasteboard.general.string = message.text
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 }
             }
-            .padding(10)
-            .background(isUser ? MoltisTheme.userBg : MoltisTheme.assistantBg)
-            .overlay {
-                RoundedRectangle(cornerRadius: 14)
-                    .stroke(
-                        isUser ? MoltisTheme.userBorder : MoltisTheme.assistantBorder,
-                        lineWidth: 1
-                    )
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 14))
-
-            if !isUser { Spacer(minLength: 60) }
         }
-        .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
+    // MARK: - Assistant turn
+
+    private var assistantTurn: some View {
+        let renderedText = displayBodyText
+        return VStack(alignment: .leading, spacing: MoltisTokens.Space.md) {
+            HStack(spacing: MoltisTokens.Space.sm) {
+                assistantAvatar
+                Text(roleLabel)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if message.isStreaming {
+                    Text("Streaming")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(MoltisTokens.StatusInk.working)
+                } else {
+                    Text(shortTimeFormatter.string(from: message.createdAt))
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
+            if showToolCalls {
+                ToolCallTimeline(
+                    toolCalls: message.toolCalls,
+                    thinkingText: effectiveThinkingText,
+                    isStreaming: message.isStreaming
+                )
+            }
+
+            if !message.attachments.isEmpty {
+                attachmentStrip
+            }
+
+            if message.isStreaming && renderedText.isEmpty {
+                StreamingIndicator()
+                    .frame(height: 20)
+            } else if !renderedText.isEmpty {
+                MarkdownMessageView(text: renderedText)
+            }
+
+            if !message.isStreaming {
+                TurnCompletionView(message: message)
+            }
+        }
+        .padding(.horizontal, MoltisTokens.Space.lg)
+        .padding(.vertical, MoltisTokens.Space.lg)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            MoltisTheme.assistantBg,
+            in: RoundedRectangle(cornerRadius: MoltisTokens.Radius.md, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: MoltisTokens.Radius.md, style: .continuous)
+                .stroke(MoltisTheme.assistantBorder, lineWidth: 0.75)
+        }
+        .contextMenu {
+            if !renderedText.isEmpty {
+                Button("Copy Response", systemImage: "doc.on.doc") {
+                    UIPasteboard.general.string = renderedText
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                }
+            }
+        }
+    }
+
+    private var assistantAvatar: some View {
+        Group {
+            if let emoji = agentEmoji, !emoji.isEmpty {
+                Text(emoji)
+                    .font(.caption)
+            } else {
+                Image(systemName: "sparkles")
+                    .font(.system(size: MoltisTokens.Icon.badge, weight: .semibold))
+                    .foregroundStyle(MoltisTokens.Brand.accentInk)
+            }
+        }
+        .frame(width: MoltisTokens.Size.avatarSmall, height: MoltisTokens.Size.avatarSmall)
+        .background(MoltisTokens.Brand.accent.opacity(MoltisTokens.Opacity.tint), in: Circle())
+    }
+
+    private var attachmentStrip: some View {
+        VStack(alignment: .leading, spacing: MoltisTokens.Space.xs) {
+            ForEach(message.attachments.indices, id: \.self) { index in
+                HStack(spacing: MoltisTokens.Space.sm) {
+                    Image(systemName: "paperclip")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(MoltisTokens.Brand.accentInk)
+                    Text(message.attachments[index])
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .padding(.horizontal, MoltisTokens.Space.md)
+                .padding(.vertical, MoltisTokens.Space.xs)
+                .background(.quaternary.opacity(0.6), in: Capsule())
+            }
+        }
     }
 }

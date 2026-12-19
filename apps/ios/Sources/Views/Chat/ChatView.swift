@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct ChatView: View {
     @EnvironmentObject var modelStore: ModelStore
@@ -8,318 +9,294 @@ struct ChatView: View {
     @EnvironmentObject var settingsStore: SettingsStore
     @EnvironmentObject var locationSharingStore: LocationSharingStore
     @EnvironmentObject var authManager: AuthManager
-
     @EnvironmentObject private var notifications: SessionNotifications
+
+    @Environment(\.moltisAssistantStore) private var envAssistantStore
+    @Environment(\.moltisOpenTalk) private var envOpenTalk
+
+    var embeddedInNavigation: Bool = false
+    var assistantStore: AssistantStore?
+    var availableSkills: [ComposerChoice] = []
+    var onOpenTalk: (() -> Void)?
 
     @FocusState private var isInputFocused: Bool
     @State private var isSessionDrawerOpen = false
-    @State private var projectTarget: String?
-    @State private var projectName = ""
-    @State private var sessionSearchText = ""
-    @State private var searchDebounceTask: Task<Void, Never>?
     @State private var showModelPicker = false
     @State private var showSettings = false
+    @State private var showFallbackTalkSheet = false
+    @State private var dismissedNextStepMessageID: UUID?
+    @State private var isLatestPromptVisible = true
+    @State private var scrollToPromptID: UUID?
+
+    private var resolvedSkills: [ComposerChoice] {
+        if !availableSkills.isEmpty { return availableSkills }
+        let store = assistantStore ?? envAssistantStore ?? connectionStore.assistantStore
+        return ComposerChoice.from(skills: store.skills)
+    }
+
+    private var currentSpaceName: String? {
+        guard let session = sessionStore.sessions.first(where: { $0.key == chatStore.currentSessionKey }),
+              let projectId = session.projectId else {
+            return nil
+        }
+        return sessionStore.projects[projectId]
+    }
+
+    private var latestUserMessage: ChatMessage? {
+        chatStore.messages.last {
+            $0.role == .user && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    private var activeNextSteps: [NextStepSuggestion] {
+        guard let last = chatStore.messages.last,
+              last.role == .assistant,
+              !last.isStreaming,
+              dismissedNextStepMessageID != last.id else {
+            return []
+        }
+        return NextStepParser.extract(from: last.text).suggestions
+    }
 
     var body: some View {
-        NavigationStack {
-            GeometryReader { geometry in
-                ZStack(alignment: .leading) {
-                    VStack(spacing: 0) {
-                        topBar
-
-                        // Message list
-                        messageList
-
-                        // Tool call banner
-                        if settingsStore.showToolCalls, let toolCall = chatStore.activeToolCalls.first {
-                            ToolCallBanner(toolCall: toolCall)
-                        }
-
-                        // Thinking text
-                        if let thinkingText = chatStore.currentThinkingText,
-                           chatStore.isStreaming {
-                            Text(thinkingText)
-                                .font(.caption)
-                                .italic()
-                                .foregroundStyle(.orange)
-                                .lineLimit(2)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 4)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-
-                        SessionApprovalView(store: connectionStore.approvals)
-
-                        AttachmentPreview()
-                        inputBar
-                    }
-
-                    if isSessionDrawerOpen {
-                        Color.black.opacity(0.38)
-                            .ignoresSafeArea()
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                closeSessionDrawer()
-                            }
-
-                        sessionsDrawer
-                            .frame(width: min(geometry.size.width * 0.84, 340))
-                            .transition(.move(edge: .leading).combined(with: .opacity))
-                    }
-                }
-            }
-            .onChange(of: notifications.opened, initial: true) { openNotificationSession() }
-            .onChange(of: chatStore.sessionReady) { openNotificationSession() }
-            .toolbar(.hidden, for: .navigationBar)
-            .animation(.easeInOut(duration: 0.22), value: isSessionDrawerOpen)
-            .sheet(isPresented: $showModelPicker) {
-                NavigationStack {
-                    ModelPickerView()
-                        .environmentObject(modelStore)
-                }
-            }
-            .sheet(isPresented: $showSettings) {
-                SettingsView()
-                    .environmentObject(connectionStore)
-                    .environmentObject(settingsStore)
-                    .environmentObject(locationSharingStore)
-                    .environmentObject(authManager)
+        if embeddedInNavigation {
+            chatContent
+        } else {
+            NavigationStack {
+                chatContent
+                    .toolbar(.hidden, for: .navigationBar)
             }
         }
+    }
+
+    private var chatContent: some View {
+        GeometryReader { geometry in
+            ZStack(alignment: .leading) {
+                VStack(spacing: 0) {
+                    promptTitleRibbon
+                    transcriptSection
+                    SessionApprovalView(store: connectionStore.approvals)
+                    nextStepsSection
+                    ComposerBar(
+                        isFocused: $isInputFocused,
+                        skills: resolvedSkills,
+                        onExecuteCommand: { executeSlashCommand($0) },
+                        onOpenTalk: { triggerTalk() }
+                    )
+                }
+
+                if !embeddedInNavigation, isSessionDrawerOpen {
+                    Color.black.opacity(0.38)
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation { isSessionDrawerOpen = false }
+                        }
+
+                    ChatSessionsDrawerView {
+                        withAnimation { isSessionDrawerOpen = false }
+                    }
+                    .frame(width: min(geometry.size.width * 0.84, 340))
+                    .transition(.move(edge: .leading).combined(with: .opacity))
+                }
+            }
+        }
+        .onChange(of: notifications.opened, initial: true) { openNotificationSession() }
+        .onChange(of: chatStore.sessionReady) { openNotificationSession() }
+        .onChange(of: chatStore.currentSessionKey) {
+            isLatestPromptVisible = true
+            dismissedNextStepMessageID = nil
+        }
+        .animation(.easeInOut(duration: MoltisTokens.Motion.push), value: isSessionDrawerOpen)
+        .sheet(isPresented: $showModelPicker) {
+            NavigationStack {
+                ModelPickerView()
+                    .environmentObject(modelStore)
+            }
+        }
+        .sheet(isPresented: $showSettings) {
+            SettingsView()
+                .environmentObject(connectionStore)
+                .environmentObject(settingsStore)
+                .environmentObject(locationSharingStore)
+                .environmentObject(authManager)
+        }
+        .fullScreenCover(isPresented: $showFallbackTalkSheet) {
+            TalkView {
+                showFallbackTalkSheet = false
+            }
+            .environmentObject(connectionStore)
+            .environmentObject(assistantStore ?? envAssistantStore ?? connectionStore.assistantStore)
+        }
+    }
+
+    private var transcriptSection: some View {
+        ZStack(alignment: .top) {
+            messageList
+
+            if let prompt = latestUserMessage, !isLatestPromptVisible {
+                PinnedPromptPill(prompt: prompt.text) {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    scrollToPromptID = prompt.id
+                }
+                .padding(.top, MoltisTokens.Space.sm)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.snappy(duration: MoltisTokens.Motion.quick), value: isLatestPromptVisible)
+    }
+
+    @ViewBuilder
+    private var nextStepsSection: some View {
+        if !activeNextSteps.isEmpty, let lastID = chatStore.messages.last?.id {
+            NextStepPillsView(
+                suggestions: activeNextSteps,
+                onSend: { suggestion in
+                    dismissedNextStepMessageID = lastID
+                    Task { await chatStore.sendQuickText(suggestion.text) }
+                },
+                onEdit: { suggestion in
+                    dismissedNextStepMessageID = lastID
+                    chatStore.draftMessage = suggestion.text
+                    isInputFocused = true
+                },
+                onDismiss: {
+                    withAnimation(.easeOut(duration: MoltisTokens.Motion.leave)) {
+                        dismissedNextStepMessageID = lastID
+                    }
+                }
+            )
+            .padding(.horizontal, MoltisTokens.Space.lg)
+            .padding(.bottom, MoltisTokens.Space.xs)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    private var promptTitleRibbon: some View {
+        PromptTitleRibbonView(
+            showsDrawerButton: !embeddedInNavigation,
+            showsSettingsButton: !embeddedInNavigation,
+            modelName: selectedModelDisplay.model,
+            providerName: selectedModelDisplay.provider,
+            canChangeModel: connectionStore.canChangeModel,
+            spaceName: currentSpaceName,
+            onOpenDrawer: {
+                isInputFocused = false
+                if sessionStore.sessions.isEmpty {
+                    Task { await sessionStore.loadSessions() }
+                }
+                withAnimation { isSessionDrawerOpen = true }
+            },
+            onOpenModelPicker: {
+                isInputFocused = false
+                showModelPicker = true
+            },
+            onOpenTalk: {
+                isInputFocused = false
+                triggerTalk()
+            },
+            onOpenSettings: {
+                isInputFocused = false
+                showSettings = true
+            }
+        )
     }
 
     private func openNotificationSession() {
         guard let route = notifications.takeRoute(
             for: chatStore.selection?.serverID, ready: chatStore.sessionReady
         ) else { return }
-        closeSessionDrawer()
+        withAnimation { isSessionDrawerOpen = false }
         showSettings = false
         showModelPicker = false
         if chatStore.currentSessionKey != route.key {
             Task { await chatStore.switchSession(key: route.key) }
         }
     }
-
-    private var topBar: some View {
-        HStack(spacing: 10) {
-            circleTopButton(systemImage: "line.3.horizontal") {
-                isInputFocused = false
-                if sessionStore.sessions.isEmpty {
-                    Task { await sessionStore.loadSessions() }
-                }
-                withAnimation {
-                    isSessionDrawerOpen = true
-                }
-            }
-
-            Button {
-                isInputFocused = false
-                showModelPicker = true
-            } label: {
-                ModelPickerLabel(server: authManager.activeServer?.name, editable: connectionStore.canChangeModel)
-            }
-            .buttonStyle(.plain)
-            .disabled(!connectionStore.canChangeModel)
-
-            circleTopButton(systemImage: "gearshape") {
-                isInputFocused = false
-                showSettings = true
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.top, 8)
-        .padding(.bottom, 6)
-    }
-
-    private func circleTopButton(systemImage: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.headline)
-                .foregroundStyle(.primary)
-                .frame(width: 40, height: 40)
-                .background(.ultraThinMaterial)
-                .clipShape(Circle())
-        }
-        .buttonStyle(.plain)
-    }
 }
 
-// MARK: - Session drawer
+// MARK: - Actions & message list
 
 extension ChatView {
-    private var visibleSessions: [ChatSession] {
-        sessionStore.sessions.filter { !$0.archived }
-    }
-
-    private func closeSessionDrawer() {
-        withAnimation {
-            isSessionDrawerOpen = false
+    private var selectedModelDisplay: (model: String, provider: String?) {
+        guard let id = modelStore.selectedModelId else {
+            return connectionStore.canChangeModel ? ("Choose model", nil) : ("Default", authManager.activeServer?.name)
         }
-        sessionSearchText = ""
-    }
-
-    private func selectSession(_ session: ChatSession) {
-        Task {
-            await chatStore.switchSession(key: session.key)
-            closeSessionDrawer()
+        if let selected = modelStore.models.first(where: { $0.id == id }) {
+            return (selected.name, selected.provider)
         }
+        let parts = id.components(separatedBy: "::")
+        guard parts.count >= 2 else { return (id, nil) }
+        return (parts.dropFirst().joined(separator: "::"), parts[0])
     }
 
-    private func createSession() {
-        Task {
-            if let key = await sessionStore.createSession() {
-                await chatStore.switchSession(key: key)
-                await sessionStore.loadSessions()
-            }
-            closeSessionDrawer()
+    private func triggerTalk() {
+        if let onOpenTalk {
+            onOpenTalk()
+        } else if let envOpenTalk {
+            envOpenTalk()
+        } else {
+            showFallbackTalkSheet = true
         }
     }
 
-    private var sessionsDrawer: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Menu {
-                    ForEach(authManager.servers) { server in
-                        Button {
-                            authManager.switchServer(server)
-                        } label: {
-                            let selected = server.id == authManager.activeServer?.id
-                            Label(server.name, systemImage: selected ? "checkmark" : "server.rack")
-                        }
-                        .disabled(!server.hasCredential)
-                    }
-                } label: {
-                    Label(authManager.activeServer?.name ?? "Sessions", systemImage: "server.rack")
-                        .font(.headline)
-                }
-                .accessibilityLabel("Choose session server")
-                Spacer()
-                Button {
-                    createSession()
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .frame(width: 32, height: 32)
-                        .background(.quaternary.opacity(0.5))
-                        .clipShape(Circle())
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 18)
-            .padding(.bottom, 10)
-
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                TextField("Search sessions", text: $sessionSearchText)
-                    .font(.subheadline)
-                    .textInputAutocapitalization(.never)
-                    .disableAutocorrection(true)
-                if !sessionSearchText.isEmpty {
-                    Button {
-                        sessionSearchText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
+    private func executeSlashCommand(_ choice: ComposerChoice) {
+        switch choice.title.lowercased() {
+        case "/compact":
+            Task { await chatStore.compactSession() }
+        case "/clear":
+            Task { await chatStore.clearSession() }
+        case "/new":
+            Task {
+                if let key = await sessionStore.createSession() {
+                    await chatStore.switchSession(key: key)
+                    await sessionStore.loadSessions()
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(Color(uiColor: .systemGray5))
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .padding(.horizontal, 12)
-            .padding(.bottom, 12)
-            .onChange(of: sessionSearchText) { _, query in
-                searchDebounceTask?.cancel()
-                let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-                searchDebounceTask = Task {
-                    if !trimmed.isEmpty {
-                        try? await Task.sleep(for: .milliseconds(300))
-                        guard !Task.isCancelled else { return }
-                    }
-                    await sessionStore.searchSessions(query: trimmed)
-                }
-            }
-
-            ScrollView {
-                LazyVStack(spacing: 2) {
-                    ForEach(visibleSessions) { session in
-                        Button {
-                            selectSession(session)
-                        } label: {
-                            SessionRow(
-                                session: session,
-                                isActive: session.key == chatStore.currentSessionKey,
-                                project: session.projectId.flatMap { sessionStore.projects[$0] }
-                            )
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .contextMenu {
-                            SessionActions(session: session) { projectTarget = session.key }
-                        }
-                    }
-                }
-                .padding(.horizontal, 8)
-            }
-
-            Spacer(minLength: 0)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(.regularMaterial)
-        .shadow(color: .black.opacity(0.2), radius: 20, x: 0, y: 8)
-        .alert("New project", isPresented: Binding(
-            get: { projectTarget != nil }, set: { if !$0 { projectTarget = nil } }
-        ), presenting: projectTarget) { key in
-            TextField("Project name", text: $projectName)
-            Button("Cancel", role: .cancel) { projectName = "" }
-            Button("Create and move") {
-                Task { [projectName] in await sessionStore.organize(key, newProject: projectName) }
-                projectName = ""
-            }.disabled(projectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        }
-        .alert("Could not update chat", isPresented: Binding(
-            get: { sessionStore.organizationError != nil }, set: { if !$0 { sessionStore.organizationError = nil } }
-        )) { Button("OK") {} } message: { Text(sessionStore.organizationError ?? "") }
-        .onAppear {
-            Task { await sessionStore.loadSessions() }
+        default:
+            Task { await chatStore.sendQuickText(choice.insertText) }
         }
     }
-}
-
-// MARK: - Message list
-
-extension ChatView {
     private var messageList: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(spacing: 12) {
+                LazyVStack(spacing: MoltisTokens.Space.lg) {
                     if chatStore.historyIncomplete {
                         Button("Retry loading earlier messages") {
                             Task { await chatStore.switchSession(key: chatStore.currentSessionKey) }
                         }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(MoltisTokens.Brand.accentInk)
                         .disabled(!chatStore.sessionReady || chatStore.sending || chatStore.isStreaming)
                     }
+
                     ForEach(chatStore.messages) { message in
                         MessageBubble(
                             message: message,
-                            agentName: connectionStore.agentName
+                            agentName: connectionStore.agentName,
+                            agentEmoji: connectionStore.agentEmoji,
+                            showToolCalls: settingsStore.showToolCalls,
+                            liveThinkingText: message.isStreaming ? chatStore.currentThinkingText : nil
                         )
                         .id(message.id)
+                        .onAppear {
+                            if message.id == latestUserMessage?.id {
+                                isLatestPromptVisible = true
+                            }
+                        }
+                        .onDisappear {
+                            if message.id == latestUserMessage?.id {
+                                isLatestPromptVisible = false
+                            }
+                        }
                     }
 
                     if chatStore.isStreaming && chatStore.messages.last?.isStreaming != true {
                         StreamingIndicator()
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.horizontal, MoltisTokens.Space.lg)
+                .padding(.vertical, MoltisTokens.Space.md)
             }
             .scrollDismissesKeyboard(.interactively)
             .simultaneousGesture(
@@ -338,63 +315,13 @@ extension ChatView {
                     proxy.scrollTo(lastId, anchor: .bottom)
                 }
             }
-        }
-    }
-
-    // MARK: - Input bar
-
-    private var inputBar: some View {
-        let controlSize: CGFloat = 46
-        let trimmedDraft = chatStore.draftMessage.trimmingCharacters(
-            in: .whitespacesAndNewlines
-        )
-        let canSend = connectionStore.state.isConnected && chatStore.sessionReady && !chatStore.sending
-            && (!trimmedDraft.isEmpty || chatStore.attachment != nil)
-
-        return HStack(spacing: 8) {
-            AttachmentPicker()
-            TextField("Message...", text: $chatStore.draftMessage, axis: .vertical)
-                .textFieldStyle(.plain)
-                .lineLimit(1...5)
-                .focused($isInputFocused)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .frame(minHeight: controlSize)
-                .background(.quaternary.opacity(0.45))
-                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .onSubmit {
-                    Task { await chatStore.sendMessage() }
+            .onChange(of: scrollToPromptID) { _, targetID in
+                guard let targetID else { return }
+                withAnimation(.snappy(duration: MoltisTokens.Motion.quick)) {
+                    proxy.scrollTo(targetID, anchor: .top)
                 }
-
-            if chatStore.isStreaming {
-                Button {
-                    Task { await chatStore.abortGeneration() }
-                } label: {
-                    Image(systemName: "stop.fill")
-                        .font(.headline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: controlSize, height: controlSize)
-                        .background(Color.red)
-                        .clipShape(Circle())
-                }
-                .buttonStyle(.plain)
-            } else {
-                Button {
-                    Task { await chatStore.sendMessage() }
-                } label: {
-                    Image(systemName: "arrow.up")
-                        .font(.headline.weight(.semibold))
-                        .foregroundStyle(canSend ? .white : .secondary)
-                        .frame(width: controlSize, height: controlSize)
-                        .background(canSend ? Color.blue : Color(uiColor: .systemGray5))
-                        .clipShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .disabled(!canSend)
+                scrollToPromptID = nil
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.bar)
     }
 }

@@ -42,7 +42,7 @@ actor MoltisGraphQLClient {
 
     // MARK: - Queries
 
-    private func execute<Query: GraphQLQuery>(
+    func execute<Query: GraphQLQuery>(
         _ query: Query,
         operationName: String
     ) async throws -> Query.Data where Query.ResponseFormat == SingleResponseFormat {
@@ -86,7 +86,7 @@ actor MoltisGraphQLClient {
         }
     }
 
-    private func execute<Mutation: GraphQLMutation>(
+    func execute<Mutation: GraphQLMutation>(
         _ mutation: Mutation,
         operationName: String
     ) async throws -> Mutation.Data where Mutation.ResponseFormat == SingleResponseFormat {

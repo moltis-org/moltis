@@ -18,7 +18,7 @@ final class LiveActivityManager {
 
     // MARK: - Start
 
-    func startActivity() {
+    func startActivity(initialStep: MoltisActivityAttributes.Step = .starting) {
         dismiss()
         guard ActivityAuthorizationInfo().areActivitiesEnabled else {
             logger.debug("Live Activities not enabled")
@@ -26,13 +26,13 @@ final class LiveActivityManager {
         }
 
         let initialState = MoltisActivityAttributes.ContentState(
-            currentStep: .starting, stepStartDate: Date(), stepNumber: 0
+            currentStep: initialStep, stepStartDate: Date(), stepNumber: 0
         )
 
         do {
             let activity = try Activity.request(
                 attributes: MoltisActivityAttributes(),
-                content: .init(state: initialState, staleDate: nil),
+                content: ActivityContent(state: initialState, staleDate: nil),
                 pushType: nil
             )
             currentActivity = activity

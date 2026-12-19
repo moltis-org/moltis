@@ -38,6 +38,7 @@ final class ConnectionStore: ObservableObject {
     lazy var chatStore: ChatStore = ChatStore(connectionStore: self)
     lazy var sessionStore: SessionStore = SessionStore(connectionStore: self)
     lazy var modelStore: ModelStore = ModelStore(connectionStore: self)
+    lazy var assistantStore = AssistantStore(connectionStore: self)
 
     private(set) var server: ServerConnection?
     private var initialSelection: String?
@@ -56,7 +57,11 @@ final class ConnectionStore: ObservableObject {
         state = .connecting
         self.autoReconnect = autoReconnect
         self.relayAccess = server.isRelay ? .chat : relayAccess
-        if self.server?.id != server.id { sessionStore.reset() }
+        if self.server?.id != server.id {
+            sessionStore.reset()
+            assistantStore.reset()
+        }
+        assistantStore.configure(serverId: server.id)
         self.server = server
         var server = server
         if server.isRelay {
@@ -146,6 +151,7 @@ final class ConnectionStore: ObservableObject {
         connectionAttempt = UUID()
         server = nil
         sessionStore.reset()
+        assistantStore.reset()
         chatStore.connectionLost()
         await wsClient.disconnect()
         if let proxy = relayProxy {
@@ -172,6 +178,7 @@ final class ConnectionStore: ObservableObject {
             if let server { SessionNotifications.clear(serverID: server.id) }
             server = nil
             sessionStore.reset()
+            assistantStore.reset()
             approvals.select(nil)
             chatStore.connectionLost()
             httpClient.invalidateAndCancel()
@@ -198,6 +205,7 @@ final class ConnectionStore: ObservableObject {
             await chatStore.switchSession(key: key)
             await sessionStore.loadSessions()
             await modelStore.loadModels()
+            Task { await assistantStore.refreshAll() }
             // Location sharing reconnection is handled by MoltisApp via
             // .onChange(of: connectionStore.state).
         }
@@ -224,6 +232,9 @@ final class ConnectionStore: ObservableObject {
             Task { await approvals.refresh() }
         case "session", "projects.changed":
             sessionStore.scheduleRefresh(projects: event == "projects.changed")
+            if event == "projects.changed" {
+                Task { await assistantStore.refreshSpaces() }
+            }
         case "models.updated":
             Task { await modelStore.loadModels() }
         default:
