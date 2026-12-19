@@ -3,9 +3,11 @@ import SwiftUI
 @main
 struct MoltisApp: App {
     @UIApplicationDelegateAdaptor(SessionNotifications.self) private var notifications
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var authManager = AuthManager()
     @StateObject private var settingsStore = SettingsStore()
     @StateObject private var cloudDeployModel = CloudDeployModel()
+    @StateObject private var bonjourBrowser = BonjourBrowser()
     @AppStorage(MoltisAppearance.storageKey) private var appearanceRaw = MoltisAppearance.system.rawValue
 
     @State private var invitation: PairingInvitation?
@@ -29,6 +31,7 @@ struct MoltisApp: App {
             .environmentObject(settingsStore)
             .environmentObject(notifications)
             .environmentObject(cloudDeployModel)
+            .environmentObject(bonjourBrowser)
             .preferredColorScheme(appearance.colorScheme)
             .onOpenURL { url in
                 guard url.scheme == "moltis-pair" else { return }
@@ -45,7 +48,28 @@ struct MoltisApp: App {
             } message: { Text(invitationError ?? "") }
             .task {
                 authManager.loadSavedServers()
+                if authManager.activeServer == nil {
+                    bonjourBrowser.start()
+                }
                 openNotificationHost()
+            }
+            .onChange(of: authManager.activeServer?.id) { _, activeID in
+                if activeID == nil {
+                    bonjourBrowser.start()
+                } else {
+                    bonjourBrowser.stop(clearServers: false)
+                }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                guard authManager.activeServer == nil else { return }
+                switch phase {
+                case .active:
+                    bonjourBrowser.restart()
+                case .background:
+                    bonjourBrowser.stop(clearServers: false)
+                default:
+                    break
+                }
             }
             .onChange(of: notifications.opened) { openNotificationHost() }
         }

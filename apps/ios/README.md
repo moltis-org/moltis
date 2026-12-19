@@ -65,7 +65,7 @@ Live Activities display fixed progress labels and timing. Prompt text, agent nam
 
 ## Native Sheprd enrollment
 
-On iOS 26 or later, open a QR invitation with Camera or use **Sheprd Relay → Paste** in Connect. The app contacts the hosted San Francisco relay only after **Pair with Mac**. The handshake binds the route, host key and advertised fingerprint. Compare the six digits on both screens before approving on the Mac.
+On iOS 26 or later, tap **Pair an Existing Moltis** to scan a QR invitation with the built-in camera (or paste a `moltis-pair://` link), or open a QR code with Camera. Nearby running Moltis gateways advertising `_moltis._tcp` on the same Wi-Fi also surface automatically in a floating proximity card. The app contacts the hosted San Francisco relay only after **Pair with Mac**. The handshake binds the route, host key and advertised fingerprint. Compare the six digits on both screens before approving on the Mac.
 
 The app checks the complete host identity and exact chat scopes, stores device keys, pinned identity and operator bearer in one device-only Keychain item, then acknowledges the grant. It activates the saved server only after the Mac confirms. If the connection drops during confirmation, revoke any device listed on the Mac before scanning a fresh invitation. The app discards the invitation and does not retain a node token.
 
