@@ -21,16 +21,6 @@ struct DiscoveredServer: Identifiable, Hashable {
         components.port = Int(port)
         return components.url
     }
-
-    var caCertURL: URL? {
-        guard port < UInt16.max else { return nil }
-        var components = URLComponents()
-        components.scheme = "http"
-        components.host = host
-        components.port = Int(port) + 1
-        components.path = "/certs/ca.pem"
-        return components.url
-    }
 }
 
 @MainActor
@@ -42,7 +32,7 @@ final class BonjourBrowser: ObservableObject {
     private let logger = Logger(subsystem: "org.moltis.ios", category: "bonjour")
     private var browser: NWBrowser?
     private var connections: [String: NWConnection] = [:]
-    private static let defaultGatewayPort: UInt16 = 65085
+    private var resolvedIDs: Set<String> = []
 
     func start() {
         guard browser == nil else { return }
@@ -83,6 +73,7 @@ final class BonjourBrowser: ObservableObject {
         connections.removeAll()
         if clearServers {
             servers.removeAll()
+            resolvedIDs.removeAll()
         }
     }
 
@@ -98,8 +89,7 @@ final class BonjourBrowser: ObservableObject {
             localNetworkBlocked = false
             logger.info("Bonjour browse ready")
         case .waiting(let error):
-            let blocked = Self.isLocalNetworkDenied(error)
-            localNetworkBlocked = blocked
+            localNetworkBlocked = Self.isLocalNetworkDenied(error)
             logger.warning("Bonjour browse waiting: \(error.localizedDescription, privacy: .public)")
         case .failed(let error):
             isSearching = false
@@ -130,8 +120,11 @@ final class BonjourBrowser: ObservableObject {
             let advertisedHostname = Self.txtValue(for: "hostname", in: txtRecord)
             let advertisedPort = Self.txtPort(in: txtRecord)
 
-            if let host = Self.normalizedAdvertisedHostname(advertisedHostname) {
-                let port = advertisedPort ?? Self.defaultGatewayPort
+            // Only publish directly from TXT when BOTH a safe `.local` hostname
+            // and an explicit port are present. Otherwise resolve the real port
+            // from the mDNS SRV/endpoint so non-default ports are never guessed.
+            if let host = Self.normalizedAdvertisedHostname(advertisedHostname),
+               let port = advertisedPort {
                 upsertServer(
                     DiscoveredServer(
                         id: name,
@@ -141,16 +134,14 @@ final class BonjourBrowser: ObservableObject {
                         version: version
                     )
                 )
-
-                // TXT `hostname` + `port` gives us everything we need without
-                // forcing a TCP resolve that can fail on some IPv6 link-local paths.
-                if advertisedPort != nil {
-                    continue
+                resolvedIDs.insert(name)
+                if let conn = connections.removeValue(forKey: name) {
+                    conn.cancel()
                 }
+                continue
             }
 
-            // Already resolved and no TXT update pending — skip duplicate TCP resolve.
-            if servers.contains(where: { $0.id == name }) || connections[name] != nil {
+            if resolvedIDs.contains(name) || connections[name] != nil {
                 continue
             }
 
@@ -162,8 +153,9 @@ final class BonjourBrowser: ObservableObject {
             )
         }
 
-        // Remove servers that disappeared.
+        // Remove servers that disappeared and prune resolved/pending tracking.
         servers.removeAll { !seen.contains($0.id) }
+        resolvedIDs.formIntersection(seen)
 
         let staleConnections = Set(connections.keys).subtracting(seen)
         for key in staleConnections {
@@ -185,12 +177,11 @@ final class BonjourBrowser: ObservableObject {
             switch state {
             case .ready:
                 if let innerEndpoint = conn.currentPath?.remoteEndpoint,
-                   case .hostPort(let host, let port) = innerEndpoint {
-                    let hostString = Self.preferredHost(
-                        advertisedHostname: advertisedHostname,
-                        resolvedHost: host
-                    )
-
+                   case .hostPort(let host, let port) = innerEndpoint,
+                   let hostString = Self.preferredLocalHost(
+                       advertisedHostname: advertisedHostname,
+                       resolvedHost: host
+                   ) {
                     let server = DiscoveredServer(
                         id: name,
                         name: name,
@@ -200,6 +191,7 @@ final class BonjourBrowser: ObservableObject {
                     )
                     Task { @MainActor [weak self] in
                         self?.upsertServer(server)
+                        self?.resolvedIDs.insert(name)
                     }
                 }
 
@@ -209,7 +201,9 @@ final class BonjourBrowser: ObservableObject {
                 }
             case .failed(let error):
                 let detail = error.localizedDescription
-                self.logger.warning("Bonjour resolve failed for \(name, privacy: .public): \(detail, privacy: .public)")
+                self.logger.warning(
+                    "Bonjour resolve failed for \(name, privacy: .public): \(detail, privacy: .public)"
+                )
                 conn.cancel()
                 Task { @MainActor [weak self] in
                     self?.connections.removeValue(forKey: name)
@@ -236,7 +230,9 @@ final class BonjourBrowser: ObservableObject {
         }
         servers.append(server)
     }
+}
 
+extension BonjourBrowser {
     nonisolated static func isLocalNetworkDenied(_ error: NWError) -> Bool {
         if case .dns(let dnsError) = error {
             return dnsError == kDNSServiceErr_PolicyDenied
@@ -261,24 +257,31 @@ final class BonjourBrowser: ObservableObject {
     nonisolated private static func txtPort(in record: NWTXTRecord?) -> UInt16? {
         guard let raw = txtValue(for: "port", in: record)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
-            !raw.isEmpty else {
+            !raw.isEmpty,
+            let port = UInt16(raw),
+            port > 0 else {
             return nil
         }
-        return UInt16(raw)
+        return port
     }
 
-    nonisolated private static func preferredHost(
+    nonisolated private static func preferredLocalHost(
         advertisedHostname: String?,
         resolvedHost: NWEndpoint.Host
-    ) -> String {
+    ) -> String? {
         if let host = normalizedAdvertisedHostname(advertisedHostname) {
             return host
         }
-        return normalizedResolvedHost(rawHostString(for: resolvedHost))
+        let resolved = normalizedResolvedHost(rawHostString(for: resolvedHost))
+        return isLocalNetworkHost(resolved) ? resolved : nil
     }
 
+    /// Accepts only single-label mDNS hostnames (normalized to `<label>.local`)
+    /// or `<label>.local` names. Rejects arbitrary dotted public domains such as
+    /// `moltis.evil.com` so a LAN advertiser cannot redirect discovery to a
+    /// remote internet host with a public TLS certificate.
     nonisolated static func normalizedAdvertisedHostname(_ hostname: String?) -> String? {
-        guard var host = hostname?.trimmingCharacters(in: .whitespacesAndNewlines),
+        guard var host = hostname?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !host.isEmpty else {
             return nil
         }
@@ -287,11 +290,71 @@ final class BonjourBrowser: ObservableObject {
             host.removeLast()
         }
 
-        if !host.contains(".") {
-            host += ".local"
+        let label: String
+        if host.hasSuffix(".local") {
+            label = String(host.dropLast(".local".count))
+        } else if !host.contains(".") {
+            label = host
+        } else {
+            return nil
         }
 
-        return host
+        guard isValidDNSLabel(label) else {
+            return nil
+        }
+
+        return "\(label).local"
+    }
+
+    /// Validates that a resolved host stays strictly on the local network:
+    /// a `.local` hostname, RFC 1918 / link-local IPv4 address, or link-local /
+    /// unique-local IPv6 address.
+    nonisolated static func isLocalNetworkHost(_ host: String) -> Bool {
+        let lower = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.hasSuffix(".local") {
+            let label = String(lower.dropLast(".local".count))
+            return isValidDNSLabel(label)
+        }
+        if isPrivateIPv4(lower) || isPrivateIPv6(lower) {
+            return true
+        }
+        return false
+    }
+
+    nonisolated private static func isValidDNSLabel(_ label: String) -> Bool {
+        guard !label.isEmpty, label.count <= 63 else { return false }
+        guard let first = label.first, let last = label.last,
+              first != "-", last != "-" else {
+            return false
+        }
+        return label.unicodeScalars.allSatisfy { scalar in
+            (scalar.value >= 97 && scalar.value <= 122) // a-z
+                || (scalar.value >= 48 && scalar.value <= 57) // 0-9
+                || scalar.value == 45 // -
+        }
+    }
+
+    nonisolated private static func isPrivateIPv4(_ address: String) -> Bool {
+        let octets = address.split(separator: ".", omittingEmptySubsequences: false).compactMap { UInt8($0) }
+        guard octets.count == 4 else { return false }
+        let first = octets[0]
+        let second = octets[1]
+        if first == 10 { return true }
+        if first == 172, (16...31).contains(second) { return true }
+        if first == 192, second == 168 { return true }
+        if first == 169, second == 254 { return true }
+        return false
+    }
+
+    nonisolated private static func isPrivateIPv6(_ address: String) -> Bool {
+        var stripped = address
+        if stripped.hasPrefix("["), stripped.hasSuffix("]") {
+            stripped = String(stripped.dropFirst().dropLast())
+        }
+        guard stripped.contains(":") else { return false }
+        return stripped.hasPrefix("fe80:")
+            || stripped.hasPrefix("fc")
+            || stripped.hasPrefix("fd")
     }
 
     nonisolated private static func rawHostString(for host: NWEndpoint.Host) -> String {
