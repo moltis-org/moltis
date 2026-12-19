@@ -85,6 +85,10 @@ python3 -B scripts/relay-smoke/test_host.py "$MOLTIS_BINARY" --hosted --ios \
 
 This covers native pairing, restoration from Keychain, GraphQL, the chat WebSocket, multi-record document uploads, live revocation and rejected redial. The simulator does not exercise a physical camera or cellular network.
 
+## Offline Demo Mode
+
+Tap **Explore the Demo** on the Connect screen to explore the full iOS UI (Home, Spaces, Routines, Search, Chat with simulated streaming replies, and Account/Persona settings) without connecting to a gateway. Demo Mode runs entirely in memory using sample fixtures (`apps/ios/Sources/Demo/`): it makes zero network requests and never writes to Keychain or `UserDefaults`. Tap **End** or **Connect** in the floating Demo bar (or **Exit Demo Mode** in Settings) to return to the Connect screen.
+
 ## TestFlight
 
 `.github/workflows/ios.yml` uploads every change to `main` that touches the iOS app or its GraphQL schema, once the `testflight` GitHub Actions environment holds these secrets:

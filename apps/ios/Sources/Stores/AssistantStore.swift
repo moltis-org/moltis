@@ -63,6 +63,10 @@ final class AssistantStore: ObservableObject {
     // MARK: - Lifecycle & caching
 
     func configure(serverId: UUID?) {
+        if isDemoMode {
+            rebuildSpaces()
+            return
+        }
         let nextKey = serverId?.uuidString ?? "default"
         if nextKey != activeServerKey {
             activeServerKey = nextKey
@@ -100,6 +104,11 @@ final class AssistantStore: ObservableObject {
     // MARK: - Refresh operations
 
     func refreshAll() async {
+        if isDemoMode {
+            rebuildSpaces()
+            lastRefreshed = Date()
+            return
+        }
         configure(serverId: connectionStore?.server?.id)
         guard connectionStore?.state.isConnected == true else { return }
         await refreshOverview()
@@ -112,6 +121,7 @@ final class AssistantStore: ObservableObject {
     }
 
     func refreshOverview() async {
+        if isDemoMode { return }
         guard let client = connectionStore?.graphqlClient else { return }
         isLoadingOverview = true
         defer { isLoadingOverview = false }
@@ -131,6 +141,7 @@ final class AssistantStore: ObservableObject {
     }
 
     func refreshRoutines() async {
+        if isDemoMode { return }
         guard let client = connectionStore?.graphqlClient else { return }
         isLoadingRoutines = true
         defer { isLoadingRoutines = false }
@@ -148,6 +159,10 @@ final class AssistantStore: ObservableObject {
     }
 
     func refreshSpaces() async {
+        if isDemoMode {
+            rebuildSpaces()
+            return
+        }
         guard let client = connectionStore?.graphqlClient else {
             rebuildSpaces()
             return
@@ -165,6 +180,7 @@ final class AssistantStore: ObservableObject {
     }
 
     func refreshSkills() async {
+        if isDemoMode { return }
         guard let client = connectionStore?.graphqlClient else { return }
         do {
             skills = try await client.fetchSkills()
@@ -175,6 +191,7 @@ final class AssistantStore: ObservableObject {
     }
 
     func refreshVoiceConfig() async {
+        if isDemoMode { return }
         guard let client = connectionStore?.graphqlClient else { return }
         do {
             voice = try await client.fetchVoiceConfig()
@@ -192,9 +209,11 @@ final class AssistantStore: ObservableObject {
             sessions: sessions
         )
     }
+}
 
-    // MARK: - Persistence helpers
+// MARK: - Persistence helpers
 
+extension AssistantStore {
     func handleQueryError(_ error: Error, scope: String) {
         let message = error.localizedDescription.lowercased()
         let isRestricted = message.contains("unauthorized")
@@ -243,6 +262,7 @@ final class AssistantStore: ObservableObject {
     }
 
     func persistCache() {
+        guard !isDemoMode else { return }
         let overview = AssistantOverviewSnapshot(
             identity: identity,
             usage: usage ?? UsageSummary(totalInputTokens: 0, totalOutputTokens: 0, sessionCount: 0, costUsd: nil),
@@ -274,6 +294,7 @@ final class AssistantStore: ObservableObject {
     }
 
     func persistCustomizations() {
+        guard !isDemoMode else { return }
         if let data = try? JSONEncoder().encode(customizations) {
             defaults.set(data, forKey: "moltis.assistant.spaces.\(activeServerKey)")
         }
@@ -282,6 +303,7 @@ final class AssistantStore: ObservableObject {
 
 extension AssistantStore {
     func refreshChannelsAndSenders() async {
+        if isDemoMode { return }
         guard let connectionStore, connectionStore.state.isConnected else { return }
         do {
             let statusResp = try await connectionStore.wsClient.send(method: "channels.status")
@@ -316,6 +338,11 @@ extension AssistantStore {
     }
 
     func refreshSoul() async {
+        if isDemoMode {
+            soulLoaded = true
+            soulLoadError = nil
+            return
+        }
         guard let connectionStore, connectionStore.state.isConnected else {
             soulLoadError = "Connect to your gateway to load SOUL.md."
             return

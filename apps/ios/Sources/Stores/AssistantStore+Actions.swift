@@ -5,6 +5,7 @@ import Foundation
 extension AssistantStore {
     @discardableResult
     func runCron(id: String) async -> Bool {
+        if isDemoMode { return demoRunCron(id: id) }
         guard let client = connectionStore?.graphqlClient else { return false }
         return await performAction(token: "cron-run-\(id)", errorPrefix: "Could not run cron job") {
             let ok = try await client.runCronJob(id: id)
@@ -18,6 +19,7 @@ extension AssistantStore {
 
     @discardableResult
     func toggleCron(id: String, enabled: Bool) async -> Bool {
+        if isDemoMode { return demoToggleCron(id: id, enabled: enabled) }
         guard let client = connectionStore?.graphqlClient else { return false }
         if let index = cronJobs.firstIndex(where: { $0.id == id }) {
             cronJobs[index].enabled = enabled
@@ -33,6 +35,7 @@ extension AssistantStore {
 
     @discardableResult
     func runHeartbeat() async -> Bool {
+        if isDemoMode { return demoRunHeartbeat() }
         guard let client = connectionStore?.graphqlClient else { return false }
         return await performAction(token: "heartbeat-run", errorPrefix: "Could not run heartbeat") {
             let ok = try await client.runHeartbeat()
@@ -45,14 +48,10 @@ extension AssistantStore {
     }
 
     @discardableResult
-    func approveSender(_ sender: PendingChannelSender) async -> Bool {
-        await resolveSender(sender, approve: true)
-    }
+    func approveSender(_ sender: PendingChannelSender) async -> Bool { await resolveSender(sender, approve: true) }
 
     @discardableResult
-    func denySender(_ sender: PendingChannelSender) async -> Bool {
-        await resolveSender(sender, approve: false)
-    }
+    func denySender(_ sender: PendingChannelSender) async -> Bool { await resolveSender(sender, approve: false) }
 
     @discardableResult
     func updateIdentity(name: String, emoji: String, theme: String?) async -> Bool {
@@ -62,6 +61,7 @@ extension AssistantStore {
             errorMessage = "Assistant name cannot be empty."
             return false
         }
+        if isDemoMode { return demoUpdateIdentity(name: trimmedName, emoji: trimmedEmoji, theme: theme) }
         guard let client = connectionStore?.graphqlClient else { return false }
         return await performAction(token: "identity-save", errorPrefix: "Could not save identity") {
             let finalEmoji = trimmedEmoji.isEmpty ? "🤖" : trimmedEmoji
@@ -79,6 +79,7 @@ extension AssistantStore {
 
     @discardableResult
     func updateSoul(_ soul: String) async -> Bool {
+        if isDemoMode { return demoUpdateSoul(soul) }
         guard let client = connectionStore?.graphqlClient else { return false }
         return await performAction(token: "soul-save", errorPrefix: "Could not save SOUL.md") {
             let ok = try await client.updateAgentSoul(soul)
@@ -93,6 +94,7 @@ extension AssistantStore {
 
     @discardableResult
     func saveProviderKey(provider: String, apiKey: String) async -> Bool {
+        if isDemoMode { return demoSaveProviderKey(provider: provider) }
         guard let client = connectionStore?.graphqlClient else { return false }
         return await performAction(token: "provider-key-\(provider)", errorPrefix: "Could not save provider key") {
             let ok = try await client.saveProviderKey(provider: provider, apiKey: apiKey)
@@ -103,6 +105,7 @@ extension AssistantStore {
 
     @discardableResult
     func setVoicewake(enabled: Bool) async -> Bool {
+        if isDemoMode { return demoSetVoicewake(enabled: enabled) }
         guard let client = connectionStore?.graphqlClient else { return false }
         voice.voicewakeEnabled = enabled
         let ok = await performAction(token: "voicewake-set", errorPrefix: "Could not update voice wake") {
@@ -118,7 +121,7 @@ extension AssistantStore {
     }
 
     func setTalkMode(_ mode: String) async {
-        guard connectionStore?.state.isConnected == true,
+        guard !isDemoMode, connectionStore?.state.isConnected == true,
               let client = connectionStore?.graphqlClient else { return }
         do {
             _ = try await client.setTalkMode(mode)
@@ -288,6 +291,7 @@ extension AssistantStore {
     }
 
     private func resolveSender(_ sender: PendingChannelSender, approve: Bool) async -> Bool {
+        if isDemoMode { return demoResolveSender(sender, approve: approve) }
         guard let client = connectionStore?.graphqlClient else { return false }
         let accountId = sender.accountId ?? channels.first?.accountId ?? ""
         let channelType = sender.channelType ?? channels.first?.type
@@ -333,7 +337,7 @@ extension AssistantStore {
     private func syncProjectIfConnected(
         id: String, label: String, directory: String?, systemPrompt: String?
     ) async {
-        if connectionStore?.state.isConnected == true, let client = connectionStore?.graphqlClient {
+        if !isDemoMode, connectionStore?.state.isConnected == true, let client = connectionStore?.graphqlClient {
             do {
                 _ = try await client.upsertProject(
                     id: id, label: label, directory: directory, systemPrompt: systemPrompt

@@ -6,6 +6,7 @@ import SwiftUI
 /// on the local network.
 struct ConnectView: View {
     let reviewInvitation: (String) -> Void
+    let onStartDemo: () -> Void
 
     @Environment(\.openURL) private var openURL
     @EnvironmentObject var authManager: AuthManager
@@ -234,6 +235,15 @@ struct ConnectView: View {
                 .moltisButtonKind(.secondary)
                 .accessibilityIdentifier("connect-saved-servers")
             }
+
+            Button {
+                onStartDemo()
+            } label: {
+                Label("Explore the Demo", systemImage: "play.circle")
+                    .frame(maxWidth: .infinity)
+            }
+            .moltisButtonKind(.secondary)
+            .accessibilityIdentifier("connect-explore-demo")
 
             Button("Connect by URL…") {
                 showingManualURL = true

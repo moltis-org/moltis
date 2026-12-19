@@ -9,6 +9,7 @@ struct AccountSettingsListView: View {
     @EnvironmentObject var authManager: AuthManager
     @EnvironmentObject var appLockManager: AppLockManager
     @EnvironmentObject var assistantStore: AssistantStore
+    @Environment(\.moltisExitDemo) private var exitDemo
 
     var isSheet: Bool
     var usageSummary: AccountUsageSummary?
@@ -30,6 +31,9 @@ struct AccountSettingsListView: View {
     }
 
     private var connectionSummary: String {
+        if connectionStore.isDemoMode {
+            return "Demo Mode · Sample data"
+        }
         let count = authManager.servers.count
         let gatewayWord = count == 1 ? "1 gateway" : "\(count) gateways"
         let activeName = authManager.activeServer?.name ?? "Server"
@@ -319,7 +323,12 @@ private extension AccountSettingsListView {
                 color: MoltisTokens.spacePalette[5]
             ) { onNavigate(.about) }
 
-            if !connectionStore.state.isDisconnected {
+            if connectionStore.isDemoMode {
+                Button("Exit Demo Mode", role: .destructive) {
+                    onClose?()
+                    exitDemo?()
+                }
+            } else if !connectionStore.state.isDisconnected {
                 Button("Disconnect", role: .destructive) {
                     onClose?()
                     authManager.disconnect()

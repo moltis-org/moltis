@@ -17,7 +17,7 @@ final class ChatStore: ObservableObject {
     @Published var currentThinkingText: String?
     @Published var peekResult: PeekResult?
 
-    private weak var connectionStore: ConnectionStore?
+    weak var connectionStore: ConnectionStore?
     private let logger = Logger(subsystem: "org.moltis.ios", category: "chat")
     private let liveActivityManager = LiveActivityManager()
     var liveActivitiesEnabled = true {
@@ -28,6 +28,8 @@ final class ChatStore: ObservableObject {
     private var restoringEvents: [ChatEventPayload]?
     private var pendingTurnToolCalls: [ToolCallInfo] = []
     private var pendingThinkingText: String?
+    var demoTranscripts: [String: [ChatMessage]] = [:]
+    var demoReplyTask: Task<Void, Never>?
 
     init(connectionStore: ConnectionStore) {
         self.connectionStore = connectionStore
@@ -40,6 +42,10 @@ final class ChatStore: ObservableObject {
     // MARK: - Send message
 
     func sendMessage() async {
+        if connectionStore?.isDemoMode == true {
+            await sendDemoMessage()
+            return
+        }
         let submitted = draftMessage
         let text = submitted.trimmingCharacters(in: .whitespacesAndNewlines)
         let file = attachment
@@ -91,6 +97,10 @@ final class ChatStore: ObservableObject {
     }
 
     func abortGeneration() async {
+        if connectionStore?.isDemoMode == true {
+            abortDemoGeneration()
+            return
+        }
         guard let wsClient = connectionStore?.wsClient else { return }
         let revision = selectionRevision
         let replyID = streamingMessageId
@@ -115,6 +125,9 @@ final class ChatStore: ObservableObject {
     }
 
     func connectionLost() {
+        demoReplyTask?.cancel()
+        demoReplyTask = nil
+        demoTranscripts.removeAll()
         selectionRevision = UUID()
         restoringEvents = nil
         sending = false
@@ -158,6 +171,10 @@ final class ChatStore: ObservableObject {
     }
 
     func compactSession() async {
+        if connectionStore?.isDemoMode == true {
+            compactDemoSession()
+            return
+        }
         guard let wsClient = connectionStore?.wsClient, sessionReady else { return }
         let revision = selectionRevision
         do {
@@ -178,6 +195,10 @@ final class ChatStore: ObservableObject {
     }
 
     func clearSession() async {
+        if connectionStore?.isDemoMode == true {
+            clearDemoSession()
+            return
+        }
         guard let wsClient = connectionStore?.wsClient, sessionReady else { return }
         let revision = selectionRevision
         do {
@@ -438,6 +459,10 @@ extension ChatStore {
     }
 
     func switchSession(key: String) async {
+        if connectionStore?.isDemoMode == true {
+            switchDemoSession(key: key)
+            return
+        }
         guard let wsClient = connectionStore?.wsClient else { return }
         beginSessionRestore(key: key)
         let revision = selectionRevision
@@ -509,7 +534,35 @@ extension ChatStore {
 
     // MARK: - Peek
 
+    func applyDemoSessionState(key: String, messages: [ChatMessage]) {
+        demoReplyTask?.cancel()
+        demoReplyTask = nil
+        selectionRevision = UUID()
+        currentSessionKey = key
+        self.messages = messages
+        historyIncomplete = false
+        sessionReady = true
+        sending = false
+        isStreaming = false
+        streamingMessageId = nil
+        currentThinkingText = nil
+        activeToolCalls.removeAll()
+        draftMessage = ""
+        attachment = nil
+        peekResult = nil
+    }
+
+    func setDemoStreaming(_ active: Bool, messageId: UUID? = nil) {
+        isStreaming = active
+        streamingMessageId = messageId
+    }
+
+    func setDemoSending(_ active: Bool) {
+        sending = active
+    }
+
     func peekSession() async {
+        if connectionStore?.isDemoMode == true { return }
         guard let wsClient = connectionStore?.wsClient else { return }
         let revision = selectionRevision
         do {

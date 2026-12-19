@@ -8,13 +8,21 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     var onPairInvitation: ((String) -> Void)?
+    var onExitDemo: (() -> Void)?
 
     var body: some View {
         RootView(onPairInvitation: onPairInvitation)
             .environmentObject(connectionStore.chatStore)
             .environmentObject(appLockManager)
+            .environment(\.moltisExitDemo, onExitDemo.map { MoltisExitDemo(perform: $0) })
             .safeAreaInset(edge: .top, spacing: 0) {
-                if !connectionStore.state.isConnected {
+                if connectionStore.isDemoMode {
+                    DemoModeBar(
+                        onEnd: { onExitDemo?() },
+                        onConnect: { onExitDemo?() }
+                    )
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                } else if !connectionStore.state.isConnected {
                     connectionBanner
                         .padding(.horizontal, MoltisTokens.Space.lg)
                         .padding(.top, MoltisTokens.Space.sm)
