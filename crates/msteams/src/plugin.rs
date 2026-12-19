@@ -358,6 +358,13 @@ impl MsTeamsPlugin {
             match effective_mention_mode {
                 moltis_channels::gating::MentionMode::Always => true,
                 moltis_channels::gating::MentionMode::Mention => activity.bot_is_mentioned(),
+                moltis_channels::gating::MentionMode::Word => text.as_deref().is_some_and(|t| {
+                    moltis_channels::gating::matches_mention_word(
+                        t,
+                        config.mention_word.as_deref(),
+                        config.mention_match,
+                    )
+                }),
                 moltis_channels::gating::MentionMode::None => false,
             }
         } else {

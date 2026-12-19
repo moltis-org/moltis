@@ -3,7 +3,7 @@
 use {
     moltis_channels::{
         config_view::ChannelConfigView,
-        gating::{DmPolicy, GroupPolicy, MentionMode},
+        gating::{DmPolicy, GroupPolicy, MentionMatch, MentionMode},
     },
     serde::{Deserialize, Serialize},
 };
@@ -39,6 +39,12 @@ pub struct SignalAccountConfig {
     pub group_allowlist: Vec<String>,
     /// Group mention activation mode.
     pub mention_mode: MentionMode,
+    /// Trigger word matched when `mention_mode = "word"` (case-insensitive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention_word: Option<String>,
+    /// How `mention_word` is matched (`"start"` or `"contains"`).
+    #[serde(default)]
+    pub mention_match: MentionMatch,
     /// Ignore Signal story messages.
     pub ignore_stories: bool,
     /// Enable OTP self-approval for unknown DM senders.
@@ -71,6 +77,8 @@ impl Default for SignalAccountConfig {
             group_policy: GroupPolicy::Disabled,
             group_allowlist: Vec::new(),
             mention_mode: MentionMode::Mention,
+            mention_word: None,
+            mention_match: MentionMatch::default(),
             ignore_stories: true,
             otp_self_approval: true,
             otp_cooldown_secs: 300,

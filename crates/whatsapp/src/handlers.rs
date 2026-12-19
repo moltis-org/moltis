@@ -12,6 +12,7 @@ use moltis_channels::{
     ChannelAttachment, ChannelEvent, ChannelMessageKind, ChannelMessageMeta, ChannelReplyTarget,
     ChannelType,
     config_view::ChannelConfigView,
+    gating::{self, MentionMode},
     message_log::MessageLogEntry,
     otp::{approve_sender_via_otp, emit_otp_challenge, emit_otp_resolution},
 };
@@ -245,19 +246,39 @@ async fn handle_message(
         "inbound message owner detection"
     );
 
-    if info.source.is_from_me || (is_self_chat && sender_is_owner) {
-        // Check text for bot watermark as secondary loop detection.
-        let raw_text = msg
-            .conversation
-            .as_deref()
-            .or_else(|| {
-                msg.extended_text_message
-                    .as_ref()
-                    .and_then(|m| m.text.as_deref())
-            })
-            .unwrap_or("");
+    let effective_config = current_config(accounts, &state.account_id, &state.config);
+    let is_group = info.source.is_group;
+    let text = msg
+        .conversation
+        .as_deref()
+        .or_else(|| {
+            msg.extended_text_message
+                .as_ref()
+                .and_then(|m| m.text.as_deref())
+        })
+        .unwrap_or("");
+    let mention_text = extract_mention_text(&msg, text);
 
-        if !is_self_chat || state.was_sent_by_us(&info.id) || has_bot_watermark(raw_text) {
+    if info.source.is_from_me || (is_self_chat && sender_is_owner) {
+        if state.was_sent_by_us(&info.id) || has_bot_watermark(mention_text.unwrap_or("")) {
+            debug!(
+                account_id = %state.account_id,
+                is_self_chat,
+                sender_is_owner,
+                is_from_me = info.source.is_from_me,
+                "ignoring bot echo"
+            );
+            return;
+        }
+        if is_self_chat {
+            debug!(
+                account_id = %state.account_id,
+                sender_is_owner,
+                is_from_me = info.source.is_from_me,
+                "processing self-chat message from another device"
+            );
+            is_owner_self_chat = true;
+        } else if !allow_self_sent_group_word_trigger(&effective_config, is_group, mention_text) {
             debug!(
                 account_id = %state.account_id,
                 is_self_chat,
@@ -267,13 +288,6 @@ async fn handle_message(
             );
             return;
         }
-        debug!(
-            account_id = %state.account_id,
-            sender_is_owner,
-            is_from_me = info.source.is_from_me,
-            "processing self-chat message from another device"
-        );
-        is_owner_self_chat = true;
     }
 
     // For self-chat, the chat JID is the LID which doesn't work as a reply
@@ -291,23 +305,10 @@ async fn handle_message(
         chat_id
     };
 
-    // Extract text from the message.
-    let text = msg
-        .conversation
-        .as_deref()
-        .or_else(|| {
-            msg.extended_text_message
-                .as_ref()
-                .and_then(|m| m.text.as_deref())
-        })
-        .unwrap_or("");
-
     let message_kind = classify_message(&msg, text);
-    let effective_config = current_config(accounts, &state.account_id, &state.config);
 
     // Access control. Self-chat messages from the account owner always bypass
     // access control — the owner is inherently authorized.
-    let is_group = info.source.is_group;
     let group_id = if is_group {
         Some(chat_id.as_str())
     } else {
@@ -321,13 +322,14 @@ async fn handle_message(
     let access_result = if is_owner_self_chat {
         Ok(())
     } else {
-        access::check_access(
+        access::check_access_with_text(
             &effective_config,
             is_group,
             &peer_id,
             Some(&username),
             group_id,
             bot_mentioned,
+            mention_text,
         )
     };
     let access_granted = access_result.is_ok();
@@ -521,6 +523,37 @@ async fn handle_message(
             let _ = state.send_message(chat_jid.clone(), reply_msg).await;
         },
     }
+}
+
+fn extract_mention_text<'a>(msg: &'a wa::Message, text: &'a str) -> Option<&'a str> {
+    if !text.is_empty() {
+        return Some(text);
+    }
+    msg.image_message
+        .as_ref()
+        .and_then(|m| m.caption.as_deref())
+        .or_else(|| {
+            msg.video_message
+                .as_ref()
+                .and_then(|m| m.caption.as_deref())
+        })
+        .or_else(|| {
+            msg.document_message
+                .as_ref()
+                .and_then(|m| m.caption.as_deref())
+        })
+}
+
+fn allow_self_sent_group_word_trigger(
+    config: &WhatsAppAccountConfig,
+    is_group: bool,
+    mention_text: Option<&str>,
+) -> bool {
+    is_group
+        && config.mention_mode == MentionMode::Word
+        && mention_text.is_some_and(|text| {
+            gating::matches_mention_word(text, config.mention_word.as_deref(), config.mention_match)
+        })
 }
 
 // ============================================================================
@@ -1423,5 +1456,35 @@ mod tests {
         };
         let desc = describe_message_fields(&msg);
         assert_eq!(desc, "none", "handled fields should not appear: {desc}");
+    }
+
+    #[test]
+    fn self_sent_group_word_trigger_only_fires_in_word_mode() {
+        let mut cfg = WhatsAppAccountConfig {
+            mention_mode: MentionMode::Word,
+            mention_word: Some("@Rio".into()),
+            ..Default::default()
+        };
+        assert!(allow_self_sent_group_word_trigger(
+            &cfg,
+            true,
+            Some("@Rio summarize")
+        ));
+        assert!(!allow_self_sent_group_word_trigger(
+            &cfg,
+            true,
+            Some("normal chat")
+        ));
+        assert!(!allow_self_sent_group_word_trigger(
+            &cfg,
+            false,
+            Some("@Rio summarize")
+        ));
+        cfg.mention_mode = MentionMode::Always;
+        assert!(!allow_self_sent_group_word_trigger(
+            &cfg,
+            true,
+            Some("@Rio summarize")
+        ));
     }
 }
