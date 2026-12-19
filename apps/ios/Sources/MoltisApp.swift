@@ -12,6 +12,7 @@ struct MoltisApp: App {
 
     @State private var invitation: PairingInvitation?
     @State private var invitationError: String?
+    @State private var isDemoMode = false
 
     private var appearance: MoltisAppearance {
         MoltisAppearance(rawValue: appearanceRaw) ?? .system
@@ -23,8 +24,16 @@ struct MoltisApp: App {
                 if let server = authManager.activeServer {
                     ServerChatView(server: server, onPairInvitation: reviewInvitation)
                         .id(server.id)
+                } else if isDemoMode {
+                    DemoChatView(
+                        onExitDemo: { isDemoMode = false },
+                        onPairInvitation: reviewInvitation
+                    )
                 } else {
-                    ConnectView(reviewInvitation: reviewInvitation)
+                    ConnectView(
+                        reviewInvitation: reviewInvitation,
+                        onStartDemo: { isDemoMode = true }
+                    )
                 }
             }
             .environmentObject(authManager)
@@ -55,13 +64,23 @@ struct MoltisApp: App {
             }
             .onChange(of: authManager.activeServer?.id) { _, activeID in
                 if activeID == nil {
-                    bonjourBrowser.start()
+                    if !isDemoMode {
+                        bonjourBrowser.start()
+                    }
                 } else {
+                    isDemoMode = false
                     bonjourBrowser.stop(clearServers: false)
                 }
             }
+            .onChange(of: isDemoMode) { _, demo in
+                if demo {
+                    bonjourBrowser.stop(clearServers: false)
+                } else if authManager.activeServer == nil {
+                    bonjourBrowser.start()
+                }
+            }
             .onChange(of: scenePhase) { _, phase in
-                guard authManager.activeServer == nil else { return }
+                guard authManager.activeServer == nil, !isDemoMode else { return }
                 switch phase {
                 case .active:
                     bonjourBrowser.restart()
@@ -136,6 +155,36 @@ private struct ServerChatView: View {
             }
             .onDisappear {
                 locationSharingStore.setAppIsActive(false)
+                Task { await connectionStore.disconnect() }
+            }
+    }
+}
+
+private struct DemoChatView: View {
+    let onExitDemo: () -> Void
+    let onPairInvitation: (String) -> Void
+
+    @StateObject private var connectionStore: ConnectionStore
+    @StateObject private var locationSharingStore = LocationSharingStore()
+
+    init(onExitDemo: @escaping () -> Void, onPairInvitation: @escaping (String) -> Void) {
+        self.onExitDemo = onExitDemo
+        self.onPairInvitation = onPairInvitation
+        _connectionStore = StateObject(wrappedValue: {
+            let store = ConnectionStore()
+            store.startDemo()
+            return store
+        }())
+    }
+
+    var body: some View {
+        ContentView(onPairInvitation: onPairInvitation, onExitDemo: onExitDemo)
+            .environmentObject(connectionStore)
+            .environmentObject(connectionStore.sessionStore)
+            .environmentObject(connectionStore.modelStore)
+            .environmentObject(connectionStore.assistantStore)
+            .environmentObject(locationSharingStore)
+            .onDisappear {
                 Task { await connectionStore.disconnect() }
             }
     }
