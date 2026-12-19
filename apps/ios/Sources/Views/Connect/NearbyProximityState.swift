@@ -1,13 +1,5 @@
 import Foundation
 
-enum ServerTrustState: Equatable {
-    case unknown
-    case checking
-    case trusted
-    case needsCA
-    case unavailable
-}
-
 /// Manages which discovered nearby Moltis server should rise in the floating
 /// proximity card, while remembering dismissed servers until they vanish or
 /// the user explicitly re-opens the nearby card.
@@ -57,8 +49,8 @@ struct NearbyProximitySelection: Equatable {
     }
 }
 
-/// Shared URL normalization and TLS / passkey error helpers used by both the
-/// proximity card and manual server connection sheet.
+/// Shared URL normalization and TLS / passkey error helpers used by connection
+/// flows.
 enum ConnectURLHelper {
     static func normalizeURL(_ input: String) -> String {
         var url = input.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -75,8 +67,7 @@ enum ConnectURLHelper {
             NSURLErrorServerCertificateHasBadDate,
             NSURLErrorServerCertificateUntrusted,
             NSURLErrorServerCertificateHasUnknownRoot,
-            NSURLErrorServerCertificateNotYetValid,
-            NSURLErrorSecureConnectionFailed
+            NSURLErrorServerCertificateNotYetValid
         ].contains(nsError.code)
     }
 
@@ -87,5 +78,22 @@ enum ConnectURLHelper {
         }
         let host = serverURL.host ?? "this server"
         return "Passkey sign-in is not available for \(host) in this iOS app. Use Password instead."
+    }
+
+    /// Matches a discovered LAN server against an already-trusted saved server
+    /// that holds credentials on this device.
+    static func matchingSavedServer(
+        for discovered: DiscoveredServer,
+        in savedServers: [ServerConnection],
+        hasCredential: (ServerConnection) -> Bool = { $0.hasCredential }
+    ) -> ServerConnection? {
+        let targetHost = discovered.host.lowercased()
+        let targetPort = Int(discovered.port)
+        return savedServers.first { saved in
+            guard hasCredential(saved), !saved.isRelay else { return false }
+            guard let savedHost = saved.url.host?.lowercased() else { return false }
+            let savedPort = saved.url.port ?? (saved.url.scheme == "http" ? 80 : 443)
+            return savedHost == targetHost && savedPort == targetPort
+        }
     }
 }

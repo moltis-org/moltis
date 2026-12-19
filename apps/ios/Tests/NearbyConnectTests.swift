@@ -64,11 +64,9 @@ final class NearbyConnectTests: XCTestCase {
         selection.dismissAll(in: [studio])
         XCTAssertNil(selection.activeServer(in: [studio]))
 
-        // Server goes offline on the LAN.
         selection.reconcile(with: [])
         XCTAssertTrue(selection.dismissedServerIDs.isEmpty)
 
-        // When it comes back online, it surfaces again.
         XCTAssertEqual(selection.activeServer(in: [studio]), studio)
     }
 
@@ -82,23 +80,44 @@ final class NearbyConnectTests: XCTestCase {
         XCTAssertEqual(selection.activeServer(in: [studio]), studio)
     }
 
-    // MARK: - DiscoveredServer & BonjourBrowser helpers
+    // MARK: - DiscoveredServer & BonjourBrowser security helpers
 
-    func testDiscoveredServerURLsAndDisplayAddress() {
+    func testDiscoveredServerURLAndDisplayAddress() {
         XCTAssertEqual(studio.displayAddress, "studio.local:1313")
         XCTAssertEqual(studio.url?.absoluteString, "https://studio.local:1313")
-        XCTAssertEqual(studio.caCertURL?.absoluteString, "http://studio.local:1314/certs/ca.pem")
-
-        let maxPort = DiscoveredServer(id: "max", name: "Max", host: "max.local", port: UInt16.max, version: nil)
-        XCTAssertNil(maxPort.caCertURL)
     }
 
-    func testNormalizedAdvertisedHostname() {
+    func testNormalizedAdvertisedHostnameAcceptsLocalAndRejectsPublicDomains() {
         XCTAssertEqual(BonjourBrowser.normalizedAdvertisedHostname("studio"), "studio.local")
-        XCTAssertEqual(BonjourBrowser.normalizedAdvertisedHostname("studio.local."), "studio.local")
-        XCTAssertEqual(BonjourBrowser.normalizedAdvertisedHostname("  mac.home.arpa. "), "mac.home.arpa")
+        XCTAssertEqual(BonjourBrowser.normalizedAdvertisedHostname("Studio-01.local."), "studio-01.local")
+        XCTAssertEqual(BonjourBrowser.normalizedAdvertisedHostname("  mbp.local  "), "mbp.local")
+
+        // Reject public/non-.local domains and invalid labels to prevent LAN redirection attacks.
+        XCTAssertNil(BonjourBrowser.normalizedAdvertisedHostname("moltis.evil.com"))
+        XCTAssertNil(BonjourBrowser.normalizedAdvertisedHostname("sub.studio.local"))
+        XCTAssertNil(BonjourBrowser.normalizedAdvertisedHostname("mac.home.arpa"))
+        XCTAssertNil(BonjourBrowser.normalizedAdvertisedHostname("192.168.1.5"))
+        XCTAssertNil(BonjourBrowser.normalizedAdvertisedHostname("-leading-dash"))
+        XCTAssertNil(BonjourBrowser.normalizedAdvertisedHostname("trailing-dash-"))
         XCTAssertNil(BonjourBrowser.normalizedAdvertisedHostname("   "))
         XCTAssertNil(BonjourBrowser.normalizedAdvertisedHostname(nil))
+    }
+
+    func testIsLocalNetworkHostRestrictsToLocalAndPrivateAddresses() {
+        XCTAssertTrue(BonjourBrowser.isLocalNetworkHost("studio.local"))
+        XCTAssertTrue(BonjourBrowser.isLocalNetworkHost("10.0.0.42"))
+        XCTAssertTrue(BonjourBrowser.isLocalNetworkHost("172.16.0.1"))
+        XCTAssertTrue(BonjourBrowser.isLocalNetworkHost("172.31.255.1"))
+        XCTAssertTrue(BonjourBrowser.isLocalNetworkHost("192.168.1.15"))
+        XCTAssertTrue(BonjourBrowser.isLocalNetworkHost("169.254.10.20"))
+        XCTAssertTrue(BonjourBrowser.isLocalNetworkHost("fe80::1"))
+        XCTAssertTrue(BonjourBrowser.isLocalNetworkHost("fd12:3456::1"))
+
+        XCTAssertFalse(BonjourBrowser.isLocalNetworkHost("moltis.evil.com"))
+        XCTAssertFalse(BonjourBrowser.isLocalNetworkHost("8.8.8.8"))
+        XCTAssertFalse(BonjourBrowser.isLocalNetworkHost("172.15.0.1"))
+        XCTAssertFalse(BonjourBrowser.isLocalNetworkHost("172.32.0.1"))
+        XCTAssertFalse(BonjourBrowser.isLocalNetworkHost("2606:4700:4700::1111"))
     }
 
     func testNormalizedResolvedHostStripsIPv6ScopeAndTrailingDot() {
@@ -122,15 +141,43 @@ final class NearbyConnectTests: XCTestCase {
         XCTAssertEqual(ConnectURLHelper.normalizeURL("http://localhost:1313"), "http://localhost:1313")
     }
 
-    func testCertificateTrustErrorDetection() {
+    func testCertificateTrustErrorDetectionExcludesGenericSecureConnectionFailure() {
         let untrusted = NSError(domain: NSURLErrorDomain, code: NSURLErrorServerCertificateUntrusted)
         XCTAssertTrue(ConnectURLHelper.isCertificateTrustError(untrusted))
 
         let unknownRoot = NSError(domain: NSURLErrorDomain, code: NSURLErrorServerCertificateHasUnknownRoot)
         XCTAssertTrue(ConnectURLHelper.isCertificateTrustError(unknownRoot))
 
+        let genericTLS = NSError(domain: NSURLErrorDomain, code: NSURLErrorSecureConnectionFailed)
+        XCTAssertFalse(ConnectURLHelper.isCertificateTrustError(genericTLS))
+
         let timedOut = NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)
         XCTAssertFalse(ConnectURLHelper.isCertificateTrustError(timedOut))
+    }
+
+    func testMatchingSavedServerRequiresMatchingHostPortAndCredential() throws {
+        let savedURL = try XCTUnwrap(URL(string: "https://studio.local:1313"))
+        let saved = ServerConnection(name: "My Studio", url: savedURL)
+        let keyless = ServerConnection(name: "No Key", url: savedURL)
+        let wrongPortURL = try XCTUnwrap(URL(string: "https://studio.local:9999"))
+        let wrongPort = ServerConnection(name: "Wrong Port", url: wrongPortURL)
+        let credentialedIDs: Set<UUID> = [saved.id, wrongPort.id]
+
+        XCTAssertNil(
+            ConnectURLHelper.matchingSavedServer(
+                for: studio,
+                in: [keyless, wrongPort],
+                hasCredential: { credentialedIDs.contains($0.id) }
+            )
+        )
+        XCTAssertEqual(
+            ConnectURLHelper.matchingSavedServer(
+                for: studio,
+                in: [keyless, wrongPort, saved],
+                hasCredential: { credentialedIDs.contains($0.id) }
+            )?.id,
+            saved.id
+        )
     }
 
     func testPasskeyDomainAssociationErrorMessage() throws {

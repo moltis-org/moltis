@@ -13,12 +13,18 @@ struct ManualServerSheet: View {
     @State private var authMode: AuthMode = .check
     @State private var showError = false
     @State private var errorMessage = ""
+    @State private var authTask: Task<Void, Never>?
 
     enum AuthMode {
         case check
         case passkey
         case password
         case apiKey
+        case confirmNoAuth
+    }
+
+    private var isWorking: Bool {
+        authTask != nil || authManager.isAuthenticating
     }
 
     var body: some View {
@@ -30,7 +36,9 @@ struct ManualServerSheet: View {
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .disabled(isWorking)
                         .onChange(of: serverURL) { _, _ in
+                            cancelInFlightTask()
                             if authMode != .check {
                                 authMode = .check
                                 authStatus = nil
@@ -46,7 +54,7 @@ struct ManualServerSheet: View {
                     }
                 }
 
-                if authManager.isAuthenticating {
+                if isWorking {
                     Section {
                         HStack(spacing: MoltisTokens.Space.md) {
                             ProgressView()
@@ -60,8 +68,14 @@ struct ManualServerSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") {
+                        cancelInFlightTask()
+                        dismiss()
+                    }
                 }
+            }
+            .onDisappear {
+                cancelInFlightTask()
             }
             .alert("Connection Error", isPresented: $showError) {
                 Button("OK") {}
@@ -76,7 +90,7 @@ struct ManualServerSheet: View {
         switch authMode {
         case .check:
             Button {
-                Task { await checkServer() }
+                startTask { await checkServer() }
             } label: {
                 Text("Check Connection")
                     .frame(maxWidth: .infinity)
@@ -84,11 +98,11 @@ struct ManualServerSheet: View {
             .buttonStyle(.borderedProminent)
             .tint(MoltisTokens.Brand.accentSolid)
             .controlSize(.large)
-            .disabled(serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || authManager.isAuthenticating)
+            .disabled(serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isWorking)
 
         case .passkey:
             Button {
-                Task { await loginWithPasskey() }
+                startTask { await loginWithPasskey() }
             } label: {
                 Text("Sign In with Passkey")
                     .frame(maxWidth: .infinity)
@@ -96,21 +110,24 @@ struct ManualServerSheet: View {
             .buttonStyle(.borderedProminent)
             .tint(MoltisTokens.Brand.accentSolid)
             .controlSize(.large)
-            .disabled(authManager.isAuthenticating)
+            .disabled(isWorking)
 
             if authStatus?.hasPassword == true {
                 Button("Use Password Instead") { authMode = .password }
                     .font(.caption)
+                    .disabled(isWorking)
             }
             Button("Use API Key Instead") { authMode = .apiKey }
                 .font(.caption)
+                .disabled(isWorking)
 
         case .password:
             SecureField("Password", text: $password)
                 .textContentType(.password)
+                .disabled(isWorking)
 
             Button {
-                Task { await loginWithPassword() }
+                startTask { await loginWithPassword() }
             } label: {
                 Text("Connect")
                     .frame(maxWidth: .infinity)
@@ -118,22 +135,25 @@ struct ManualServerSheet: View {
             .buttonStyle(.borderedProminent)
             .tint(MoltisTokens.Brand.accentSolid)
             .controlSize(.large)
-            .disabled(password.isEmpty || authManager.isAuthenticating)
+            .disabled(password.isEmpty || isWorking)
 
             if authStatus?.hasPasskeys == true {
                 Button("Use Passkey Instead") { authMode = .passkey }
                     .font(.caption)
+                    .disabled(isWorking)
             }
             Button("Use API Key Instead") { authMode = .apiKey }
                 .font(.caption)
+                .disabled(isWorking)
 
         case .apiKey:
             TextField("API Key (mk_...)", text: $apiKey)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+                .disabled(isWorking)
 
             Button {
-                Task { await connectWithApiKey() }
+                startTask { await connectWithApiKey() }
             } label: {
                 Text("Connect with API Key")
                     .frame(maxWidth: .infinity)
@@ -141,17 +161,50 @@ struct ManualServerSheet: View {
             .buttonStyle(.borderedProminent)
             .tint(MoltisTokens.Brand.accentSolid)
             .controlSize(.large)
-            .disabled(apiKey.isEmpty || authManager.isAuthenticating)
+            .disabled(apiKey.isEmpty || isWorking)
 
             if authStatus?.hasPasskeys == true {
                 Button("Use Passkey Instead") { authMode = .passkey }
                     .font(.caption)
+                    .disabled(isWorking)
             }
             if authStatus?.hasPassword == true {
                 Button("Use Password Instead") { authMode = .password }
                     .font(.caption)
+                    .disabled(isWorking)
             }
+
+        case .confirmNoAuth:
+            Text("This server reports authentication is disabled. Only continue if you trust this host.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+
+            Button {
+                startTask { await connectWithApiKey() }
+            } label: {
+                Text("Connect Without Auth")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(MoltisTokens.Brand.accentSolid)
+            .controlSize(.large)
+            .disabled(isWorking)
         }
+    }
+}
+
+extension ManualServerSheet {
+    private func startTask(_ operation: @escaping @MainActor () async -> Void) {
+        cancelInFlightTask()
+        authTask = Task {
+            defer { authTask = nil }
+            await operation()
+        }
+    }
+
+    private func cancelInFlightTask() {
+        authTask?.cancel()
+        authTask = nil
     }
 
     private func checkServer() async {
@@ -162,6 +215,7 @@ struct ManualServerSheet: View {
 
         do {
             let status = try await authManager.checkStatus(url: url)
+            guard !Task.isCancelled else { return }
             authStatus = status
             let graphQLEnabled: Bool?
             if let statusGraphQLEnabled = status.graphqlEnabled {
@@ -169,25 +223,34 @@ struct ManualServerSheet: View {
             } else {
                 graphQLEnabled = await authManager.checkGraphQLEnabled(url: url)
             }
-            if graphQLEnabled == false {
-                presentError("Enable GraphQL in Moltis (Settings > GraphQL), then check the connection again.")
-            } else if status.setupRequired || !status.setupComplete {
-                presentError("Set up a password or passkey on the Moltis host, then try again from iOS.")
-            } else if status.authDisabled {
-                await connectWithApiKey()
-            } else if status.hasPasskeys {
-                authMode = .passkey
-            } else if status.hasPassword {
-                authMode = .password
-            } else {
-                presentError("Server requires authentication but no password or passkey is configured.")
-            }
+            guard !Task.isCancelled else { return }
+            applyCheckResult(status: status, graphQLEnabled: graphQLEnabled)
         } catch {
+            guard !Task.isCancelled else { return }
             if ConnectURLHelper.isCertificateTrustError(error) {
-                presentError("TLS certificate is not trusted yet. Trust the Moltis Local CA for this server.")
+                presentError(
+                    "TLS certificate is not trusted for this server. "
+                        + "Pair via QR code or use a trusted HTTPS endpoint."
+                )
                 return
             }
             presentError(error.localizedDescription)
+        }
+    }
+
+    private func applyCheckResult(status: AuthStatusResponse, graphQLEnabled: Bool?) {
+        if graphQLEnabled == false {
+            presentError("Enable GraphQL in Moltis (Settings > GraphQL), then check the connection again.")
+        } else if status.setupRequired || !status.setupComplete {
+            presentError("Set up a password or passkey on the Moltis host, then try again from iOS.")
+        } else if status.authDisabled {
+            authMode = .confirmNoAuth
+        } else if status.hasPasskeys {
+            authMode = .passkey
+        } else if status.hasPassword {
+            authMode = .password
+        } else {
+            presentError("Server requires authentication but no password or passkey is configured.")
         }
     }
 
@@ -197,6 +260,7 @@ struct ManualServerSheet: View {
             return
         }
         let identity = await authManager.fetchPublicIdentity(url: url)
+        guard !Task.isCancelled else { return }
         let name = identity?.normalizedName ?? url.host ?? "Server"
 
         do {
@@ -204,9 +268,11 @@ struct ManualServerSheet: View {
                 serverURL: url,
                 serverName: name
             )
+            guard !Task.isCancelled else { return }
             authManager.updateServerEmoji(identity?.normalizedEmoji, forURL: url)
             dismiss()
         } catch {
+            guard !Task.isCancelled else { return }
             if let message = ConnectURLHelper.passkeyDomainAssociationErrorMessage(error, serverURL: url) {
                 if authStatus?.hasPassword == true {
                     authMode = .password
@@ -224,6 +290,7 @@ struct ManualServerSheet: View {
             return
         }
         let identity = await authManager.fetchPublicIdentity(url: url)
+        guard !Task.isCancelled else { return }
         let name = identity?.normalizedName ?? url.host ?? "Server"
 
         do {
@@ -232,9 +299,11 @@ struct ManualServerSheet: View {
                 password: password,
                 serverName: name
             )
+            guard !Task.isCancelled else { return }
             authManager.updateServerEmoji(identity?.normalizedEmoji, forURL: url)
             dismiss()
         } catch {
+            guard !Task.isCancelled else { return }
             presentError(error.localizedDescription)
         }
     }
@@ -245,6 +314,7 @@ struct ManualServerSheet: View {
             return
         }
         let identity = await authManager.fetchPublicIdentity(url: url)
+        guard !Task.isCancelled else { return }
         let name = identity?.normalizedName ?? url.host ?? "Server"
 
         do {
@@ -253,9 +323,11 @@ struct ManualServerSheet: View {
                 apiKey: apiKey,
                 serverName: name
             )
+            guard !Task.isCancelled else { return }
             authManager.updateServerEmoji(identity?.normalizedEmoji, forURL: url)
             dismiss()
         } catch {
+            guard !Task.isCancelled else { return }
             presentError(error.localizedDescription)
         }
     }

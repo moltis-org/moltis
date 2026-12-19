@@ -4,7 +4,8 @@ import UIKit
 
 /// Live camera view that reads the first QR code it sees. Shows a clear
 /// message when there is no camera (for example on Simulator) or when the user
-/// has declined camera access.
+/// has declined camera access, and pauses/resumes capture cleanly across view
+/// appearance transitions (including cancelled interactive sheet dismissals).
 struct QRCodeScannerView: UIViewControllerRepresentable {
     let onCode: (String) -> Void
 
@@ -20,8 +21,10 @@ final class QRCodeScannerController: UIViewController, @preconcurrency AVCapture
     private let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "org.moltis.ios.qr.session", qos: .userInitiated)
     private var preview: AVCaptureVideoPreviewLayer?
+    private var isConfigured = false
+    private var isSettingUp = false
+    private var isVisible = false
     private var reported = false
-    private var stopped = false
 
     init(onCode: @escaping (String) -> Void) {
         self.onCode = onCode
@@ -36,7 +39,6 @@ final class QRCodeScannerController: UIViewController, @preconcurrency AVCapture
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
-        Task { await setUp() }
     }
 
     override func viewDidLayoutSubviews() {
@@ -44,19 +46,32 @@ final class QRCodeScannerController: UIViewController, @preconcurrency AVCapture
         preview?.frame = view.bounds
     }
 
-    override func viewWillDisappear(_ animated: Bool) {
-        super.viewWillDisappear(animated)
-        stopped = true
-        let captureSession = session
-        sessionQueue.async { captureSession.stopRunning() }
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        isVisible = true
+        reported = false
+        if isConfigured {
+            startSession()
+        } else if !isSettingUp {
+            isSettingUp = true
+            Task { await setUpIfNeeded() }
+        }
     }
 
-    private func setUp() async {
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        isVisible = false
+        stopSession()
+    }
+
+    private func setUpIfNeeded() async {
+        defer { isSettingUp = false }
+        guard !isConfigured else { return }
+
         guard await AVCaptureDevice.requestAccess(for: .video) else {
             showMessage("Camera access is off. Allow it in Settings, or paste a pairing link below.")
             return
         }
-        guard !stopped else { return }
         guard let camera = AVCaptureDevice.default(for: .video),
               let input = try? AVCaptureDeviceInput(device: camera),
               session.canAddInput(input) else {
@@ -73,7 +88,7 @@ final class QRCodeScannerController: UIViewController, @preconcurrency AVCapture
         session.addOutput(output)
         guard output.availableMetadataObjectTypes.contains(.qr) else {
             session.removeOutput(output)
-            showMessage("This camera cannot read QR codes. Pick a nearby Moltis above or paste a link.")
+            showMessage("This camera cannot read QR codes. Paste a pairing link below.")
             return
         }
         output.setMetadataObjectsDelegate(self, queue: .main)
@@ -84,10 +99,29 @@ final class QRCodeScannerController: UIViewController, @preconcurrency AVCapture
         previewLayer.frame = view.bounds
         view.layer.addSublayer(previewLayer)
         preview = previewLayer
+        isConfigured = true
 
-        guard !stopped else { return }
+        if isVisible {
+            startSession()
+        }
+    }
+
+    private func startSession() {
         let captureSession = session
-        sessionQueue.async { captureSession.startRunning() }
+        sessionQueue.async {
+            if !captureSession.isRunning {
+                captureSession.startRunning()
+            }
+        }
+    }
+
+    private func stopSession() {
+        let captureSession = session
+        sessionQueue.async {
+            if captureSession.isRunning {
+                captureSession.stopRunning()
+            }
+        }
     }
 
     private func showMessage(_ text: String) {
@@ -111,14 +145,14 @@ final class QRCodeScannerController: UIViewController, @preconcurrency AVCapture
         didOutput objects: [AVMetadataObject],
         from connection: AVCaptureConnection
     ) {
-        guard !reported,
+        guard isVisible,
+              !reported,
               let code = objects.compactMap({ $0 as? AVMetadataMachineReadableCodeObject }).first?.stringValue else {
             return
         }
         reported = true
         UINotificationFeedbackGenerator().notificationOccurred(.success)
-        let captureSession = session
-        sessionQueue.async { captureSession.stopRunning() }
+        stopSession()
         onCode(code)
     }
 }

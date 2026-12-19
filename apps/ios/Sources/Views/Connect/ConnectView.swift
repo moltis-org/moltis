@@ -2,8 +2,8 @@ import SwiftUI
 
 /// Sheprd-inspired minimal start screen with instant nearby Moltis discovery:
 /// a calm hero + Liquid Glass action stack, paired with an AirPods-style
-/// floating proximity card that rises the moment a running Moltis gateway is
-/// spotted on the local network.
+/// floating proximity card that rises the moment a Moltis gateway is spotted
+/// on the local network.
 struct ConnectView: View {
     let reviewInvitation: (String) -> Void
 
@@ -17,8 +17,6 @@ struct ConnectView: View {
     @State private var showingManualURL = false
     @State private var showingSavedServers = false
     @State private var proximitySelection = NearbyProximitySelection()
-    @State private var serverTrustStates: [String: ServerTrustState] = [:]
-    @State private var serverPublicIdentity: [String: ServerPublicIdentity] = [:]
 
     private var activeNearbyServer: DiscoveredServer? {
         guard !showingCloudDeploy, !showingPairSheet, !showingManualURL, !showingSavedServers else {
@@ -47,15 +45,23 @@ struct ConnectView: View {
                 NearbyProximityCard(
                     servers: bonjourBrowser.servers,
                     activeServer: server,
-                    identityFor: { serverPublicIdentity[$0.id] },
-                    trustState: trustState(for: server),
+                    matchedSavedServer: ConnectURLHelper.matchingSavedServer(
+                        for: server,
+                        in: authManager.servers
+                    ),
                     onSelectServer: { picked in
                         withAnimation(.snappy) {
                             proximitySelection.select(picked.id)
                         }
                     },
-                    onRefreshTrust: {
-                        await refreshNearbyServerTrustStates(force: true)
+                    onReconnectSaved: { saved in
+                        authManager.switchServer(saved)
+                    },
+                    onPairViaQR: {
+                        withAnimation(.spring(duration: 0.35)) {
+                            proximitySelection.dismissAll(in: bonjourBrowser.servers)
+                        }
+                        showingPairSheet = true
                     },
                     onDismiss: {
                         withAnimation(.spring(duration: 0.35)) {
@@ -75,12 +81,9 @@ struct ConnectView: View {
         }
         .sheet(isPresented: $showingPairSheet) {
             PairExistingSheet(
-                identityFor: { serverPublicIdentity[$0.id] },
-                trustStateFor: { trustState(for: $0) },
-                onSelectNearby: { server in
-                    withAnimation(.spring(duration: 0.4)) {
-                        proximitySelection.reopen(selecting: server.id)
-                    }
+                savedServers: authManager.servers,
+                onReconnectSaved: { saved in
+                    authManager.switchServer(saved)
                 },
                 onSubmitInvitation: reviewInvitation,
                 onOpenManualURL: { showingManualURL = true }
@@ -97,15 +100,9 @@ struct ConnectView: View {
         .onAppear {
             bonjourBrowser.start()
             proximitySelection.reconcile(with: bonjourBrowser.servers)
-            Task {
-                await refreshNearbyMetadata(force: true)
-            }
         }
         .onChange(of: bonjourBrowser.servers.map(\.id)) { _, _ in
             proximitySelection.reconcile(with: bonjourBrowser.servers)
-            Task {
-                await refreshNearbyMetadata(force: false)
-            }
         }
     }
 
@@ -180,8 +177,8 @@ struct ConnectView: View {
         } else if !bonjourBrowser.servers.isEmpty {
             let count = bonjourBrowser.servers.count
             let label = count == 1
-                ? "1 Moltis nearby · Tap to connect"
-                : "\(count) Moltis nearby · Tap to connect"
+                ? "1 Moltis nearby · Tap to view"
+                : "\(count) Moltis nearby · Tap to view"
             Button {
                 withAnimation(.spring(duration: 0.4)) {
                     proximitySelection.reopen()
@@ -296,82 +293,5 @@ extension ConnectView {
             }
         }
         .presentationDetents([.medium, .large])
-    }
-
-    private func trustState(for server: DiscoveredServer) -> ServerTrustState {
-        serverTrustStates[server.id] ?? .unknown
-    }
-
-    private func refreshNearbyMetadata(force: Bool) async {
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask { await refreshNearbyServerTrustStates(force: force) }
-            group.addTask { await refreshNearbyServerPublicIdentity(force: force) }
-        }
-    }
-
-    private func refreshNearbyServerTrustStates(force: Bool) async {
-        let servers = bonjourBrowser.servers
-        let visibleIDs = Set(servers.map(\.id))
-        serverTrustStates = serverTrustStates.filter { visibleIDs.contains($0.key) }
-
-        for server in servers {
-            if !force {
-                let existing = trustState(for: server)
-                if existing == .trusted || existing == .needsCA || existing == .checking {
-                    continue
-                }
-            }
-
-            serverTrustStates[server.id] = .checking
-            serverTrustStates[server.id] = await detectTrustState(for: server)
-        }
-    }
-
-    private func refreshNearbyServerPublicIdentity(force: Bool) async {
-        let servers = bonjourBrowser.servers
-        let visibleIDs = Set(servers.map(\.id))
-        serverPublicIdentity = serverPublicIdentity.filter { visibleIDs.contains($0.key) }
-
-        for server in servers {
-            if !force, serverPublicIdentity[server.id] != nil {
-                continue
-            }
-            guard let serverURL = server.url else {
-                continue
-            }
-
-            let identity = await authManager.fetchPublicIdentity(url: serverURL)
-            guard let identity else {
-                continue
-            }
-
-            serverPublicIdentity[server.id] = identity
-            authManager.updateServerEmoji(identity.normalizedEmoji, forURL: serverURL)
-        }
-    }
-
-    private func detectTrustState(for server: DiscoveredServer) async -> ServerTrustState {
-        guard let serverURL = server.url else { return .unavailable }
-
-        var components = URLComponents(url: serverURL, resolvingAgainstBaseURL: false)
-        components?.path = "/api/auth/status"
-
-        guard let statusURL = components?.url else {
-            return .unavailable
-        }
-
-        var request = URLRequest(url: statusURL)
-        request.httpMethod = "GET"
-        request.timeoutInterval = 4
-
-        do {
-            let (_, response) = try await URLSession.shared.data(for: request)
-            return response is HTTPURLResponse ? .trusted : .unavailable
-        } catch {
-            if ConnectURLHelper.isCertificateTrustError(error) {
-                return .needsCA
-            }
-            return .unavailable
-        }
     }
 }

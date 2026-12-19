@@ -4,9 +4,8 @@ import SwiftUI
 /// built-in QR camera scanner, clipboard paste / link entry, and manual URL
 /// fallback.
 struct PairExistingSheet: View {
-    let identityFor: (DiscoveredServer) -> ServerPublicIdentity?
-    let trustStateFor: (DiscoveredServer) -> ServerTrustState
-    let onSelectNearby: (DiscoveredServer) -> Void
+    let savedServers: [ServerConnection]
+    let onReconnectSaved: (ServerConnection) -> Void
     let onSubmitInvitation: (String) -> Void
     let onOpenManualURL: () -> Void
 
@@ -18,11 +17,11 @@ struct PairExistingSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                nearbySection
-
                 qrScannerSection
 
                 pasteLinkSection
+
+                nearbySection
 
                 Section {
                     Button {
@@ -43,80 +42,6 @@ struct PairExistingSheet: View {
         }
     }
 
-    private var nearbySection: some View {
-        Section {
-            ForEach(bonjourBrowser.servers) { server in
-                let identity = identityFor(server)
-                let trust = trustStateFor(server)
-                Button {
-                    dismiss()
-                    onSelectNearby(server)
-                } label: {
-                    HStack(spacing: MoltisTokens.Space.lg) {
-                        if let emoji = identity?.normalizedEmoji {
-                            Text(emoji)
-                                .font(.title3)
-                        } else {
-                            Image(systemName: "desktopcomputer")
-                                .foregroundStyle(MoltisTokens.Brand.accent)
-                        }
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(identity?.normalizedName ?? server.name)
-                                .foregroundStyle(.primary)
-                            Text(server.displayAddress)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-
-                        Spacer()
-
-                        if trust == .needsCA {
-                            StatusPill(
-                                text: "Needs CA",
-                                color: MoltisTokens.Status.working,
-                                ink: MoltisTokens.StatusInk.working,
-                                look: .tinted
-                            )
-                        } else {
-                            Image(systemName: "wifi")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                                .accessibilityLabel("Same network")
-                        }
-                    }
-                }
-            }
-
-            if bonjourBrowser.servers.isEmpty {
-                if bonjourBrowser.localNetworkBlocked {
-                    VStack(alignment: .leading, spacing: MoltisTokens.Space.sm) {
-                        Label("Local Network access is off", systemImage: "wifi.exclamationmark")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.orange)
-                        Button("Open Settings") {
-                            if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
-                                openURL(settingsURL)
-                            }
-                        }
-                        .font(.footnote)
-                    }
-                } else {
-                    HStack(spacing: MoltisTokens.Space.md) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text("Looking for Moltis on your Wi-Fi…")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-        } header: {
-            Text("Nearby")
-        } footer: {
-            Text("Running Moltis gateways on your local Wi-Fi appear here automatically.")
-        }
-    }
-
     private var qrScannerSection: some View {
         Section {
             QRCodeScannerView { code in
@@ -128,7 +53,7 @@ struct PairExistingSheet: View {
         } header: {
             Text("Scan QR Code")
         } footer: {
-            Text("Point the camera at the pairing QR shown in Moltis on your Mac.")
+            Text("Point the camera at the pairing QR shown in Moltis on your Mac to verify its fingerprint.")
         }
     }
 
@@ -155,6 +80,91 @@ struct PairExistingSheet: View {
                 .buttonStyle(.borderedProminent)
                 .tint(MoltisTokens.Brand.accentSolid)
                 .disabled(invitationLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+    }
+
+    private var nearbySection: some View {
+        Section {
+            ForEach(bonjourBrowser.servers) { server in
+                let saved = ConnectURLHelper.matchingSavedServer(for: server, in: savedServers)
+                if let saved {
+                    Button {
+                        dismiss()
+                        onReconnectSaved(saved)
+                    } label: {
+                        nearbyRowContent(server: server, saved: saved)
+                    }
+                } else {
+                    nearbyRowContent(server: server, saved: nil)
+                }
+            }
+
+            if bonjourBrowser.servers.isEmpty {
+                if bonjourBrowser.localNetworkBlocked {
+                    VStack(alignment: .leading, spacing: MoltisTokens.Space.sm) {
+                        Label("Local Network access is off", systemImage: "wifi.exclamationmark")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.orange)
+                        Button("Open Settings") {
+                            if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+                                openURL(settingsURL)
+                            }
+                        }
+                        .font(.footnote)
+                    }
+                } else {
+                    HStack(spacing: MoltisTokens.Space.md) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Looking for Moltis on your Wi-Fi…")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        } header: {
+            Text("Nearby on Wi-Fi")
+        } footer: {
+            Text(
+                "Previously saved gateways can reconnect with one tap; "
+                    + "new devices require QR pairing to verify identity."
+            )
+        }
+    }
+
+    private func nearbyRowContent(server: DiscoveredServer, saved: ServerConnection?) -> some View {
+        HStack(spacing: MoltisTokens.Space.lg) {
+            if let saved {
+                Text(saved.displayEmoji)
+                    .font(.title3)
+            } else {
+                Image(systemName: "desktopcomputer")
+                    .foregroundStyle(MoltisTokens.Brand.accent)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(saved?.name ?? server.name)
+                    .foregroundStyle(.primary)
+                Text(server.displayAddress)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            if saved != nil {
+                StatusPill(
+                    text: "Reconnect",
+                    color: MoltisTokens.Status.idle,
+                    ink: MoltisTokens.StatusInk.idle,
+                    look: .tinted
+                )
+            } else {
+                StatusPill(
+                    text: "Scan QR",
+                    color: MoltisTokens.Status.unknown,
+                    look: .neutral
+                )
             }
         }
     }
