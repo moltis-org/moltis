@@ -110,6 +110,9 @@ jobs:
       github.repository == 'moltis-org/moltis' &&
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    concurrency:
+      group: ios-testflight-upload-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: xcode-27
     # Archive (with retries), notes publication, and build processing for group assignment.
     timeout-minutes: 120
