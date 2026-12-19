@@ -453,7 +453,7 @@ args = [&#x22;run&#x22;, &#x22;--rm&#x22;, &#x22;-i&#x22;, &#x22;mcp/memory&#x22
 <p>The named volume <code>moltis-npx-cache</code> persists the npm cache across container restarts, avoiding re-downloads on every MCP server restart. For air-gapped environments, consider pre-building a custom image with the MCP package installed.</p>
 <p>When using containerized MCP servers, remember to mount any directories the server needs access to with <code>-v</code>. Because Moltis talks to the Docker daemon via the mounted socket, bind-mount paths (<code>-v</code>) always reference the <strong>host</strong> filesystem — not the Moltis container’s filesystem.</p>
 <h2 id="security-considerations">Security Considerations</h2>
-<aside class="admonition admonition-warning"><div class="admonition-title">Warning</div><div class="admonition-body"><p>MCP servers run with the same permissions as Moltis. Only use servers from trusted sources.</p></div></aside>
+<aside class="admonition admonition-warning"><div class="admonition-title">Warning</div><div class="admonition-body"><p>Stdio MCP servers run directly in the gateway host process namespace (outside the tool sandbox) with the same permissions as Moltis. Only use servers from trusted sources.</p></div></aside>
 <ul>
 <li><strong>Review server code</strong> before running</li>
 <li><strong>Limit file access</strong> — use specific paths, not <code>/</code></li>
@@ -461,10 +461,34 @@ args = [&#x22;run&#x22;, &#x22;--rm&#x22;, &#x22;-i&#x22;, &#x22;mcp/memory&#x22
 <li><strong>Prefer placeholders</strong> in remote URLs and headers (<code>$NAME</code> / <code>${NAME}</code>) instead of hardcoding secrets repeatedly</li>
 <li><strong>Network isolation</strong> — run untrusted servers in containers</li>
 </ul>
+<h3 id="stdio-command-and-environment-policy">Stdio Command and Environment Policy</h3>
+<p>Because stdio MCP servers execute directly on the host, Moltis validates <code>command</code>, <code>args</code>, and <code>env</code> whenever a stdio server is registered, parsed from configuration, started, or restarted. Configurations that violate this policy are rejected before spawning a process:</p>
+<ul>
+<li><strong>Single executable token:</strong> <code>command</code> must be a single executable name or path with no whitespace, control/NUL characters, shell metacharacters (<code>;</code>, <code>|</code>, <code>&#x26;</code>, <code>$</code>, <code>`</code>, <code>&#x3C;</code>, <code>></code>, <code>(</code>, <code>)</code>, <code>{</code>, <code>}</code>, <code>*</code>, <code>?</code>, <code>!</code>, <code>'</code>, <code>"</code>), backslash escapes (on non-Windows), or <code>..</code> path traversal.</li>
+<li><strong>Blocked shells and command wrappers:</strong> Shell interpreters (<code>sh</code>, <code>bash</code>, <code>rbash</code>, <code>zsh</code>, <code>rzsh</code>, <code>dash</code>, <code>ash</code>, <code>ksh</code>, <code>rksh</code>, <code>csh</code>, <code>tcsh</code>, <code>fish</code>, <code>busybox</code>, <code>cmd</code>, <code>powershell</code>, <code>pwsh</code>) and generic process/privilege/network wrappers (<code>env</code>, <code>exec</code>, <code>eval</code>, <code>xargs</code>, <code>sudo</code>, <code>su</code>, <code>doas</code>, <code>nohup</code>, <code>setsid</code>, <code>timeout</code>, <code>nice</code>, <code>chroot</code>, <code>nsenter</code>, <code>unshare</code>, <code>script</code>, <code>expect</code>, <code>osascript</code>, <code>awk</code>/<code>gawk</code>/<code>mawk</code>/<code>nawk</code>, <code>find</code>, <code>tmux</code>, <code>screen</code>, <code>nc</code>/<code>ncat</code>/<code>netcat</code>, <code>socat</code>, <code>curl</code>, <code>wget</code>) are not permitted.</li>
+<li><strong>Blocked inline code evaluation:</strong> Runtime inline-eval flags before the script or module path are rejected (<code>python</code>/<code>python3 -c</code>, <code>node</code>/<code>nodejs</code>/<code>bun -e</code>/<code>--eval</code>/<code>-p</code>/<code>--print</code>, <code>deno eval</code>, <code>perl</code>/<code>ruby -e</code>/<code>-E</code>, <code>php -r</code>/<code>-R</code>/<code>-B</code>/<code>-E</code>). Running a script file or module (for example <code>node /path/to/server.js</code> or <code>python3 -m mcp_server</code>) is allowed.</li>
+<li><strong>Blocked environment variables:</strong> Dynamic-linker, path-hijacking, and runtime-injection variables are rejected in per-server <code>env</code> (case-insensitively): <code>PATH</code>, <code>PATHEXT</code>, <code>COMSPEC</code>, <code>SHELL</code>, <code>LD_PRELOAD</code>, <code>LD_LIBRARY_PATH</code>, <code>LD_AUDIT</code>, <code>LD_CONFIG</code>, <code>DYLD_INSERT_LIBRARIES</code>, <code>DYLD_LIBRARY_PATH</code>, <code>DYLD_FRAMEWORK_PATH</code>, <code>BASH_ENV</code>, <code>ENV</code>, <code>ZDOTDIR</code>, <code>NODE_OPTIONS</code>, <code>PYTHONSTARTUP</code>, <code>PYTHONPATH</code>, <code>PERL5OPT</code>, <code>PERL5LIB</code>, <code>RUBYOPT</code>, <code>RUBYLIB</code>, <code>JAVA_TOOL_OPTIONS</code>, <code>_JAVA_OPTIONS</code>, <code>JDK_JAVA_OPTIONS</code>, and <code>IFS</code>. Environment variable names must be non-empty without <code>=</code> or control characters, and values cannot contain NUL bytes.</li>
+</ul>
+<h4 id="migrating-an-existing-setup">Migrating an Existing Setup</h4>
+<p>If an existing stdio server is refused after upgrading:</p>
+<ul>
+<li><strong>Shell or <code>env</code> wrapper (<code>command = "sh"</code>, <code>command = "env"</code>):</strong> Point <code>command</code> directly at the MCP server executable or runtime (<code>npx</code>, <code>uvx</code>, <code>node</code>, <code>python3</code>, or an absolute binary path) and pass arguments in <code>args</code>.</li>
+<li><strong>Custom <code>PATH</code> in <code>env</code>:</strong> Remove <code>PATH</code> from <code>[mcp.servers.&#x3C;name>.env]</code> and specify the absolute executable path in <code>command</code> (for example <code>command = "/opt/homebrew/bin/npx"</code>), or configure <code>PATH</code> on the Moltis gateway service itself.</li>
+<li><strong>Inline scripts (<code>python3 -c</code>, <code>node -e</code>):</strong> Save the script to a file on disk and invoke <code>python3 /path/to/server.py</code>, <code>python3 -m &#x3C;module></code>, or <code>node /path/to/server.js</code>.</li>
+<li><strong>Custom toolchains or isolated environments:</strong> Run the server in a container with <code>command = "docker"</code> (see <a href="#using-docker-containers">Using Docker containers</a>) or deploy it as a remote Streamable HTTP server.</li>
+</ul>
+<h3 id="operator-approval-for-agent-mcp-tools">Operator Approval for Agent MCP Tools</h3>
+<p>When an agent calls <code>mcp_add</code> (for either stdio or remote servers) or <code>mcp_restart</code>, Moltis requires explicit operator approval before registering or restarting the server:</p>
+<ul>
+<li>The gateway broadcasts an approval request showing the server name and sanitized target/command and waits for the operator to approve or deny it.</li>
+<li>If no approval manager is configured, <code>security_level = "deny"</code>, or <code>approval_mode = "off"</code>, agent-initiated <code>mcp_add</code> and <code>mcp_restart</code> calls are denied. In those modes, add or restart MCP servers directly via <strong>Settings</strong> → <strong>MCP Servers</strong>, <code>moltis.toml</code>, or admin RPC.</li>
+<li>Read-only and removal tools (<code>mcp_list</code>, <code>mcp_status</code>, <code>mcp_remove</code>) do not require this approval gate.</li>
+</ul>
 <h2 id="troubleshooting">Troubleshooting</h2>
 <h3 id="server-wont-start">Server won’t start</h3>
 <ul>
 <li>Check the command exists: <code>which npx</code></li>
+<li>Check whether registration or startup was rejected by the <a href="#stdio-command-and-environment-policy">Stdio Command and Environment Policy</a> (for example, using <code>sh</code>, <code>env</code>, inline eval flags, or <code>PATH</code> in <code>env</code>)</li>
 <li>Verify the package: <code>npx @modelcontextprotocol/server-filesystem --help</code></li>
 <li>Check for port conflicts</li>
 </ul>
