@@ -970,6 +970,7 @@ loopback_http = true                # Plain HTTP on loopback binds: http://local
 # [channels.msteams.my-bot]
 # app_id = "00000000-0000-0000-0000-000000000000"
 # app_password = "..."
+# tenant_id = "00000000-0000-0000-0000-000000000000"  # Azure AD tenant ID (required for single-tenant bots)
 # dm_policy = "allowlist"
 # allowlist = []
 # operators = []             # Exact sender IDs; no allowlist fallback.
