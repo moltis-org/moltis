@@ -351,7 +351,7 @@ When using containerized MCP servers, remember to mount any directories the serv
 ## Security Considerations
 
 ```admonish warning
-MCP servers run with the same permissions as Moltis. Only use servers from trusted sources.
+Stdio MCP servers run directly in the gateway host process namespace (outside the tool sandbox) with the same permissions as Moltis. Only use servers from trusted sources.
 ```
 
 - **Review server code** before running
@@ -360,11 +360,38 @@ MCP servers run with the same permissions as Moltis. Only use servers from trust
 - **Prefer placeholders** in remote URLs and headers (`$NAME` / `${NAME}`) instead of hardcoding secrets repeatedly
 - **Network isolation** — run untrusted servers in containers
 
+### Stdio Command and Environment Policy
+
+Because stdio MCP servers execute directly on the host, Moltis validates `command`, `args`, and `env` whenever a stdio server is registered, parsed from configuration, started, or restarted. Configurations that violate this policy are rejected before spawning a process:
+
+- **Single executable token:** `command` must be a single executable name or path with no whitespace, control/NUL characters, shell metacharacters (`;`, `|`, `&`, `$`, `` ` ``, `<`, `>`, `(`, `)`, `{`, `}`, `*`, `?`, `!`, `'`, `"`), backslash escapes (on non-Windows), or `..` path traversal.
+- **Blocked shells and command wrappers:** Shell interpreters (`sh`, `bash`, `rbash`, `zsh`, `rzsh`, `dash`, `ash`, `ksh`, `rksh`, `csh`, `tcsh`, `fish`, `busybox`, `cmd`, `powershell`, `pwsh`) and generic process/privilege/network wrappers (`env`, `exec`, `eval`, `xargs`, `sudo`, `su`, `doas`, `nohup`, `setsid`, `timeout`, `nice`, `chroot`, `nsenter`, `unshare`, `script`, `expect`, `osascript`, `awk`/`gawk`/`mawk`/`nawk`, `find`, `tmux`, `screen`, `nc`/`ncat`/`netcat`, `socat`, `curl`, `wget`) are not permitted.
+- **Blocked inline code evaluation:** Runtime inline-eval flags before the script or module path are rejected (`python`/`python3 -c`, `node`/`nodejs`/`bun -e`/`--eval`/`-p`/`--print`, `deno eval`, `perl`/`ruby -e`/`-E`, `php -r`/`-R`/`-B`/`-E`). Running a script file or module (for example `node /path/to/server.js` or `python3 -m mcp_server`) is allowed.
+- **Blocked environment variables:** Dynamic-linker, path-hijacking, and runtime-injection variables are rejected in per-server `env` (case-insensitively): `PATH`, `PATHEXT`, `COMSPEC`, `SHELL`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `LD_CONFIG`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `DYLD_FRAMEWORK_PATH`, `BASH_ENV`, `ENV`, `ZDOTDIR`, `NODE_OPTIONS`, `PYTHONSTARTUP`, `PYTHONPATH`, `PERL5OPT`, `PERL5LIB`, `RUBYOPT`, `RUBYLIB`, `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, and `IFS`. Environment variable names must be non-empty without `=` or control characters, and values cannot contain NUL bytes.
+
+#### Migrating an Existing Setup
+
+If an existing stdio server is refused after upgrading:
+
+- **Shell or `env` wrapper (`command = "sh"`, `command = "env"`):** Point `command` directly at the MCP server executable or runtime (`npx`, `uvx`, `node`, `python3`, or an absolute binary path) and pass arguments in `args`.
+- **Custom `PATH` in `env`:** Remove `PATH` from `[mcp.servers.<name>.env]` and specify the absolute executable path in `command` (for example `command = "/opt/homebrew/bin/npx"`), or configure `PATH` on the Moltis gateway service itself.
+- **Inline scripts (`python3 -c`, `node -e`):** Save the script to a file on disk and invoke `python3 /path/to/server.py`, `python3 -m <module>`, or `node /path/to/server.js`.
+- **Custom toolchains or isolated environments:** Run the server in a container with `command = "docker"` (see [Using Docker containers](#using-docker-containers)) or deploy it as a remote Streamable HTTP server.
+
+### Operator Approval for Agent MCP Tools
+
+When an agent calls `mcp_add` (for either stdio or remote servers) or `mcp_restart`, Moltis requires explicit operator approval before registering or restarting the server:
+
+- The gateway broadcasts an approval request showing the server name and sanitized target/command and waits for the operator to approve or deny it.
+- If no approval manager is configured, `security_level = "deny"`, or `approval_mode = "off"`, agent-initiated `mcp_add` and `mcp_restart` calls are denied. In those modes, add or restart MCP servers directly via **Settings** → **MCP Servers**, `moltis.toml`, or admin RPC.
+- Read-only and removal tools (`mcp_list`, `mcp_status`, `mcp_remove`) do not require this approval gate.
+
 ## Troubleshooting
 
 ### Server won't start
 
 - Check the command exists: `which npx`
+- Check whether registration or startup was rejected by the [Stdio Command and Environment Policy](#stdio-command-and-environment-policy) (for example, using `sh`, `env`, inline eval flags, or `PATH` in `env`)
 - Verify the package: `npx @modelcontextprotocol/server-filesystem --help`
 - Check for port conflicts
 
