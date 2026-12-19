@@ -1,0 +1,166 @@
+name: iOS
+
+# Native iOS app in apps/ios/. Pull requests validate the packaging, Python
+# tooling tests, GraphQL codegen, and an unsigned build; pushes to main (and
+# workflow_dispatch on main) archive and upload a TestFlight build once the
+# `testflight` environment holds the App Store Connect key and signing cert.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/ios/**'
+      - '!apps/ios/**/*.md'
+      - 'crates/graphql/**'
+      - 'crates/schema-export/**'
+      - 'scripts/generate-ios-project.sh'
+      - 'scripts/generate-ios-graphql.sh'
+      - '.github/workflows/ios.yml'
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'apps/ios/**'
+      - '!apps/ios/**/*.md'
+      - 'crates/graphql/**'
+      - 'crates/schema-export/**'
+      - 'scripts/generate-ios-project.sh'
+      - 'scripts/generate-ios-graphql.sh'
+      - '.github/workflows/ios.yml'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ios-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    if: github.event.pull_request.draft != true
+    name: iOS build and TestFlight tool tests
+    runs-on: xcode-27
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+
+      - name: Require the iOS 27 SDK
+        # App Store Connect refuses builds made with an older SDK from April
+        # 2027 (ITMS-90725). Fail here instead of uploading one it warns about.
+        run: |
+          xcodebuild -version
+          sdk=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "iOS SDK $sdk"
+          [ "${sdk%%.*}" -ge 27 ] || { echo "::error::iOS SDK $sdk is older than 27"; exit 1; }
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@f7ccc83f9ed1e5b9c81d8a67d7ad1a747e22a561 # master
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
+        with:
+          shared-key: ios-app-v1
+          cache-all-crates: true
+
+      - name: Install XcodeGen
+        run: |
+          for attempt in 1 2 3; do
+            brew install xcodegen && exit 0
+            [ "$attempt" -lt 3 ] || exit 1
+            echo "::warning::brew install xcodegen failed (attempt $attempt of 3); retrying in 15s"
+            sleep 15
+          done
+
+      - name: Export GraphQL schema and generate project
+        run: |
+          cargo run -p moltis-schema-export -- apps/ios/GraphQL/Schema/schema.graphqls
+          ./scripts/generate-ios-project.sh
+          ./scripts/generate-ios-graphql.sh
+          ./scripts/generate-ios-project.sh
+
+      - name: TestFlight tooling and packaging checks
+        run: |
+          cd apps/ios
+          PYTHONDONTWRITEBYTECODE=1 python3 tools/test_next_build.py
+          PYTHONDONTWRITEBYTECODE=1 python3 tools/test_testflight_notes.py
+          PYTHONDONTWRITEBYTECODE=1 python3 tools/test_app_store_connect.py
+          PYTHONDONTWRITEBYTECODE=1 python3 tools/test_testflight_distribution.py
+          PYTHONDONTWRITEBYTECODE=1 python3 tools/test_signing.py
+          PYTHONDONTWRITEBYTECODE=1 python3 tools/test_testflight.py
+          PYTHONDONTWRITEBYTECODE=1 python3 tools/test_privacy.py
+
+      - name: Unsigned iOS build
+        run: |
+          xcodebuild \
+            -project apps/ios/Moltis.xcodeproj \
+            -scheme Moltis \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            -quiet \
+            build
+
+  testflight:
+    name: TestFlight upload
+    needs: check
+    if: >-
+      github.repository == 'moltis-org/moltis' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: xcode-27
+    # Archive (with retries), notes publication, and build processing for group assignment.
+    timeout-minutes: 120
+    environment: testflight
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          # TestFlight "What to Test" notes read commits since the last build.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require the iOS 27 SDK
+        run: |
+          xcodebuild -version
+          sdk=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "iOS SDK $sdk"
+          [ "${sdk%%.*}" -ge 27 ] || { echo "::error::iOS SDK $sdk is older than 27"; exit 1; }
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@f7ccc83f9ed1e5b9c81d8a67d7ad1a747e22a561 # master
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
+        with:
+          shared-key: ios-app-v1
+          cache-all-crates: true
+
+      - name: Install XcodeGen
+        run: |
+          for attempt in 1 2 3; do
+            brew install xcodegen && exit 0
+            [ "$attempt" -lt 3 ] || exit 1
+            echo "::warning::brew install xcodegen failed (attempt $attempt of 3); retrying in 15s"
+            sleep 15
+          done
+
+      - name: Export GraphQL schema and generate Apollo types
+        run: |
+          cargo run -p moltis-schema-export -- apps/ios/GraphQL/Schema/schema.graphqls
+          ./scripts/generate-ios-project.sh
+          ./scripts/generate-ios-graphql.sh
+
+      - name: Archive and upload
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          IOS_SIGNING_P12_BASE64: ${{ secrets.IOS_SIGNING_P12_BASE64 }}
+          IOS_SIGNING_P12_PASSWORD: ${{ secrets.IOS_SIGNING_P12_PASSWORD }}
+        run: sh apps/ios/tools/testflight.sh

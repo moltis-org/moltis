@@ -535,6 +535,36 @@ ios-open: ios-generate ios-graphql
     ./scripts/generate-ios-project.sh
     open apps/ios/Moltis.xcodeproj
 
+# Run Python unit tests for the iOS TestFlight and packaging scripts.
+ios-tools-test: ios-generate
+    PYTHONDONTWRITEBYTECODE=1 python3 apps/ios/tools/test_next_build.py
+    PYTHONDONTWRITEBYTECODE=1 python3 apps/ios/tools/test_testflight_notes.py
+    PYTHONDONTWRITEBYTECODE=1 python3 apps/ios/tools/test_app_store_connect.py
+    PYTHONDONTWRITEBYTECODE=1 python3 apps/ios/tools/test_testflight_distribution.py
+    PYTHONDONTWRITEBYTECODE=1 python3 apps/ios/tools/test_signing.py
+    PYTHONDONTWRITEBYTECODE=1 python3 apps/ios/tools/test_testflight.py
+    PYTHONDONTWRITEBYTECODE=1 python3 apps/ios/tools/test_privacy.py
+
+# Archive Moltis for iOS and upload to TestFlight, taking unset credentials from `pass`.
+ios-testflight: ios-generate ios-graphql
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export APPLE_TEAM_ID="${APPLE_TEAM_ID:-VJAHQVZ96V}"
+    export ASC_KEY_ID="${ASC_KEY_ID:-VACF2WK94S}"
+    if [ -z "${ASC_ISSUER_ID:-}" ] || [ -z "${ASC_KEY_P8:-}" ]; then
+        command -v pass >/dev/null || { echo "Set ASC_ISSUER_ID and ASC_KEY_P8, or install pass." >&2; exit 1; }
+    fi
+    if [ -z "${ASC_ISSUER_ID:-}" ]; then
+        ASC_ISSUER_ID=$(pass show apple/app-store-connect-issuer-id)
+        export ASC_ISSUER_ID
+    fi
+    if [ -z "${ASC_KEY_P8:-}" ]; then
+        ASC_KEY_P8=$(pass show "herdr-gpui/apple-api-key-$ASC_KEY_ID")
+        export ASC_KEY_P8
+    fi
+    echo "Credentials ready (key $ASC_KEY_ID, team $APPLE_TEAM_ID)."
+    sh apps/ios/tools/testflight.sh
+
 # Build the APNS push relay.
 courier-build:
     cargo build -p moltis-courier --release
