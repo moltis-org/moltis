@@ -8,6 +8,7 @@ struct AccountSettingsListView: View {
     @EnvironmentObject var locationSharingStore: LocationSharingStore
     @EnvironmentObject var authManager: AuthManager
     @EnvironmentObject var appLockManager: AppLockManager
+    @EnvironmentObject var assistantStore: AssistantStore
 
     var isSheet: Bool
     var usageSummary: AccountUsageSummary?
@@ -17,7 +18,6 @@ struct AccountSettingsListView: View {
     var onNavigate: (AccountRoute) -> Void
 
     @AppStorage("sessionNotifications") private var sessionNotifications = false
-    @AppStorage("moltisVoiceWakeEnabled") private var voiceWakeEnabled = false
     @AppStorage(MoltisAppearance.storageKey) private var appearanceRaw = MoltisAppearance.system.rawValue
     @State private var notificationError: String?
 
@@ -95,10 +95,18 @@ struct AccountSettingsListView: View {
                 GridRow {
                     QuickTileButton(
                         title: "Voice Wake",
-                        value: voiceWakeEnabled ? "Listening" : "Off",
+                        value: assistantStore.voice.voicewakeEnabled ? "Listening" : "Off",
                         symbol: "waveform.badge.mic",
-                        isOn: voiceWakeEnabled
-                    ) { voiceWakeEnabled.toggle() }
+                        isOn: assistantStore.voice.voicewakeEnabled,
+                        busy: assistantStore.actionInFlight.contains("voicewake-set")
+                    ) {
+                        let next = !assistantStore.voice.voicewakeEnabled
+                        Task { await assistantStore.setVoicewake(enabled: next) }
+                    }
+                    .disabled(
+                        !connectionStore.state.isConnected
+                            || assistantStore.actionInFlight.contains("voicewake-set")
+                    )
 
                     QuickTileButton(
                         title: "Location",

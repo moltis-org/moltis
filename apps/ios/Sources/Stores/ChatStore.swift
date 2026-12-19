@@ -33,6 +33,10 @@ final class ChatStore: ObservableObject {
         self.connectionStore = connectionStore
     }
 
+    var canAcceptSend: Bool {
+        connectionStore?.state.isConnected == true && sessionReady && !sending
+    }
+
     // MARK: - Send message
 
     func sendMessage() async {

@@ -56,9 +56,9 @@ extension MoltisGraphQLClient {
     }
 
     func toggleCronJob(id: String, enabled: Bool) async throws -> Bool {
-        let payload = try encodeJSONInput([
-            "id": id,
-            "patch": ["enabled": enabled]
+        let payload = MoltisAPI.JSON.object([
+            "id": .string(id),
+            "patch": .object(["enabled": .bool(enabled)])
         ])
         let data = try await execute(
             MoltisAPI.ToggleCronJobMutation(input: payload),
@@ -81,17 +81,16 @@ extension MoltisGraphQLClient {
         peerId: String,
         channelType: String?
     ) async throws -> Bool {
-        var object: [String: Any] = [
-            "account_id": accountId,
-            "identifier": identifier,
-            "peer_id": peerId
+        var object: [String: MoltisAPI.JSON] = [
+            "account_id": .string(accountId),
+            "identifier": .string(identifier),
+            "peer_id": .string(peerId)
         ]
         if let channelType, !channelType.isEmpty {
-            object["type"] = channelType
+            object["type"] = .string(channelType)
         }
-        let payload = try encodeJSONInput(object)
         let data = try await execute(
-            MoltisAPI.ApproveChannelSenderMutation(input: payload),
+            MoltisAPI.ApproveChannelSenderMutation(input: .object(object)),
             operationName: "ApproveChannelSender"
         )
         return data.channels.approveSender.ok
@@ -103,33 +102,31 @@ extension MoltisGraphQLClient {
         peerId: String,
         channelType: String?
     ) async throws -> Bool {
-        var object: [String: Any] = [
-            "account_id": accountId,
-            "identifier": identifier,
-            "peer_id": peerId
+        var object: [String: MoltisAPI.JSON] = [
+            "account_id": .string(accountId),
+            "identifier": .string(identifier),
+            "peer_id": .string(peerId)
         ]
         if let channelType, !channelType.isEmpty {
-            object["type"] = channelType
+            object["type"] = .string(channelType)
         }
-        let payload = try encodeJSONInput(object)
         let data = try await execute(
-            MoltisAPI.DenyChannelSenderMutation(input: payload),
+            MoltisAPI.DenyChannelSenderMutation(input: .object(object)),
             operationName: "DenyChannelSender"
         )
         return data.channels.denySender.ok
     }
 
     func updateAgentIdentity(name: String, emoji: String, theme: String?) async throws -> Bool {
-        var object: [String: Any] = [
-            "name": name,
-            "emoji": emoji
+        var object: [String: MoltisAPI.JSON] = [
+            "name": .string(name),
+            "emoji": .string(emoji)
         ]
         if let theme, !theme.isEmpty {
-            object["theme"] = theme
+            object["theme"] = .string(theme)
         }
-        let payload = try encodeJSONInput(object)
         let data = try await execute(
-            MoltisAPI.UpdateAgentIdentityMutation(input: payload),
+            MoltisAPI.UpdateAgentIdentityMutation(input: .object(object)),
             operationName: "UpdateAgentIdentity"
         )
         return data.agents.updateIdentity.ok
@@ -144,9 +141,9 @@ extension MoltisGraphQLClient {
     }
 
     func saveProviderKey(provider: String, apiKey: String) async throws -> Bool {
-        let payload = try encodeJSONInput([
-            "provider": provider,
-            "apiKey": apiKey
+        let payload = MoltisAPI.JSON.object([
+            "provider": .string(provider),
+            "apiKey": .string(apiKey)
         ])
         let data = try await execute(
             MoltisAPI.SaveProviderKeyMutation(input: payload),
@@ -156,7 +153,7 @@ extension MoltisGraphQLClient {
     }
 
     func setVoicewake(enabled: Bool) async throws -> Bool {
-        let payload = try encodeJSONInput(["enabled": enabled])
+        let payload = MoltisAPI.JSON.object(["enabled": .bool(enabled)])
         let data = try await execute(
             MoltisAPI.SetVoicewakeMutation(input: payload),
             operationName: "SetVoicewake"
@@ -170,19 +167,18 @@ extension MoltisGraphQLClient {
         directory: String?,
         systemPrompt: String?
     ) async throws -> Bool {
-        var object: [String: Any] = ["label": label]
+        var object: [String: MoltisAPI.JSON] = ["label": .string(label)]
         if let id, !id.isEmpty {
-            object["id"] = id
+            object["id"] = .string(id)
         }
         if let directory, !directory.isEmpty {
-            object["directory"] = directory
+            object["directory"] = .string(directory)
         }
         if let systemPrompt, !systemPrompt.isEmpty {
-            object["system_prompt"] = systemPrompt
+            object["system_prompt"] = .string(systemPrompt)
         }
-        let payload = try encodeJSONInput(object)
         let data = try await execute(
-            MoltisAPI.UpsertProjectMutation(input: payload),
+            MoltisAPI.UpsertProjectMutation(input: .object(object)),
             operationName: "UpsertProject"
         )
         return data.projects.upsert.ok
@@ -194,15 +190,5 @@ extension MoltisGraphQLClient {
             operationName: "SetTalkMode"
         )
         return data.system.talkMode.ok
-    }
-
-    // MARK: - Helpers
-
-    private func encodeJSONInput(_ object: [String: Any]) throws -> String {
-        let data = try JSONSerialization.data(withJSONObject: object)
-        guard let encoded = String(data: data, encoding: .utf8) else {
-            throw AuthError.serverError(0, "Failed to encode GraphQL JSON input")
-        }
-        return encoded
     }
 }

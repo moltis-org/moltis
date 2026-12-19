@@ -1,5 +1,27 @@
 import Foundation
 
+/// Persisted pending droplet bootstrap credentials stored in device-only Keychain
+/// so interrupted pairing can be resumed after app relaunch or network loss.
+struct PendingCloudDeployment: Codable, Equatable, Sendable {
+    let dropletID: Int
+    let serverName: String
+    let region: String
+    let customDomain: String?
+    var publicIP: String?
+    let bootstrapSecret: String
+    let createdAt: Date
+
+    var resolvedServerURL: String? {
+        if let customDomain, !customDomain.isEmpty {
+            return "https://\(customDomain)"
+        }
+        if let publicIP, !publicIP.isEmpty {
+            return "https://\(publicIP.replacingOccurrences(of: ".", with: "-")).sslip.io"
+        }
+        return nil
+    }
+}
+
 /// Zero-touch Moltis credentials returned once over Let's Encrypt HTTPS.
 struct MoltisBootstrapInfo: Codable, Equatable, Sendable {
     let serverName: String

@@ -92,11 +92,14 @@ final class VoiceSessionController: NSObject, ObservableObject {
             return
         }
 
-        let fallbackLocale = Locale(identifier: "en-US")
-        speechRecognizer = SFSpeechRecognizer(locale: Locale.current)
-            ?? SFSpeechRecognizer(locale: fallbackLocale)
-        guard speechRecognizer?.isAvailable == true else {
-            phase = .failed("On-device speech recognition is currently unavailable.")
+        let preferred = SFSpeechRecognizer(locale: Locale.current)
+        let fallback = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+        if let preferred, preferred.isAvailable, preferred.supportsOnDeviceRecognition {
+            speechRecognizer = preferred
+        } else if let fallback, fallback.isAvailable, fallback.supportsOnDeviceRecognition {
+            speechRecognizer = fallback
+        } else {
+            phase = .failed("On-device speech recognition is unavailable on this device.")
             return
         }
 
@@ -105,6 +108,12 @@ final class VoiceSessionController: NSObject, ObservableObject {
 
     func startListening() async {
         guard !isEnded else { return }
+        guard let recognizer = speechRecognizer,
+              recognizer.isAvailable,
+              recognizer.supportsOnDeviceRecognition else {
+            phase = .failed("On-device speech recognition is unavailable on this device.")
+            return
+        }
         stopRecognitionEngine()
         speechSynthesizer.stopSpeaking(at: .immediate)
         notice = nil
@@ -121,6 +130,7 @@ final class VoiceSessionController: NSObject, ObservableObject {
 
             let request = SFSpeechAudioBufferRecognitionRequest()
             request.shouldReportPartialResults = true
+            request.requiresOnDeviceRecognition = true
             recognitionRequest = request
 
             let inputNode = audioEngine.inputNode
@@ -184,15 +194,15 @@ final class VoiceSessionController: NSObject, ObservableObject {
     func sendCapturedNotesAndSummarize() async {
         silenceTask?.cancel()
         let live = liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !live.isEmpty {
-            capturedNotes.append(live)
+        let pendingNotes = live.isEmpty ? capturedNotes : capturedNotes + [live]
+        guard !pendingNotes.isEmpty else { return }
+        let bullets = pendingNotes.map { "- \($0)" }.joined(separator: "\n")
+        let prompt = "Summarize and organize these captured voice notes:\n\n\(bullets)"
+        let accepted = await sendTextToChat(prompt)
+        if accepted {
+            capturedNotes.removeAll()
             liveTranscript = ""
         }
-        guard !capturedNotes.isEmpty else { return }
-        let bullets = capturedNotes.map { "- \($0)" }.joined(separator: "\n")
-        capturedNotes.removeAll()
-        let prompt = "Summarize and organize these captured voice notes:\n\n\(bullets)"
-        await sendTextToChat(prompt)
     }
 
     func interrupt() async {
@@ -263,9 +273,14 @@ private extension VoiceSessionController {
         }
     }
 
-    func sendTextToChat(_ rawText: String) async {
+    @discardableResult
+    func sendTextToChat(_ rawText: String) async -> Bool {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let chatStore else { return }
+        guard !trimmed.isEmpty, let chatStore else { return false }
+        guard chatStore.canAcceptSend else {
+            notice = "Gateway is reconnecting or loading this chat. Please try again in a moment."
+            return false
+        }
 
         stopRecognitionEngine()
         liveTranscript = trimmed
@@ -276,10 +291,16 @@ private extension VoiceSessionController {
         chatStore.draftMessage = trimmed
         await chatStore.sendMessage()
 
-        if !chatStore.isStreaming, let lastError = chatStore.messages.last, lastError.role == .error {
-            notice = lastError.text
+        let rejectedOrUnaccepted = !chatStore.isStreaming
+            && (chatStore.messages.last?.role == .error || chatStore.draftMessage == trimmed)
+        if rejectedOrUnaccepted {
+            notice = chatStore.messages.last?.role == .error
+                ? chatStore.messages.last?.text
+                : "Message could not be sent while disconnected."
             await startListening()
+            return false
         }
+        return true
     }
 
     func speakReply(_ rawReply: String) {

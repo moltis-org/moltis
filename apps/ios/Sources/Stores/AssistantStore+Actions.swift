@@ -195,7 +195,7 @@ extension AssistantStore {
         let finalTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedTitle = finalTitle.isEmpty ? "New Space" : finalTitle
         let trimmedGoal = goal.trimmingCharacters(in: .whitespacesAndNewlines)
-        let projectId = makeSpaceSlug(from: resolvedTitle)
+        let projectId = makeUniqueSpaceId(from: resolvedTitle)
         let systemPrompt = trimmedGoal.isEmpty ? nil : "Space goal: \(trimmedGoal)"
 
         await syncProjectIfConnected(
@@ -237,10 +237,13 @@ extension AssistantStore {
     func openSpaceChat(space: SpaceItem, prompt: String? = nil) async -> String? {
         guard let connectionStore else { return nil }
         let targetKey: String
+        let createdNewSession: Bool
         if let existing = space.linkedSessionKeys.first {
             targetKey = existing
+            createdNewSession = false
         } else if let created = await connectionStore.sessionStore.createSession() {
             targetKey = created
+            createdNewSession = true
             var custom = customization(for: space.id)
             if !custom.linkedSessionKeys.contains(created) {
                 custom.linkedSessionKeys.append(created)
@@ -252,6 +255,12 @@ extension AssistantStore {
 
         if connectionStore.state.isConnected {
             await connectionStore.chatStore.switchSession(key: targetKey)
+            let alreadyAssigned = connectionStore.sessionStore.sessions
+                .first(where: { $0.key == targetKey })?.projectId == space.id
+            let needsProject = createdNewSession || !alreadyAssigned
+            if needsProject, connectionStore.canOrganizeChats {
+                await connectionStore.sessionStore.organize(targetKey, project: space.id)
+            }
             if let prompt, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 connectionStore.chatStore.draftMessage = prompt
             }
@@ -303,11 +312,22 @@ extension AssistantStore {
         }
     }
 
-    private func makeSpaceSlug(from title: String) -> String {
+    private func makeUniqueSpaceId(from title: String) -> String {
         let slug = title.lowercased()
             .replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression)
             .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-        return slug.isEmpty ? "space-\(UUID().uuidString.prefix(8).lowercased())" : slug
+        let base = slug.isEmpty ? "space" : slug
+        let existingIds = Set(projects.map(\.id))
+            .union(customizations.keys)
+            .union(spaces.map(\.id))
+        if !existingIds.contains(base) && !slug.isEmpty {
+            return base
+        }
+        var candidate = "\(base)-\(UUID().uuidString.prefix(6).lowercased())"
+        while existingIds.contains(candidate) {
+            candidate = "\(base)-\(UUID().uuidString.prefix(6).lowercased())"
+        }
+        return candidate
     }
 
     private func syncProjectIfConnected(

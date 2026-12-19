@@ -3,6 +3,7 @@ import SwiftUI
 /// Banners and live progress card at the top of the Cloud Deploy form.
 struct CloudDeployStatusSection: View {
     @EnvironmentObject private var deploy: CloudDeployModel
+    @EnvironmentObject private var authManager: AuthManager
 
     var body: some View {
         if let error = deploy.accountErrorMessage {
@@ -22,6 +23,24 @@ struct CloudDeployStatusSection: View {
                     tint: MoltisTokens.Status.blocked,
                     title: "Deploy Failed",
                     message: error
+                )
+            }
+        }
+        if let pending = deploy.pendingDeployment, !deploy.isDeploying, deploy.tokenSaved {
+            banner(id: "cloud-deploy-resume") {
+                BannerCard(
+                    symbol: "arrow.trianglehead.2.clockwise.rotate.90.circle.fill",
+                    tint: MoltisTokens.Brand.digitalOcean,
+                    title: "Resume Pairing \(pending.serverName)",
+                    message: pending.resolvedServerURL.map {
+                        "Your droplet is already provisioned at \($0). Resume pairing without creating a new server."
+                    } ?? "Your droplet was already created. Resume pairing without creating a new server.",
+                    primary: MoltisSurfaceAction(label: "Resume Pairing") {
+                        deploy.resumePendingDeployment(into: authManager)
+                    },
+                    secondary: MoltisSurfaceAction(label: "Dismiss") {
+                        deploy.clearPendingDeployment()
+                    }
                 )
             }
         }
@@ -141,6 +160,7 @@ private struct CloudDeployProgressSection: View {
 /// Lists active `moltis-server` droplets on DigitalOcean with swipe-to-destroy.
 struct CloudDeployRunningServersSection: View {
     @EnvironmentObject private var deploy: CloudDeployModel
+    @EnvironmentObject private var authManager: AuthManager
     @Binding var confirmingDestroy: DropletSummary?
 
     var body: some View {
@@ -148,6 +168,7 @@ struct CloudDeployRunningServersSection: View {
         if !droplets.isEmpty {
             Section {
                 ForEach(droplets) { droplet in
+                    let canResume = deploy.pendingDeployment?.dropletID == droplet.id && !deploy.isDeploying
                     HStack(spacing: MoltisTokens.Space.lg) {
                         Label {
                             VStack(alignment: .leading, spacing: MoltisTokens.Space.xxs) {
@@ -165,6 +186,13 @@ struct CloudDeployRunningServersSection: View {
                             SettingsIcon(symbol: "server.rack", color: .gray)
                         }
                         Spacer(minLength: 0)
+                        if canResume {
+                            Button("Resume") {
+                                deploy.resumePendingDeployment(into: authManager)
+                            }
+                            .moltisButtonKind(.secondary)
+                            .controlSize(.small)
+                        }
                         if deploy.destroyingIDs.contains(droplet.id) {
                             ProgressView().accessibilityLabel("Destroying")
                         } else {

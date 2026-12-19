@@ -41,6 +41,9 @@ extension CloudDeployModel {
             try await client.destroyDroplet(token: bearer, id: droplet.id)
             if accountGeneration == gen {
                 catalog.droplets.removeAll { $0.id == droplet.id }
+                if pendingDeployment?.dropletID == droplet.id {
+                    clearPendingDeployment()
+                }
             }
         } catch is CancellationError {
             // Account changed while destroying.
@@ -132,7 +135,23 @@ extension CloudDeployModel {
     }
 }
 
-// MARK: - Private Pipeline Steps
+// MARK: - Pipeline Helpers
+
+extension CloudDeployModel {
+    struct ProvisionedDroplet {
+        let droplet: DropletSummary
+        let bootstrapSecret: String
+        let resolvedDomain: String?
+    }
+
+    static func isCancellationError(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlError = error as? URLError, urlError.code == .cancelled { return true }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorCancelled { return true }
+        return Task.isCancelled
+    }
+}
 
 private extension CloudDeployModel {
     struct DeploySnapshot {
@@ -145,12 +164,6 @@ private extension CloudDeployModel {
         let sshKeys: [Int]
         let liveSizes: [DropletSize]
         let deviceName: String
-    }
-
-    struct ProvisionedDroplet {
-        let droplet: DropletSummary
-        let bootstrapSecret: String
-        let resolvedDomain: String?
     }
 
     func makeDeploySnapshot() -> DeploySnapshot {
@@ -181,7 +194,10 @@ private extension CloudDeployModel {
             let cleanedToken = try await resolveBearerToken(expectedGeneration: accountGeneration)
             bearerForCleanup = cleanedToken
             let provisioned = try await provisionDroplet(
-                snapshot: snapshot, token: cleanedToken, generation: generation
+                snapshot: snapshot,
+                token: cleanedToken,
+                generation: generation,
+                onCreated: { createdDroplet = $0 }
             )
             createdDroplet = provisioned.droplet
             let (active, info) = try await waitAndBootstrapDroplet(
@@ -191,11 +207,12 @@ private extension CloudDeployModel {
             try completeDeployment(
                 info: info, droplet: active, region: snapshot.region, generation: generation, authManager: authManager
             )
-        } catch is CancellationError {
-            cleanupCancelledDroplet(createdDroplet, bearer: bearerForCleanup)
-            finishDeploy(for: generation)
         } catch {
-            if deployGeneration == generation {
+            if Self.isCancellationError(error) {
+                cleanupCancelledDroplet(createdDroplet, bearer: bearerForCleanup)
+                if createdDroplet == nil { clearPendingDeployment() }
+                finishDeploy(for: generation)
+            } else if deployGeneration == generation {
                 deployErrorMessage = error.localizedDescription
                 liveActivity.endActivity(success: false)
                 finishDeploy(for: generation)
@@ -206,7 +223,8 @@ private extension CloudDeployModel {
     func provisionDroplet(
         snapshot: DeploySnapshot,
         token: String,
-        generation: UInt64
+        generation: UInt64,
+        onCreated: (DropletSummary) -> Void
     ) async throws -> ProvisionedDroplet {
         let resolvedName = try MoltisCloudInit.normalizeServerName(snapshot.fallbackName)
         if deployGeneration == generation { deployingName = resolvedName }
@@ -242,11 +260,23 @@ private extension CloudDeployModel {
                 sshKeys: snapshot.sshKeys, userData: userData
             )
         )
+        onCreated(created)
         upsertDroplet(created)
+        savePendingDeployment(PendingCloudDeployment(
+            dropletID: created.id,
+            serverName: created.name,
+            region: snapshot.region,
+            customDomain: resolvedDomain,
+            publicIP: created.ipv4,
+            bootstrapSecret: bootstrapSecret,
+            createdAt: Date()
+        ))
         try Task.checkCancellation()
         return ProvisionedDroplet(droplet: created, bootstrapSecret: bootstrapSecret, resolvedDomain: resolvedDomain)
     }
+}
 
+extension CloudDeployModel {
     func waitAndBootstrapDroplet(
         provisioned: ProvisionedDroplet,
         token: String,
@@ -257,9 +287,15 @@ private extension CloudDeployModel {
             activeStep = .waitingForIP(name: provisioned.droplet.name)
             liveActivity.updateStep(.deploying, stepNumber: 1)
         }
-        let active = try await client.waitForPublicIP(token: token, dropletID: provisioned.droplet.id)
+        let active: DropletSummary
+        if let existingIP = provisioned.droplet.ipv4, !existingIP.isEmpty {
+            active = provisioned.droplet
+        } else {
+            active = try await client.waitForPublicIP(token: token, dropletID: provisioned.droplet.id)
+        }
         upsertDroplet(active)
         guard let ipAddress = active.ipv4 else { throw DigitalOceanClient.Failure.noPublicIP }
+        updatePendingDeploymentIP(ipAddress, for: active.id)
         let serverURL = provisioned.resolvedDomain.map { "https://\($0)" }
             ?? "https://\(ipAddress.replacingOccurrences(of: ".", with: "-")).sslip.io"
 
@@ -325,6 +361,7 @@ private extension CloudDeployModel {
             activate: false
         )
         upsertDroplet(droplet)
+        clearPendingDeployment()
         if deployGeneration == generation {
             completedServer = saved
             completedServerName = info.serverName
@@ -341,8 +378,11 @@ private extension CloudDeployModel {
         let apiClient = client
         Task.detached { [weak self] in
             if (try? await apiClient.destroyDroplet(token: bearer, id: dropletID)) != nil {
-                await MainActor.run {
+                await MainActor.run { [weak self] in
                     self?.catalog.droplets.removeAll { $0.id == dropletID }
+                    if self?.pendingDeployment?.dropletID == dropletID {
+                        self?.clearPendingDeployment()
+                    }
                 }
             }
         }
@@ -386,15 +426,5 @@ private extension CloudDeployModel {
         guard backgroundTaskID != .invalid else { return }
         UIApplication.shared.endBackgroundTask(backgroundTaskID)
         backgroundTaskID = .invalid
-    }
-}
-
-final class CloudWebAuthAnchor: NSObject, ASWebAuthenticationPresentationContextProviding {
-    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        if let window = scenes.flatMap(\.windows).first(where: \.isKeyWindow) ?? scenes.flatMap(\.windows).first {
-            return window
-        }
-        return scenes.first.map { UIWindow(windowScene: $0) } ?? ASPresentationAnchor()
     }
 }

@@ -8,9 +8,11 @@ import UIKit
 @MainActor
 final class CloudDeployModel: ObservableObject {
     static let tokenKeychainKey = "digitalocean.api.token"
+    static let pendingDeployKeychainKey = "digitalocean.pending.deployment"
 
     @Published var token = ""
     @Published var storedAuth: DigitalOceanStoredAuth?
+    @Published var pendingDeployment: PendingCloudDeployment?
     @Published var signingIn = false
     @Published var loadingCatalog = false
     @Published var catalog = DigitalOceanCatalog()
@@ -74,6 +76,7 @@ final class CloudDeployModel: ObservableObject {
     }
 
     func loadSavedTokenAndCatalog() async {
+        loadPendingDeployment()
         guard !isDeploying else { return }
         if storedAuth != nil {
             if catalog.sizes.isEmpty, !loadingCatalog {
@@ -201,6 +204,7 @@ final class CloudDeployModel: ObservableObject {
         accountGeneration &+= 1
         let oldAuth = storedAuth
         KeychainHelper.delete(key: Self.tokenKeychainKey)
+        clearPendingDeployment()
         storedAuth = nil
         token = ""
         loadingCatalog = false

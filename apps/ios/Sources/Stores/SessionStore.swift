@@ -43,6 +43,31 @@ final class SessionStore: ObservableObject {
         await refresh(loadProjects: false)
     }
 
+    /// Queries the gateway for sessions matching `query` without mutating
+    /// `sessions` or retaining a search filter on the Home inbox.
+    func querySessions(query: String) async -> [ChatSession] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let connectionStore, connectionStore.server != nil else { return [] }
+        do {
+            let client = connectionStore.graphqlClient
+            let results = try await trimmed.isEmpty
+                ? client.fetchSessions()
+                : client.searchSessions(query: trimmed)
+            var keys = Set<String>()
+            return results
+                .filter { keys.insert($0.key).inserted }
+                .map(ChatSession.from)
+                .sorted { lhs, rhs in
+                    if lhs.pinned != rhs.pinned { return lhs.pinned }
+                    if (lhs.key == "main") != (rhs.key == "main") { return lhs.key == "main" }
+                    return lhs.updatedAt > rhs.updatedAt
+                }
+        } catch {
+            logger.error("Failed to search chats: \(error.localizedDescription)")
+            return []
+        }
+    }
+
     func scheduleRefresh(projects: Bool) {
         projectsChanged = projectsChanged || projects
         guard pendingRefresh == nil else { return }
@@ -88,8 +113,10 @@ final class SessionStore: ObservableObject {
     }
 
     func organize(_ key: String, pin: Bool? = nil, project: String? = nil, newProject: String? = nil) async {
+        let isKnownSession = sessions.contains(where: { $0.key == key })
+            || connectionStore?.chatStore.currentSessionKey == key
         guard let connectionStore, connectionStore.canOrganizeChats,
-              let server = connectionStore.server?.id, sessions.contains(where: { $0.key == key }) else { return }
+              let server = connectionStore.server?.id, isKnownSession else { return }
         do {
             var params = ["key": AnyCodable(key)]
             if let name = newProject {

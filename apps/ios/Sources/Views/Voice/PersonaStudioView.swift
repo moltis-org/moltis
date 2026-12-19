@@ -72,6 +72,7 @@ struct PersonaStudioView: View {
             if connectionStore.state.isConnected {
                 await assistantStore.refreshOverview()
                 await assistantStore.refreshVoiceConfig()
+                await assistantStore.refreshSoul()
                 loadFromStore()
             }
         }
@@ -84,7 +85,7 @@ struct PersonaStudioView: View {
            PersonaThemeOption.all.contains(where: { $0.id == theme }) {
             selectedTheme = theme
         }
-        if !assistantStore.soulText.isEmpty {
+        if assistantStore.soulLoaded {
             soulText = assistantStore.soulText
         }
     }
@@ -229,39 +230,63 @@ private extension PersonaStudioView {
 
     var soulSection: some View {
         Section {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: MoltisTokens.Space.sm) {
-                    ForEach(PersonaSoulTemplate.all) { template in
-                        Button { soulText = template.body } label: {
-                            Text(template.title)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(activeThemeColor)
-                                .padding(.horizontal, MoltisTokens.Space.lg)
-                                .padding(.vertical, MoltisTokens.Space.sm)
-                                .background(activeThemeColor.opacity(MoltisTokens.Opacity.tint), in: Capsule())
+            if assistantStore.isLoadingSoul && !assistantStore.soulLoaded {
+                HStack(spacing: MoltisTokens.Space.md) {
+                    ProgressView().controlSize(.small)
+                    Text("Loading SOUL.md from gateway…")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            } else if let loadError = assistantStore.soulLoadError, !assistantStore.soulLoaded {
+                VStack(alignment: .leading, spacing: MoltisTokens.Space.sm) {
+                    Text(loadError)
+                        .font(.footnote)
+                        .foregroundStyle(MoltisTokens.StatusInk.blocked)
+                    Button("Retry Loading SOUL.md") {
+                        Task {
+                            await assistantStore.refreshSoul()
+                            if assistantStore.soulLoaded { soulText = assistantStore.soulText }
                         }
-                        .buttonStyle(.plain)
+                    }
+                    .font(.subheadline.weight(.semibold))
+                }
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: MoltisTokens.Space.sm) {
+                        ForEach(PersonaSoulTemplate.all) { template in
+                            Button { soulText = template.body } label: {
+                                Text(template.title)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(activeThemeColor)
+                                    .padding(.horizontal, MoltisTokens.Space.lg)
+                                    .padding(.vertical, MoltisTokens.Space.sm)
+                                    .background(activeThemeColor.opacity(MoltisTokens.Opacity.tint), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, MoltisTokens.Space.xxs)
+                }
+
+                TextEditor(text: $soulText).font(.body).frame(minHeight: 150)
+
+                Button {
+                    Task { await assistantStore.updateSoul(soulText) }
+                } label: {
+                    HStack {
+                        if assistantStore.actionInFlight.contains("soul-save") {
+                            ProgressView().controlSize(.small)
+                        }
+                        Text("Save SOUL.md").font(.subheadline.weight(.semibold))
                     }
                 }
-                .padding(.vertical, MoltisTokens.Space.xxs)
+                .disabled(
+                    !connectionStore.state.isConnected
+                        || !assistantStore.soulLoaded
+                        || assistantStore.isLoadingSoul
+                        || assistantStore.actionInFlight.contains("soul-save")
+                )
             }
-
-            TextEditor(text: $soulText).font(.body).frame(minHeight: 150)
-
-            Button {
-                Task { await assistantStore.updateSoul(soulText) }
-            } label: {
-                HStack {
-                    if assistantStore.actionInFlight.contains("soul-save") {
-                        ProgressView().controlSize(.small)
-                    }
-                    Text("Save SOUL.md").font(.subheadline.weight(.semibold))
-                }
-            }
-            .disabled(
-                !connectionStore.state.isConnected
-                    || assistantStore.actionInFlight.contains("soul-save")
-            )
         } header: {
             Text("Personality (SOUL.md)")
         } footer: {

@@ -31,6 +31,7 @@ struct RootView: View {
     @State private var showQuickAsk = false
     @State private var quickAskDraft = ""
     @State private var iPadSettingsPath: [AccountRoute] = []
+    @State private var showIPadPairSheet = false
 
     var onPairInvitation: ((String) -> Void)?
 
@@ -69,6 +70,7 @@ struct RootView: View {
         .onChange(of: isWideLayout) { _, nowWide in syncSelectionAcrossSizeClass(nowWide: nowWide) }
         .onChange(of: notifications.opened, initial: true) { openNotificationSession() }
         .onChange(of: chatStore.sessionReady) { openNotificationSession() }
+        .onChange(of: appLockManager.isLocked) { _, locked in if locked { dismissPresentedSheets() } }
         .sheet(isPresented: Binding(
             get: { showAccountSheet && !isWideLayout },
             set: { showAccountSheet = $0 }
@@ -80,23 +82,18 @@ struct RootView: View {
                 personaDestination: { PersonaStudioView() }
             )
         }
-        .fullScreenCover(isPresented: $showVoiceTalk) {
-            TalkView(onDismiss: { showVoiceTalk = false })
-        }
+        .fullScreenCover(isPresented: $showVoiceTalk) { TalkView(onDismiss: { showVoiceTalk = false }) }
         .sheet(isPresented: $showCloudDeploy) { CloudDeployView() }
+        .sheet(isPresented: $showIPadPairSheet) {
+            QuickPairSheet { raw in showIPadPairSheet = false; onPairInvitation?(raw) }
+        }
         .sheet(isPresented: $showQuickAsk) {
             QuickAskSheet(
                 assistantEmoji: assistantEmoji,
                 assistantName: connectionStore.agentName ?? "Moltis",
                 draft: $quickAskDraft,
-                onSend: { text in
-                    showQuickAsk = false
-                    Task { await startQuickAsk(text) }
-                },
-                onVoice: {
-                    showQuickAsk = false
-                    showVoiceTalk = true
-                }
+                onSend: { text in showQuickAsk = false; Task { await startQuickAsk(text) } },
+                onVoice: { showQuickAsk = false; showVoiceTalk = true }
             )
         }
     }
@@ -229,7 +226,7 @@ private extension RootView {
                 AccountSettingsListView(
                     isSheet: false,
                     usageSummary: mappedUsageSummary,
-                    onOpenPair: {},
+                    onOpenPair: { showIPadPairSheet = true },
                     onClose: nil,
                     onOpenCloudDeploy: { showCloudDeploy = true },
                     onNavigate: { iPadSettingsPath.append($0) }
@@ -368,14 +365,17 @@ private extension RootView {
         await sessionStore.loadSessions()
     }
 
+    func dismissPresentedSheets() {
+        showAccountSheet = false; showQuickAsk = false; showVoiceTalk = false
+        showCloudDeploy = false; showIPadPairSheet = false
+    }
+
     func openNotificationSession() {
         guard let route = notifications.takeRoute(
             for: chatStore.selection?.serverID,
             ready: chatStore.sessionReady
         ) else { return }
-        showAccountSheet = false
-        showVoiceTalk = false
-        showQuickAsk = false
+        dismissPresentedSheets()
         openSessionByKey(route.key)
         if chatStore.currentSessionKey != route.key {
             Task { await chatStore.switchSession(key: route.key) }

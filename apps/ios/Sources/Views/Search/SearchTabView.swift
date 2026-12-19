@@ -63,6 +63,8 @@ struct SearchTabView: View {
     var onSelectRoutine: (SearchableRoutine) -> Void
 
     @State private var debounceTask: Task<Void, Never>?
+    @State private var remoteSessions: [ChatSession]?
+    @State private var isSearching = false
 
     private var trimmedQuery: String {
         query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -78,7 +80,10 @@ struct SearchTabView: View {
     }
 
     private var matchingSessions: [ChatSession] {
-        UnifiedSearchMatcher.filterSessions(sessionStore.sessions, query: trimmedQuery)
+        if !trimmedQuery.isEmpty, let remoteSessions {
+            return remoteSessions.filter { !$0.archived }
+        }
+        return UnifiedSearchMatcher.filterSessions(sessionStore.sessions, query: trimmedQuery)
     }
 
     private var matchingSpaces: [SearchableSpace] {
@@ -205,7 +210,7 @@ struct SearchTabView: View {
         }
         .listStyle(.insetGrouped)
         .overlay {
-            if !trimmedQuery.isEmpty && !hasAnyResults && !sessionStore.isLoading {
+            if !trimmedQuery.isEmpty && !hasAnyResults && !isSearching && !sessionStore.isLoading {
                 EmptyStateView(
                     symbol: "magnifyingglass",
                     title: "No Matches",
@@ -225,13 +230,20 @@ struct SearchTabView: View {
     private func scheduleServerSearch(for rawQuery: String) {
         debounceTask?.cancel()
         let cleaned = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else {
+            remoteSessions = nil
+            isSearching = false
+            return
+        }
         debounceTask = Task {
-            if !cleaned.isEmpty {
-                try? await Task.sleep(for: .milliseconds(250))
-                guard !Task.isCancelled else { return }
-            }
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
             guard connectionStore.state.isConnected else { return }
-            await sessionStore.searchSessions(query: cleaned)
+            isSearching = true
+            let results = await sessionStore.querySessions(query: cleaned)
+            guard !Task.isCancelled else { return }
+            remoteSessions = results
+            isSearching = false
         }
     }
 }

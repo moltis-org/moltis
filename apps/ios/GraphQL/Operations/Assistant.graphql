@@ -58,28 +58,6 @@ query FetchRoutines {
       nextRunAtMs
     }
   }
-  channels {
-    list {
-      name
-      type
-      status
-      accountId
-    }
-    senders {
-      senders {
-        peerId
-        senderName
-        username
-        messageCount
-        lastSeen
-        allowed
-        otpPending {
-          code
-          expiresAt
-        }
-      }
-    }
-  }
   mcp {
     list {
       name

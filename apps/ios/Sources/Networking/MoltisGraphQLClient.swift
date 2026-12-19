@@ -217,19 +217,14 @@ actor MoltisGraphQLClient {
     }
 
     func updateUserLocation(latitude: Double, longitude: Double) async throws -> Bool {
-        let payload: [String: Any] = [
-            "user_location": [
-                "latitude": latitude,
-                "longitude": longitude
-            ]
-        ]
-        let payloadData = try JSONSerialization.data(withJSONObject: payload)
-        guard let payloadString = String(data: payloadData, encoding: .utf8) else {
-            throw AuthError.serverError(0, "Failed to encode location payload")
-        }
-
+        let payload = MoltisAPI.JSON.object([
+            "user_location": .object([
+                "latitude": .double(latitude),
+                "longitude": .double(longitude)
+            ])
+        ])
         let data = try await execute(
-            MoltisAPI.UpdateUserLocationMutation(input: payloadString),
+            MoltisAPI.UpdateUserLocationMutation(input: payload),
             operationName: "UpdateUserLocation"
         )
         return data.agents.updateIdentity.ok

@@ -21,22 +21,18 @@ struct ContentView: View {
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
-            .overlay {
-                if appLockManager.isLocked {
-                    AppLockOverlayView(
-                        lockManager: appLockManager,
-                        assistantEmoji: connectionStore.agentEmoji
-                            ?? authManager.activeServer?.displayEmoji
-                            ?? "\u{1F916}"
-                    )
-                    .transition(.opacity)
-                }
+            .background {
+                AppLockWindowHost(
+                    lockManager: appLockManager,
+                    assistantEmoji: connectionStore.agentEmoji
+                        ?? authManager.activeServer?.displayEmoji
+                        ?? "\u{1F916}"
+                )
             }
             .onChange(of: scenePhase) { _, phase in
                 appLockManager.handleScenePhase(phase)
             }
             .animation(.easeInOut(duration: MoltisTokens.Motion.quick), value: connectionStore.state.isConnected)
-            .animation(.easeInOut(duration: MoltisTokens.Motion.quick), value: appLockManager.isLocked)
     }
 
     private var connectionBanner: some View {
