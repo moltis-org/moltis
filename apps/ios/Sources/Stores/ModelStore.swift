@@ -16,9 +16,18 @@ final class ModelStore: ObservableObject {
         self.connectionStore = connectionStore
     }
 
+    // MARK: - Demo mode
+
+    func seedDemo(models: [ModelInfo], selectedModelId: String?) {
+        self.models = models
+        self.selectedModelId = selectedModelId
+        isLoading = false
+    }
+
     // MARK: - Load models
 
     func loadModels() async {
+        if connectionStore?.isDemoMode == true { return }
         guard let graphqlClient = connectionStore?.graphqlClient else { return }
         isLoading = true
         defer { isLoading = false }
@@ -54,6 +63,10 @@ final class ModelStore: ObservableObject {
 
     func selectModel(id: String) async {
         let key = currentSessionKey
+        if connectionStore?.isDemoMode == true {
+            selectedModelId = id
+            return
+        }
         guard let connectionStore, connectionStore.canChangeModel else { return }
         do {
             let params: [String: AnyCodable] = [

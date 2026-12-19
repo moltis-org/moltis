@@ -6,17 +6,24 @@ import os
 @MainActor
 final class ConnectionStore: ObservableObject {
     @Published var state: ConnectionState = .disconnected
+    @Published private(set) var isDemoMode = false
     @Published var serverVersion: String?
     @Published var serverHost: String?
     @Published var agentName: String?
     @Published var agentEmoji: String?
     @Published private var features: HelloOkPayload.Features?
 
-    var canOrganizeChats: Bool { state.isConnected && features?.methods?.contains("sessions.organize") == true }
-    var canListProjects: Bool { state.isConnected && features?.methods?.contains("projects.list") == true }
-    var canCreateProject: Bool { state.isConnected && features?.methods?.contains("projects.upsert") == true }
-    var canChangeModel: Bool { state.isConnected && features?.canChangeModel == true }
-    var canDeleteSession: Bool { state.isConnected && features?.canDeleteSession == true }
+    var canOrganizeChats: Bool {
+        isDemoMode || (state.isConnected && features?.methods?.contains("sessions.organize") == true)
+    }
+    var canListProjects: Bool {
+        isDemoMode || (state.isConnected && features?.methods?.contains("projects.list") == true)
+    }
+    var canCreateProject: Bool {
+        isDemoMode || (state.isConnected && features?.methods?.contains("projects.upsert") == true)
+    }
+    var canChangeModel: Bool { isDemoMode || (state.isConnected && features?.canChangeModel == true) }
+    var canDeleteSession: Bool { isDemoMode || (state.isConnected && features?.canDeleteSession == true) }
 
     let wsClient = MoltisWSClient()
     let graphqlClient = MoltisGraphQLClient()
@@ -54,6 +61,7 @@ final class ConnectionStore: ObservableObject {
         autoReconnect: Bool = true, relayAccess: RelayAccess? = nil
     ) async {
         guard state != .revoked else { return }
+        isDemoMode = false
         state = .connecting
         self.autoReconnect = autoReconnect
         self.relayAccess = server.isRelay ? .chat : relayAccess
@@ -149,6 +157,7 @@ final class ConnectionStore: ObservableObject {
 
     func disconnect() async {
         connectionAttempt = UUID()
+        isDemoMode = false
         server = nil
         sessionStore.reset()
         assistantStore.reset()
@@ -259,6 +268,30 @@ final class ConnectionStore: ObservableObject {
 }
 
 extension ConnectionStore {
+    func startDemo() {
+        connectionAttempt = UUID()
+        isDemoMode = true
+        server = nil
+        relayAccess = nil
+        state = .connected
+        serverVersion = "demo"
+        serverHost = "demo.moltis.local"
+        agentName = DemoFixtures.identity.name
+        agentEmoji = DemoFixtures.identity.emoji
+
+        let now = Date()
+        sessionStore.seedDemo(
+            sessions: DemoFixtures.makeSessions(now: now),
+            projects: DemoFixtures.makeProjectLabels()
+        )
+        modelStore.seedDemo(
+            models: DemoFixtures.models,
+            selectedModelId: DemoFixtures.defaultModelId
+        )
+        assistantStore.seedDemo(now: now)
+        chatStore.seedDemo(transcripts: DemoFixtures.makeTranscripts(now: now))
+    }
+
     private func connectionFailureMessage(error: Error, server: ServerConnection) async -> String {
         if server.isRelay { return RelayError.offline.localizedDescription }
         let nsError = error as NSError

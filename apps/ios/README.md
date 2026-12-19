@@ -65,7 +65,7 @@ Live Activities display fixed progress labels and timing. Prompt text, agent nam
 
 ## Native Sheprd enrollment
 
-On iOS 26 or later, open a QR invitation with Camera or use **Sheprd Relay → Paste** in Connect. The app contacts the hosted San Francisco relay only after **Pair with Mac**. The handshake binds the route, host key and advertised fingerprint. Compare the six digits on both screens before approving on the Mac.
+On iOS 26 or later, tap **Pair an Existing Moltis** to scan a QR invitation with the built-in camera (or paste a `moltis-pair://` link), or open a QR code with Camera. Nearby running Moltis gateways advertising `_moltis._tcp` on the same Wi-Fi also surface automatically in a floating proximity card. The app contacts the hosted San Francisco relay only after **Pair with Mac**. The handshake binds the route, host key and advertised fingerprint. Compare the six digits on both screens before approving on the Mac.
 
 The app checks the complete host identity and exact chat scopes, stores device keys, pinned identity and operator bearer in one device-only Keychain item, then acknowledges the grant. It activates the saved server only after the Mac confirms. If the connection drops during confirmation, revoke any device listed on the Mac before scanning a fresh invitation. The app discards the invitation and does not retain a node token.
 
@@ -84,6 +84,10 @@ python3 -B scripts/relay-smoke/test_host.py "$MOLTIS_BINARY" --hosted --ios \
 ```
 
 This covers native pairing, restoration from Keychain, GraphQL, the chat WebSocket, multi-record document uploads, live revocation and rejected redial. The simulator does not exercise a physical camera or cellular network.
+
+## Offline Demo Mode
+
+Tap **Explore the Demo** on the Connect screen to explore the full iOS UI (Home, Spaces, Routines, Search, Chat with simulated streaming replies, and Account/Persona settings) without connecting to a gateway. Demo Mode runs entirely in memory using sample fixtures (`apps/ios/Sources/Demo/`): it makes zero network requests and never writes to Keychain or `UserDefaults`. Tap **End** or **Connect** in the floating Demo bar (or **Exit Demo Mode** in Settings) to return to the Connect screen.
 
 ## TestFlight
 
