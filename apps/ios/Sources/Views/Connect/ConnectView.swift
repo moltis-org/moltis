@@ -5,8 +5,10 @@ struct ConnectView: View {
 
     @Environment(\.openURL) private var openURL
     @EnvironmentObject var authManager: AuthManager
+    @EnvironmentObject private var cloudDeploy: CloudDeployModel
     @StateObject private var bonjourBrowser = BonjourBrowser()
 
+    @State private var showingCloudDeploy = false
     @State private var serverURL = ""
     @State private var password = ""
     @State private var apiKey = ""
@@ -35,6 +37,12 @@ struct ConnectView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    ConnectWelcomeHero {
+                        showingCloudDeploy = true
+                    }
+                }
+
                 // Saved servers
                 if !authManager.servers.isEmpty {
                     Section("Saved Servers") {
@@ -42,10 +50,13 @@ struct ConnectView: View {
                     }
                 }
 
-                Section("Sheprd Relay") {
-                    Text("Scan the QR code on your Mac with Camera, or paste its pairing link here.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                Section("Pair via QR / Sheprd Relay") {
+                    HStack(spacing: MoltisTokens.Space.lg) {
+                        SettingsIcon(symbol: "qrcode.viewfinder", color: .teal)
+                        Text("Scan the QR code on your Mac with Camera, or paste its pairing link here.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                     PasteButton(payloadType: String.self) { values in
                         if let text = values.first { reviewInvitation(text) }
                     }
@@ -255,6 +266,12 @@ struct ConnectView: View {
                 }
             }
             .navigationTitle("Connect")
+            .navigationBarTitleDisplayMode(.inline)
+            .sheet(isPresented: $showingCloudDeploy) {
+                CloudDeployView()
+                    .environmentObject(cloudDeploy)
+                    .environmentObject(authManager)
+            }
             .onAppear {
                 bonjourBrowser.start()
                 Task {

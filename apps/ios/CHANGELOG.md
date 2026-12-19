@@ -14,6 +14,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Redesigned iOS 26 navigation shell with `Home`, `Spaces`, `Routines`, and detached `Search` tabs, floating Liquid Glass `AskAccessoryBar`, half-height `AccountSheet` with Quick Tiles and usage summary, iPad `NavigationSplitView`, and Face ID / Touch ID App Lock.
+- Attention-first `Home` inbox with Morning Brief recap banner, inline command approval and channel OTP resolution, unread `StatusRail`, and animated `WorkingOrbit`.
+- Rich chat experience with pure-SwiftUI Markdown and copyable fenced code blocks, collapsible Thinking & Tool call timeline, expandable `TurnCompletion` metrics, `::next` follow-up pills, `PinnedPrompt`, Liquid Glass `ComposerBar` with `+` `ComposerPalette` (Photos, Camera, Files, Skills, Commands, Shortcuts), and redesigned glass approval cards.
+- Muse-inspired Living `Spaces` with routine context filters (`Morning`, `Work`, `Weekend`, `Travel`), interactive checklists, metrics, and chat-driven Space creation backed by Moltis projects and GraphQL.
+- `Routines` hub surfacing Moltis Heartbeat, scheduled Crons, connected Channels, MCP servers, Memory index status, and Skills.
+- Full-screen Voice `TalkView` with reactive waveform orb, live captions, Passive Note Capture mode, and `PersonaStudioView` for editing assistant identity, theme, Voice Wake, and `SOUL.md`.
+- One-tap DigitalOcean VM deployment directly from iOS (RFC 7591 + PKCE OAuth or Keychain API token, Ubuntu 24.04 + Caddy Let's Encrypt HTTPS + Docker sandbox cloud-init, live step-by-step progress with Dynamic Island Live Activity, post-deploy LLM provider onboarding, and droplet management/destroy).
 - Pin chats and organize them into shared projects from the chat list. New projects need only a name.
 - Pair with Moltis Desktop on iOS 26 or later through Sheprd Relay, compare codes on both devices and reconnect using device-only Keychain credentials.
 - Attach a file from Files, preview its name and size, and see attachments in restored chats.

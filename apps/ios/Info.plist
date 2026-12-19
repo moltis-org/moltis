@@ -10,6 +10,12 @@
 			<key>CFBundleURLSchemes</key>
 			<array><string>moltis-pair</string></array>
 		</dict>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>org.moltis.ios.oauth</string>
+			<key>CFBundleURLSchemes</key>
+			<array><string>moltis</string></array>
+		</dict>
 	</array>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
@@ -21,6 +27,10 @@
 	<string>Moltis uses your local network to discover nearby Moltis gateways.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Moltis can share your location with your gateway so tools can use local context.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Moltis uses your microphone for Voice Talk Mode and hands-free dictation.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Moltis transcribes your speech on-device during Voice Talk Mode and voice note capture.</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>

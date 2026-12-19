@@ -1,0 +1,249 @@
+import Foundation
+
+extension MoltisCloudInit {
+    // swiftlint:disable function_parameter_count
+    static func setupScript(
+        serverName: String,
+        domain: String,
+        bootstrapSecret: String,
+        deviceLabel: String,
+        prepullSandboxImage: Bool,
+        enableHeadlessBrowser: Bool
+    ) -> String {
+        let prepullSandboxFlag = prepullSandboxImage ? "1" : "0"
+        let browserFlag = enableHeadlessBrowser ? "1" : "0"
+        return [
+            setupHeader(
+                serverName: serverName,
+                domain: domain,
+                bootstrapSecret: bootstrapSecret,
+                deviceLabel: deviceLabel,
+                prepullSandboxFlag: prepullSandboxFlag,
+                browserFlag: browserFlag
+            ),
+            statusWriterSnippet,
+            firewallAndDockerSnippet,
+            gatewayAndPairSnippet
+        ].joined(separator: "\n")
+    }
+
+    private static func setupHeader(
+        serverName: String,
+        domain: String,
+        bootstrapSecret: String,
+        deviceLabel: String,
+        prepullSandboxFlag: String,
+        browserFlag: String
+    ) -> String {
+        """
+        #!/bin/bash
+        set -Eeuo pipefail
+        export HOME=/root
+        export DEBIAN_FRONTEND=noninteractive
+
+        SERVER_NAME='\(serverName)'
+        CUSTOM_DOMAIN='\(domain)'
+        BOOTSTRAP_SECRET='\(bootstrapSecret)'
+        DEVICE_LABEL='\(deviceLabel)'
+        PREPULL_SANDBOX='\(prepullSandboxFlag)'
+        ENABLE_BROWSER='\(browserFlag)'
+        SANDBOX_IMAGE='\(sandboxImage)'
+        BROWSER_IMAGE='\(browserImage)'
+
+        mkdir -p /opt/moltis/bootstrap/steps
+        chmod 755 /opt/moltis
+        chmod 700 /opt/moltis/bootstrap /opt/moltis/bootstrap/steps
+        chmod -R go-rwx /var/lib/cloud/instance /var/lib/cloud/instances /opt/moltis/setup.sh 2>/dev/null || true
+        """
+    }
+    // swiftlint:enable function_parameter_count
+
+    private static let statusWriterSnippet = """
+    write_status() {
+      (
+        flock -x 9
+        python3 - "${1:-}" "${2:-}" "${3:-}" "${4:-}" <<'PY'
+    import json, os, sys
+    step_id, step_state, msg, err = sys.argv[1:5]
+    steps_dir = "/opt/moltis/bootstrap/steps"
+    order = [
+        ("firewall", "Configure firewall & network"),
+        ("docker", "Install Docker engine"),
+        ("https", "Start Caddy automatic HTTPS"),
+        ("moltis", "Pull & launch Moltis gateway"),
+        ("pair", "Provision iOS API credentials"),
+        ("ready", "Publish connection info"),
+    ]
+    if step_id:
+        with open(os.path.join(steps_dir, step_id + ".state"), "w") as fh:
+            fh.write(step_state)
+    if msg:
+        with open(os.path.join(steps_dir, "_message"), "w") as fh:
+            fh.write(msg)
+    if err:
+        with open(os.path.join(steps_dir, "_error"), "w") as fh:
+            fh.write(err)
+    def read_file(name, default=""):
+        path = os.path.join(steps_dir, name)
+        return open(path).read().strip() if os.path.exists(path) else default
+    steps = []
+    done_count = 0
+    running_count = 0
+    failed = False
+    for sid, label in order:
+        st = read_file(sid + ".state", "pending")
+        if st == "done":
+            done_count += 1
+        elif st == "running":
+            running_count += 1
+        elif st == "failed":
+            failed = True
+        steps.append({"id": sid, "label": label, "state": st})
+    err_text = read_file("_error") or None
+    if err_text:
+        failed = True
+    pct = min(100, int((done_count * 100 + running_count * 35) / len(order)))
+    if failed:
+        phase = "failed"
+    elif done_count == len(order):
+        phase = "ready"
+        pct = 100
+    elif read_file("pair.state") == "running":
+        phase = "pairing"
+    else:
+        phase = "installing"
+    payload = {
+        "phase": phase,
+        "message": read_file("_message", "Setting up Moltis server..."),
+        "progress": pct,
+        "steps": steps,
+        "error": err_text,
+    }
+    tmp = "/opt/moltis/bootstrap/status.json.tmp"
+    dst = "/opt/moltis/bootstrap/status.json"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    with os.fdopen(fd, "w") as fh:
+        json.dump(payload, fh)
+    os.replace(tmp, dst)
+    PY
+      ) 9>/opt/moltis/bootstrap/.status.lock
+    }
+
+    STEP_ID="firewall"
+    trap 'write_status "${STEP_ID:-setup}" failed "" "Setup failed at ${STEP_ID:-setup} (line $LINENO)" || true' ERR
+    """
+
+    private static let firewallAndDockerSnippet = """
+    hostnamectl set-hostname "$SERVER_NAME" || hostname "$SERVER_NAME" || true
+    if [ -n "$CUSTOM_DOMAIN" ]; then
+      DOMAIN="$CUSTOM_DOMAIN"
+    else
+      IP=$(curl -fsS --max-time 3 \\
+        http://169.254.169.254/metadata/v1/interfaces/public/0/ipv4/address 2>/dev/null \\
+        || curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null \\
+        || curl -fsS --max-time 5 https://ifconfig.me/ip)
+      DOMAIN="$(echo "$IP" | tr -d '[:space:]' | tr . -).sslip.io"
+    fi
+    SERVER_URL="https://${DOMAIN}"
+
+    write_status firewall running "Configuring firewall & network..."
+    iptables -C OUTPUT -d 169.254.169.254 -m owner ! --uid-owner 0 -j REJECT 2>/dev/null \\
+      || iptables -I OUTPUT -d 169.254.169.254 -m owner ! --uid-owner 0 -j REJECT || true
+    ufw default deny incoming >/dev/null 2>&1 || true
+    ufw allow 22/tcp >/dev/null 2>&1 || true
+    ufw allow 80/tcp >/dev/null 2>&1 || true
+    ufw allow 443/tcp >/dev/null 2>&1 || true
+    ufw --force enable >/dev/null 2>&1 || true
+    write_status firewall done "Firewall active; installing Docker..."
+
+    STEP_ID="docker"
+    write_status docker running "Installing Docker & Compose..."
+    apt-get update -qq
+    apt-get install -y --no-install-recommends docker.io docker-compose-v2 curl openssl python3
+    systemctl enable --now docker
+    write_status docker done "Docker ready; starting HTTPS..."
+
+    STEP_ID="https"
+    write_status https running "Starting Caddy automatic HTTPS..."
+    cd /opt/moltis
+    umask 077
+    MOLTIS_PASSWORD=$(openssl rand -base64 24 | tr -d '/+=\n')
+    printf 'MOLTIS_PASSWORD=%s\\n' "$MOLTIS_PASSWORD" > .env
+    chmod 600 .env
+    printf 'MOLTIS_DOMAIN=%s\\nBOOTSTRAP_SECRET=%s\\n' "$DOMAIN" "$BOOTSTRAP_SECRET" > compose.env
+    chmod 600 compose.env
+    chmod 755 /opt/moltis/bootstrap
+    docker compose --env-file compose.env up -d caddy
+    write_status https done "HTTPS ready; pulling Moltis..."
+    """
+
+    private static let gatewayAndPairSnippet = """
+    STEP_ID="moltis"
+    write_status moltis running "Pulling & starting Moltis gateway..."
+    docker compose --env-file compose.env pull moltis
+    docker compose --env-file compose.env up -d moltis
+
+    for _ in $(seq 1 90); do
+      if curl -fsS --max-time 2 http://127.0.0.1:13131/health >/dev/null 2>&1; then
+        break
+      fi
+      sleep 1
+    done
+    curl -fsS --max-time 5 http://127.0.0.1:13131/health >/dev/null
+    write_status moltis done "Moltis gateway online; provisioning iOS key..."
+
+    STEP_ID="pair"
+    write_status pair running "Provisioning scoped iOS API key..."
+    COOKIE_JAR=$(mktemp)
+    chmod 600 "$COOKIE_JAR"
+    LOGIN_BODY=$(python3 -c 'import json,sys; print(json.dumps({"password": sys.argv[1]}))' "$MOLTIS_PASSWORD")
+    curl -fsS -c "$COOKIE_JAR" -H 'Content-Type: application/json' \\
+      -d "$LOGIN_BODY" http://127.0.0.1:13131/api/auth/login >/dev/null
+
+    KEY_BODY=$(python3 - "$DEVICE_LABEL" <<'PY'
+    import json, sys
+    print(json.dumps({
+        "label": "Moltis iOS (" + sys.argv[1] + ")",
+        "scopes": ["operator.read", "operator.write", "operator.approvals"],
+    }))
+    PY
+    )
+    KEY_RESP=$(curl -fsS -b "$COOKIE_JAR" -H 'Content-Type: application/json' \\
+      -d "$KEY_BODY" http://127.0.0.1:13131/api/auth/api-keys)
+    rm -f "$COOKIE_JAR"
+
+    API_KEY=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["key"])' <<<"$KEY_RESP")
+    if [ -z "$API_KEY" ]; then
+      echo "Failed to create iOS API key" >&2
+      exit 1
+    fi
+    write_status pair done "API key provisioned"
+
+    STEP_ID="ready"
+    write_status ready running "Publishing encrypted bootstrap credentials..."
+    python3 - "$SERVER_NAME" "$SERVER_URL" "$API_KEY" <<'PY'
+    import json, os, sys
+    name, url, api_key = sys.argv[1:4]
+    payload = {"server_name": name, "server_url": url, "api_key": api_key}
+    tmp = "/opt/moltis/bootstrap/info.json.tmp"
+    dst = "/opt/moltis/bootstrap/info.json"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    with os.fdopen(fd, "w") as fh:
+        json.dump(payload, fh)
+    os.replace(tmp, dst)
+    PY
+    write_status ready done "Moltis assistant is live"
+
+    rm -f /var/lib/cloud/instance/user-data* /var/lib/cloud/instances/*/user-data* \\
+      /opt/moltis/setup.sh 2>/dev/null || true
+    systemd-run --unit=moltis-bootstrap-shred --on-active=15m \\
+      /bin/sh -c 'rm -rf /opt/moltis/bootstrap' || true
+
+    if [ "$PREPULL_SANDBOX" = "1" ] || [ "$ENABLE_BROWSER" = "1" ]; then
+      nohup /bin/sh -c '
+        [ "'"$PREPULL_SANDBOX"'" = "1" ] && docker pull "'"$SANDBOX_IMAGE"'" || true
+        [ "'"$ENABLE_BROWSER"'" = "1" ] && docker pull "'"$BROWSER_IMAGE"'" || true
+      ' >/var/log/moltis-prepull.log 2>&1 &
+    fi
+    """
+}

@@ -33,6 +33,8 @@ struct ChatMessage: Identifiable, Equatable {
     var inputTokens: Int?
     var outputTokens: Int?
     var durationMs: Int?
+    var toolCalls: [ToolCallInfo] = []
+    var thinkingText: String?
 
     init?(history dict: [String: Any]) {
         guard let roleStr = dict["role"] as? String,
@@ -48,7 +50,8 @@ struct ChatMessage: Identifiable, Equatable {
             model: dict["model"] as? String,
             inputTokens: dict["inputTokens"] as? Int,
             outputTokens: dict["outputTokens"] as? Int,
-            durationMs: dict["durationMs"] as? Int
+            durationMs: dict["durationMs"] as? Int,
+            thinkingText: dict["thinking"] as? String ?? dict["thinkingText"] as? String
         )
         let documents = dict["documents"] as? [[String: Any]] ?? []
         attachments = documents.compactMap { $0["display_name"] as? String }
@@ -68,7 +71,9 @@ struct ChatMessage: Identifiable, Equatable {
         model: String? = nil,
         inputTokens: Int? = nil,
         outputTokens: Int? = nil,
-        durationMs: Int? = nil
+        durationMs: Int? = nil,
+        toolCalls: [ToolCallInfo] = [],
+        thinkingText: String? = nil
     ) {
         self.id = id
         self.runID = runID
@@ -81,6 +86,8 @@ struct ChatMessage: Identifiable, Equatable {
         self.inputTokens = inputTokens
         self.outputTokens = outputTokens
         self.durationMs = durationMs
+        self.toolCalls = toolCalls
+        self.thinkingText = thinkingText
     }
 }
 
