@@ -40,6 +40,8 @@ const PROTECTED_CONFIG_ONLY_FILES: &[&str] = &[
     "mcp_oauth_registrations.json",
     "kimi_device_id",
     "disabled-models.json",
+    "local-llm.json",
+    "projects.toml",
 ];
 
 /// Normalize `.` and `..` lexically without touching the filesystem.
@@ -103,6 +105,9 @@ fn check_control_dir(
         || candidate.starts_with(base.join(".moltis").join("hooks"))
     {
         return Some("writing to Moltis hooks directory is prohibited");
+    }
+    if candidate.starts_with(base.join("certs")) {
+        return Some("writing to Moltis TLS certificates directory is prohibited");
     }
     if include_checkpoints && candidate.starts_with(base.join("checkpoints")) {
         return Some("writing directly to Moltis checkpoints directory is prohibited");
@@ -219,7 +224,7 @@ fn check_candidate_with_dirs(
     None
 }
 
-fn protected_reason_with_dirs(
+pub(crate) fn protected_reason_with_dirs(
     path: &Path,
     data_dir: &Path,
     config_dir: Option<&Path>,
@@ -385,7 +390,7 @@ mod tests {
             );
         }
 
-        // Control files, OAuth state, hooks, and checkpoints remain protected.
+        // Control files, OAuth/local-LLM state, TLS certs, hooks, and checkpoints remain protected.
         for blocked in [
             "moltis.toml",
             "moltis.yaml",
@@ -398,8 +403,15 @@ mod tests {
             "mcp_oauth_registrations.json",
             "kimi_device_id",
             "disabled-models.json",
+            "local-llm.json",
+            "projects.toml",
+            "certs/ca-key.pem",
+            "certs/ca.pem",
+            "certs/server-key.pem",
+            "certs/server.pem",
             "hooks/guard/handler.sh",
             "memory/../hooks/guard/handler.sh",
+            "memory/../certs/server-key.pem",
             ".moltis/hooks/guard/HOOK.md",
             "checkpoints/abc/manifest.json",
         ] {
