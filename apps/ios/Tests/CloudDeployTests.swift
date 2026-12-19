@@ -241,6 +241,49 @@ final class CloudDeployTests: XCTestCase {
         XCTAssertEqual(withSslip.resolvedServerURL, "https://203-0-113-10.sslip.io")
     }
 
+    func testPendingCloudDeploymentsPreservePerDropletCredentialsAndUpgradeLegacyPayload() throws {
+        let first = PendingCloudDeployment(
+            dropletID: 101,
+            serverName: "moltis-nyc3-first",
+            region: "nyc3",
+            customDomain: nil,
+            publicIP: nil,
+            bootstrapSecret: "secret_first_0123456789abcd",
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        let second = PendingCloudDeployment(
+            dropletID: 202,
+            serverName: "moltis-sfo3-second",
+            region: "sfo3",
+            customDomain: "ai.example.com",
+            publicIP: "198.51.100.20",
+            bootstrapSecret: "secret_second_0123456789abc",
+            createdAt: Date(timeIntervalSince1970: 1_700_000_100)
+        )
+
+        // Legacy single-object Keychain payload decodes cleanly as a 1-element list.
+        let legacyData = try JSONEncoder().encode(first)
+        XCTAssertEqual(PendingCloudDeployment.decodeList(from: legacyData), [first])
+
+        // Adding a second pending deployment preserves the first droplet's credentials.
+        let combined = PendingCloudDeployment.upserting(second, into: [first])
+        XCTAssertEqual(combined.map(\.dropletID), [202, 101])
+        XCTAssertEqual(combined.first { $0.dropletID == 101 }?.bootstrapSecret, first.bootstrapSecret)
+
+        // Updating IP for droplet 101 only mutates droplet 101 and leaves droplet 202 intact.
+        let updated = try XCTUnwrap(PendingCloudDeployment.updatingIP("203.0.113.10", for: 101, in: combined))
+        XCTAssertEqual(updated.first { $0.dropletID == 101 }?.publicIP, "203.0.113.10")
+        XCTAssertEqual(updated.first { $0.dropletID == 202 }?.publicIP, "198.51.100.20")
+        XCTAssertNil(PendingCloudDeployment.updatingIP("203.0.113.10", for: 101, in: updated))
+
+        // Removing one droplet leaves the other droplet resumable and round-trips cleanly.
+        let remaining = PendingCloudDeployment.removing(dropletID: 202, from: updated)
+        let encodedList = try JSONEncoder().encode(remaining)
+        let decodedList = PendingCloudDeployment.decodeList(from: encodedList)
+        XCTAssertEqual(decodedList.map(\.dropletID), [101])
+        XCTAssertEqual(decodedList.first?.bootstrapSecret, first.bootstrapSecret)
+    }
+
     // MARK: - Droplet Presets & Sizing
 
     func testPresetsMatchAssistantSpecs() {

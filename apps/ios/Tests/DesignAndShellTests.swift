@@ -140,6 +140,32 @@ final class DesignAndShellTests: XCTestCase {
         XCTAssertEqual(UnifiedSearchMatcher.filterRoutines(routines, query: "daily").map(\.id), ["r1"])
     }
 
+    func testUnifiedSearchMatcherIgnoresStaleRemoteResults() {
+        let local = [
+            ChatSession(key: "s:alpha", title: "Alpha Deploy"),
+            ChatSession(key: "s:beta", title: "Beta Release")
+        ]
+        let remoteForAlpha = RemoteSearchResult(
+            query: "alpha",
+            sessions: [
+                ChatSession(key: "s:remote-alpha", title: "Remote Alpha"),
+                ChatSession(key: "s:remote-archived", title: "Old Alpha", archived: true)
+            ]
+        )
+
+        // Matching query uses non-archived remote results.
+        let matched = UnifiedSearchMatcher.resolveSessions(local: local, remote: remoteForAlpha, query: " alpha ")
+        XCTAssertEqual(matched.map(\.key), ["s:remote-alpha"])
+
+        // Different query ignores stale remote results and filters locally instead.
+        let stale = UnifiedSearchMatcher.resolveSessions(local: local, remote: remoteForAlpha, query: "beta")
+        XCTAssertEqual(stale.map(\.key), ["s:beta"])
+
+        // Empty query ignores remote results and returns non-archived local sessions.
+        let cleared = UnifiedSearchMatcher.resolveSessions(local: local, remote: remoteForAlpha, query: "   ")
+        XCTAssertEqual(cleared.map(\.key), ["s:alpha", "s:beta"])
+    }
+
     // MARK: - AppLockManager state & privacy
 
     func testAppLockManagerLifecycleAndPersistence() async throws {

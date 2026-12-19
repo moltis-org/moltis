@@ -3,37 +3,61 @@ import Foundation
 import UIKit
 
 extension CloudDeployModel {
-    func loadPendingDeployment() {
-        guard let data = KeychainHelper.load(key: Self.pendingDeployKeychainKey),
-              let decoded = try? JSONDecoder().decode(PendingCloudDeployment.self, from: data) else {
+    func pendingDeployment(for dropletID: Int) -> PendingCloudDeployment? {
+        pendingDeployments.first { $0.dropletID == dropletID }
+    }
+
+    func loadPendingDeployments() {
+        guard let data = KeychainHelper.load(key: Self.pendingDeployKeychainKey) else {
+            pendingDeployments = []
             return
         }
-        pendingDeployment = decoded
+        pendingDeployments = PendingCloudDeployment.decodeList(from: data)
     }
 
     func savePendingDeployment(_ pending: PendingCloudDeployment) {
-        pendingDeployment = pending
-        if let data = try? JSONEncoder().encode(pending) {
+        pendingDeployments = PendingCloudDeployment.upserting(pending, into: pendingDeployments)
+        persistPendingDeployments()
+    }
+
+    func updatePendingDeploymentIP(_ ipAddress: String, for dropletID: Int) {
+        guard let updated = PendingCloudDeployment.updatingIP(
+            ipAddress,
+            for: dropletID,
+            in: pendingDeployments
+        ) else {
+            return
+        }
+        pendingDeployments = updated
+        persistPendingDeployments()
+    }
+
+    func removePendingDeployment(for dropletID: Int) {
+        let updated = PendingCloudDeployment.removing(dropletID: dropletID, from: pendingDeployments)
+        guard updated != pendingDeployments else { return }
+        pendingDeployments = updated
+        persistPendingDeployments()
+    }
+
+    func clearAllPendingDeployments() {
+        pendingDeployments = []
+        KeychainHelper.delete(key: Self.pendingDeployKeychainKey)
+    }
+
+    private func persistPendingDeployments() {
+        if pendingDeployments.isEmpty {
+            KeychainHelper.delete(key: Self.pendingDeployKeychainKey)
+            return
+        }
+        if let data = try? JSONEncoder().encode(pendingDeployments) {
             _ = KeychainHelper.save(key: Self.pendingDeployKeychainKey, data: data, deviceOnly: true)
         }
     }
 
-    func updatePendingDeploymentIP(_ ipAddress: String, for dropletID: Int) {
-        guard var current = pendingDeployment, current.dropletID == dropletID else { return }
-        guard current.publicIP != ipAddress else { return }
-        current.publicIP = ipAddress
-        savePendingDeployment(current)
-    }
-
-    func clearPendingDeployment() {
-        pendingDeployment = nil
-        KeychainHelper.delete(key: Self.pendingDeployKeychainKey)
-    }
-
     /// Resumes pairing for a droplet whose bootstrap was interrupted by app
     /// termination or a transient network error, without creating a second server.
-    func resumePendingDeployment(into authManager: AuthManager) {
-        guard !isDeploying, tokenSaved, let pending = pendingDeployment else { return }
+    func resumePendingDeployment(_ pending: PendingCloudDeployment, into authManager: AuthManager) {
+        guard !isDeploying, tokenSaved else { return }
         deployGeneration &+= 1
         let gen = deployGeneration
         accountErrorMessage = nil

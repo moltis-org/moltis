@@ -2,7 +2,7 @@ import Foundation
 
 /// Persisted pending droplet bootstrap credentials stored in device-only Keychain
 /// so interrupted pairing can be resumed after app relaunch or network loss.
-struct PendingCloudDeployment: Codable, Equatable, Sendable {
+struct PendingCloudDeployment: Codable, Equatable, Identifiable, Sendable {
     let dropletID: Int
     let serverName: String
     let region: String
@@ -10,6 +10,8 @@ struct PendingCloudDeployment: Codable, Equatable, Sendable {
     var publicIP: String?
     let bootstrapSecret: String
     let createdAt: Date
+
+    var id: Int { dropletID }
 
     var resolvedServerURL: String? {
         if let customDomain, !customDomain.isEmpty {
@@ -19,6 +21,49 @@ struct PendingCloudDeployment: Codable, Equatable, Sendable {
             return "https://\(publicIP.replacingOccurrences(of: ".", with: "-")).sslip.io"
         }
         return nil
+    }
+
+    /// Decodes a persisted list of pending deployments, falling back to the legacy
+    /// single-deployment Keychain format so in-flight records upgrade seamlessly.
+    static func decodeList(from data: Data) -> [PendingCloudDeployment] {
+        let decoder = JSONDecoder()
+        if let list = try? decoder.decode([PendingCloudDeployment].self, from: data) {
+            return list
+        }
+        if let single = try? decoder.decode(PendingCloudDeployment.self, from: data) {
+            return [single]
+        }
+        return []
+    }
+
+    static func upserting(
+        _ pending: PendingCloudDeployment,
+        into existing: [PendingCloudDeployment]
+    ) -> [PendingCloudDeployment] {
+        var result = existing.filter { $0.dropletID != pending.dropletID }
+        result.insert(pending, at: 0)
+        return result
+    }
+
+    static func updatingIP(
+        _ ipAddress: String,
+        for dropletID: Int,
+        in existing: [PendingCloudDeployment]
+    ) -> [PendingCloudDeployment]? {
+        guard let index = existing.firstIndex(where: { $0.dropletID == dropletID }),
+              existing[index].publicIP != ipAddress else {
+            return nil
+        }
+        var updated = existing
+        updated[index].publicIP = ipAddress
+        return updated
+    }
+
+    static func removing(
+        dropletID: Int,
+        from existing: [PendingCloudDeployment]
+    ) -> [PendingCloudDeployment] {
+        existing.filter { $0.dropletID != dropletID }
     }
 }
 

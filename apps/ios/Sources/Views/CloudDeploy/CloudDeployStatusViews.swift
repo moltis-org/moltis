@@ -26,22 +26,25 @@ struct CloudDeployStatusSection: View {
                 )
             }
         }
-        if let pending = deploy.pendingDeployment, !deploy.isDeploying, deploy.tokenSaved {
-            banner(id: "cloud-deploy-resume") {
-                BannerCard(
-                    symbol: "arrow.trianglehead.2.clockwise.rotate.90.circle.fill",
-                    tint: MoltisTokens.Brand.digitalOcean,
-                    title: "Resume Pairing \(pending.serverName)",
-                    message: pending.resolvedServerURL.map {
-                        "Your droplet is already provisioned at \($0). Resume pairing without creating a new server."
-                    } ?? "Your droplet was already created. Resume pairing without creating a new server.",
-                    primary: MoltisSurfaceAction(label: "Resume Pairing") {
-                        deploy.resumePendingDeployment(into: authManager)
-                    },
-                    secondary: MoltisSurfaceAction(label: "Dismiss") {
-                        deploy.clearPendingDeployment()
-                    }
-                )
+        if !deploy.isDeploying, deploy.tokenSaved {
+            ForEach(deploy.pendingDeployments) { pending in
+                banner(id: "cloud-deploy-resume-\(pending.dropletID)") {
+                    BannerCard(
+                        symbol: "arrow.trianglehead.2.clockwise.rotate.90.circle.fill",
+                        tint: MoltisTokens.Brand.digitalOcean,
+                        title: "Resume Pairing \(pending.serverName)",
+                        message: pending.resolvedServerURL.map {
+                            "Your droplet is already provisioned at \($0). "
+                                + "Resume pairing without creating a new server."
+                        } ?? "Your droplet was already created. Resume pairing without creating a new server.",
+                        primary: MoltisSurfaceAction(label: "Resume Pairing") {
+                            deploy.resumePendingDeployment(pending, into: authManager)
+                        },
+                        secondary: MoltisSurfaceAction(label: "Dismiss") {
+                            deploy.removePendingDeployment(for: pending.dropletID)
+                        }
+                    )
+                }
             }
         }
         if let name = deploy.completedServerName {
@@ -168,7 +171,7 @@ struct CloudDeployRunningServersSection: View {
         if !droplets.isEmpty {
             Section {
                 ForEach(droplets) { droplet in
-                    let canResume = deploy.pendingDeployment?.dropletID == droplet.id && !deploy.isDeploying
+                    let pending = deploy.isDeploying ? nil : deploy.pendingDeployment(for: droplet.id)
                     HStack(spacing: MoltisTokens.Space.lg) {
                         Label {
                             VStack(alignment: .leading, spacing: MoltisTokens.Space.xxs) {
@@ -186,9 +189,9 @@ struct CloudDeployRunningServersSection: View {
                             SettingsIcon(symbol: "server.rack", color: .gray)
                         }
                         Spacer(minLength: 0)
-                        if canResume {
+                        if let pending {
                             Button("Resume") {
-                                deploy.resumePendingDeployment(into: authManager)
+                                deploy.resumePendingDeployment(pending, into: authManager)
                             }
                             .moltisButtonKind(.secondary)
                             .controlSize(.small)
