@@ -204,23 +204,23 @@ struct ConnectView: View {
     private var actionStack: some View {
         VStack(spacing: MoltisTokens.Space.lg) {
             Button {
-                showingCloudDeploy = true
-            } label: {
-                cloudDeployButtonLabel
-                    .frame(maxWidth: .infinity)
-            }
-            .moltisButtonKind(.prominent)
-            .tint(MoltisTokens.Brand.accentSolid)
-            .accessibilityIdentifier("connect-deploy-cloud")
-
-            Button {
                 showingPairSheet = true
             } label: {
                 Label("Pair an Existing Moltis", systemImage: "qrcode.viewfinder")
                     .frame(maxWidth: .infinity)
             }
-            .moltisButtonKind(.secondary)
+            .moltisButtonKind(.prominent)
+            .tint(MoltisTokens.Brand.accentSolid)
             .accessibilityIdentifier("connect-pair-existing")
+
+            Button {
+                showingCloudDeploy = true
+            } label: {
+                cloudDeployButtonLabel
+                    .frame(maxWidth: .infinity)
+            }
+            .moltisButtonKind(.secondary)
+            .accessibilityIdentifier("connect-deploy-cloud")
 
             if !authManager.servers.isEmpty {
                 Button {
@@ -236,23 +236,29 @@ struct ConnectView: View {
                 .accessibilityIdentifier("connect-saved-servers")
             }
 
-            Button {
-                onStartDemo()
-            } label: {
-                Label("Explore the Demo", systemImage: "play.circle")
-                    .frame(maxWidth: .infinity)
-            }
-            .moltisButtonKind(.secondary)
-            .accessibilityIdentifier("connect-explore-demo")
+            HStack(spacing: MoltisTokens.Space.md) {
+                Button("Explore the Demo") {
+                    onStartDemo()
+                }
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+                .accessibilityIdentifier("connect-explore-demo")
 
-            Button("Connect by URL…") {
-                showingManualURL = true
+                Text("·")
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+
+                Button("Connect by URL…") {
+                    showingManualURL = true
+                }
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+                .accessibilityIdentifier("connect-manual-url")
             }
             .buttonStyle(.plain)
             .font(.footnote.weight(.medium))
             .foregroundStyle(.secondary)
             .padding(.top, MoltisTokens.Space.xs)
-            .accessibilityIdentifier("connect-manual-url")
         }
         .controlSize(.large)
         .frame(maxWidth: 300)
@@ -266,7 +272,7 @@ extension ConnectView {
             HStack(spacing: MoltisTokens.Space.sm) {
                 ProgressView()
                     .controlSize(.small)
-                    .tint(.white)
+                    .tint(MoltisTokens.Brand.accent)
                 Text("Deploying… \(cloudDeploy.elapsedSeconds)s")
                     .monospacedDigit()
             }
