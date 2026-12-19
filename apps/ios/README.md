@@ -1,4 +1,8 @@
-# Native iOS gateway tests
+# Moltis for iOS
+
+The [design system](DesignSystem/README.md) pairs reusable SwiftUI components with the settings gallery, navigation rules and accessibility checks.
+
+## Native iOS gateway tests
 
 The following tests use a disposable booted iPhone simulator, the generated Xcode project and cached dependencies. Run them from the iOS branch's repository root. The test host needs the simulator keychain for disposable credentials. The launcher selects local ad hoc signing with no development team and rejects physical destinations. Keep raw results private. Each run creates temporary credentials and deletes its XCTest bundle after inspection.
 
