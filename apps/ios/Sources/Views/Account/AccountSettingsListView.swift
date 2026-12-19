@@ -174,14 +174,14 @@ struct AccountSettingsListView: View {
 
     private var assistantSection: some View {
         Section("Assistant") {
-            navigationRow(
+            SettingsActionRow(
                 title: "Persona & SOUL.md",
                 detail: assistantName,
                 symbol: "sparkles",
                 color: MoltisTokens.Brand.accent
             ) { onNavigate(.persona) }
 
-            navigationRow(
+            SettingsActionRow(
                 title: "Model",
                 detail: connectionStore.modelStore.selectedModelId ?? "Default",
                 symbol: "cpu",
@@ -305,14 +305,14 @@ private extension AccountSettingsListView {
             if let version = connectionStore.serverVersion {
                 LabeledContent("Version", value: version)
             }
-            navigationRow(
+            SettingsActionRow(
                 title: "Manage Gateways",
                 detail: "\(authManager.servers.count)",
                 symbol: "server.rack",
                 color: MoltisTokens.Status.unknown
             ) { onNavigate(.servers) }
 
-            navigationRow(
+            SettingsActionRow(
                 title: "About Moltis",
                 detail: nil,
                 symbol: "info.circle.fill",
@@ -324,31 +324,6 @@ private extension AccountSettingsListView {
                     onClose?()
                     authManager.disconnect()
                 }
-            }
-        }
-    }
-
-    func navigationRow(
-        title: String,
-        detail: String?,
-        symbol: String,
-        color: Color,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: MoltisTokens.Space.lg) {
-                SettingsIcon(symbol: symbol, color: color)
-                Text(title).foregroundStyle(.primary)
-                Spacer()
-                if let detail {
-                    Text(detail)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Image(systemName: "chevron.forward")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tertiary)
             }
         }
     }
