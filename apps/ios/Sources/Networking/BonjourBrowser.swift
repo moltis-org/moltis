@@ -1,3 +1,4 @@
+import dnssd
 import Foundation
 import Network
 import os
@@ -8,6 +9,10 @@ struct DiscoveredServer: Identifiable, Hashable {
     let host: String
     let port: UInt16
     let version: String?
+
+    var displayAddress: String {
+        "\(host):\(port)"
+    }
 
     var url: URL? {
         var components = URLComponents()
@@ -31,6 +36,8 @@ struct DiscoveredServer: Identifiable, Hashable {
 @MainActor
 final class BonjourBrowser: ObservableObject {
     @Published private(set) var servers: [DiscoveredServer] = []
+    @Published private(set) var isSearching = false
+    @Published private(set) var localNetworkBlocked = false
 
     private let logger = Logger(subsystem: "org.moltis.ios", category: "bonjour")
     private var browser: NWBrowser?
@@ -40,7 +47,7 @@ final class BonjourBrowser: ObservableObject {
     func start() {
         guard browser == nil else { return }
 
-        let params = NWParameters()
+        let params = NWParameters.tcp
         params.includePeerToPeer = true
 
         let browser = NWBrowser(
@@ -54,33 +61,56 @@ final class BonjourBrowser: ObservableObject {
             }
         }
 
-        browser.stateUpdateHandler = { state in
-            switch state {
-            case .ready:
-                self.logger.info("Bonjour browse ready")
-            case .waiting(let error):
-                self.logger.warning("Bonjour browse waiting: \(error.localizedDescription, privacy: .public)")
-            case .failed(let error):
-                self.logger.error("Bonjour browse failed: \(error.localizedDescription, privacy: .public)")
-            case .cancelled:
-                self.logger.debug("Bonjour browse cancelled")
-            default:
-                break
+        browser.stateUpdateHandler = { [weak self] state in
+            Task { @MainActor [weak self] in
+                self?.handleBrowserState(state)
             }
         }
 
+        isSearching = true
+        localNetworkBlocked = false
         browser.start(queue: .main)
         self.browser = browser
     }
 
-    func stop() {
+    func stop(clearServers: Bool = true) {
         browser?.cancel()
         browser = nil
+        isSearching = false
         for conn in connections.values {
             conn.cancel()
         }
         connections.removeAll()
-        servers.removeAll()
+        if clearServers {
+            servers.removeAll()
+        }
+    }
+
+    func restart() {
+        stop(clearServers: false)
+        start()
+    }
+
+    private func handleBrowserState(_ state: NWBrowser.State) {
+        switch state {
+        case .ready:
+            isSearching = true
+            localNetworkBlocked = false
+            logger.info("Bonjour browse ready")
+        case .waiting(let error):
+            let blocked = Self.isLocalNetworkDenied(error)
+            localNetworkBlocked = blocked
+            logger.warning("Bonjour browse waiting: \(error.localizedDescription, privacy: .public)")
+        case .failed(let error):
+            isSearching = false
+            localNetworkBlocked = Self.isLocalNetworkDenied(error)
+            logger.error("Bonjour browse failed: \(error.localizedDescription, privacy: .public)")
+        case .cancelled:
+            isSearching = false
+            logger.debug("Bonjour browse cancelled")
+        default:
+            break
+        }
     }
 
     private func handleResults(_ results: Set<NWBrowser.Result>) {
@@ -90,9 +120,6 @@ final class BonjourBrowser: ObservableObject {
             guard case .service(let name, _, _, _) = result.endpoint else { continue }
 
             seen.insert(name)
-
-            // Already resolved — skip.
-            if servers.contains(where: { $0.id == name }) { continue }
 
             let txtRecord: NWTXTRecord? = {
                 if case .bonjour(let txt) = result.metadata { return txt }
@@ -122,7 +149,8 @@ final class BonjourBrowser: ObservableObject {
                 }
             }
 
-            if connections[name] != nil {
+            // Already resolved and no TXT update pending — skip duplicate TCP resolve.
+            if servers.contains(where: { $0.id == name }) || connections[name] != nil {
                 continue
             }
 
@@ -180,9 +208,8 @@ final class BonjourBrowser: ObservableObject {
                     self?.connections.removeValue(forKey: name)
                 }
             case .failed(let error):
-                self.logger.warning(
-                    "Bonjour resolve failed for \(name, privacy: .public): \(error.localizedDescription, privacy: .public)"
-                )
+                let detail = error.localizedDescription
+                self.logger.warning("Bonjour resolve failed for \(name, privacy: .public): \(detail, privacy: .public)")
                 conn.cancel()
                 Task { @MainActor [weak self] in
                     self?.connections.removeValue(forKey: name)
@@ -202,10 +229,19 @@ final class BonjourBrowser: ObservableObject {
 
     private func upsertServer(_ server: DiscoveredServer) {
         if let index = servers.firstIndex(where: { $0.id == server.id }) {
-            servers[index] = server
+            if servers[index] != server {
+                servers[index] = server
+            }
             return
         }
         servers.append(server)
+    }
+
+    nonisolated static func isLocalNetworkDenied(_ error: NWError) -> Bool {
+        if case .dns(let dnsError) = error {
+            return dnsError == kDNSServiceErr_PolicyDenied
+        }
+        return false
     }
 
     nonisolated private static func txtValue(for key: String, in record: NWTXTRecord?) -> String? {
@@ -241,7 +277,7 @@ final class BonjourBrowser: ObservableObject {
         return normalizedResolvedHost(rawHostString(for: resolvedHost))
     }
 
-    nonisolated private static func normalizedAdvertisedHostname(_ hostname: String?) -> String? {
+    nonisolated static func normalizedAdvertisedHostname(_ hostname: String?) -> String? {
         guard var host = hostname?.trimmingCharacters(in: .whitespacesAndNewlines),
               !host.isEmpty else {
             return nil
@@ -260,14 +296,14 @@ final class BonjourBrowser: ObservableObject {
 
     nonisolated private static func rawHostString(for host: NWEndpoint.Host) -> String {
         switch host {
-        case .ipv4(let addr): return "\(addr)"
-        case .ipv6(let addr): return "\(addr)"
-        case .name(let value, _): return value
-        @unknown default: return "\(host)"
+        case .ipv4(let addr): "\(addr)"
+        case .ipv6(let addr): "\(addr)"
+        case .name(let value, _): value
+        @unknown default: "\(host)"
         }
     }
 
-    nonisolated private static func normalizedResolvedHost(_ host: String) -> String {
+    nonisolated static func normalizedResolvedHost(_ host: String) -> String {
         var value = host.trimmingCharacters(in: .whitespacesAndNewlines)
         if let scopeIndex = value.firstIndex(of: "%") {
             value = String(value[..<scopeIndex])

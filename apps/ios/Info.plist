@@ -34,7 +34,7 @@
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Moltis can share your location with your gateway so tools can use local context.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>Moltis uses your camera to take photos and attach them to chat messages.</string>
+	<string>Moltis uses your camera to scan pairing QR codes and attach photos to chat messages.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Moltis uses your microphone for Voice Talk Mode and hands-free dictation.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
