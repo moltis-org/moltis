@@ -5,10 +5,12 @@ import http.client
 import io
 import json
 import unittest
+import unittest.mock
 import urllib.error
-from unittest import mock
 
 import testflight_distribution as distribution
+
+mock = unittest.mock
 
 
 def http_error(code):

@@ -39,12 +39,30 @@ esac
 
 # shellcheck source=apps/ios/tools/signing.sh
 . tools/signing.sh
-work=$(mktemp -d)
+tmp_root=${TMPDIR:-/tmp}
+work=$(mktemp -d "${tmp_root%/}/moltis-testflight.XXXXXX")
+cleaned=0
 cleanup() {
+    if [ "$cleaned" -eq 1 ]; then
+        return 0
+    fi
+    cleaned=1
     signing_cleanup
     rm -rf "$work"
 }
+on_int() {
+    cleanup
+    trap - INT
+    exit 130
+}
+on_term() {
+    cleanup
+    trap - TERM
+    exit 143
+}
 trap cleanup EXIT
+trap on_int INT
+trap on_term TERM
 key="$work/AuthKey.p8"
 umask 077
 printf '%s\n' "$ASC_KEY_P8" > "$key"
@@ -59,7 +77,6 @@ build=$BUILD_NUMBER
 echo "Writing the notes from the commits since the last build…"
 python3 tools/testflight_notes.py compose "$bundle_id" > "$work/notes.txt"
 cat "$work/notes.txt"
-auth="-allowProvisioningUpdates -authenticationKeyPath $key -authenticationKeyID $ASC_KEY_ID -authenticationKeyIssuerID $ASC_ISSUER_ID"
 
 cat > "$work/ExportOptions.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -96,23 +113,29 @@ retry_step() {
 }
 
 run_archive() {
-    # shellcheck disable=SC2086
     "$xcodebuild_cmd" archive -project Moltis.xcodeproj -scheme Moltis \
         -configuration Release \
         -destination 'generic/platform=iOS' -archivePath "$work/Moltis.xcarchive" \
         DEVELOPMENT_TEAM="$APPLE_TEAM_ID" CURRENT_PROJECT_VERSION="$build" \
-        $auth -quiet
+        -allowProvisioningUpdates \
+        -authenticationKeyPath "$key" \
+        -authenticationKeyID "$ASC_KEY_ID" \
+        -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+        -quiet
 }
 
 run_export() {
     # The export copies with /usr/bin/rsync, which starts its other end as the
     # first `rsync` on PATH; Homebrew's rejects the options Apple's passes
     # ("--extended-attributes: unknown option"), so the system PATH only.
-    # shellcheck disable=SC2086
     PATH=/usr/bin:/bin:/usr/sbin:/sbin "$xcodebuild_cmd" -exportArchive \
         -archivePath "$work/Moltis.xcarchive" \
         -exportOptionsPlist "$work/ExportOptions.plist" -exportPath "$work/export" \
-        $auth -quiet
+        -allowProvisioningUpdates \
+        -authenticationKeyPath "$key" \
+        -authenticationKeyID "$ASC_KEY_ID" \
+        -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+        -quiet
 }
 
 if [ ! -f local.xcconfig ]; then

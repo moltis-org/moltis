@@ -7,7 +7,9 @@ import io
 from pathlib import Path
 import sys
 import unittest
-from unittest import mock
+import unittest.mock
+
+mock = unittest.mock
 
 SCRIPT = Path(__file__).resolve().parent / "next-build.py"
 SPEC = importlib.util.spec_from_file_location("next_build", SCRIPT)
