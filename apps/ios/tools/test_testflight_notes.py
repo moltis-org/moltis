@@ -7,11 +7,13 @@ import io
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 import urllib.error
 from pathlib import Path
-from unittest import mock
 
 import testflight_notes as notes
+
+mock = unittest.mock
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
 
