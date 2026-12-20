@@ -59,8 +59,19 @@ struct AccountUsageSummary: Equatable {
 }
 
 enum AccountRoute: Hashable {
+    case category(GatewaySettingsCategory)
+    case appPreferences
     case modelPicker
+    case modelProviders
     case persona
+    case memory
+    case usage
+    case voiceSettings
+    case skills
+    case mcpServers
+    case heartbeat
+    case projects
+    case managedSection(GatewaySettingDestination)
     case security
     case servers
     case about
@@ -96,6 +107,10 @@ struct AccountSheetView<CloudDeployContent: View, PersonaContent: View>: View {
             .navigationDestination(for: AccountRoute.self) { route in
                 AccountRouteDestination(
                     route: route,
+                    onNavigate: { next in
+                        detent = .large
+                        path.append(next)
+                    },
                     personaDestination: personaDestination
                 )
                 .raisesAccountSheet()
@@ -127,15 +142,38 @@ struct AccountRouteDestination<PersonaContent: View>: View {
     @EnvironmentObject var appLockManager: AppLockManager
 
     let route: AccountRoute
+    var onNavigate: (AccountRoute) -> Void = { _ in }
     @ViewBuilder let personaDestination: () -> PersonaContent
 
     var body: some View {
         switch route {
+        case .category(let category):
+            GatewayCategoryView(category: category, onNavigate: onNavigate)
+        case .appPreferences:
+            AppPreferencesView()
         case .modelPicker:
             ModelPickerView()
                 .environmentObject(connectionStore.modelStore)
+        case .modelProviders:
+            ModelProvidersSettingsView()
         case .persona:
             personaDestination()
+        case .memory:
+            MemorySettingsView()
+        case .usage:
+            UsageCostSettingsView()
+        case .voiceSettings:
+            VoiceSettingsView()
+        case .skills:
+            SkillsSettingsView()
+        case .mcpServers:
+            McpServersSettingsView()
+        case .heartbeat:
+            HeartbeatSettingsView()
+        case .projects:
+            ProjectsSettingsView()
+        case .managedSection(let destination):
+            GatewayManagedSectionView(destination: destination, onNavigate: onNavigate)
         case .security:
             List {
                 Toggle("Require \(appLockManager.biometryDisplayName)", isOn: $appLockManager.isEnabled)

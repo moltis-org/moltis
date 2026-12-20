@@ -49,12 +49,15 @@ struct SettingsActionRow: View {
     var detail: String?
     let symbol: String
     let color: Color
+    var subtitle: String?
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: MoltisTokens.Space.md) {
-                SettingsRowLabel(title: title, detail: detail, symbol: symbol, color: color)
+                SettingsRowLabel(
+                    title: title, detail: detail, symbol: symbol, color: color, subtitle: subtitle
+                )
                 Image(systemName: "chevron.forward")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.tertiary)
