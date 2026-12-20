@@ -49,7 +49,6 @@ final class PostDeployOnboardingModel: ObservableObject {
 
     // Step 1: Security
     @Published var authStatus = OnboardingAuthStatus()
-    @Published var passkeySetupVisited = false
     @Published var customPasswordSaved = false
     @Published var vaultRecoveryKey: String?
 
@@ -197,6 +196,17 @@ final class PostDeployOnboardingModel: ObservableObject {
         Task { await client.disconnect() }
     }
 
+    func reportStepError(_ error: Error) {
+        guard CloudDeployModel.isCancellationError(error) else {
+            errorMessage = error.localizedDescription
+            return
+        }
+        // A lost socket cancels pending requests even when the user didn't cancel.
+        errorMessage = step == .identity
+            ? "The save was interrupted. Your entries are still here. Tap Save & Continue to try again."
+            : "Setup was interrupted. Check your connection and review this step before trying again."
+    }
+
     // MARK: - Navigation
 
     func goNext() {
@@ -246,7 +256,8 @@ extension PostDeployOnboardingModel {
         }
         authStatus = OnboardingAuthStatus(
             hasPassword: json["has_password"] as? Bool ?? true,
-            hasPasskey: (json["has_passkey"] as? Bool ?? false)
+            hasPasskey: (json["has_passkeys"] as? Bool ?? false)
+                || (json["has_passkey"] as? Bool ?? false)
                 || ((json["passkey_count"] as? Int ?? 0) > 0),
             webauthnAvailable: json["webauthn_available"] as? Bool ?? true,
             passkeyOrigins: json["passkey_origins"] as? [String] ?? []

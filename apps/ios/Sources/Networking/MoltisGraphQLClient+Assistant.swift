@@ -125,8 +125,12 @@ extension MoltisGraphQLClient {
         if let theme, !theme.isEmpty {
             object["theme"] = .string(theme)
         }
+        return try await updateAgentIdentity(input: .object(object))
+    }
+
+    func updateAgentIdentity(input: MoltisAPI.JSON) async throws -> Bool {
         let data = try await execute(
-            MoltisAPI.UpdateAgentIdentityMutation(input: .object(object)),
+            MoltisAPI.UpdateAgentIdentityMutation(input: input),
             operationName: "UpdateAgentIdentity"
         )
         return data.agents.updateIdentity.ok
