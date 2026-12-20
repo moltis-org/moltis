@@ -60,11 +60,21 @@ private final class PasskeySessionDelegate: NSObject, URLSessionTaskDelegate {
 }
 
 extension PostDeployOnboardingModel {
-    func addPasskey(password: String) async {
+    func addPasskey(password: String) {
         guard !isBusy, !password.isEmpty else { return }
         errorMessage = nil
         isBusy = true
-        defer { isBusy = false }
+        passkeyTask = Task {
+            defer {
+                passkeyTask = nil
+                isBusy = false
+            }
+            guard !Task.isCancelled else { return }
+            await registerPasskey(password: password)
+        }
+    }
+
+    private func registerPasskey(password: String) async {
         let session = URLSession(configuration: .ephemeral, delegate: PasskeySessionDelegate(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         var loggedIn = false
@@ -73,6 +83,7 @@ extension PostDeployOnboardingModel {
             var probe = URLRequest(url: page, timeoutInterval: 10)
             probe.httpMethod = "HEAD"
             let (_, response) = try await session.data(for: probe)
+            try Task.checkCancellation()
             guard let http = response as? HTTPURLResponse, http.statusCode == 200,
                   http.value(forHTTPHeaderField: "X-Moltis-Passkey") == "1" else {
                 errorMessage = "This server doesn’t support in-app passkeys yet. Continue setup with your password."
@@ -80,17 +91,23 @@ extension PostDeployOnboardingModel {
             }
             try await postAuthJSON(session: session, path: "api/auth/login", body: ["password": password])
             loggedIn = true
+            try Task.checkCancellation()
             let challenge = try await postAuthJSON(session: session, path: "api/auth/passkey/register/begin", body: [:])
             let registration = try PostDeployPasskey(server: server.baseURL, challenge: challenge)
+            try Task.checkCancellation()
             if let callback = await presentWebSession(url: registration.url, ephemeral: true) {
+                try Task.checkCancellation()
                 let result = try await postAuthJSON(
                     session: session,
                     path: "api/auth/passkey/register/finish",
                     body: registration.finishBody(callback: callback)
                 )
                 guard let id = result["id"], !(id is NSNull) else { throw AuthError.passkeyAuthorizationFailed }
+                try Task.checkCancellation()
                 authStatus.hasPasskey = true
             }
+        } catch where Task.isCancelled {
+            // Leaving setup cancels registration. Still close an established login below.
         } catch AuthError.serverError(401, _) where !loggedIn {
             bootstrapPassword = nil
             errorMessage = "Could not sign in. Check the current server password."
@@ -98,7 +115,10 @@ extension PostDeployOnboardingModel {
             errorMessage = "Could not save the passkey. Try again or continue setup without it."
         }
         if loggedIn {
-            _ = try? await postAuthJSON(session: session, path: "api/auth/logout", body: [:])
+            // A cancelled parent would immediately cancel URLSession's logout request.
+            await Task {
+                _ = try? await postAuthJSON(session: session, path: "api/auth/logout", body: [:])
+            }.value
         }
     }
 }

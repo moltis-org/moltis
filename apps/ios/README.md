@@ -18,13 +18,16 @@ The following tests use a disposable booted iPhone simulator, the generated Xcod
 
 ```sh
 python3 -B scripts/test-ios-sessions.py "$SIMULATOR_UDID"
+python3 -B scripts/test-ios-sessions.py "$SIMULATOR_UDID" --identity-save
 python3 -B scripts/test-ios-pairing.py "$SIMULATOR_UDID" \
   --relay-checkout "$RELAY_CHECKOUT" --gateway-test "$RELAY_GRANTS" --built-probe "$PAIRED_PROBE"
 ```
 
 The first command starts an isolated ordinary gateway from `PATH`. It exercises pending approval recovery, actual command output, denial, automatic reconnect and manual retry.
 
-The second requires the matching `scripts/relay-smoke/paired.py`, `relay_grants` test executable and local Sheprd probe from the relay checkout (introduced in `dc5c35387`). It uses the real gateway router and SQLite on loopback. The host creates the pending approval and observes its decision. The restricted client must receive a forbidden response for `/sh`, retain the draft and document after a policy rejection, restore the same transcript after restart, and lose access on revocation. No model or hosted relay is used. Each run confirms one new grant. The relay fixture's separate two-cycle test covers re-enrollment of the same peer.
+The second pauses the disposable gateway during an identity save, resumes it for a retry and reads back the saved profile.
+
+The third requires the matching `scripts/relay-smoke/paired.py`, `relay_grants` test executable and local Sheprd probe from the relay checkout (introduced in `dc5c35387`). It uses the real gateway router and SQLite on loopback. The host creates the pending approval and observes its decision. The restricted client must receive a forbidden response for `/sh`, retain the draft and document after a policy rejection, restore the same transcript after restart, and lose access on revocation. No model or hosted relay is used. Each run confirms one new grant. The relay fixture's separate two-cycle test covers re-enrollment of the same peer.
 
 ## Packaged ordinary operator check
 

@@ -69,6 +69,23 @@ final class PostDeployOnboardingTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testLeavingSetupCancelsPendingPasskeyBeforePresentation() async throws {
+        let url = try XCTUnwrap(URL(string: "https://box.example.com"))
+        let model = PostDeployOnboardingModel(server: ServerConnection(name: "starter", url: url))
+        model.addPasskey(password: "temporary")
+        let registration = try XCTUnwrap(model.passkeyTask)
+        XCTAssertTrue(model.isBusy)
+        model.cleanup()
+        XCTAssertTrue(registration.isCancelled)
+        await registration.value
+        XCTAssertNil(model.passkeyTask)
+        XCTAssertNil(model.webAuthSession)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertFalse(model.isBusy)
+        XCTAssertFalse(model.authStatus.hasPasskey)
+    }
+
     func testPasskeySheetKeepsAdminSessionAndChallengeIDInApp() throws {
         let server = try XCTUnwrap(URL(string: "https://box.example.com"))
         let registration = try PostDeployPasskey(server: server, challenge: [

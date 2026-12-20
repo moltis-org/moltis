@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Cancel pending passkey registration when leaving setup so the sign-in sheet stays closed.
+
 - Save Identity & Timezone independently of the setup WebSocket and show recovery steps if setup is interrupted.
 
 - Keep setup buttons compact above the keyboard and prevent the progress spinner from resizing them while saving.

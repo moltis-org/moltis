@@ -77,8 +77,10 @@ final class PostDeployOnboardingModel: ObservableObject {
 
     let wsClient = MoltisWSClient()
     var oauthPollTask: Task<Void, Never>?
+    var passkeyTask: Task<Void, Never>?
     var webAuthAnchor: OnboardingWebAuthAnchor?
     var webAuthSession: ASWebAuthenticationSession?
+    var webAuthContinuation: CheckedContinuation<URL?, Never>?
 
     init(
         server: ServerConnection,
@@ -188,9 +190,9 @@ final class PostDeployOnboardingModel: ObservableObject {
     func cleanup() {
         oauthPollTask?.cancel()
         oauthPollTask = nil
+        passkeyTask?.cancel()
         webAuthSession?.cancel()
-        webAuthSession = nil
-        webAuthAnchor = nil
+        finishWebSession(callback: nil)
         bootstrapPassword = nil
         let client = wsClient
         Task { await client.disconnect() }
