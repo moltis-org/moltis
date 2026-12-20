@@ -183,9 +183,13 @@ enum MoltisCloudInit {
               MOLTIS_NO_TLS: "true"
               MOLTIS_BEHIND_PROXY: "true"
               MOLTIS_TRUSTED_PROXIES: "\(trustedProxies)"
+              MOLTIS_EXTERNAL_URL: "https://${MOLTIS_DOMAIN:?set MOLTIS_DOMAIN}"
               MOLTIS_DEPLOY_PLATFORM: "digitalocean"
               MOLTIS_CONFIG_DIR: "/data/config"
               MOLTIS_DATA_DIR: "/data"
+              MOLTIS_TOOLS__BROWSER__CONTAINER_HOST: "host.docker.internal"
+            extra_hosts:
+              - "host.docker.internal:host-gateway"
             networks:
               - moltis-net
             volumes:
