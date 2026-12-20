@@ -2,6 +2,7 @@ import SwiftUI
 
 struct AccountSettingsListView: View {
     @EnvironmentObject var connectionStore: ConnectionStore
+    @EnvironmentObject var modelStore: ModelStore
     @EnvironmentObject var authManager: AuthManager
     @EnvironmentObject var assistantStore: AssistantStore
     @Environment(\.moltisExitDemo) private var exitDemo
@@ -32,7 +33,7 @@ struct AccountSettingsListView: View {
         GatewaySettingsSummary(
             connectionStore: connectionStore,
             assistantStore: assistantStore,
-            modelStore: connectionStore.modelStore
+            modelStore: modelStore
         )
     }
 
@@ -199,7 +200,7 @@ private extension AccountSettingsListView {
                 layout {
                     Button { onNavigate(.modelPicker) } label: {
                         SettingsPinLabel(
-                            title: "Default Model",
+                            title: "Chat Model",
                             value: summary.shortModelName,
                             symbol: "sparkles",
                             tint: GatewaySettingsCategory.assistant.tint

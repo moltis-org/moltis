@@ -198,6 +198,7 @@ struct GatewaySettingsSummary {
     let connectionState: ConnectionState
     let isDemoMode: Bool
     let isRelay: Bool
+    let serverURLScheme: String?
     let serverHost: String?
     let serverVersion: String?
     let selectedModelId: String?
@@ -220,6 +221,7 @@ struct GatewaySettingsSummary {
         self.connectionState = connectionStore.state
         self.isDemoMode = connectionStore.isDemoMode
         self.isRelay = connectionStore.server?.isRelay == true
+        self.serverURLScheme = connectionStore.server?.url.scheme?.lowercased()
         self.serverHost = connectionStore.serverHost
         self.serverVersion = connectionStore.serverVersion
         self.selectedModelId = modelStore.selectedModelId
@@ -288,6 +290,31 @@ struct GatewaySettingsSummary {
         if isDemoMode { return "Demo" }
         if !connectionState.isConnected { return "Offline" }
         return isRelay ? "Relay" : "Direct"
+    }
+
+    var connectionTransportDescription: String {
+        Self.transportDescription(
+            isDemoMode: isDemoMode,
+            isConnected: connectionState.isConnected,
+            isRelay: isRelay,
+            urlScheme: serverURLScheme
+        )
+    }
+
+    static func transportDescription(
+        isDemoMode: Bool,
+        isConnected: Bool,
+        isRelay: Bool,
+        urlScheme: String?
+    ) -> String {
+        if isDemoMode { return "Demo Mode (Local)" }
+        if !isConnected { return "Disconnected" }
+        if isRelay { return "Sheprd Relay (E2E)" }
+        switch urlScheme?.lowercased() {
+        case "https": return "Direct HTTPS"
+        case "http": return "Direct HTTP"
+        default: return "Direct"
+        }
     }
 
     func summary(for category: GatewaySettingsCategory) -> String? {

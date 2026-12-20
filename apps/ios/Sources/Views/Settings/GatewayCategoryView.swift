@@ -2,6 +2,7 @@ import SwiftUI
 
 struct GatewayCategoryView: View {
     @EnvironmentObject var connectionStore: ConnectionStore
+    @EnvironmentObject var modelStore: ModelStore
     @EnvironmentObject var assistantStore: AssistantStore
     @EnvironmentObject var authManager: AuthManager
     @EnvironmentObject var appLockManager: AppLockManager
@@ -13,7 +14,7 @@ struct GatewayCategoryView: View {
         GatewaySettingsSummary(
             connectionStore: connectionStore,
             assistantStore: assistantStore,
-            modelStore: connectionStore.modelStore
+            modelStore: modelStore
         )
     }
 
@@ -98,10 +99,11 @@ extension GatewayCategoryView {
     var assistantSections: some View {
         Section("Models") {
             SettingsActionRow(
-                title: "Default Model",
+                title: "Chat Model",
                 detail: summary.shortModelName,
                 symbol: "sparkles",
-                color: GatewaySettingsCategory.assistant.tint
+                color: GatewaySettingsCategory.assistant.tint,
+                subtitle: "Current conversation"
             ) { onNavigate(.modelPicker) }
                 .disabled(!connectionStore.canChangeModel)
 
@@ -185,7 +187,7 @@ extension GatewayCategoryView {
     }
 
     private var activeProvidersSummary: String {
-        let providers = Array(Set(connectionStore.modelStore.models.map(\.provider))).sorted()
+        let providers = Array(Set(modelStore.models.map(\.provider))).sorted()
         if providers.isEmpty { return "Set up" }
         if providers.count == 1 { return providers[0] }
         return "\(providers[0]) +\(providers.count - 1)"
