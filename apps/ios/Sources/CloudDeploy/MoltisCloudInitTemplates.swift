@@ -163,7 +163,6 @@ extension MoltisCloudInit {
     ufw allow 22/tcp >/dev/null 2>&1 || true
     ufw allow 80/tcp >/dev/null 2>&1 || true
     ufw allow 443/tcp >/dev/null 2>&1 || true
-    ufw allow in from 172.28.0.0/24 to 172.16.0.0/12 proto tcp >/dev/null 2>&1 || true
     ufw --force enable >/dev/null 2>&1 || true
     write_status firewall done "Firewall active; installing Docker..."
 
@@ -172,32 +171,48 @@ extension MoltisCloudInit {
     apt-get update -qq
     apt-get install -y --no-install-recommends docker.io docker-compose-v2 curl openssl python3
     systemctl enable --now docker
-    cat <<'IMDS_EOF' > /usr/local/sbin/moltis-imds-block.sh
+    DOCKER_GW=$(ip -4 -o addr show dev docker0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)
+    DOCKER_GW=${DOCKER_GW:-172.17.0.1}
+    # Allow only Moltis (static IP 172.28.0.3) to reach sibling browserless ports on docker0
+    # when hairpin traffic on moltis-net hits docker-proxy on INPUT instead of DNAT.
+    ufw allow in from \(moltisStaticIP) to "$DOCKER_GW" port 32768:60999 proto tcp >/dev/null 2>&1 || true
+    cat <<'FW_EOF' > /usr/local/sbin/moltis-docker-firewall.sh
     #!/bin/sh
     set -eu
     iptables -C OUTPUT -d 169.254.169.254 -m owner ! --uid-owner 0 -j REJECT 2>/dev/null \\
       || iptables -I OUTPUT 1 -d 169.254.169.254 -m owner ! --uid-owner 0 -j REJECT
     iptables -N DOCKER-USER 2>/dev/null || true
-    iptables -C DOCKER-USER -d 169.254.169.254 -j REJECT 2>/dev/null \\
-      || iptables -I DOCKER-USER 1 -d 169.254.169.254 -j REJECT
-    IMDS_EOF
-    chmod 755 /usr/local/sbin/moltis-imds-block.sh
-    cat <<'UNIT_EOF' > /etc/systemd/system/moltis-imds-block.service
+    iptables -F DOCKER-USER
+    # Block cloud metadata endpoint from all containers (moltis, caddy, browser, sandboxes)
+    iptables -A DOCKER-USER -d 169.254.169.254 -j REJECT
+    # Allow replies to container-initiated outbound connections
+    iptables -A DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+    # Allow internal Docker bridge / container-outbound traffic
+    iptables -A DOCKER-USER -i docker0 -j RETURN
+    iptables -A DOCKER-USER -i br-+ -j RETURN
+    # Allow public HTTP/HTTPS ingress only to Caddy's static IP
+    iptables -A DOCKER-USER -d \(caddyStaticIP) -p tcp -m multiport --dports 80,443 -j RETURN
+    # Drop all other unsolicited external ingress to Docker-published ports
+    # (blocks external access to ephemeral browserless/chrome ports bypassing UFW)
+    iptables -A DOCKER-USER -j DROP
+    FW_EOF
+    chmod 755 /usr/local/sbin/moltis-docker-firewall.sh
+    cat <<'UNIT_EOF' > /etc/systemd/system/moltis-docker-firewall.service
     [Unit]
-    Description=Block cloud metadata endpoint from containers and non-root processes
-    After=network-online.target docker.service
+    Description=Harden Docker ingress and block cloud metadata from containers
+    After=network-online.target docker.service ufw.service
     Wants=docker.service
 
     [Service]
     Type=oneshot
     RemainAfterExit=yes
-    ExecStart=/usr/local/sbin/moltis-imds-block.sh
+    ExecStart=/usr/local/sbin/moltis-docker-firewall.sh
 
     [Install]
     WantedBy=multi-user.target
     UNIT_EOF
     systemctl daemon-reload
-    systemctl enable --now moltis-imds-block.service
+    systemctl enable --now moltis-docker-firewall.service
     write_status docker done "Docker ready; starting HTTPS..."
 
     STEP_ID="https"

@@ -13,6 +13,7 @@ enum MoltisCloudInit {
     static let browserImage = "docker.io/browserless/chrome"
     static let dockerNetworkSubnet = "172.28.0.0/24"
     static let caddyStaticIP = "172.28.0.2"
+    static let moltisStaticIP = "172.28.0.3"
     static let trustedProxies = "172.28.0.2/32,127.0.0.1/32"
 
     enum ValidationError: Error, LocalizedError, Equatable {
@@ -191,7 +192,8 @@ enum MoltisCloudInit {
             extra_hosts:
               - "host.docker.internal:host-gateway"
             networks:
-              - moltis-net
+              moltis-net:
+                ipv4_address: \(moltisStaticIP)
             volumes:
               - moltis-data:/data
               - /var/run/docker.sock:/var/run/docker.sock
