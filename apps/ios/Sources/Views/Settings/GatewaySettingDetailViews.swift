@@ -5,12 +5,13 @@ import SwiftUI
 struct ModelProvidersSettingsView: View {
     @EnvironmentObject var assistantStore: AssistantStore
     @EnvironmentObject var connectionStore: ConnectionStore
+    @EnvironmentObject var modelStore: ModelStore
 
     @State private var selectedProvider: CloudProviderOption = .anthropic
     @State private var apiKey = ""
 
     private var availableProviders: [String] {
-        Array(Set(connectionStore.modelStore.models.map(\.provider))).sorted()
+        Array(Set(modelStore.models.map(\.provider))).sorted()
     }
 
     var body: some View {
@@ -18,7 +19,7 @@ struct ModelProvidersSettingsView: View {
             if !availableProviders.isEmpty {
                 Section("Active Providers") {
                     ForEach(availableProviders, id: \.self) { provider in
-                        let count = connectionStore.modelStore.models.filter { $0.provider == provider }.count
+                        let count = modelStore.models.filter { $0.provider == provider }.count
                         SettingsRowLabel(
                             title: provider,
                             detail: count == 1 ? "1 model" : "\(count) models",
@@ -54,7 +55,7 @@ struct ModelProvidersSettingsView: View {
                         if ok {
                             apiKey = ""
                             if !connectionStore.isDemoMode {
-                                await connectionStore.modelStore.loadModels()
+                                await modelStore.loadModels()
                             }
                         }
                     }

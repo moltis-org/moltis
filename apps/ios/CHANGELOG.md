@@ -8,12 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Hide the idle `"Looking for Moltis nearby…"` scanning pill on the Connect screen while Bonjour runs in the background; only show the pill when a local gateway is discovered or Local Network access is off.
+
 - Keep prompt text and tool arguments off the Lock Screen and Dynamic Island. Reject ambiguous relay addresses and malformed invitation expiry times.
 
 - Stop automatic and manual retries after a confirmed device revocation. Keep retry available after a network drop.
 
 ### Added
 
+- Searchable 6-category Gateway Settings (`Assistant & Models`, `Channels & Voice`, `Tools & Integrations`, `Automation`, `Security & Access`, `System & Data`) with pinned shortcuts, interactive controls in both connected and Demo Mode, and a dedicated offline-safe `App Preferences` screen under `This iPhone`.
 - Redesigned iOS 26 navigation shell with `Home`, `Spaces`, `Routines`, and detached `Search` tabs, floating Liquid Glass `AskAccessoryBar`, half-height `AccountSheet` with Quick Tiles and usage summary, iPad `NavigationSplitView`, and Face ID / Touch ID App Lock.
 - Attention-first `Home` inbox with Morning Brief recap banner, inline command approval and channel OTP resolution, unread `StatusRail`, and animated `WorkingOrbit`.
 - Rich chat experience with pure-SwiftUI Markdown and copyable fenced code blocks, collapsible Thinking & Tool call timeline, expandable `TurnCompletion` metrics, `::next` follow-up pills, `PinnedPrompt`, Liquid Glass `ComposerBar` with `+` `ComposerPalette` (Photos, Camera, Files, Skills, Commands, Shortcuts), and redesigned glass approval cards.

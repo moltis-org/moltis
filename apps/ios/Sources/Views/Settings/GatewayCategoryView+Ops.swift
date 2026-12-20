@@ -5,14 +5,16 @@ import SwiftUI
 extension GatewayCategoryView {
     @ViewBuilder
     var automationSections: some View {
-        if let nextJob = assistantStore.cronJobs.first(where: \.enabled),
-           let nextRun = assistantStore.cronStatus?.nextRunAt {
+        if let status = assistantStore.cronStatus,
+           status.enabledCount > 0,
+           let nextRun = status.nextRunAt {
             Section {
                 BannerCard(
                     symbol: "calendar.badge.clock",
                     tint: GatewaySettingsCategory.automation.tint,
-                    title: nextJob.name,
-                    message: "Next run \(nextRun.formatted(date: .abbreviated, time: .shortened))"
+                    title: "Next Scheduled Run",
+                    message: "\(nextRun.formatted(date: .abbreviated, time: .shortened))"
+                        + " · \(status.enabledCount) of \(status.jobCount) enabled"
                 )
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
@@ -68,27 +70,12 @@ extension GatewayCategoryView {
         Section("Activity") {
             SettingsActionRow(
                 title: "Run History",
-                detail: latestCronRunLabel,
+                detail: assistantStore.cronJobs.isEmpty ? nil : "\(assistantStore.cronJobs.count) jobs",
                 symbol: "clock.arrow.circlepath",
                 color: MoltisTokens.Status.unknown,
-                subtitle: latestCronJobName
+                subtitle: "Job updates & execution logs"
             ) { onNavigate(.managedSection(.runHistory)) }
         }
-    }
-
-    private var latestCronJob: CronJobItem? {
-        assistantStore.cronJobs
-            .filter { $0.updatedAt != nil }
-            .max { ($0.updatedAt ?? .distantPast) < ($1.updatedAt ?? .distantPast) }
-    }
-
-    private var latestCronRunLabel: String? {
-        latestCronJob?.updatedAt?.formatted(date: .omitted, time: .shortened)
-    }
-
-    private var latestCronJobName: String? {
-        guard let job = latestCronJob else { return nil }
-        return "\(job.name) updated"
     }
 }
 

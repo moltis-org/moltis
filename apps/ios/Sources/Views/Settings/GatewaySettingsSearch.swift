@@ -64,9 +64,9 @@ enum SettingsSearchIndex {
 
     private static let assistantEntries: [SettingsSearchEntry] = [
         SettingsSearchEntry(
-            id: "default-model", title: "Default Model", subtitle: "Active language model",
+            id: "chat-model", title: "Chat Model", subtitle: "Model for the current conversation",
             symbol: "sparkles", section: .gateway(.assistant), route: .modelPicker,
-            aliases: ["llm", "claude", "gpt", "gemini", "sonnet", "opus", "model"]
+            aliases: ["default model", "llm", "claude", "gpt", "gemini", "sonnet", "opus", "model"]
         ),
         SettingsSearchEntry(
             id: "model-providers", title: "Model Providers", subtitle: "API keys and connections",

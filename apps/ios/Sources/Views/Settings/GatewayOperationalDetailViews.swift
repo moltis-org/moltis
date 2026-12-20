@@ -258,26 +258,36 @@ struct GatewayManagedSectionView: View {
                 LabeledContent("Waiting for Approval", value: "\(count)")
             }
         case .runHistory:
-            Section("Recent Job Activity") {
+            Section {
                 if assistantStore.cronJobs.isEmpty {
-                    Text("No scheduled jobs recorded yet.")
+                    Text("No scheduled jobs configured yet.")
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(assistantStore.cronJobs) { job in
                         LabeledContent(
                             job.name,
-                            value: job.updatedAt?.formatted(date: .abbreviated, time: .shortened) ?? "Never run"
+                            value: job.updatedAt?.formatted(date: .abbreviated, time: .shortened) ?? "Not available"
                         )
                     }
                 }
+            } header: {
+                Text("Job Edit History")
+            } footer: {
+                Text(
+                    "Timestamps reflect when each job was last created or edited. "
+                        + "Execution logs are available in the Gateway Web UI."
+                )
             }
         case .authentication, .remoteAccess:
             Section("Current Connection") {
                 LabeledContent(
                     "Transport",
-                    value: connectionStore.isDemoMode
-                        ? "Demo Mode (Local)"
-                        : (connectionStore.server?.isRelay == true ? "Sheprd Relay (E2E)" : "Direct HTTPS")
+                    value: GatewaySettingsSummary.transportDescription(
+                        isDemoMode: connectionStore.isDemoMode,
+                        isConnected: connectionStore.state.isConnected,
+                        isRelay: connectionStore.server?.isRelay == true,
+                        urlScheme: connectionStore.server?.url.scheme
+                    )
                 )
                 if let host = connectionStore.serverHost {
                     LabeledContent("Host", value: host)

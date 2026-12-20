@@ -68,6 +68,43 @@ final class SettingsDesignTests: XCTestCase {
         let cronGroups = SettingsSearchIndex.search("scheduled cron")
         XCTAssertEqual(cronGroups.map(\.section), [.gateway(.automation)])
         XCTAssertEqual(cronGroups.first?.items.first?.id, "scheduled-jobs")
+
+        let modelGroups = SettingsSearchIndex.search("default model")
+        XCTAssertEqual(modelGroups.first?.items.first?.id, "chat-model")
+        XCTAssertEqual(modelGroups.first?.items.first?.title, "Chat Model")
+    }
+
+    func testTransportDescriptionDistinguishesHttpHttpsRelayAndDemo() {
+        XCTAssertEqual(
+            GatewaySettingsSummary.transportDescription(
+                isDemoMode: true, isConnected: true, isRelay: false, urlScheme: nil
+            ),
+            "Demo Mode (Local)"
+        )
+        XCTAssertEqual(
+            GatewaySettingsSummary.transportDescription(
+                isDemoMode: false, isConnected: false, isRelay: false, urlScheme: "https"
+            ),
+            "Disconnected"
+        )
+        XCTAssertEqual(
+            GatewaySettingsSummary.transportDescription(
+                isDemoMode: false, isConnected: true, isRelay: true, urlScheme: "https"
+            ),
+            "Sheprd Relay (E2E)"
+        )
+        XCTAssertEqual(
+            GatewaySettingsSummary.transportDescription(
+                isDemoMode: false, isConnected: true, isRelay: false, urlScheme: "https"
+            ),
+            "Direct HTTPS"
+        )
+        XCTAssertEqual(
+            GatewaySettingsSummary.transportDescription(
+                isDemoMode: false, isConnected: true, isRelay: false, urlScheme: "http"
+            ),
+            "Direct HTTP"
+        )
     }
 
     func testGatewaySettingsSummaryInDemoModeAndOfflineState() {
