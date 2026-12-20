@@ -6,6 +6,7 @@ use {
         chat::LiveModelService,
         provider_setup::LiveProviderSetupService,
         server::{
+            browser_image::pull_browser_image,
             helpers::{
                 CronDeliveryHistory, StartupMemProbe, approval_manager_from_config,
                 env_flag_enabled, log_startup_config_storage_diagnostics,
@@ -1195,15 +1196,7 @@ pub async fn prepare_gateway_core_with_profile(
                 .await;
             }
 
-            // A synchronous Docker pull can starve the only runtime worker on a 1-vCPU host.
-            let image = sandbox_image.clone();
-            let pull = tokio::task::spawn_blocking(move || {
-                moltis_browser::container::ensure_image(&image)
-            })
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|result| result.map_err(anyhow::Error::from));
-            match pull {
+            match pull_browser_image(sandbox_image.clone()).await {
                 Ok(()) => {
                     info!(image = %sandbox_image, "browser container image ready");
                     if let Some(state) = deferred_for_browser.get() {
