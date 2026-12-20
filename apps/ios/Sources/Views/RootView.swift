@@ -232,7 +232,11 @@ private extension RootView {
                     onNavigate: { iPadSettingsPath.append($0) }
                 )
                 .navigationDestination(for: AccountRoute.self) { route in
-                    AccountRouteDestination(route: route) { PersonaStudioView() }
+                    AccountRouteDestination(
+                        route: route,
+                        onNavigate: { iPadSettingsPath.append($0) },
+                        personaDestination: { PersonaStudioView() }
+                    )
                 }
             }
         }
