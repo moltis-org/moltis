@@ -127,8 +127,10 @@ struct ConnectView: View {
                 .frame(maxWidth: 320)
             }
 
-            nearbyStatusPill
-                .padding(.top, MoltisTokens.Space.xs)
+            if bonjourBrowser.localNetworkBlocked || !bonjourBrowser.servers.isEmpty {
+                nearbyStatusPill
+                    .padding(.top, MoltisTokens.Space.xs)
+            }
 
             actionStack
                 .padding(.top, MoltisTokens.Space.md)
@@ -185,19 +187,6 @@ struct ConnectView: View {
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("connect-nearby-pill")
-        } else {
-            HStack(spacing: MoltisTokens.Space.sm) {
-                ProgressView()
-                    .controlSize(.mini)
-                    .tint(MoltisTokens.Brand.accent)
-                Text("Looking for Moltis nearby…")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, MoltisTokens.Space.lg)
-            .padding(.vertical, 6)
-            .background(.fill.tertiary, in: Capsule())
-            .accessibilityIdentifier("connect-scanning-pill")
         }
     }
 
