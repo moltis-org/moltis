@@ -103,6 +103,9 @@ final class CloudDeployTests: XCTestCase {
         XCTAssertTrue(compose.contains("MOLTIS_NO_TLS: \"true\""))
         XCTAssertTrue(compose.contains("MOLTIS_BEHIND_PROXY: \"true\""))
         XCTAssertTrue(compose.contains("MOLTIS_TRUSTED_PROXIES: \"\(MoltisCloudInit.trustedProxies)\""))
+        XCTAssertTrue(compose.contains("MOLTIS_EXTERNAL_URL: \"https://${MOLTIS_DOMAIN:?set MOLTIS_DOMAIN}\""))
+        XCTAssertTrue(compose.contains("MOLTIS_TOOLS__BROWSER__CONTAINER_HOST: \"host.docker.internal\""))
+        XCTAssertTrue(compose.contains("host.docker.internal:host-gateway"))
         XCTAssertTrue(compose.contains("ipv4_address: \(MoltisCloudInit.caddyStaticIP)"))
         XCTAssertTrue(compose.contains("subnet: \(MoltisCloudInit.dockerNetworkSubnet)"))
         XCTAssertTrue(compose.contains("MOLTIS_DEPLOY_PLATFORM: \"digitalocean\""))
@@ -120,12 +123,17 @@ final class CloudDeployTests: XCTestCase {
         XCTAssertTrue(caddy.contains("Cache-Control \"no-store\""))
         XCTAssertTrue(caddy.contains("reverse_proxy moltis:13131"))
 
-        // Setup script UFW, dynamic password, API key provisioning & 15m shred
+        // Setup script UFW, swap, persistent IMDS container block, dynamic password, API key provisioning & 15m shred
+        XCTAssertTrue(setup.contains("fallocate -l 2G /swapfile"))
+        XCTAssertTrue(setup.contains("vm.swappiness=10"))
         XCTAssertTrue(setup.contains("ufw default deny incoming"))
         XCTAssertTrue(setup.contains("ufw allow 22/tcp"))
         XCTAssertTrue(setup.contains("ufw allow 80/tcp"))
         XCTAssertTrue(setup.contains("ufw allow 443/tcp"))
+        XCTAssertTrue(setup.contains("ufw allow in from 172.28.0.0/24 to 172.16.0.0/12 proto tcp"))
         XCTAssertTrue(setup.contains("ufw --force enable"))
+        XCTAssertTrue(setup.contains("DOCKER-USER -d 169.254.169.254 -j REJECT"))
+        XCTAssertTrue(setup.contains("moltis-imds-block.service"))
         XCTAssertTrue(setup.contains("SERVER_NAME='moltis-nyc3-test'"))
         XCTAssertTrue(setup.contains("CUSTOM_DOMAIN='ai.example.com'"))
         XCTAssertTrue(setup.contains("BOOTSTRAP_SECRET='\(secret)'"))

@@ -147,12 +147,23 @@ extension MoltisCloudInit {
     SERVER_URL="https://${DOMAIN}"
 
     write_status firewall running "Configuring firewall & network..."
+    if [ ! -f /swapfile ] && [ "$(swapon --show --noheadings | wc -l)" -eq 0 ]; then
+      fallocate -l 2G /swapfile 2>/dev/null \\
+        || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none
+      chmod 600 /swapfile
+      mkswap /swapfile >/dev/null
+      swapon /swapfile
+      grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+      sysctl -w vm.swappiness=10 >/dev/null 2>&1 || true
+      echo 'vm.swappiness=10' > /etc/sysctl.d/99-moltis-swap.conf
+    fi
     iptables -C OUTPUT -d 169.254.169.254 -m owner ! --uid-owner 0 -j REJECT 2>/dev/null \\
       || iptables -I OUTPUT -d 169.254.169.254 -m owner ! --uid-owner 0 -j REJECT || true
     ufw default deny incoming >/dev/null 2>&1 || true
     ufw allow 22/tcp >/dev/null 2>&1 || true
     ufw allow 80/tcp >/dev/null 2>&1 || true
     ufw allow 443/tcp >/dev/null 2>&1 || true
+    ufw allow in from 172.28.0.0/24 to 172.16.0.0/12 proto tcp >/dev/null 2>&1 || true
     ufw --force enable >/dev/null 2>&1 || true
     write_status firewall done "Firewall active; installing Docker..."
 
@@ -161,6 +172,32 @@ extension MoltisCloudInit {
     apt-get update -qq
     apt-get install -y --no-install-recommends docker.io docker-compose-v2 curl openssl python3
     systemctl enable --now docker
+    cat <<'IMDS_EOF' > /usr/local/sbin/moltis-imds-block.sh
+    #!/bin/sh
+    set -eu
+    iptables -C OUTPUT -d 169.254.169.254 -m owner ! --uid-owner 0 -j REJECT 2>/dev/null \\
+      || iptables -I OUTPUT 1 -d 169.254.169.254 -m owner ! --uid-owner 0 -j REJECT
+    iptables -N DOCKER-USER 2>/dev/null || true
+    iptables -C DOCKER-USER -d 169.254.169.254 -j REJECT 2>/dev/null \\
+      || iptables -I DOCKER-USER 1 -d 169.254.169.254 -j REJECT
+    IMDS_EOF
+    chmod 755 /usr/local/sbin/moltis-imds-block.sh
+    cat <<'UNIT_EOF' > /etc/systemd/system/moltis-imds-block.service
+    [Unit]
+    Description=Block cloud metadata endpoint from containers and non-root processes
+    After=network-online.target docker.service
+    Wants=docker.service
+
+    [Service]
+    Type=oneshot
+    RemainAfterExit=yes
+    ExecStart=/usr/local/sbin/moltis-imds-block.sh
+
+    [Install]
+    WantedBy=multi-user.target
+    UNIT_EOF
+    systemctl daemon-reload
+    systemctl enable --now moltis-imds-block.service
     write_status docker done "Docker ready; starting HTTPS..."
 
     STEP_ID="https"
