@@ -72,11 +72,20 @@ struct MoltisBootstrapInfo: Codable, Equatable, Sendable {
     let serverName: String
     let serverURL: String
     let apiKey: String
+    let adminPassword: String?
+
+    init(serverName: String, serverURL: String, apiKey: String, adminPassword: String? = nil) {
+        self.serverName = serverName
+        self.serverURL = serverURL
+        self.apiKey = apiKey
+        self.adminPassword = adminPassword
+    }
 
     enum CodingKeys: String, CodingKey {
         case serverName = "server_name"
         case serverURL = "server_url"
         case apiKey = "api_key"
+        case adminPassword = "admin_password"
     }
 }
 

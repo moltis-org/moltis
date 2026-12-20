@@ -89,7 +89,10 @@ struct CloudDeployView: View {
         case .token:
             CloudDeployTokenPage()
         case let .onboarding(server):
-            PostDeployOnboardingView(server: server) {
+            PostDeployOnboardingView(
+                server: server,
+                initialBootstrapPassword: deploy.completedBootstrapPassword
+            ) {
                 deploy.startAnother()
                 dismiss()
             }
