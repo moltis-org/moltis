@@ -1,24 +1,25 @@
 use {
-    super::{
-        helpers::{
-            CronDeliveryHistory, StartupMemProbe, approval_manager_from_config, env_flag_enabled,
-            log_startup_config_storage_diagnostics, log_startup_model_inventory,
-            maybe_deliver_cron_output, restore_saved_local_llm_models,
-            validate_behind_proxy_trusted_proxies, validate_proxy_tls_configuration,
-        },
-        init_channels, init_code_index, init_memory,
-        prepared::{CoreStartupProfile, PreparedGatewayCore},
-        workspace::{
-            seed_default_workspace_markdown_files, sync_persona_into_preset,
-            warn_on_workspace_prompt_file_truncation,
-        },
-    },
     crate::{
         approval::LiveExecApprovalService,
         auth,
         broadcast::{BroadcastOpts, broadcast},
         chat::LiveModelService,
         provider_setup::LiveProviderSetupService,
+        server::{
+            helpers::{
+                CronDeliveryHistory, StartupMemProbe, approval_manager_from_config,
+                env_flag_enabled, log_startup_config_storage_diagnostics,
+                log_startup_model_inventory, maybe_deliver_cron_output,
+                restore_saved_local_llm_models, validate_behind_proxy_trusted_proxies,
+                validate_proxy_tls_configuration,
+            },
+            init_channels, init_code_index, init_memory,
+            prepared::{CoreStartupProfile, PreparedGatewayCore},
+            workspace::{
+                seed_default_workspace_markdown_files, sync_persona_into_preset,
+                warn_on_workspace_prompt_file_truncation,
+            },
+        },
         services::GatewayServices,
         session::LiveSessionService,
         state::GatewayState,
@@ -131,9 +132,11 @@ pub async fn prepare_gateway_core_with_profile(
         "loaded offered channels from config"
     );
     let config_env_overrides = config.env.clone();
-    let instance_slug_value = super::helpers::instance_slug(&config);
-    let browser_container_prefix = super::helpers::browser_container_prefix(&instance_slug_value);
-    let sandbox_container_prefix = super::helpers::sandbox_container_prefix(&instance_slug_value);
+    let instance_slug_value = crate::server::helpers::instance_slug(&config);
+    let browser_container_prefix =
+        crate::server::helpers::browser_container_prefix(&instance_slug_value);
+    let sandbox_container_prefix =
+        crate::server::helpers::sandbox_container_prefix(&instance_slug_value);
     let mut startup_mem_probe = StartupMemProbe::new();
     startup_mem_probe.checkpoint("prepare_gateway.start");
 
@@ -1192,7 +1195,15 @@ pub async fn prepare_gateway_core_with_profile(
                 .await;
             }
 
-            match moltis_browser::container::ensure_image(&sandbox_image) {
+            // A synchronous Docker pull can starve the only runtime worker on a 1-vCPU host.
+            let image = sandbox_image.clone();
+            let pull = tokio::task::spawn_blocking(move || {
+                moltis_browser::container::ensure_image(&image)
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result.map_err(anyhow::Error::from));
+            match pull {
                 Ok(()) => {
                     info!(image = %sandbox_image, "browser container image ready");
                     if let Some(state) = deferred_for_browser.get() {
@@ -1290,9 +1301,9 @@ pub async fn prepare_gateway_core_with_profile(
     // ── Hook discovery & registration ─────────────────────────────────────
     seed_default_workspace_markdown_files();
     warn_on_workspace_prompt_file_truncation();
-    super::hooks::seed_example_skill();
-    super::hooks::seed_example_hook();
-    super::hooks::seed_dcg_guard_hook().await;
+    crate::server::hooks::seed_example_skill();
+    crate::server::hooks::seed_example_hook();
+    crate::server::hooks::seed_dcg_guard_hook().await;
     let persisted_disabled = crate::methods::load_disabled_hooks();
     let (hook_registry, discovered_hooks_info) =
         crate::server::discover_and_build_hooks(&persisted_disabled, Some(&session_store)).await;

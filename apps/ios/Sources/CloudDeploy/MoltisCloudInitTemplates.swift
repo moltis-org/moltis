@@ -235,13 +235,15 @@ extension MoltisCloudInit {
     docker compose --env-file compose.env pull moltis
     docker compose --env-file compose.env up -d moltis
 
-    for _ in $(seq 1 90); do
-      if curl -fsS --max-time 2 http://127.0.0.1:13131/health >/dev/null 2>&1; then
-        break
+    write_status moltis running "Waiting for the gateway to start. First launch can take several minutes."
+    deadline=$((SECONDS + 300))
+    until curl -fsS --max-time 2 http://127.0.0.1:13131/health >/dev/null 2>&1; do
+      if (( SECONDS >= deadline )); then
+        write_status moltis failed "" "Gateway did not start within 5 minutes. Check the Moltis container logs."
+        exit 1
       fi
-      sleep 1
+      sleep 2
     done
-    curl -fsS --max-time 5 http://127.0.0.1:13131/health >/dev/null
     write_status moltis done "Moltis gateway online; provisioning iOS key..."
 
     STEP_ID="pair"
