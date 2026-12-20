@@ -18,12 +18,14 @@ extension GatewayCategoryView {
                             .foregroundStyle(.tertiary)
                     }
                     HStack(spacing: MoltisTokens.Space.lg) {
-                        Label("\(summary.runningMcpCount) MCP online", systemImage: "circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Label("\(assistantStore.skills.count) skills", systemImage: "circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        legendItem(
+                            color: GatewaySettingsCategory.tools.tint,
+                            text: "\(summary.runningMcpCount) MCP online"
+                        )
+                        legendItem(
+                            color: GatewaySettingsCategory.assistant.tint,
+                            text: "\(assistantStore.skills.count) skills"
+                        )
                     }
                 }
                 .padding(.vertical, MoltisTokens.Space.xs)
@@ -87,6 +89,18 @@ extension GatewayCategoryView {
             Text("Permissions")
         } footer: {
             Text("Sandbox settings are shared with Security & Access.")
+        }
+    }
+
+    private func legendItem(color: Color, text: String) -> some View {
+        HStack(spacing: MoltisTokens.Space.xs) {
+            Circle()
+                .fill(color)
+                .frame(width: 7, height: 7)
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 }

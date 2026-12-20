@@ -65,6 +65,7 @@ struct SettingsActionRow: View {
             }
             .contentShape(Rectangle())
         }
+        .tint(.primary)
     }
 }
 
