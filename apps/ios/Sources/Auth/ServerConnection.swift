@@ -1,6 +1,6 @@
 import Foundation
 
-struct ServerConnection: Identifiable, Codable, Equatable {
+struct ServerConnection: Identifiable, Codable, Hashable {
     var id: UUID
     var name: String
     var url: URL
