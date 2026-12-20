@@ -8,7 +8,7 @@ actor RelayChatEvents {
     func record(_ event: ChatEventPayload) {
         guard let id = event.runId, let text = event.text, !text.isEmpty else { return }
         if event.state == .delta { deltas.insert(id) }
-        if event.state == .final_ { finals.insert(id) }
+        if event.state == .final { finals.insert(id) }
     }
 
     func finished(_ id: String) -> Bool {
