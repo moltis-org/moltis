@@ -212,32 +212,39 @@ extension PostDeployOnboardingModel {
 
     @discardableResult
     func presentWebSession(url: URL, ephemeral: Bool) async -> URL? {
-        await withCheckedContinuation { continuation in
+        guard !Task.isCancelled, webAuthSession == nil else { return nil }
+        return await withCheckedContinuation { continuation in
+            webAuthContinuation = continuation
             let anchor = OnboardingWebAuthAnchor()
             self.webAuthAnchor = anchor
             let session = ASWebAuthenticationSession(
                 url: url,
                 callback: .customScheme(DigitalOceanOAuth.mobileCallbackScheme)
-            ) { [weak self] callback, error in
+            ) { [weak self, weak anchor] callback, error in
                 Task { @MainActor in
-                    self?.webAuthSession = nil
-                    self?.webAuthAnchor = nil
+                    guard let self, let anchor, self.webAuthAnchor === anchor else { return }
                     if let error, (error as? ASWebAuthenticationSessionError)?.code != .canceledLogin {
-                        self?.errorMessage = error.localizedDescription
+                        self.errorMessage = error.localizedDescription
                     }
-                    continuation.resume(returning: callback)
+                    self.finishWebSession(callback: callback)
                 }
             }
             session.presentationContextProvider = anchor
             session.prefersEphemeralWebBrowserSession = ephemeral
             self.webAuthSession = session
             if !session.start() {
-                self.webAuthSession = nil
-                self.webAuthAnchor = nil
                 errorMessage = "Could not open the authentication sheet."
-                continuation.resume(returning: nil)
+                finishWebSession(callback: nil)
             }
         }
+    }
+
+    func finishWebSession(callback: URL?) {
+        webAuthSession = nil
+        webAuthAnchor = nil
+        let continuation = webAuthContinuation
+        webAuthContinuation = nil
+        continuation?.resume(returning: callback)
     }
 }
 

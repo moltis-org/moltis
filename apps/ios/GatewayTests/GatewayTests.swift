@@ -3,6 +3,61 @@ import XCTest
 
 @MainActor
 final class GatewayTests: XCTestCase {
+    func testIdentitySaveAfterTimeout() async throws {
+        #if !targetEnvironment(simulator)
+        throw URLError(.unsupportedURL)
+        #endif
+        let environment = ProcessInfo.processInfo.environment
+        let port = try XCTUnwrap(environment["MOLTIS_TEST_PORT"].flatMap(UInt16.init))
+        let control = try XCTUnwrap(environment["MOLTIS_RESTART_PORT"].flatMap(UInt16.init))
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)"))
+        let server = ServerConnection(name: "Onboarding", url: url)
+        let token = try XCTUnwrap(environment["MOLTIS_TEST_TOKEN"])
+        XCTAssertTrue(server.saveApiKey(token))
+        defer { server.deleteApiKey() }
+
+        func setPaused(_ paused: Bool) async throws {
+            let action = paused ? "pause" : "resume"
+            let endpoint = try XCTUnwrap(URL(string: "http://127.0.0.1:\(control)/\(action)"))
+            var request = URLRequest(url: endpoint, timeoutInterval: 5)
+            request.httpMethod = "POST"
+            let (_, response) = try await URLSession.shared.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 204)
+        }
+
+        let manager = AuthManager()
+        let model = PostDeployOnboardingModel(server: server, initialStep: .identity)
+        defer { model.cleanup() }
+        model.userName = "Alex"
+        model.assistantName = "Finch"
+        model.userTimezone = "America/Los_Angeles"
+        let entries = model.identityPayload()
+        try await setPaused(true)
+        let start = ContinuousClock.now
+        await model.saveIdentityAndContinue(authManager: manager)
+        let duration = start.duration(to: .now)
+        try await setPaused(false)
+        XCTAssertLessThan(duration, .seconds(25))
+        XCTAssertTrue(try XCTUnwrap(model.errorMessage).contains("Save & Continue"))
+        XCTAssertFalse(model.identitySaved)
+        XCTAssertFalse(model.isBusy)
+        XCTAssertEqual(model.step, .identity)
+        XCTAssertEqual(entries, model.identityPayload())
+
+        await model.saveIdentityAndContinue(authManager: manager)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertTrue(model.identitySaved)
+        XCTAssertFalse(model.isBusy)
+        XCTAssertEqual(model.step, .models)
+
+        try await model.ensureWSConnected()
+        let reply = try await model.wsClient.send(method: "agent.identity.get")
+        let saved = try XCTUnwrap(reply.payload?.value as? [String: Any])
+        for field in ["name", "emoji", "user_name", "user_timezone"] {
+            XCTAssertEqual(saved[field] as? String, entries[field], field)
+        }
+    }
+
     func testSavedHostRestoresSessionOverNewSocket() async throws {
         #if !targetEnvironment(simulator)
         throw URLError(.unsupportedURL)

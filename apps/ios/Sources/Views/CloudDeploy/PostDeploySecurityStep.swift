@@ -137,7 +137,7 @@ struct PostDeploySecurityStep: View {
             Button {
                 let password = model.bootstrapPassword ?? passkeyPassword
                 passkeyPassword = ""
-                Task { await model.addPasskey(password: password) }
+                model.addPasskey(password: password)
             } label: {
                 Label("Add Passkey", systemImage: "person.badge.key.fill")
                     .frame(maxWidth: .infinity)
