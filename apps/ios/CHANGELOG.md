@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- 6-step native iOS post-deploy onboarding wizard with a compact circular progress ring (`1/6`–`6/6`) header: Security & Passkey (clearly highlighting the generated random server password + Face ID passkey via Safari and optional password update), Identity & iPhone-detected Timezone, Language Models (proper vector brand icons, Memberships including GitHub Copilot / Copilot Enterprise / OpenAI Codex / Kimi Code, expandable More Providers covering all 14+ cloud providers + Custom URL, and ACP coding agents), Voice (TTS & STT with all Moltis cloud and self-hosted providers), Channels (all 8 channels with authentic icons and inline bot-token setup guides), and Ready summary with Morning Brief routine.
 - Searchable 6-category Gateway Settings (`Assistant & Models`, `Channels & Voice`, `Tools & Integrations`, `Automation`, `Security & Access`, `System & Data`) with pinned shortcuts, interactive controls in both connected and Demo Mode, and a dedicated offline-safe `App Preferences` screen under `This iPhone`.
 - Redesigned iOS 26 navigation shell with `Home`, `Spaces`, `Routines`, and detached `Search` tabs, floating Liquid Glass `AskAccessoryBar`, half-height `AccountSheet` with Quick Tiles and usage summary, iPad `NavigationSplitView`, and Face ID / Touch ID App Lock.
 - Attention-first `Home` inbox with Morning Brief recap banner, inline command approval and channel OTP resolution, unread `StatusRail`, and animated `WorkingOrbit`.

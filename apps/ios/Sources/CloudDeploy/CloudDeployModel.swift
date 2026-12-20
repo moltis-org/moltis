@@ -30,6 +30,8 @@ final class CloudDeployModel: ObservableObject {
     @Published var completedServer: ServerConnection?
     @Published var completedServerName: String?
     @Published var completedServerURL: String?
+    /// Ephemeral random admin password returned once during bootstrap (memory-only, never persisted).
+    @Published var completedBootstrapPassword: String?
     @Published var accountErrorMessage: String?
     @Published var deployErrorMessage: String?
     @Published var destroyingIDs: Set<Int> = []
@@ -216,6 +218,7 @@ final class CloudDeployModel: ObservableObject {
         completedServer = nil
         completedServerName = nil
         completedServerURL = nil
+        completedBootstrapPassword = nil
         accountErrorMessage = nil
         deployErrorMessage = nil
         if case let .oauth(tokens) = oldAuth {
@@ -244,9 +247,14 @@ final class CloudDeployModel: ObservableObject {
         clearDeployUI()
     }
 
+    func clearBootstrapPassword() {
+        completedBootstrapPassword = nil
+    }
+
     func startAnother() {
         completedServer = nil
         completedServerName = nil
         completedServerURL = nil
+        completedBootstrapPassword = nil
     }
 }

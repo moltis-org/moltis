@@ -248,7 +248,11 @@ extension MoltisCloudInit {
     write_status pair running "Provisioning scoped iOS API key..."
     COOKIE_JAR=$(mktemp)
     chmod 600 "$COOKIE_JAR"
-    LOGIN_BODY=$(python3 -c 'import json,sys; print(json.dumps({"password": sys.argv[1]}))' "$MOLTIS_PASSWORD")
+    LOGIN_BODY=$(MOLTIS_PW="$MOLTIS_PASSWORD" python3 - <<'PY'
+    import json, os
+    print(json.dumps({"password": os.environ["MOLTIS_PW"]}))
+    PY
+    )
     curl -fsS -c "$COOKIE_JAR" -H 'Content-Type: application/json' \\
       -d "$LOGIN_BODY" http://127.0.0.1:13131/api/auth/login >/dev/null
 
@@ -273,13 +277,18 @@ extension MoltisCloudInit {
 
     STEP_ID="ready"
     write_status ready running "Publishing encrypted bootstrap credentials..."
-    python3 - "$SERVER_NAME" "$SERVER_URL" "$API_KEY" <<'PY'
+    MOLTIS_PW="$MOLTIS_PASSWORD" MOLTIS_API_KEY="$API_KEY" python3 - "$SERVER_NAME" "$SERVER_URL" <<'PY'
     import json, os, sys
-    name, url, api_key = sys.argv[1:4]
-    payload = {"server_name": name, "server_url": url, "api_key": api_key}
+    name, url = sys.argv[1:3]
+    payload = {
+        "server_name": name,
+        "server_url": url,
+        "api_key": os.environ["MOLTIS_API_KEY"],
+        "admin_password": os.environ["MOLTIS_PW"],
+    }
     tmp = "/opt/moltis/bootstrap/info.json.tmp"
     dst = "/opt/moltis/bootstrap/info.json"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as fh:
         json.dump(payload, fh)
     os.replace(tmp, dst)

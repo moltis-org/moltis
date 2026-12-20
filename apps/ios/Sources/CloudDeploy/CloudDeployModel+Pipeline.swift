@@ -363,6 +363,7 @@ extension CloudDeployModel {
             completedServer = saved
             completedServerName = info.serverName
             completedServerURL = info.serverURL
+            completedBootstrapPassword = info.adminPassword
             serverName = MoltisCloudInit.defaultServerName(region: region)
             liveActivity.endActivity(success: true)
             finishDeploy(for: generation)
