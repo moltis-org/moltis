@@ -120,7 +120,7 @@ private struct CloudDeployForm: View {
 
     var body: some View {
         List {
-            Text("Your private Moltis assistant with Docker sandboxing & HTTPS, ready in ~2 minutes.")
+            Text("Your private Moltis assistant with Docker sandboxing & HTTPS. Setup can take several minutes.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .listRowBackground(Color.clear)

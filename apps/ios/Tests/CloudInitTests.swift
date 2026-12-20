@@ -98,7 +98,9 @@ final class CloudInitTests: XCTestCase {
             compose: try XCTUnwrap(files["/opt/moltis/compose.yml"]),
             caddy: try XCTUnwrap(files["/opt/moltis/Caddyfile"])
         )
-        assertSetupScriptHardening(setup: try XCTUnwrap(files["/opt/moltis/setup.sh"]), secret: secret)
+        let setup = try XCTUnwrap(files["/opt/moltis/setup.sh"])
+        try assertGatewayWaitBeforePairing(setup)
+        assertSetupScriptHardening(setup: setup, secret: secret)
     }
 
     private func assertComposeAndCaddyHardening(compose: String, caddy: String) {
@@ -134,6 +136,18 @@ final class CloudInitTests: XCTestCase {
         ] {
             XCTAssertTrue(caddy.contains(expected), "Caddyfile missing: \(expected)")
         }
+    }
+
+    private func assertGatewayWaitBeforePairing(_ setup: String) throws {
+        // A cold browser image pull on a Starter droplet can exceed 90 seconds.
+        let beforePairing = try XCTUnwrap(setup.range(of: "STEP_ID=\"pair\"")).lowerBound
+        let startup = setup[..<beforePairing]
+        XCTAssertTrue(startup.contains("deadline=$((SECONDS + 300))"))
+        XCTAssertTrue(startup.contains("until curl -fsS --max-time 2 http://127.0.0.1:13131/health"))
+        XCTAssertTrue(startup.contains("if (( SECONDS >= deadline )); then"))
+        XCTAssertTrue(startup.contains("write_status moltis failed"))
+        XCTAssertTrue(startup.contains("exit 1"))
+        XCTAssertEqual(setup.components(separatedBy: "http://127.0.0.1:13131/health").count, 2)
     }
 
     private func assertSetupScriptHardening(setup: String, secret: String) {
