@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Harden DigitalOcean cloud-init deployments: persistently block the cloud metadata endpoint (`169.254.169.254`) and unsolicited external ingress to Docker-published ports via `DOCKER-USER`, configure `host.docker.internal` for sibling headless browser containers, pass `MOLTIS_EXTERNAL_URL` for public HTTPS passkey origins, provision a 2 GB swapfile, and eliminate a brief `"Server Not Ready"` flash when dismissing post-deploy assistant onboarding.
+
 - Hide the idle `"Looking for Moltis nearby…"` scanning pill on the Connect screen while Bonjour runs in the background; only show the pill when a local gateway is discovered or Local Network access is off.
 
 - Keep prompt text and tool arguments off the Lock Screen and Dynamic Island. Reject ambiguous relay addresses and malformed invitation expiry times.
