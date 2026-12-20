@@ -269,11 +269,28 @@ pub async fn command_write_file<S: Sandbox + ?Sized>(
          parent=$(dirname \"$path\"); \
          if [ ! -d \"$parent\" ]; then exit {EXIT_PARENT_MISSING}; fi; \
          if [ -L \"$path\" ]; then exit {EXIT_SYMLINK}; fi; \
+         mode=\"\"; \
+         if [ -f \"$path\" ] && [ ! -L \"$path\" ]; then \
+           mode=$(stat -c '%a' \"$path\" 2>/dev/null || stat -f '%Lp' \"$path\" 2>/dev/null || true); \
+           case \"$mode\" in \
+             [0-7][0-7][0-7][0-7]) mode=\"${{mode#?}}\" ;; \
+           esac; \
+           case \"$mode\" in \
+             [0-7]|[0-7][0-7]|[0-7][0-7][0-7]) ;; \
+             *) mode=\"\" ;; \
+           esac; \
+         fi; \
          tmp=\"$path.moltis.$$\"; \
+         if [ -n \"$mode\" ]; then \
+           if ! (umask 077 && : > \"$tmp\"); then rm -f \"$tmp\"; exit 1; fi; \
+         fi; \
          if ! printf '%s' '{encoded}' | base64 -d > \"$tmp\"; then rm -f \"$tmp\"; exit 1; fi; \
+         if [ -n \"$mode\" ]; then \
+           if ! chmod \"$mode\" \"$tmp\"; then rm -f \"$tmp\"; exit 1; fi; \
+         fi; \
          sync \"$tmp\" 2>/dev/null || sync; \
          if [ -L \"$path\" ]; then rm -f \"$tmp\"; exit {EXIT_SYMLINK}; fi; \
-         mv \"$tmp\" \"$path\""
+         mv -f \"$tmp\" \"$path\""
     );
 
     let result = backend.exec(id, &script, &default_opts()).await?;
@@ -544,6 +561,11 @@ enum OciPathKind {
     Other,
 }
 
+enum OciWriteTarget {
+    Ready { mode: u32 },
+    Blocked(Value),
+}
+
 fn classify_container_copy_error(stderr: &str) -> Option<ContainerCopyErrorKind> {
     let lower = stderr.to_ascii_lowercase();
     if lower.contains("permission denied") {
@@ -639,7 +661,7 @@ async fn oci_probe_write_target(
     cli: &str,
     container_name: &str,
     file_path: &str,
-) -> Result<Option<Value>> {
+) -> Result<OciWriteTarget> {
     let path = Path::new(file_path);
     let parent = path.parent().ok_or_else(|| {
         Error::message(format!(
@@ -657,7 +679,8 @@ async fn oci_probe_write_target(
            if [ -L \"$path\" ]; then echo symlink; exit {EXIT_SYMLINK}; fi; \
            if [ ! -w \"$path\" ]; then exit {EXIT_PERMISSION_DENIED}; fi; \
            if [ ! -f \"$path\" ]; then echo other; exit {EXIT_NOT_REGULAR_FILE}; fi; \
-           echo existing-file; \
+           mode=$(stat -c '%a' \"$path\" 2>/dev/null || stat -f '%Lp' \"$path\" 2>/dev/null || true); \
+           if [ -n \"$mode\" ]; then printf 'existing-file\\t%s\\n' \"$mode\"; else echo existing-file; fi; \
            exit 0; \
          fi; \
          if [ ! -w \"$parent\" ]; then exit {EXIT_PERMISSION_DENIED}; fi; \
@@ -668,11 +691,28 @@ async fn oci_probe_write_target(
     match exit_code {
         0 => {
             let marker = stdout.trim();
-            match marker {
-                "existing-file" | "missing-file" => Ok(None),
-                other => Err(Error::message(format!(
-                    "unexpected OCI write probe marker for '{file_path}': {other}"
-                ))),
+            if let Some(raw_mode) = marker.strip_prefix("existing-file\t") {
+                let raw_mode = raw_mode.trim();
+                let is_octal =
+                    !raw_mode.is_empty() && raw_mode.bytes().all(|b| matches!(b, b'0'..=b'7'));
+                let mode = if is_octal {
+                    u32::from_str_radix(raw_mode, 8).ok()
+                } else {
+                    None
+                }
+                .ok_or_else(|| {
+                    Error::message(format!(
+                        "unexpected OCI write probe mode for '{file_path}': {raw_mode}"
+                    ))
+                })?;
+                Ok(OciWriteTarget::Ready { mode: mode & 0o777 })
+            } else {
+                match marker {
+                    "existing-file" | "missing-file" => Ok(OciWriteTarget::Ready { mode: 0o644 }),
+                    other => Err(Error::message(format!(
+                        "unexpected OCI write probe marker for '{file_path}': {other}"
+                    ))),
+                }
             }
         },
         EXIT_PARENT_MISSING => {
@@ -686,12 +726,15 @@ async fn oci_probe_write_target(
                 )))
             }
         },
-        EXIT_SYMLINK => Ok(Some(path_denied_payload(
+        EXIT_SYMLINK => Ok(OciWriteTarget::Blocked(path_denied_payload(
             file_path,
             "OCI Write rejects symlinks",
         ))),
-        EXIT_PERMISSION_DENIED => Ok(Some(permission_denied_payload(file_path, stderr.trim()))),
-        EXIT_NOT_REGULAR_FILE => Ok(Some(not_regular_file_payload(
+        EXIT_PERMISSION_DENIED => Ok(OciWriteTarget::Blocked(permission_denied_payload(
+            file_path,
+            stderr.trim(),
+        ))),
+        EXIT_NOT_REGULAR_FILE => Ok(OciWriteTarget::Blocked(not_regular_file_payload(
             file_path,
             "OCI Write requires a regular file target",
         ))),
@@ -755,7 +798,12 @@ fn extract_single_file_from_tar(
     extract_single_file_from_tar_reader(io::Cursor::new(tar_bytes), file_path, max_bytes)
 }
 
+#[cfg(test)]
 fn build_single_file_tar(file_path: &str, content: &[u8]) -> Result<Vec<u8>> {
+    build_single_file_tar_with_mode(file_path, content, 0o644)
+}
+
+fn build_single_file_tar_with_mode(file_path: &str, content: &[u8], mode: u32) -> Result<Vec<u8>> {
     let entry_name: OsString = Path::new(file_path)
         .file_name()
         .ok_or_else(|| Error::message(format!("'{file_path}' has no file name")))?
@@ -764,7 +812,7 @@ fn build_single_file_tar(file_path: &str, content: &[u8]) -> Result<Vec<u8>> {
     let mut builder = Builder::new(Vec::new());
     let mut header = Header::new_ustar();
     header.set_entry_type(EntryType::Regular);
-    header.set_mode(0o644);
+    header.set_mode(mode & 0o777);
     header.set_size(content.len() as u64);
     header.set_cksum();
     builder
@@ -866,14 +914,19 @@ pub async fn native_host_write_file(file_path: &str, content: &[u8]) -> Result<O
     let path_for_blocking = path.clone();
     let parent_for_blocking = parent.to_path_buf();
     let outcome = tokio::task::spawn_blocking(move || -> Result<NativeHostWriteOutcome> {
-        let mut tmp = tempfile::NamedTempFile::new_in(&parent_for_blocking).map_err(|error| {
-            Error::message(format!(
-                "failed to create temp file in '{}': {error}",
-                parent_for_blocking.display()
-            ))
-        })?;
+        let existing_perms = crate::file_io::existing_file_permissions(&path_for_blocking)?;
+        let mut tmp =
+            crate::file_io::create_atomic_temp_file(&parent_for_blocking, existing_perms.as_ref())?;
         tmp.write_all(&bytes)
             .map_err(|error| Error::message(format!("failed to write temp file: {error}")))?;
+        if let Some(perms) = existing_perms {
+            tmp.as_file().set_permissions(perms).map_err(|error| {
+                Error::message(format!(
+                    "failed to preserve permissions for '{}': {error}",
+                    path_for_blocking.display()
+                ))
+            })?;
+        }
         tmp.as_file()
             .sync_all()
             .map_err(|error| Error::message(format!("failed to fsync temp file: {error}")))?;
@@ -1157,14 +1210,15 @@ pub async fn oci_container_write_file(
     file_path: &str,
     content: &[u8],
 ) -> Result<Option<Value>> {
-    if let Some(payload) = oci_probe_write_target(cli, container_name, file_path).await? {
-        return Ok(Some(payload));
-    }
+    let mode = match oci_probe_write_target(cli, container_name, file_path).await? {
+        OciWriteTarget::Ready { mode } => mode,
+        OciWriteTarget::Blocked(payload) => return Ok(Some(payload)),
+    };
 
     let destination_dir = Path::new(file_path)
         .parent()
         .ok_or_else(|| Error::message(format!("'{file_path}' has no parent directory")))?;
-    let tar_bytes = build_single_file_tar(file_path, content)?;
+    let tar_bytes = build_single_file_tar_with_mode(file_path, content, mode)?;
 
     let mut child = tokio::process::Command::new(cli)
         .args([
@@ -1490,5 +1544,225 @@ mod tests {
             container_copy_failure_detail("explicit failure", Some(1)),
             "explicit failure"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_host_write_file_preserves_existing_permissions_and_new_file_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        for (name, mode) in [
+            ("config.ini", 0o644),
+            ("run.sh", 0o755),
+            ("group.conf", 0o640),
+            ("secret.conf", 0o600),
+            ("readonly.conf", 0o444),
+        ] {
+            let target = dir.path().join(name);
+            std::fs::write(&target, b"old").unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).unwrap();
+
+            let outcome = native_host_write_file(target.to_str().unwrap(), b"new")
+                .await
+                .unwrap();
+            assert!(outcome.is_none());
+            assert_eq!(std::fs::read(&target).unwrap(), b"new");
+            let actual = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                actual, mode,
+                "native_host_write_file changed permissions on {name}: expected {mode:04o}, got {actual:04o}"
+            );
+        }
+
+        let reference = dir.path().join("ref.txt");
+        std::fs::write(&reference, b"ref").unwrap();
+        let expected_mode = std::fs::metadata(&reference).unwrap().permissions().mode() & 0o777;
+
+        let brand_new = dir.path().join("new.txt");
+        let outcome = native_host_write_file(brand_new.to_str().unwrap(), b"hello")
+            .await
+            .unwrap();
+        assert!(outcome.is_none());
+        let actual = std::fs::metadata(&brand_new).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            actual, expected_mode,
+            "native_host_write_file new file should match default umask mode {expected_mode:04o}, got {actual:04o}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn command_write_file_preserves_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct LocalShellSandbox;
+
+        #[async_trait]
+        impl Sandbox for LocalShellSandbox {
+            fn backend_name(&self) -> &'static str {
+                "local-sh"
+            }
+
+            async fn ensure_ready(
+                &self,
+                _id: &SandboxId,
+                _image_override: Option<&str>,
+            ) -> Result<()> {
+                Ok(())
+            }
+
+            async fn exec(
+                &self,
+                _id: &SandboxId,
+                command: &str,
+                _opts: &ExecOpts,
+            ) -> Result<ExecResult> {
+                let output = tokio::process::Command::new("sh")
+                    .args(["-c", command])
+                    .output()
+                    .await?;
+                Ok(ExecResult {
+                    stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                    exit_code: output.status.code().unwrap_or(-1),
+                })
+            }
+
+            async fn cleanup(&self, _id: &SandboxId) -> Result<()> {
+                Ok(())
+            }
+
+            async fn build_image(
+                &self,
+                _base: &str,
+                _packages: &[String],
+            ) -> Result<Option<crate::sandbox::types::BuildImageResult>> {
+                Ok(None)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sandbox = LocalShellSandbox;
+        let id = test_id();
+
+        for (name, mode) in [
+            ("config.ini", 0o644),
+            ("run.sh", 0o755),
+            ("group.conf", 0o640),
+            ("secret.conf", 0o600),
+            ("readonly.conf", 0o444),
+            ("file with spaces.ini", 0o644),
+        ] {
+            let target = dir.path().join(name);
+            std::fs::write(&target, b"old").unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).unwrap();
+
+            let outcome = command_write_file(&sandbox, &id, target.to_str().unwrap(), b"updated")
+                .await
+                .unwrap();
+            assert!(outcome.is_none());
+            assert_eq!(std::fs::read(&target).unwrap(), b"updated");
+            let actual = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                actual, mode,
+                "command_write_file changed permissions on {name}: expected {mode:04o}, got {actual:04o}"
+            );
+        }
+
+        // Brand-new file respects default umask.
+        let reference = dir.path().join("ref.txt");
+        std::fs::write(&reference, b"ref").unwrap();
+        let expected_mode = std::fs::metadata(&reference).unwrap().permissions().mode() & 0o777;
+        let brand_new = dir.path().join("new.txt");
+        let outcome = command_write_file(&sandbox, &id, brand_new.to_str().unwrap(), b"fresh")
+            .await
+            .unwrap();
+        assert!(outcome.is_none());
+        let actual = std::fs::metadata(&brand_new).unwrap().permissions().mode() & 0o777;
+        assert_eq!(actual, expected_mode);
+
+        // Symlink target is still denied and untouched.
+        let real = dir.path().join("real-target.txt");
+        std::fs::write(&real, b"original").unwrap();
+        let link = dir.path().join("link-target.txt");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let denied = command_write_file(&sandbox, &id, link.to_str().unwrap(), b"evil")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(denied["kind"], "path_denied");
+        assert_eq!(std::fs::read(&real).unwrap(), b"original");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oci_container_write_file_preserves_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tar_dump = dir.path().join("captured.tar");
+        let cli_path = dir.path().join("fake-oci-write");
+
+        for (probe_stdout, expected_mode) in [
+            ("existing-file\\t755", 0o755u32),
+            ("existing-file\\t600", 0o600u32),
+            ("existing-file\\t640", 0o640u32),
+            ("existing-file\\t644", 0o644u32),
+            ("existing-file\\t2755", 0o755u32),
+            ("existing-file", 0o644u32),
+            ("missing-file", 0o644u32),
+        ] {
+            std::fs::write(
+                &cli_path,
+                format!(
+                    "#!/bin/sh\n\
+                     if [ \"$1\" = \"exec\" ]; then printf '{probe_stdout}\\n'; exit 0; fi\n\
+                     if [ \"$1\" = \"cp\" ]; then cat > {}; exit 0; fi\n\
+                     exit 2\n",
+                    shell_single_quote(tar_dump.to_str().unwrap())
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&cli_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let outcome = oci_container_write_file(
+                cli_path.to_str().unwrap(),
+                "fake-container",
+                "/tmp/example.sh",
+                b"#!/bin/sh\necho hi\n",
+            )
+            .await
+            .unwrap();
+            assert!(outcome.is_none());
+
+            let tar_bytes = std::fs::read(&tar_dump).unwrap();
+            let mut archive = Archive::new(io::Cursor::new(tar_bytes));
+            let entry = archive.entries().unwrap().next().unwrap().unwrap();
+            let actual_mode = entry.header().mode().unwrap() & 0o777;
+            assert_eq!(
+                actual_mode, expected_mode,
+                "oci_container_write_file tar header mode mismatch for probe '{probe_stdout}': expected {expected_mode:04o}, got {actual_mode:04o}"
+            );
+        }
+
+        // Invalid octal mode marker is rejected cleanly.
+        std::fs::write(
+            &cli_path,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"exec\" ]; then printf 'existing-file\\t+644\\n'; exit 0; fi\n\
+             exit 2\n",
+        )
+        .unwrap();
+        let err = oci_container_write_file(
+            cli_path.to_str().unwrap(),
+            "fake-container",
+            "/tmp/example.sh",
+            b"data",
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("unexpected OCI write probe mode"));
     }
 }

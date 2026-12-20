@@ -953,8 +953,18 @@ impl Sandbox for FirecrackerSandbox {
         let finalize = format!(
             "path={quoted_path}; tmp={quoted_tmp}; \
              if [ -L \"$path\" ]; then rm -f \"$tmp\"; exit {EXIT_SYMLINK}; fi; \
+             if [ -f \"$path\" ]; then \
+               mode=$(stat -c '%a' \"$path\" 2>/dev/null || stat -f '%Lp' \"$path\" 2>/dev/null || true); \
+               case \"$mode\" in \
+                 [0-7][0-7][0-7][0-7]) mode=\"${{mode#?}}\" ;; \
+               esac; \
+               case \"$mode\" in \
+                 [0-7]|[0-7][0-7]|[0-7][0-7][0-7]) \
+                   if ! chmod \"$mode\" \"$tmp\"; then rm -f \"$tmp\"; exit 1; fi ;; \
+               esac; \
+             fi; \
              sync \"$tmp\" 2>/dev/null || sync; \
-             if ! mv \"$tmp\" \"$path\"; then status=$?; rm -f \"$tmp\"; exit \"$status\"; fi"
+             if ! mv -f \"$tmp\" \"$path\"; then status=$?; rm -f \"$tmp\"; exit \"$status\"; fi"
         );
         let result = match Self::ssh_run(&guest_ip, &ssh_key, &finalize, &opts).await {
             Ok(result) => result,

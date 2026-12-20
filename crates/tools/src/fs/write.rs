@@ -7,7 +7,6 @@ use {
     async_trait::async_trait,
     moltis_agents::tool_registry::AgentTool,
     serde_json::{Value, json},
-    std::io::Write as _,
     tracing::instrument,
 };
 
@@ -209,25 +208,12 @@ impl WriteTool {
             let parent_owned = parent.to_path_buf();
 
             // tempfile's persist + sync on a blocking thread so we stay async-safe.
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                let mut tmp = tempfile::NamedTempFile::new_in(&parent_owned).map_err(|e| {
-                    Error::message(format!(
-                        "failed to create temp file in '{}': {e}",
-                        parent_owned.display()
-                    ))
-                })?;
-                tmp.write_all(&bytes)
-                    .map_err(|e| Error::message(format!("failed to write temp file: {e}")))?;
-                tmp.as_file()
-                    .sync_all()
-                    .map_err(|e| Error::message(format!("failed to fsync temp file: {e}")))?;
-                tmp.persist(&canonical_for_blocking).map_err(|e| {
-                    Error::message(format!(
-                        "failed to persist file '{}': {e}",
-                        canonical_for_blocking.display()
-                    ))
-                })?;
-                Ok(())
+            tokio::task::spawn_blocking(move || {
+                crate::file_io::write_atomic_preserving_permissions_blocking(
+                    &canonical_for_blocking,
+                    &parent_owned,
+                    &bytes,
+                )
             })
             .await
             .map_err(|e| Error::message(format!("blocking write task failed: {e}")))??;
@@ -417,5 +403,66 @@ mod tests {
             .unwrap();
         assert_eq!(value["kind"], "path_denied");
         assert!(!target.exists(), "protected hook file must not be created");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_overwrites_existing_file_preserving_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tool = WriteTool::new();
+
+        for (name, mode) in [
+            ("config.ini", 0o644),
+            ("run.sh", 0o755),
+            ("group.conf", 0o640),
+            ("secret.conf", 0o600),
+            ("readonly.conf", 0o444),
+        ] {
+            let target = dir.path().join(name);
+            tokio::fs::write(&target, "old\n").await.unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).unwrap();
+
+            tool.execute(json!({
+                "file_path": target.to_str().unwrap(),
+                "content": "new\n",
+            }))
+            .await
+            .unwrap();
+
+            assert_eq!(tokio::fs::read_to_string(&target).await.unwrap(), "new\n");
+            let actual = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                actual, mode,
+                "WriteTool changed permissions on {name}: expected {mode:04o}, got {actual:04o}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_creates_new_file_with_default_umask_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let reference = dir.path().join("reference.txt");
+        std::fs::write(&reference, "ref").unwrap();
+        let expected_mode = std::fs::metadata(&reference).unwrap().permissions().mode() & 0o777;
+
+        let target = dir.path().join("brand-new.txt");
+        let tool = WriteTool::new();
+        tool.execute(json!({
+            "file_path": target.to_str().unwrap(),
+            "content": "hello\n",
+        }))
+        .await
+        .unwrap();
+
+        let actual = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            actual, expected_mode,
+            "WriteTool new file should match default umask mode {expected_mode:04o}, got {actual:04o}"
+        );
     }
 }

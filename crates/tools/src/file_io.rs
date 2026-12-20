@@ -3,7 +3,10 @@
 //! Used by `send_image` and `send_document` to read files consistently,
 //! with sandbox routing and size validation.
 
-use {std::sync::Arc, tracing::warn};
+use {
+    std::{io::Write as _, path::Path, sync::Arc},
+    tracing::warn,
+};
 
 use crate::{
     Result,
@@ -133,6 +136,113 @@ pub fn shell_single_quote(input: &str) -> String {
     crate::sandbox::file_system::shell_single_quote(input)
 }
 
+/// Normalize permissions captured from an existing regular file before applying
+/// them to a replacement temporary file.
+///
+/// On Unix, this keeps only the standard `rwxrwxrwx` mode bits (`0o777`),
+/// dropping special bits (`setuid`/`setgid`/`sticky`) and file-type bits so
+/// atomic edits match POSIX `write(2)` semantics and do not fail with `EPERM`
+/// on foreign-group setgid files.
+pub(crate) fn preserved_permissions(perms: &std::fs::Permissions) -> std::fs::Permissions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::Permissions::from_mode(perms.mode() & 0o777)
+    }
+    #[cfg(not(unix))]
+    {
+        perms.clone()
+    }
+}
+
+/// Inspect `path` without following symlinks and return the permissions to
+/// restore onto a replacement temporary file.
+///
+/// Returns `Ok(None)` when `path` does not exist yet or is not a regular file.
+pub(crate) fn existing_file_permissions(path: &Path) -> Result<Option<std::fs::Permissions>> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(Error::message(format!(
+                "failed to inspect permissions of '{}': {error}",
+                path.display()
+            )));
+        },
+    };
+
+    if !meta.file_type().is_file() {
+        return Ok(None);
+    }
+
+    Ok(Some(preserved_permissions(&meta.permissions())))
+}
+
+/// Create a sibling temporary file in `parent` for atomic persistence.
+///
+/// - When overwriting an existing file (`existing_perms.is_some()`), the temp
+///   file is created with `0o600` via [`tempfile::NamedTempFile::new_in`] so
+///   restricted files are never briefly exposed before permissions are
+///   restored.
+/// - When creating a brand-new file (`existing_perms.is_none()`), the temp file
+///   is created via `OpenOptions::create_new(true)` so the OS kernel atomically
+///   applies the process `umask` without a process-wide `umask(2)` race.
+pub(crate) fn create_atomic_temp_file(
+    parent: &Path,
+    existing_perms: Option<&std::fs::Permissions>,
+) -> Result<tempfile::NamedTempFile> {
+    if existing_perms.is_some() {
+        tempfile::NamedTempFile::new_in(parent).map_err(|e| {
+            Error::message(format!(
+                "failed to create temp file in '{}': {e}",
+                parent.display()
+            ))
+        })
+    } else {
+        tempfile::Builder::new()
+            .make_in(parent, |tmp_path| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(tmp_path)
+            })
+            .map_err(|e| {
+                Error::message(format!(
+                    "failed to create temp file in '{}': {e}",
+                    parent.display()
+                ))
+            })
+    }
+}
+
+/// Write `bytes` to `path` atomically via a sibling temp file + rename,
+/// preserving existing regular-file permissions before `persist` and respecting
+/// default `umask` permissions when creating a brand-new file.
+pub(crate) fn write_atomic_preserving_permissions_blocking(
+    path: &Path,
+    parent: &Path,
+    bytes: &[u8],
+) -> Result<()> {
+    let existing_perms = existing_file_permissions(path)?;
+    let mut tmp = create_atomic_temp_file(parent, existing_perms.as_ref())?;
+    tmp.write_all(bytes)
+        .map_err(|e| Error::message(format!("failed to write temp file: {e}")))?;
+    if let Some(perms) = existing_perms {
+        tmp.as_file().set_permissions(perms).map_err(|e| {
+            Error::message(format!(
+                "failed to preserve permissions for '{}': {e}",
+                path.display()
+            ))
+        })?;
+    }
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| Error::message(format!("failed to fsync temp file: {e}")))?;
+    tmp.persist(path)
+        .map_err(|e| Error::message(format!("failed to persist '{}': {e}", path.display())))?;
+    Ok(())
+}
+
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 #[cfg(test)]
 mod tests {
@@ -188,5 +298,48 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("not a regular file"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserved_permissions_masks_special_bits() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for (raw, expected) in [
+            (0o644, 0o644),
+            (0o755, 0o755),
+            (0o640, 0o640),
+            (0o600, 0o600),
+            (0o4755, 0o755),
+            (0o2755, 0o755),
+            (0o1644, 0o644),
+            (0o100644, 0o644),
+        ] {
+            let perms = std::fs::Permissions::from_mode(raw);
+            let normalized = preserved_permissions(&perms);
+            assert_eq!(normalized.mode(), expected, "raw mode {raw:06o}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_file_permissions_ignores_missing_dirs_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.txt");
+        assert!(existing_file_permissions(&missing).unwrap().is_none());
+        assert!(existing_file_permissions(dir.path()).unwrap().is_none());
+
+        let real = dir.path().join("real.sh");
+        std::fs::write(&real, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let link = dir.path().join("link.sh");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(existing_file_permissions(&link).unwrap().is_none());
+
+        let perms = existing_file_permissions(&real).unwrap().unwrap();
+        assert_eq!(perms.mode(), 0o755);
     }
 }

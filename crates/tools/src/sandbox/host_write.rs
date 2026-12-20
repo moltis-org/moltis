@@ -99,7 +99,9 @@ fn write_within_root_blocking(
     use {
         rustix::{
             fd::OwnedFd,
-            fs::{AtFlags, CWD, FileType, Mode, OFlags, openat, renameat, statat, unlinkat},
+            fs::{
+                AtFlags, CWD, FileType, Mode, OFlags, fchmod, openat, renameat, statat, unlinkat,
+            },
             io::Errno,
         },
         std::io::Write as _,
@@ -192,17 +194,42 @@ fn write_within_root_blocking(
         }
     }
 
-    // Reject if the target path already exists as a symbolic link.
-    if let Ok(st) = statat(
+    let permission_mask = Mode::RWXU | Mode::RWXG | Mode::RWXO;
+
+    // Reject if the target path already exists as a symbolic link, and capture
+    // existing regular-file permissions so the replacement preserves them.
+    let existing_mode = match statat(
         &current_fd,
         file_name.as_os_str(),
         AtFlags::SYMLINK_NOFOLLOW,
-    ) && FileType::from_raw_mode(st.st_mode) == FileType::Symlink
-    {
-        return Ok(RootedWriteOutcome::SymlinkDenied);
-    }
+    ) {
+        Ok(st) => {
+            let file_type = FileType::from_raw_mode(st.st_mode);
+            if file_type == FileType::Symlink {
+                return Ok(RootedWriteOutcome::SymlinkDenied);
+            }
+            if file_type == FileType::RegularFile {
+                Some(Mode::from_raw_mode(st.st_mode) & permission_mask)
+            } else {
+                None
+            }
+        },
+        Err(Errno::NOENT) => None,
+        Err(other) => {
+            return Err(Error::message(format!(
+                "failed to inspect target '{display_path}': {other}"
+            )));
+        },
+    };
 
     // Create a unique temp file directly inside the pinned parent directory fd.
+    // Overwrites start at 0o600 so restricted files are never briefly exposed;
+    // brand-new files pass 0o666 so the kernel atomically applies the umask.
+    let create_mode = if existing_mode.is_some() {
+        Mode::from_raw_mode(0o600)
+    } else {
+        Mode::from_raw_mode(0o666)
+    };
     let (tmp_name, tmp_fd) = {
         let mut created = None;
         for _ in 0..8 {
@@ -211,7 +238,7 @@ fn write_within_root_blocking(
                 &current_fd,
                 &candidate,
                 OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::from_raw_mode(0o600),
+                create_mode,
             ) {
                 Ok(fd) => {
                     created = Some((candidate, fd));
@@ -241,21 +268,44 @@ fn write_within_root_blocking(
     let mut file = std::fs::File::from(tmp_fd);
     file.write_all(bytes)
         .map_err(|error| Error::message(format!("failed to write temp file: {error}")))?;
-    file.sync_all()
-        .map_err(|error| Error::message(format!("failed to fsync temp file: {error}")))?;
-    drop(file);
 
-    // Re-check destination right before atomic renameat. Even if swapped
-    // concurrently, POSIX `renameat` replaces the directory entry inside the
-    // pinned `current_fd` without following symlinks at the destination.
-    if let Ok(st) = statat(
+    // Re-check destination right before applying permissions and atomic
+    // renameat. Even if swapped concurrently, POSIX `renameat` replaces the
+    // directory entry inside the pinned `current_fd` without following symlinks
+    // at the destination.
+    let target_mode = match statat(
         &current_fd,
         file_name.as_os_str(),
         AtFlags::SYMLINK_NOFOLLOW,
-    ) && FileType::from_raw_mode(st.st_mode) == FileType::Symlink
-    {
-        return Ok(RootedWriteOutcome::SymlinkDenied);
+    ) {
+        Ok(st) => {
+            let file_type = FileType::from_raw_mode(st.st_mode);
+            if file_type == FileType::Symlink {
+                return Ok(RootedWriteOutcome::SymlinkDenied);
+            }
+            if file_type == FileType::RegularFile {
+                Some(Mode::from_raw_mode(st.st_mode) & permission_mask)
+            } else {
+                existing_mode
+            }
+        },
+        Err(Errno::NOENT) => existing_mode,
+        Err(other) => {
+            return Err(Error::message(format!(
+                "failed to inspect target '{display_path}': {other}"
+            )));
+        },
+    };
+    if let Some(mode) = target_mode {
+        fchmod(&file, mode).map_err(|error| {
+            Error::message(format!(
+                "failed to preserve permissions for '{display_path}': {error}"
+            ))
+        })?;
     }
+    file.sync_all()
+        .map_err(|error| Error::message(format!("failed to fsync temp file: {error}")))?;
+    drop(file);
 
     renameat(&current_fd, &guard.name, &current_fd, file_name.as_os_str()).map_err(|error| {
         Error::message(format!("failed to persist file '{display_path}': {error}"))
@@ -293,14 +343,18 @@ fn write_within_root_blocking(
         return Ok(RootedWriteOutcome::ProtectedDenied(reason));
     }
 
-    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|error| {
-        Error::message(format!(
-            "failed to create temp file in '{}': {error}",
-            parent.display()
-        ))
-    })?;
+    let existing_perms = crate::file_io::existing_file_permissions(&target)?;
+    let mut tmp = crate::file_io::create_atomic_temp_file(parent, existing_perms.as_ref())?;
     tmp.write_all(bytes)
         .map_err(|error| Error::message(format!("failed to write temp file: {error}")))?;
+    if let Some(perms) = existing_perms {
+        tmp.as_file().set_permissions(perms).map_err(|error| {
+            Error::message(format!(
+                "failed to preserve permissions for '{}': {error}",
+                target.display()
+            ))
+        })?;
+    }
     tmp.as_file()
         .sync_all()
         .map_err(|error| Error::message(format!("failed to fsync temp file: {error}")))?;
@@ -325,4 +379,86 @@ fn write_within_root_blocking(
         ))
     })?;
     Ok(RootedWriteOutcome::Written)
+}
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[cfg(all(test, unix))]
+mod tests {
+    use {super::*, std::os::unix::fs::PermissionsExt as _};
+
+    #[tokio::test]
+    async fn native_host_write_file_within_root_preserves_existing_permissions_and_new_file_umask()
+    {
+        let dir = tempfile::tempdir().unwrap();
+
+        for (name, mode) in [
+            ("config.ini", 0o644),
+            ("run.sh", 0o755),
+            ("group.conf", 0o640),
+            ("secret.conf", 0o600),
+            ("readonly.conf", 0o444),
+        ] {
+            let target = dir.path().join(name);
+            std::fs::write(&target, b"old").unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).unwrap();
+
+            let outcome = native_host_write_file_within_root(
+                dir.path(),
+                Path::new(name),
+                target.to_str().unwrap(),
+                b"new",
+            )
+            .await
+            .unwrap();
+            assert!(outcome.is_none());
+            assert_eq!(std::fs::read(&target).unwrap(), b"new");
+            let actual = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                actual, mode,
+                "native_host_write_file_within_root changed permissions on {name}: expected {mode:04o}, got {actual:04o}"
+            );
+        }
+
+        let reference = dir.path().join("ref.txt");
+        std::fs::write(&reference, b"ref").unwrap();
+        let expected_mode = std::fs::metadata(&reference).unwrap().permissions().mode() & 0o777;
+
+        let outcome = native_host_write_file_within_root(
+            dir.path(),
+            Path::new("brand-new.txt"),
+            "/guest/brand-new.txt",
+            b"hello",
+        )
+        .await
+        .unwrap();
+        assert!(outcome.is_none());
+        let actual = std::fs::metadata(dir.path().join("brand-new.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            actual, expected_mode,
+            "native_host_write_file_within_root new file should match default umask mode {expected_mode:04o}, got {actual:04o}"
+        );
+
+        // Symlink inside the mount root is still denied and target untouched.
+        let real = dir.path().join("real.txt");
+        std::fs::write(&real, b"keep").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let denied = native_host_write_file_within_root(
+            dir.path(),
+            Path::new("link.txt"),
+            "/guest/link.txt",
+            b"overwrite",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(denied["kind"], "path_denied");
+        assert_eq!(std::fs::read(&real).unwrap(), b"keep");
+    }
 }
