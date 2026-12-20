@@ -142,11 +142,17 @@ final class CloudInitTests: XCTestCase {
         // A cold browser image pull on a Starter droplet can exceed 90 seconds.
         let beforePairing = try XCTUnwrap(setup.range(of: "STEP_ID=\"pair\"")).lowerBound
         let startup = setup[..<beforePairing]
-        XCTAssertTrue(startup.contains("deadline=$((SECONDS + 300))"))
+        XCTAssertTrue(startup.contains("report_at=$((SECONDS + 300))"))
+        XCTAssertTrue(startup.contains("give_up_at=$((SECONDS + 3600))"))
         XCTAssertTrue(startup.contains("until curl -fsS --max-time 2 http://127.0.0.1:13131/health"))
-        XCTAssertTrue(startup.contains("if (( SECONDS >= deadline )); then"))
+        XCTAssertTrue(startup.contains("if (( SECONDS >= give_up_at )); then"))
+        XCTAssertTrue(startup.contains("if (( reported == 0 && SECONDS >= report_at )); then"))
         XCTAssertTrue(startup.contains("write_status moltis failed"))
         XCTAssertTrue(startup.contains("exit 1"))
+        // A late start must clear the reported failure so Resume Pairing can succeed.
+        let clearError = try XCTUnwrap(startup.range(of: "rm -f /opt/moltis/bootstrap/steps/_error"))
+        let gatewayDone = try XCTUnwrap(startup.range(of: "write_status moltis done"))
+        XCTAssertLessThan(clearError.lowerBound, gatewayDone.lowerBound)
         XCTAssertEqual(setup.components(separatedBy: "http://127.0.0.1:13131/health").count, 2)
     }
 

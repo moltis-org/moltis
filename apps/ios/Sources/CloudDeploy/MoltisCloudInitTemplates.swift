@@ -236,14 +236,23 @@ extension MoltisCloudInit {
     docker compose --env-file compose.env up -d moltis
 
     write_status moltis running "Waiting for the gateway to start. First launch can take several minutes."
-    deadline=$((SECONDS + 300))
+    # Report a slow start after 5 minutes, but keep waiting so Resume Pairing can
+    # still collect credentials once the gateway comes up.
+    report_at=$((SECONDS + 300))
+    give_up_at=$((SECONDS + 3600))
+    reported=0
     until curl -fsS --max-time 2 http://127.0.0.1:13131/health >/dev/null 2>&1; do
-      if (( SECONDS >= deadline )); then
-        write_status moltis failed "" "Gateway did not start within 5 minutes. Check the Moltis container logs."
+      if (( SECONDS >= give_up_at )); then
+        write_status moltis failed "" "Gateway did not start within an hour. Check the Moltis container logs."
         exit 1
+      fi
+      if (( reported == 0 && SECONDS >= report_at )); then
+        write_status moltis failed "" "Gateway is still starting after 5 minutes. Try Resume Pairing in a few minutes."
+        reported=1
       fi
       sleep 2
     done
+    rm -f /opt/moltis/bootstrap/steps/_error
     write_status moltis done "Moltis gateway online; provisioning iOS key..."
 
     STEP_ID="pair"
