@@ -4,6 +4,7 @@ included:
 
 excluded:
   - Moltis.xcodeproj
+  - Sources/GraphQL/Generated
 
 line_length:
   warning: 120
