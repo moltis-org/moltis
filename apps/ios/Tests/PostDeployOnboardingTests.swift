@@ -1,7 +1,136 @@
 @testable import Moltis
+import SwiftUI
 import XCTest
 
 final class PostDeployOnboardingTests: XCTestCase {
+    @MainActor
+    func testInterruptedSetupShowsRecoveryAndPreservesServerErrors() throws {
+        let server = ServerConnection(name: "starter", url: try XCTUnwrap(URL(string: "https://example.com")))
+        let model = PostDeployOnboardingModel(server: server, initialStep: .identity)
+        model.userName = "Alex"
+        model.reportStepError(CancellationError())
+        XCTAssertTrue(try XCTUnwrap(model.errorMessage).contains("Save & Continue"))
+        XCTAssertEqual(model.userName, "Alex")
+        XCTAssertEqual(model.step, .identity)
+
+        model.goNext()
+        model.reportStepError(URLError(.cancelled))
+        XCTAssertTrue(try XCTUnwrap(model.errorMessage).contains("Check your connection"))
+        model.reportStepError(AuthError.invalidCredentials)
+        XCTAssertEqual(model.errorMessage, AuthError.invalidCredentials.localizedDescription)
+    }
+
+    @MainActor
+    func testIdentitySaveKeepsInputAndAllowsRetryWithoutAPairedKey() async throws {
+        let server = ServerConnection(name: "starter", url: try XCTUnwrap(URL(string: "https://example.com")))
+        let model = PostDeployOnboardingModel(server: server, initialStep: .identity)
+        model.authStatus.hasPasskey = true
+        model.userName = " Alex "
+        model.assistantName = " Finch "
+        model.assistantTheme = " concise "
+        model.userTimezone = "America/Los_Angeles"
+        let input = model.identityPayload()
+        XCTAssertEqual(input, [
+            "name": "Finch", "emoji": model.assistantEmoji, "theme": "concise",
+            "user_name": "Alex", "user_timezone": "America/Los_Angeles"
+        ])
+
+        let manager = AuthManager()
+        await model.saveIdentityAndContinue(authManager: manager)
+        XCTAssertFalse(model.isBusy)
+        XCTAssertFalse(model.identitySaved)
+        XCTAssertEqual(model.step, .identity)
+        XCTAssertEqual(model.errorMessage, AuthError.noApiKey.localizedDescription)
+        XCTAssertEqual(model.identityPayload(), input)
+
+        model.jumpTo(.summary)
+        model.enableMorningBrief = false
+        let finished = await model.finishOnboarding(authManager: manager)
+        XCTAssertFalse(finished)
+        XCTAssertNil(manager.activeServer)
+        XCTAssertFalse(model.isBusy)
+    }
+
+    @MainActor
+    func testOnboardingActionBarStaysCompactWhileSaving() {
+        for width: CGFloat in [320, 393] {
+            for step in PostDeployOnboardingStep.allCases {
+                func height(isBusy: Bool) -> CGFloat {
+                    let bar = OnboardingActionBar(step: step, isBusy: isBusy, onBack: {}, onPrimary: {})
+                    let host = UIHostingController(rootView: bar.dynamicTypeSize(.large))
+                    return host.sizeThatFits(in: CGSize(width: width, height: 200)).height
+                }
+                let idle = height(isBusy: false)
+                let controls = idle - 2 * MoltisTokens.Space.xs
+                XCTAssertGreaterThanOrEqual(controls, 44, "\(step) at \(width)")
+                XCTAssertLessThanOrEqual(controls, 48, "\(step) at \(width)")
+                XCTAssertEqual(height(isBusy: true), idle, accuracy: 0.5, "\(step) at \(width)")
+            }
+        }
+    }
+
+    func testPasskeySheetKeepsAdminSessionAndChallengeIDInApp() throws {
+        let server = try XCTUnwrap(URL(string: "https://box.example.com"))
+        let registration = try PostDeployPasskey(server: server, challenge: [
+            "challenge_id": "native-only",
+            "options": ["publicKey": ["rp": ["id": "box.example.com"], "challenge": "a-b_c"]],
+            "password": "never-forward"
+        ])
+        XCTAssertEqual(registration.url.path, "/ios-passkey.html")
+        XCTAssertNil(registration.url.query)
+        XCTAssertFalse(registration.url.absoluteString.contains("native-only"))
+        XCTAssertFalse(registration.url.absoluteString.contains("never-forward"))
+        let fragment = try XCTUnwrap(URLComponents(url: registration.url, resolvingAgainstBaseURL: false)?.fragment)
+        let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(fragment.utf8)) as? [String: Any])
+        let state = try XCTUnwrap(request["state"] as? String)
+        var callback = try XCTUnwrap(URLComponents(string: "moltis://passkey/\(state)"))
+        callback.fragment = """
+        {"type":"public-key","id":"abc","rawId":"abc","response":{"clientDataJSON":"AQ","attestationObject":"Ag"}}
+        """
+        let body = try registration.finishBody(callback: XCTUnwrap(callback.url))
+        XCTAssertEqual(body["challenge_id"] as? String, "native-only")
+        callback.path = "/wrong"
+        XCTAssertThrowsError(try registration.finishBody(callback: XCTUnwrap(callback.url)))
+        callback.path = "/\(state)"
+        callback.host = "oauth"
+        XCTAssertThrowsError(try registration.finishBody(callback: XCTUnwrap(callback.url)))
+        callback.host = "passkey"
+        callback.fragment = "{}"
+        XCTAssertThrowsError(try registration.finishBody(callback: XCTUnwrap(callback.url)))
+    }
+
+    func testPasskeyRegistrationRequiresThePairedHTTPSOrigin() throws {
+        for url in ["http://box.example.com", "https://user@box.example.com", "https://box.example.com/?x"] {
+            XCTAssertThrowsError(try PostDeployPasskey.pageURL(for: XCTUnwrap(URL(string: url))))
+        }
+        let server = try XCTUnwrap(URL(string: "https://box.example.com"))
+        XCTAssertThrowsError(try PostDeployPasskey(server: server, challenge: [
+            "challenge_id": "challenge",
+            "options": ["publicKey": ["rp": ["id": "other.example.com"]]]
+        ]))
+    }
+
+    @MainActor
+    func testPairingOpensOnboardingAndBackKeepsThePairedServer() throws {
+        let deploy = CloudDeployModel()
+        let server = ServerConnection(name: "starter", url: try XCTUnwrap(URL(string: "https://example.com")))
+        XCTAssertNil(deploy.onboardingServer)
+
+        deploy.completedServer = server
+        XCTAssertEqual(deploy.onboardingServer, server)
+
+        // SwiftUI clears the destination binding on Back.
+        deploy.onboardingServer = nil
+        XCTAssertEqual(deploy.completedServer, server)
+        XCTAssertNil(deploy.onboardingServer)
+
+        deploy.onboardingServer = deploy.completedServer
+        XCTAssertEqual(deploy.onboardingServer, server)
+        deploy.startAnother()
+        XCTAssertNil(deploy.completedServer)
+        XCTAssertNil(deploy.onboardingServer)
+    }
+
     // MARK: - Step Progression & Variant D Progress Math
 
     func testStepProgressionAndVariantDLabels() {

@@ -39,7 +39,7 @@ extension PostDeployOnboardingModel {
             await refreshVoiceProviders()
             return true
         } catch {
-            errorMessage = error.localizedDescription
+            reportStepError(error)
             return false
         }
     }
@@ -66,7 +66,7 @@ extension PostDeployOnboardingModel {
             await refreshProviders()
             return true
         } catch {
-            errorMessage = error.localizedDescription
+            reportStepError(error)
             return false
         }
     }
@@ -100,7 +100,7 @@ extension PostDeployOnboardingModel {
             )
             beginOAuthStatusPolling(for: provider.serverProviderID)
         } catch {
-            errorMessage = error.localizedDescription
+            reportStepError(error)
         }
     }
 
@@ -137,7 +137,7 @@ extension PostDeployOnboardingModel {
             await refreshProviders()
             return true
         } catch {
-            errorMessage = error.localizedDescription
+            reportStepError(error)
             return false
         }
     }
@@ -154,19 +154,6 @@ extension PostDeployOnboardingModel {
         let state = await wsClient.state
         if state.isConnected { return }
         _ = try await wsClient.connect(to: server, autoReconnect: true)
-    }
-
-    func sendIdentityUpdate(input: [String: Any]) async throws {
-        var rpcParams: [String: AnyCodable] = [:]
-        for (key, value) in input {
-            rpcParams[key] = AnyCodable(value)
-        }
-        _ = try await callRPCOrGraphQL(
-            rpcMethod: "agent.identity.update",
-            rpcParams: rpcParams,
-            graphqlQuery: "mutation UpdateIdentity($input: JSON!) { agents { updateIdentity(input: $input) { ok } } }",
-            graphqlInput: input
-        )
     }
 
     func saveMorningBriefCron() async throws {
@@ -223,18 +210,22 @@ extension PostDeployOnboardingModel {
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
 
-    func presentWebSession(url: URL, ephemeral: Bool) async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+    @discardableResult
+    func presentWebSession(url: URL, ephemeral: Bool) async -> URL? {
+        await withCheckedContinuation { continuation in
             let anchor = OnboardingWebAuthAnchor()
             self.webAuthAnchor = anchor
             let session = ASWebAuthenticationSession(
                 url: url,
-                callbackURLScheme: DigitalOceanOAuth.mobileCallbackScheme
-            ) { [weak self] _, _ in
+                callback: .customScheme(DigitalOceanOAuth.mobileCallbackScheme)
+            ) { [weak self] callback, error in
                 Task { @MainActor in
                     self?.webAuthSession = nil
                     self?.webAuthAnchor = nil
-                    continuation.resume()
+                    if let error, (error as? ASWebAuthenticationSessionError)?.code != .canceledLogin {
+                        self?.errorMessage = error.localizedDescription
+                    }
+                    continuation.resume(returning: callback)
                 }
             }
             session.presentationContextProvider = anchor
@@ -243,7 +234,8 @@ extension PostDeployOnboardingModel {
             if !session.start() {
                 self.webAuthSession = nil
                 self.webAuthAnchor = nil
-                continuation.resume()
+                errorMessage = "Could not open the authentication sheet."
+                continuation.resume(returning: nil)
             }
         }
     }

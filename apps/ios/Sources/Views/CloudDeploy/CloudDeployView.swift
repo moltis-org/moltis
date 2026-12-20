@@ -6,7 +6,6 @@ enum CloudDeployPage: Hashable {
     case region
     case details
     case token
-    case onboarding(ServerConnection)
 }
 
 /// Deploys a self-hosted Moltis assistant on a DigitalOcean droplet with
@@ -38,11 +37,7 @@ struct CloudDeployView: View {
                 CloudDeployActionBar(
                     useToken: { path.append(.token) },
                     deployServer: { deploy.deploy(into: authManager) },
-                    setupAssistant: {
-                        if let server = deploy.completedServer {
-                            path.append(.onboarding(server))
-                        }
-                    }
+                    setupAssistant: { deploy.onboardingServer = deploy.completedServer }
                 )
             }
             .navigationTitle("Deploy on DigitalOcean")
@@ -54,6 +49,15 @@ struct CloudDeployView: View {
             }
             .navigationDestination(for: CloudDeployPage.self) { page in
                 destination(page)
+            }
+            .navigationDestination(item: $deploy.onboardingServer) { server in
+                PostDeployOnboardingView(
+                    server: server,
+                    initialBootstrapPassword: deploy.completedBootstrapPassword
+                ) {
+                    deploy.startAnother()
+                    dismiss()
+                }
             }
         }
         .task { await deploy.loadSavedTokenAndCatalog() }
@@ -88,14 +92,6 @@ struct CloudDeployView: View {
             CloudDeployDetailsPage()
         case .token:
             CloudDeployTokenPage()
-        case let .onboarding(server):
-            PostDeployOnboardingView(
-                server: server,
-                initialBootstrapPassword: deploy.completedBootstrapPassword
-            ) {
-                deploy.startAnother()
-                dismiss()
-            }
         }
     }
 

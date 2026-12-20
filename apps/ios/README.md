@@ -2,6 +2,14 @@
 
 The [design system](DesignSystem/README.md) pairs reusable SwiftUI components with the settings gallery, navigation rules and accessibility checks.
 
+## DigitalOcean passkeys
+
+After pairing, **Security & Passkey** opens automatically. Tap **Add Passkey** and confirm **Save Passkey** in the iOS authentication sheet. The app uses the generated admin password while it is available. Otherwise, enter the current password in the app. Closing the sheet returns to the same setup step.
+
+New installations serve the bundled `MoltisPasskey.html` at `/ios-passkey.html` on the droplet’s HTTPS origin. The app checks for the `X-Moltis-Passkey: 1` response header before signing in. Only the public WebAuthn request and result pass through the sheet. The password and temporary session cookie stay in the app’s HTTPS client.
+
+Updating the iPhone app alone does not add this page to existing droplets. On older installations, finish setup with the password and add a passkey later in the server’s web security settings.
+
 ## Native iOS gateway tests
 
 The following tests use a disposable booted iPhone simulator, the generated Xcode project and cached dependencies. Run them from the iOS branch's repository root. The test host needs the simulator keychain for disposable credentials. The launcher selects local ad hoc signing with no development team and rejects physical destinations. Keep raw results private. Each run creates temporary credentials and deletes its XCTest bundle after inspection.

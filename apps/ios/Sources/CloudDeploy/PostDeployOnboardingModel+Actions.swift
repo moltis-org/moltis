@@ -1,18 +1,8 @@
-import AuthenticationServices
 import Foundation
 import Security
 
 extension PostDeployOnboardingModel {
     // MARK: - Step 1: Passkey & Password Actions
-
-    /// Opens the server's HTTPS security settings inside `ASWebAuthenticationSession`
-    /// so Safari WebAuthn can register a Face ID / iCloud Keychain passkey for this domain.
-    func openPasskeySetupInSafari() async {
-        let targetURL = server.baseURL.appendingPathComponent("settings/security")
-        passkeySetupVisited = true
-        await presentWebSession(url: targetURL, ephemeral: false)
-        await refreshAuthStatus()
-    }
 
     /// Replaces the server's admin password via an ephemeral cookie session:
     /// `POST /api/auth/login` -> `POST /api/auth/password/change` -> `POST /api/auth/logout`.
@@ -62,7 +52,7 @@ extension PostDeployOnboardingModel {
             await refreshAuthStatus()
             return true
         } catch {
-            errorMessage = error.localizedDescription
+            reportStepError(error)
             return false
         }
     }
@@ -70,17 +60,18 @@ extension PostDeployOnboardingModel {
     // MARK: - Step 2: Identity & Timezone
 
     func saveIdentityAndContinue(authManager: AuthManager) async {
+        guard step == .identity, !isBusy else { return }
         errorMessage = nil
         isBusy = true
         defer { isBusy = false }
 
         do {
-            try await sendIdentityUpdate(input: identityPayload())
-            authManager.updateServerEmoji(assistantEmoji, for: server.id)
-            identitySaved = true
+            try await saveIdentity(authManager: authManager)
             goNext()
+        } catch let error as URLError where error.code == .timedOut {
+            errorMessage = "The server didn’t confirm the save. Check your connection and tap Save & Continue again."
         } catch {
-            errorMessage = error.localizedDescription
+            reportStepError(error)
         }
     }
 
@@ -111,7 +102,7 @@ extension PostDeployOnboardingModel {
             await refreshVoiceProviders()
             return true
         } catch {
-            errorMessage = error.localizedDescription
+            reportStepError(error)
             return false
         }
     }
@@ -160,7 +151,7 @@ extension PostDeployOnboardingModel {
             await refreshChannels()
             return true
         } catch {
-            errorMessage = error.localizedDescription
+            reportStepError(error)
             return false
         }
     }
@@ -187,8 +178,7 @@ extension PostDeployOnboardingModel {
 
         do {
             if !identitySaved {
-                try? await sendIdentityUpdate(input: identityPayload())
-                authManager.updateServerEmoji(assistantEmoji, for: server.id)
+                try await saveIdentity(authManager: authManager)
             }
             if enableMorningBrief {
                 try await saveMorningBriefCron()
@@ -198,14 +188,32 @@ extension PostDeployOnboardingModel {
             cleanup()
             return true
         } catch {
-            errorMessage = error.localizedDescription
+            reportStepError(error)
             return false
         }
     }
 }
 
-private extension PostDeployOnboardingModel {
-    func identityPayload() -> [String: Any] {
+extension PostDeployOnboardingModel {
+    private func saveIdentity(authManager: AuthManager) async throws {
+        // The app may have been suspended during sign-in. Use a bounded request
+        // with the paired key even if the old socket still reports connected.
+        let input = identityPayload()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        configuration.timeoutIntervalForResource = 15
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let client = MoltisGraphQLClient()
+        await client.configure(server: server, httpClient: session)
+        guard try await client.updateAgentIdentity(input: .object(input.mapValues(MoltisAPI.JSON.string))) else {
+            throw AuthError.serverError(0, "The server didn’t save your identity. Please try again.")
+        }
+        authManager.updateServerEmoji(input["emoji"], for: server.id)
+        identitySaved = true
+    }
+
+    func identityPayload() -> [String: String] {
         let trimmedAgent = assistantName.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalAgent = trimmedAgent.isEmpty ? "Moltis" : trimmedAgent
         let trimmedUser = userName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -214,7 +222,7 @@ private extension PostDeployOnboardingModel {
             ? detectedTimezoneID
             : userTimezone
 
-        var input: [String: Any] = [
+        var input = [
             "name": finalAgent,
             "emoji": assistantEmoji,
             "theme": trimmedTheme,
@@ -225,7 +233,9 @@ private extension PostDeployOnboardingModel {
         }
         return input
     }
+}
 
+private extension PostDeployOnboardingModel {
     func persistVoiceCredentials(
         provider: OnboardingVoiceProvider,
         apiKey: String,

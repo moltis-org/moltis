@@ -27,7 +27,11 @@ final class CloudDeployModel: ObservableObject {
     @Published var activeStep: CloudDeployStep?
     @Published var elapsedSeconds = 0
     @Published var deployingName: String?
-    @Published var completedServer: ServerConnection?
+    @Published var completedServer: ServerConnection? {
+        didSet { onboardingServer = completedServer }
+    }
+    // Back dismisses the wizard without losing the paired server or its setup button.
+    @Published var onboardingServer: ServerConnection?
     @Published var completedServerName: String?
     @Published var completedServerURL: String?
     /// Ephemeral random admin password returned once during bootstrap (memory-only, never persisted).

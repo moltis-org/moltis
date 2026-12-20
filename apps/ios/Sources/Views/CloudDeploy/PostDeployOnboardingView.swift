@@ -38,6 +38,7 @@ struct PostDeployOnboardingView: View {
                 },
                 onSkip: model.step.isSkippable ? { advanceStep() } : nil
             )
+            .disabled(model.isBusy)
 
             if let errorMessage = model.errorMessage {
                 BannerCard(
@@ -52,10 +53,20 @@ struct PostDeployOnboardingView: View {
             }
 
             stepContent
+                .disabled(model.isBusy && model.step == .identity)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            bottomBar
+            OnboardingActionBar(
+                step: model.step,
+                isBusy: model.isBusy,
+                onBack: {
+                    withAnimation(reduceMotion ? nil : .snappy) {
+                        model.goBack()
+                    }
+                },
+                onPrimary: handlePrimaryAction
+            )
         }
         .navigationTitle("Set Up \(server.name)")
         .navigationBarTitleDisplayMode(.inline)
@@ -81,44 +92,6 @@ struct PostDeployOnboardingView: View {
         }
     }
 
-    private var bottomBar: some View {
-        HStack(spacing: MoltisTokens.Space.md) {
-            if model.step.previousStep != nil {
-                Button {
-                    withAnimation(reduceMotion ? nil : .snappy) {
-                        model.goBack()
-                    }
-                } label: {
-                    Label("Back", systemImage: "chevron.left")
-                        .labelStyle(.titleOnly)
-                }
-                .moltisButtonKind(.secondary)
-                .controlSize(.large)
-                .disabled(model.isBusy)
-                .accessibilityIdentifier("onboarding-back")
-            }
-
-            Button {
-                handlePrimaryAction()
-            } label: {
-                HStack(spacing: MoltisTokens.Space.sm) {
-                    if model.isBusy { ProgressView() }
-                    Text(model.isBusy ? "Working…" : model.step.primaryButtonTitle)
-                        .frame(maxWidth: .infinity)
-                }
-            }
-            .moltisButtonKind(.prominent)
-            .tint(MoltisTokens.Brand.accent)
-            .controlSize(.large)
-            .disabled(model.isBusy)
-            .accessibilityIdentifier("onboarding-primary-cta")
-        }
-        .padding(.horizontal, MoltisTokens.Space.xl)
-        .padding(.vertical, MoltisTokens.Space.lg)
-        .background(.regularMaterial)
-        .overlay(alignment: .top) { Divider() }
-    }
-
     private func advanceStep() {
         withAnimation(reduceMotion ? nil : .snappy) {
             model.goNext()
@@ -137,5 +110,47 @@ struct PostDeployOnboardingView: View {
         case .security, .models, .voice, .channels:
             advanceStep()
         }
+    }
+}
+
+struct OnboardingActionBar: View {
+    let step: PostDeployOnboardingStep
+    let isBusy: Bool
+    let onBack: () -> Void
+    let onPrimary: () -> Void
+
+    var body: some View {
+        HStack(spacing: MoltisTokens.Space.md) {
+            if step.previousStep != nil {
+                Button(action: onBack) {
+                    Text("Back").frame(minHeight: 30)
+                }
+                .moltisButtonKind(.secondary)
+                .accessibilityIdentifier("onboarding-back")
+            }
+
+            Spacer(minLength: 0)
+
+            Button(action: onPrimary) {
+                Text(step.primaryButtonTitle)
+                    .frame(minHeight: 30)
+                    .opacity(isBusy ? 0 : 1)
+                    .overlay {
+                        if isBusy {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+            }
+            .moltisButtonKind(.prominent)
+            .tint(MoltisTokens.Brand.accent)
+            .accessibilityLabel(isBusy ? "Working…" : step.primaryButtonTitle)
+            .accessibilityIdentifier("onboarding-primary-cta")
+        }
+        .controlSize(.regular)
+        .disabled(isBusy)
+        .padding(.horizontal, MoltisTokens.Space.xl)
+        .padding(.vertical, MoltisTokens.Space.xs)
+        .background(.regularMaterial)
+        .overlay(alignment: .top) { Divider() }
     }
 }
