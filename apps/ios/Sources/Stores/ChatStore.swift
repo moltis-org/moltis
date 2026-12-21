@@ -491,7 +491,12 @@ extension ChatStore {
             installHistory(restored, replying: result["replying"] as? Bool == true,
                            thinkingText: result["thinkingText"] as? String)
             let entry = result["entry"] as? [String: Any]
-            connectionStore?.modelStore.restoreSession(key: key, model: entry?["model"] as? String)
+            connectionStore?.modelStore.restoreSession(
+                key: key,
+                model: entry?["model"] as? String,
+                externalAgentKind: entry?["externalAgentKind"] as? String
+                    ?? entry?["external_agent_kind"] as? String
+            )
             selection?.save(key)
             sessionReady = true
             await connectionStore?.approvals.refresh()

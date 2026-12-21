@@ -207,6 +207,10 @@ enum MoltisCloudInit {
                 ipv4_address: \(moltisStaticIP)
             volumes:
               - moltis-data:/data
+              # Coding agents (claude, codex, ...) install under ~/.local and keep
+              # their sign-ins in ~/.claude, ~/.codex, etc. Persist /root so they
+              # survive container re-creation on image updates.
+              - moltis-home:/root
               - /var/run/docker.sock:/var/run/docker.sock
             logging:
               driver: local
@@ -243,6 +247,7 @@ enum MoltisCloudInit {
 
         volumes:
           moltis-data:
+          moltis-home:
           caddy-data:
           caddy-config:
         """

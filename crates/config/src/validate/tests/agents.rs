@@ -418,6 +418,14 @@ args = ["acp"]
 
 [external_agents.agents.acp-fast-agent]
 binary = "fast-agent-acp"
+
+[external_agents.agents.acp-antigravity]
+binary = "agy"
+args = ["acp"]
+
+[external_agents.agents.acp-muse]
+binary = "muse"
+args = ["acp"]
 "#;
     let result = validate_toml_str(toml);
     let warning = result

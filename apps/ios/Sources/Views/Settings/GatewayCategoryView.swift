@@ -4,6 +4,8 @@ struct GatewayCategoryView: View {
     @EnvironmentObject var connectionStore: ConnectionStore
     @EnvironmentObject var modelStore: ModelStore
     @EnvironmentObject var assistantStore: AssistantStore
+    @EnvironmentObject var providerStore: ProviderStore
+    @EnvironmentObject var codingAgentStore: CodingAgentStore
     @EnvironmentObject var authManager: AuthManager
     @EnvironmentObject var appLockManager: AppLockManager
 
@@ -113,6 +115,18 @@ extension GatewayCategoryView {
                 symbol: "key.fill",
                 color: MoltisTokens.Status.working
             ) { onNavigate(.modelProviders) }
+
+            SettingsActionRow(
+                title: "Coding Agents",
+                detail: codingAgentStore.summary,
+                symbol: "terminal.fill",
+                color: .indigo,
+                subtitle: "Claude Code, Gemini CLI, Codex"
+            ) { onNavigate(.codingAgents) }
+        }
+        .task {
+            if !providerStore.hasLoaded { await providerStore.load() }
+            if !codingAgentStore.hasLoaded { await codingAgentStore.refresh() }
         }
 
         Section("Assistant") {
@@ -187,6 +201,7 @@ extension GatewayCategoryView {
     }
 
     private var activeProvidersSummary: String {
+        if let summary = providerStore.groups.summary { return summary }
         let providers = Array(Set(modelStore.models.map(\.provider))).sorted()
         if providers.isEmpty { return "Set up" }
         if providers.count == 1 { return providers[0] }

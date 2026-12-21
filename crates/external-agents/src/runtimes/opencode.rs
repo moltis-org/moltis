@@ -31,7 +31,7 @@ impl ExternalAgentTransport for OpencodeTransport {
 
     #[cfg_attr(feature = "tracing", tracing::instrument(skip(self)))]
     async fn is_available(&self) -> bool {
-        which::which(BINARY_NAME).is_ok()
+        crate::manage::paths::resolve_program(BINARY_NAME).is_some()
     }
 
     fn supported_kinds(&self) -> &[AgentTransportKind] {

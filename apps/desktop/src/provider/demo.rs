@@ -19,7 +19,10 @@ use {
 pub use crate::provider::demo_seed::{seed_provider_state, spawn_demo_chat_turn};
 
 use crate::{
-    provider::{demo_fixtures, demo_records::*, demo_seed::demo_event, state::ProviderState},
+    provider::{
+        demo_external_agents::DemoExternalAgents, demo_fixtures, demo_records::*,
+        demo_seed::demo_event, state::ProviderState,
+    },
     sessions::MAIN_SESSION,
 };
 
@@ -70,6 +73,7 @@ pub struct DemoBackend {
     api_keys: Vec<ApiKey>,
     config_toml: String,
     graphql_enabled: bool,
+    external_agents: DemoExternalAgents,
 }
 
 impl Default for DemoBackend {
@@ -149,6 +153,7 @@ impl DemoBackend {
             api_keys: demo_fixtures::api_keys(),
             config_toml: "# Moltis Demo Configuration (changes stay in memory)\n\n[server]\nbind = \"127.0.0.1\"\nport = 58446\ntls = true\n\n[llm]\ndefault_model = \"claude-sonnet-4-5\"\n\n[sandbox]\nbackend = \"docker\"\nnetwork = \"restricted\"\n\n[metrics]\nenabled = true\n".into(),
             graphql_enabled: true,
+            external_agents: DemoExternalAgents::new(),
         }
     }
 
@@ -298,12 +303,10 @@ impl DemoBackend {
                     { "id": "autonomous", "name": "Autonomous Sandbox", "description": "Execute freely inside Docker sandbox" }
                 ]
             })),
-            "external_agents.list" => Ok(json!({
-                "agents": [
-                    { "id": "claude-code", "name": "Claude Code (ACP)", "command": "claude --acp", "available": true },
-                    { "id": "codex", "name": "Codex CLI (ACP)", "command": "codex --acp", "available": true }
-                ]
-            })),
+            m if m.starts_with("external_agents.") => {
+                self.external_agents
+                    .handle(m, params, std::time::Instant::now())
+            },
             "agents.create" => {
                 let id = params
                     .get("id")

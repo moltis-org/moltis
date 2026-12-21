@@ -1234,6 +1234,16 @@ pub trait ExternalAgentService: Send + Sync {
     async fn bind(&self, params: Value) -> ServiceResult;
     async fn unbind(&self, params: Value) -> ServiceResult;
     async fn status(&self, params: Value) -> ServiceResult;
+    /// `external_agents.catalog`: install/sign-in status of every managed agent.
+    async fn catalog(&self) -> ServiceResult;
+    /// `external_agents.install`: start a pinned background install.
+    async fn install(&self, params: Value) -> ServiceResult;
+    /// `external_agents.auth.start`: begin a headless sign-in.
+    async fn auth_start(&self, params: Value) -> ServiceResult;
+    /// `external_agents.auth.submit`: submit a pasted code or API key.
+    async fn auth_submit(&self, params: Value) -> ServiceResult;
+    /// `external_agents.auth.cancel`: cancel a sign-in.
+    async fn auth_cancel(&self, params: Value) -> ServiceResult;
 }
 
 pub struct NoopExternalAgentService;
@@ -1254,6 +1264,26 @@ impl ExternalAgentService for NoopExternalAgentService {
 
     async fn status(&self, _params: Value) -> ServiceResult {
         Ok(serde_json::json!({ "bound": false }))
+    }
+
+    async fn catalog(&self) -> ServiceResult {
+        Ok(serde_json::json!({ "agents": [] }))
+    }
+
+    async fn install(&self, _params: Value) -> ServiceResult {
+        Err("external agents not configured".into())
+    }
+
+    async fn auth_start(&self, _params: Value) -> ServiceResult {
+        Err("external agents not configured".into())
+    }
+
+    async fn auth_submit(&self, _params: Value) -> ServiceResult {
+        Err("external agents not configured".into())
+    }
+
+    async fn auth_cancel(&self, _params: Value) -> ServiceResult {
+        Err("external agents not configured".into())
     }
 }
 

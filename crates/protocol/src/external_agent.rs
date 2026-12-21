@@ -27,6 +27,8 @@ pub enum ExternalAgentKind {
     AcpMinimaxCode,
     AcpStakpak,
     AcpFastAgent,
+    AcpAntigravity,
+    AcpMuse,
 }
 
 impl ExternalAgentKind {
@@ -50,6 +52,8 @@ impl ExternalAgentKind {
         Self::AcpMinimaxCode,
         Self::AcpStakpak,
         Self::AcpFastAgent,
+        Self::AcpAntigravity,
+        Self::AcpMuse,
     ];
 
     #[must_use]
@@ -74,6 +78,8 @@ impl ExternalAgentKind {
             Self::AcpMinimaxCode => "acp-minimax-code",
             Self::AcpStakpak => "acp-stakpak",
             Self::AcpFastAgent => "acp-fast-agent",
+            Self::AcpAntigravity => "acp-antigravity",
+            Self::AcpMuse => "acp-muse",
         }
     }
 
@@ -99,6 +105,8 @@ impl ExternalAgentKind {
             Self::AcpMinimaxCode => "ACP: MiniMax Code",
             Self::AcpStakpak => "ACP: Stakpak",
             Self::AcpFastAgent => "ACP: fast-agent",
+            Self::AcpAntigravity => "ACP: Antigravity",
+            Self::AcpMuse => "ACP: Muse Code",
         }
     }
 
@@ -121,6 +129,8 @@ impl ExternalAgentKind {
                 | Self::AcpMinimaxCode
                 | Self::AcpStakpak
                 | Self::AcpFastAgent
+                | Self::AcpAntigravity
+                | Self::AcpMuse
         )
     }
 }
@@ -155,6 +165,8 @@ impl std::str::FromStr for ExternalAgentKind {
             "acp-minimax-code" => Ok(Self::AcpMinimaxCode),
             "acp-stakpak" => Ok(Self::AcpStakpak),
             "acp-fast-agent" => Ok(Self::AcpFastAgent),
+            "acp-antigravity" => Ok(Self::AcpAntigravity),
+            "acp-muse" => Ok(Self::AcpMuse),
             other => Err(format!("unknown external agent kind: {other}")),
         }
     }

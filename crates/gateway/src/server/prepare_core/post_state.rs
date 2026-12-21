@@ -277,7 +277,9 @@ pub(super) async fn complete_startup(
         config.external_agents.clone(),
         Arc::clone(&session_metadata),
         Arc::clone(&approval_manager),
+        data_dir.clone(),
     ));
+    external_agent_service.spawn_change_broadcaster(&deferred_state);
     let session_service = Arc::clone(&services.session);
     services = services.with_session(Arc::new(ExternalAgentSessionService::new(
         session_service,

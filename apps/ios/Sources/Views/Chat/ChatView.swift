@@ -219,6 +219,9 @@ struct ChatView: View {
 
 extension ChatView {
     private var selectedModelDisplay: (model: String, provider: String?) {
+        if let agent = modelStore.boundAgent {
+            return (agent.name, "Coding agent")
+        }
         guard let id = modelStore.selectedModelId else {
             return connectionStore.canChangeModel ? ("Choose model", nil) : ("Default", authManager.activeServer?.name)
         }
