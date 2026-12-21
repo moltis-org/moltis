@@ -17,8 +17,8 @@ import i18next from "i18next";
 
 const STORAGE_KEY = "moltis-locale";
 let initPromise: Promise<void> | null = null;
-const SUPPORTED_LOCALES = new Set(["en", "fr", "zh", "zh-TW"]);
-export const supportedLocales: readonly string[] = Object.freeze(["en", "fr", "zh", "zh-TW"]);
+const SUPPORTED_LOCALES = new Set(["en", "fr", "sv", "zh", "zh-TW"]);
+export const supportedLocales: readonly string[] = Object.freeze(["en", "fr", "sv", "zh", "zh-TW"]);
 
 function normalizeLocaleTag(value: string | null | undefined): string {
 	if (!value) return "en";
