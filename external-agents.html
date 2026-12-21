@@ -104,9 +104,19 @@
 
 
 
-<table><thead><tr><th>Kind</th><th>Default command</th><th>Notes</th></tr></thead><tbody><tr><td><code>claude-code</code></td><td><code>claude -p --output-format json</code></td><td>Print mode with <code>session_id</code> capture; later turns add <code>--resume &#x3C;id></code>.</td></tr><tr><td><code>codex</code></td><td><code>codex app-server</code></td><td>Persistent app-server process; Moltis reuses the Codex <code>threadId</code> across turns.</td></tr><tr><td><code>acp</code></td><td><code>acp</code></td><td>Persistent ACP JSON-RPC stdio session configured by <code>[external_agents.agents.acp]</code>.</td></tr><tr><td><code>acp-copilot</code></td><td><code>copilot --acp</code></td><td>Named ACP session shown as <code>ACP: Copilot</code> in the chat model selector.</td></tr><tr><td><code>acp-codex</code></td><td><code>codex-acp</code></td><td>Codex via Zed’s ACP adapter, shown as <code>ACP: Codex</code>.</td></tr><tr><td><code>acp-claude</code></td><td><code>claude-agent-acp</code></td><td>Claude Agent SDK via <a href="https://github.com/agentclientprotocol/claude-agent-acp">https://github.com/agentclientprotocol/claude-agent-acp</a>, shown as <code>ACP: Claude</code>.</td></tr><tr><td><code>acp-pi</code></td><td><code>pi-acp</code></td><td>Pi via the <code>pi-acp</code> adapter, shown as <code>ACP: Pi</code>.</td></tr><tr><td><code>acp-opencode</code></td><td><code>opencode acp</code></td><td>Named ACP session shown as <code>ACP: opencode</code> in the chat model selector.</td></tr><tr><td><code>acp-gemini</code></td><td><code>gemini --experimental-acp</code></td><td>Named ACP session shown as <code>ACP: Gemini</code> in the chat model selector.</td></tr><tr><td><code>acp-augment</code></td><td><code>auggie --acp</code></td><td>Augment/Auggie ACP mode.</td></tr><tr><td><code>acp-kiro</code></td><td><code>kiro-cli acp</code></td><td>Kiro CLI ACP mode.</td></tr><tr><td><code>acp-openclaw</code></td><td><code>openclaw acp</code></td><td>OpenClaw ACP bridge.</td></tr><tr><td><code>acp-openhands</code></td><td><code>openhands acp</code></td><td>OpenHands CLI ACP mode.</td></tr><tr><td><code>acp-kimi</code></td><td><code>kimi acp</code></td><td>Kimi CLI ACP mode.</td></tr><tr><td><code>acp-minimax-code</code></td><td><code>mcode acp</code></td><td>MiniMax Code ACP mode.</td></tr><tr><td><code>acp-stakpak</code></td><td><code>stakpak acp</code></td><td>Stakpak ACP mode.</td></tr><tr><td><code>acp-fast-agent</code></td><td><code>fast-agent-acp</code></td><td>fast-agent ACP server.</td></tr></tbody></table>
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th>Kind</th><th>Default command</th><th>Notes</th></tr></thead><tbody><tr><td><code>claude-code</code></td><td><code>claude -p --output-format json</code></td><td>Print mode with <code>session_id</code> capture; later turns add <code>--resume &#x3C;id></code>.</td></tr><tr><td><code>codex</code></td><td><code>codex app-server</code></td><td>Persistent app-server process; Moltis reuses the Codex <code>threadId</code> across turns.</td></tr><tr><td><code>acp</code></td><td><code>acp</code></td><td>Persistent ACP JSON-RPC stdio session configured by <code>[external_agents.agents.acp]</code>.</td></tr><tr><td><code>acp-copilot</code></td><td><code>copilot --acp</code></td><td>Named ACP session shown as <code>ACP: Copilot</code> in the chat model selector.</td></tr><tr><td><code>acp-codex</code></td><td><code>codex-acp</code></td><td>Codex via Zed’s ACP adapter, shown as <code>ACP: Codex</code>.</td></tr><tr><td><code>acp-claude</code></td><td><code>claude-agent-acp</code></td><td>Claude Agent SDK via <a href="https://github.com/agentclientprotocol/claude-agent-acp">https://github.com/agentclientprotocol/claude-agent-acp</a>, shown as <code>ACP: Claude</code>.</td></tr><tr><td><code>acp-pi</code></td><td><code>pi-acp</code></td><td>Pi via the <code>pi-acp</code> adapter, shown as <code>ACP: Pi</code>.</td></tr><tr><td><code>acp-opencode</code></td><td><code>opencode acp</code></td><td>Named ACP session shown as <code>ACP: opencode</code> in the chat model selector.</td></tr><tr><td><code>acp-gemini</code></td><td><code>gemini --experimental-acp</code></td><td>Named ACP session shown as <code>ACP: Gemini</code> in the chat model selector.</td></tr><tr><td><code>acp-augment</code></td><td><code>auggie --acp</code></td><td>Augment/Auggie ACP mode.</td></tr><tr><td><code>acp-kiro</code></td><td><code>kiro-cli acp</code></td><td>Kiro CLI ACP mode.</td></tr><tr><td><code>acp-openclaw</code></td><td><code>openclaw acp</code></td><td>OpenClaw ACP bridge.</td></tr><tr><td><code>acp-openhands</code></td><td><code>openhands acp</code></td><td>OpenHands CLI ACP mode.</td></tr><tr><td><code>acp-kimi</code></td><td><code>kimi acp</code></td><td>Kimi CLI ACP mode.</td></tr><tr><td><code>acp-minimax-code</code></td><td><code>mcode acp</code></td><td>MiniMax Code ACP mode.</td></tr><tr><td><code>acp-stakpak</code></td><td><code>stakpak acp</code></td><td>Stakpak ACP mode.</td></tr><tr><td><code>acp-fast-agent</code></td><td><code>fast-agent-acp</code></td><td>fast-agent ACP server.</td></tr><tr><td><code>acp-antigravity</code></td><td><code>agy acp</code></td><td>Google Antigravity CLI. A standalone <code>agy</code> in <code>~/.local/bin</code> is preferred over an IDE launcher with the same name.</td></tr><tr><td><code>acp-muse</code></td><td><code>muse acp</code></td><td>Muse Code CLI.</td></tr></tbody></table>
 <h2 id="default-acp-detection">Default ACP detection</h2>
-<p>External agent discovery is enabled by default. On startup, Moltis checks for the built-in ACP agent commands on <code>$PATH</code>:</p>
+<p>External agent discovery is enabled by default. Moltis checks for the built-in ACP agent commands on <code>$PATH</code> and, because the gateway often runs as a service whose <code>$PATH</code> is minimal, also in common per-user install directories: <code>~/.local/bin</code>, <code>~/.cargo/bin</code>, <code>~/.bun/bin</code>, <code>~/.npm-global/bin</code>, <code>~/.opencode/bin</code>, <code>~/.volta/bin</code>, mise and asdf shims, <code>/opt/homebrew/bin</code>, and <code>/usr/local/bin</code>. Agents are launched by their resolved absolute path, with that extended search path as their <code>PATH</code> (unless the agent’s <code>env</code> sets <code>PATH</code>), so npm-installed adapters can find <code>node</code>:</p>
 
 
 
@@ -187,9 +197,19 @@
 
 
 
-<table><thead><tr><th>Selector label</th><th>Config key</th><th>Command checked</th></tr></thead><tbody><tr><td><code>ACP: Copilot</code></td><td><code>acp-copilot</code></td><td><code>copilot --acp</code></td></tr><tr><td><code>ACP: Codex</code></td><td><code>acp-codex</code></td><td><code>codex-acp</code></td></tr><tr><td><code>ACP: Claude</code></td><td><code>acp-claude</code></td><td><code>claude-agent-acp</code></td></tr><tr><td><code>ACP: Pi</code></td><td><code>acp-pi</code></td><td><code>pi-acp</code></td></tr><tr><td><code>ACP: opencode</code></td><td><code>acp-opencode</code></td><td><code>opencode acp</code></td></tr><tr><td><code>ACP: Gemini</code></td><td><code>acp-gemini</code></td><td><code>gemini --experimental-acp</code></td></tr><tr><td><code>ACP: Augment</code></td><td><code>acp-augment</code></td><td><code>auggie --acp</code></td></tr><tr><td><code>ACP: Kiro</code></td><td><code>acp-kiro</code></td><td><code>kiro-cli acp</code></td></tr><tr><td><code>ACP: OpenClaw</code></td><td><code>acp-openclaw</code></td><td><code>openclaw acp</code></td></tr><tr><td><code>ACP: OpenHands</code></td><td><code>acp-openhands</code></td><td><code>openhands acp</code></td></tr><tr><td><code>ACP: Kimi</code></td><td><code>acp-kimi</code></td><td><code>kimi acp</code></td></tr><tr><td><code>ACP: MiniMax Code</code></td><td><code>acp-minimax-code</code></td><td><code>mcode acp</code></td></tr><tr><td><code>ACP: Stakpak</code></td><td><code>acp-stakpak</code></td><td><code>stakpak acp</code></td></tr><tr><td><code>ACP: fast-agent</code></td><td><code>acp-fast-agent</code></td><td><code>fast-agent-acp</code></td></tr></tbody></table>
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th>Selector label</th><th>Config key</th><th>Command checked</th></tr></thead><tbody><tr><td><code>ACP: Copilot</code></td><td><code>acp-copilot</code></td><td><code>copilot --acp</code></td></tr><tr><td><code>ACP: Codex</code></td><td><code>acp-codex</code></td><td><code>codex-acp</code></td></tr><tr><td><code>ACP: Claude</code></td><td><code>acp-claude</code></td><td><code>claude-agent-acp</code></td></tr><tr><td><code>ACP: Pi</code></td><td><code>acp-pi</code></td><td><code>pi-acp</code></td></tr><tr><td><code>ACP: opencode</code></td><td><code>acp-opencode</code></td><td><code>opencode acp</code></td></tr><tr><td><code>ACP: Gemini</code></td><td><code>acp-gemini</code></td><td><code>gemini --experimental-acp</code></td></tr><tr><td><code>ACP: Augment</code></td><td><code>acp-augment</code></td><td><code>auggie --acp</code></td></tr><tr><td><code>ACP: Kiro</code></td><td><code>acp-kiro</code></td><td><code>kiro-cli acp</code></td></tr><tr><td><code>ACP: OpenClaw</code></td><td><code>acp-openclaw</code></td><td><code>openclaw acp</code></td></tr><tr><td><code>ACP: OpenHands</code></td><td><code>acp-openhands</code></td><td><code>openhands acp</code></td></tr><tr><td><code>ACP: Kimi</code></td><td><code>acp-kimi</code></td><td><code>kimi acp</code></td></tr><tr><td><code>ACP: MiniMax Code</code></td><td><code>acp-minimax-code</code></td><td><code>mcode acp</code></td></tr><tr><td><code>ACP: Stakpak</code></td><td><code>acp-stakpak</code></td><td><code>stakpak acp</code></td></tr><tr><td><code>ACP: fast-agent</code></td><td><code>acp-fast-agent</code></td><td><code>fast-agent-acp</code></td></tr><tr><td><code>ACP: Antigravity</code></td><td><code>acp-antigravity</code></td><td><code>agy acp</code></td></tr><tr><td><code>ACP: Muse Code</code></td><td><code>acp-muse</code></td><td><code>muse acp</code></td></tr></tbody></table>
 <p>Installed ACP agents appear automatically alongside normal models in each chat session’s composer selector. Missing commands are hidden, so a fresh install with no ACP agents available continues to show only provider-backed models.</p>
-<p>Default detection only checks whether the named command exists on Moltis’ <code>$PATH</code>; it does not verify the binary publisher or installation source. Only install ACP agents from trusted sources, keep untrusted directories out of the service <code>$PATH</code>, and use explicit <code>binary = "/absolute/path/to/agent"</code> overrides when you want to pin the executable Moltis may launch after a user selects that agent for a session.</p>
+<p>Default detection only checks whether the named command exists on that search path; it does not verify the binary publisher or installation source. Only install ACP agents from trusted sources, keep untrusted directories out of the service <code>$PATH</code>, and use explicit <code>binary = "/absolute/path/to/agent"</code> overrides when you want to pin the executable Moltis may launch after a user selects that agent for a session.</p>
 <p>If you want to disable all external agent discovery, set:</p>
 <pre class="astro-code astro-code-themes min-light github-dark" style="background-color:#ffffff;--shiki-dark-bg:#24292e;color:#24292eff;--shiki-dark:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="toml" data-code="[external_agents]
 enabled = false"><code><span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">[</span><span style="color:#24292EFF;--shiki-dark:#B392F0">external_agents</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">]</span></span>
@@ -254,7 +274,15 @@ args = [&#x22;acp&#x22;]
 
 [external_agents.agents.acp-fast-agent]
 binary = &#x22;fast-agent-acp&#x22;
-args = []"><code><span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">[</span><span style="color:#24292EFF;--shiki-dark:#B392F0">external_agents</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">]</span></span>
+args = []
+
+[external_agents.agents.acp-antigravity]
+binary = &#x22;agy&#x22;
+args = [&#x22;acp&#x22;]
+
+[external_agents.agents.acp-muse]
+binary = &#x22;muse&#x22;
+args = [&#x22;acp&#x22;]"><code><span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">[</span><span style="color:#24292EFF;--shiki-dark:#B392F0">external_agents</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">]</span></span>
 <span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">enabled </span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">=</span><span style="color:#1976D2;--shiki-dark:#79B8FF"> true</span></span>
 <span class="line"></span>
 <span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">[</span><span style="color:#24292EFF;--shiki-dark:#B392F0">external_agents</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">.</span><span style="color:#24292EFF;--shiki-dark:#B392F0">agents</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">.</span><span style="color:#24292EFF;--shiki-dark:#B392F0">acp-copilot</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">]</span></span>
@@ -311,7 +339,15 @@ args = []"><code><span class="line"><span style="color:#24292EFF;--shiki-dark:#E
 <span class="line"></span>
 <span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">[</span><span style="color:#24292EFF;--shiki-dark:#B392F0">external_agents</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">.</span><span style="color:#24292EFF;--shiki-dark:#B392F0">agents</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">.</span><span style="color:#24292EFF;--shiki-dark:#B392F0">acp-fast-agent</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">]</span></span>
 <span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">binary </span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">=</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> "fast-agent-acp"</span></span>
-<span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">args </span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">=</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8"> []</span></span></code></pre>
+<span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">args </span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">=</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8"> []</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">[</span><span style="color:#24292EFF;--shiki-dark:#B392F0">external_agents</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">.</span><span style="color:#24292EFF;--shiki-dark:#B392F0">agents</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">.</span><span style="color:#24292EFF;--shiki-dark:#B392F0">acp-antigravity</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">]</span></span>
+<span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">binary </span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">=</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> "agy"</span></span>
+<span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">args </span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">=</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8"> [</span><span style="color:#22863A;--shiki-dark:#9ECBFF">"acp"</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">]</span></span>
+<span class="line"></span>
+<span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">[</span><span style="color:#24292EFF;--shiki-dark:#B392F0">external_agents</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">.</span><span style="color:#24292EFF;--shiki-dark:#B392F0">agents</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">.</span><span style="color:#24292EFF;--shiki-dark:#B392F0">acp-muse</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">]</span></span>
+<span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">binary </span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">=</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> "muse"</span></span>
+<span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">args </span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">=</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8"> [</span><span style="color:#22863A;--shiki-dark:#9ECBFF">"acp"</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">]</span></span></code></pre>
 <p>Claude ACP support is not provided by plain <code>claude</code>; Moltis detects the separate <code>claude-agent-acp</code> adapter binary. Install it from the upstream package/repository and ensure that binary is on the Moltis service <code>$PATH</code>, or set <code>binary = "/absolute/path/to/claude-agent-acp"</code>.</p>
 <p>MiniMax Code is available as the <code>@minimax-ai/code</code> npm package. Once its <code>mcode</code> binary is on the Moltis service <code>$PATH</code>, Moltis detects it automatically and launches <code>mcode acp</code> when selected.</p>
 <p>Cursor CLI supports ACP with <code>agent acp</code>, but Moltis does not auto-detect it because <code>agent</code> is a generic executable name that can collide with unrelated tools. Configure Cursor manually with the generic <code>acp</code> entry and an absolute <code>binary</code> path if you want to use it.</p>
@@ -360,6 +396,155 @@ binary = &#x22;codex&#x22;"><code><span class="line"><span style="color:#24292EF
 <span class="line"></span>
 <span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">[</span><span style="color:#24292EFF;--shiki-dark:#B392F0">external_agents</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">.</span><span style="color:#24292EFF;--shiki-dark:#B392F0">agents</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">.</span><span style="color:#24292EFF;--shiki-dark:#B392F0">codex</span><span style="color:#24292EFF;--shiki-dark:#E1E4E8">]</span></span>
 <span class="line"><span style="color:#24292EFF;--shiki-dark:#E1E4E8">binary </span><span style="color:#D32F2F;--shiki-dark:#E1E4E8">=</span><span style="color:#22863A;--shiki-dark:#9ECBFF"> "codex"</span></span></code></pre>
+<h2 id="install-and-sign-in-agents-remotely">Install and sign in agents remotely</h2>
+<p>The iOS app (or any operator client) can install coding agents on the gateway host and sign them in headlessly, so you can use your ChatGPT, Claude, Google AI, GitHub Copilot, Kimi, or Muse subscriptions through those agents without a terminal on the host.</p>
+<p>Agents are grouped by login identity. For example <code>claude</code> covers both <code>acp-claude</code> and the native <code>claude-code</code> kind, and <code>codex</code> covers <code>acp-codex</code> and <code>codex</code>.</p>
+<p>The catalog lists subscription-backed agents first:</p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th>Id</th><th>Membership</th><th>Kinds</th><th>One-tap install</th><th>Sign-in methods</th></tr></thead><tbody><tr><td><code>codex</code></td><td>ChatGPT Plus/Pro</td><td><code>acp-codex</code>, <code>codex</code></td><td><code>@openai/codex</code> + <code>codex-acp</code></td><td>Sign in with ChatGPT (device code, <code>codex login --device-auth</code>), OpenAI API key</td></tr><tr><td><code>claude</code></td><td>Claude Pro/Max</td><td><code>acp-claude</code>, <code>claude-code</code></td><td>Claude CLI + <code>claude-agent-acp</code></td><td>Claude account (<code>claude auth login</code>, paste code), Anthropic API key</td></tr><tr><td><code>antigravity</code></td><td>Google AI Pro/Ultra</td><td><code>acp-antigravity</code></td><td>no, install the standalone <code>agy</code> CLI yourself</td><td>Sign in with Google (<code>agy acp --login</code>)</td></tr><tr><td><code>copilot</code></td><td>GitHub Copilot</td><td><code>acp-copilot</code></td><td><code>@github/copilot</code></td><td>GitHub device code (<code>copilot login</code>), GitHub token</td></tr><tr><td><code>gemini</code></td><td>none (API key only from a client)</td><td><code>acp-gemini</code></td><td><code>@google/gemini-cli</code></td><td>Gemini API key (Google sign-in: run <code>gemini</code> once on the host)</td></tr><tr><td><code>kimi</code></td><td>Kimi</td><td><code>acp-kimi</code></td><td><code>kimi-cli</code> via <code>uv</code></td><td>Kimi device code, Kimi API key</td></tr><tr><td><code>muse</code></td><td>Muse</td><td><code>acp-muse</code></td><td>no, install the <code>muse</code> CLI yourself</td><td>Sign in with Muse (<code>muse login</code>, paste code), Muse API key</td></tr><tr><td><code>opencode</code></td><td>none</td><td><code>acp-opencode</code>, <code>opencode</code></td><td>OpenCode binary</td><td>Provider API key, <code>opencode auth login</code></td></tr><tr><td><code>pi</code></td><td>none</td><td><code>acp-pi</code>, <code>pi-agent</code></td><td><code>pi-coding-agent</code> + <code>pi-acp</code></td><td>Provider API key</td></tr><tr><td><code>augment</code>, <code>kiro</code>, <code>openclaw</code>, <code>openhands</code>, <code>minimax-code</code>, <code>stakpak</code>, <code>fast-agent</code></td><td>none</td><td>matching <code>acp-*</code> kind</td><td>no</td><td>none (a login hint explains the manual steps)</td></tr></tbody></table>
+<p>The membership column is reported as <code>membership</code> in the catalog and in <code>external_agents.list</code>, so clients can show a Memberships list. It is <code>null</code> for agents that can only use API keys or manual host setup. Gemini is <code>null</code> because its Google sign-in only runs inside the interactive agent, which Moltis never drives from a client.</p>
+<p>Antigravity notes: Moltis searches <code>~/.local/bin</code> (and, on macOS, <code>/opt/homebrew/bin</code> and <code>/usr/local/bin</code>) for <code>agy</code> before the rest of <code>$PATH</code>, because the Antigravity IDE can install a launcher with the same name that may not speak ACP. Check <code>agy acp --help</code> on the host. Signed-in state comes from <code>GEMINI_API_KEY</code>, <code>~/.gemini/antigravity/credentials.json</code>, or <code>~/.gemini/oauth_creds.json</code>. Sign-in links are only shown for <code>accounts.google.com</code> and <code>google.com</code>; for Muse, only for <code>muse.ai</code>. Muse credentials are read from <code>MUSE_API_KEY</code> or <code>~/.muse/credentials.json</code>.</p>
+<h3 id="how-installs-work">How installs work</h3>
+<ul>
+<li>Install recipes are fixed in the Moltis binary. Native binaries are downloaded at pinned versions and verified against pinned SHA-256 digests; npm packages are pinned and installed with <code>--ignore-scripts</code>. No remote install script is ever piped into a shell.</li>
+<li>Agents install into <code>$HOME/.local</code> without <code>sudo</code>. npm-based agents (<code>claude</code>, <code>codex</code>, <code>copilot</code>, <code>gemini</code>, <code>pi</code>) need Node.js and <code>npm</code> on the host; if <code>npm</code> is missing the install fails with a message saying so. <code>curl</code> and <code>sha256sum</code> (or <code>shasum</code>) are also required.</li>
+<li>Each install is limited to 10 minutes, and at most two run at once. On timeout the whole process tree is killed.</li>
+</ul>
+<h3 id="how-sign-in-works">How sign-in works</h3>
+<ul>
+<li>OAuth and device-code methods run the agent’s own login CLI on the host with no browser. Moltis reads its output, strips terminal escapes, and only shows sign-in links whose host is on that agent’s allowlist (for example <code>claude.ai</code>/<code>anthropic.com</code> for Claude, <code>openai.com</code>/<code>chatgpt.com</code> for Codex, <code>github.com</code> for Copilot). Lookalike hosts, custom ports, and <code>user@host</code> URLs are rejected. Device codes such as <code>ABCD-1234</code> are shown separately. A pasted authorization code is forwarded to the CLI’s stdin only after the CLI has prompted for one, and only as a single token of URL-safe characters (no spaces or control characters). Agents whose sign-in runs inside the interactive agent itself (Gemini) offer only an API key, so pasted text can never reach an agent that can run tools.</li>
+<li>A sign-in is treated as done when the CLI exits successfully or when the agent’s credential files appear. Unfinished sign-ins are stopped after 15 minutes.</li>
+<li>API keys are saved to <code>&#x3C;data_dir>/agent-env/&#x3C;agent>.env</code> (directory <code>0700</code>, file <code>0600</code>) and are never logged. They are added to the agent’s environment whenever a session for any of its kinds starts. A value set in <code>[external_agents.agents.&#x3C;kind>.env]</code> overrides a saved key.</li>
+<li>An agent counts as signed in when Moltis finds a saved key, a known environment variable (such as <code>ANTHROPIC_API_KEY</code> or <code>GH_TOKEN</code>), or the CLI’s own credential files (such as <code>~/.claude/.credentials.json</code> or <code>~/.codex/auth.json</code>).</li>
+</ul>
+<p>CLI credentials and installed binaries live under the gateway user’s <code>$HOME</code>. In Docker deployments, mount a persistent volume for that home directory (or set <code>HOME</code> to a path on the data volume) so installed agents and sign-ins survive container re-creation.</p>
+<h3 id="rpc-methods">RPC methods</h3>
+<p>All payloads are camelCase JSON.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<table><thead><tr><th>Method</th><th>Scope</th><th>Params</th><th>Result</th></tr></thead><tbody><tr><td><code>external_agents.catalog</code></td><td>read</td><td><code>{}</code></td><td><code>{ "agents": [ManagedAgent] }</code></td></tr><tr><td><code>external_agents.install</code></td><td>write</td><td><code>{ "id": "claude" }</code></td><td><code>{ "ok": true }</code>, install runs in the background</td></tr><tr><td><code>external_agents.auth.start</code></td><td>write</td><td><code>{ "id", "methodId" }</code></td><td><code>ManagedAgent</code></td></tr><tr><td><code>external_agents.auth.submit</code></td><td>write</td><td><code>{ "id", "code" }</code></td><td><code>ManagedAgent</code> (code is a pasted code or an API key)</td></tr><tr><td><code>external_agents.auth.cancel</code></td><td>write</td><td><code>{ "id" }</code></td><td><code>{ "ok": true }</code></td></tr></tbody></table>
+<p><code>ManagedAgent</code> is <code>{ id, name, kinds, installed, installable, authenticated, membership, version?, loginHint, authMethods: [{ id, name, description?, kind: "oauth" | "device_code" | "api_key" }], install: { state: "idle" | "running" | "failed" | "succeeded", detail? }, auth? }</code>. <code>auth</code> is tagged by <code>phase</code>: <code>{ phase: "in_progress", methodId, url?, userCode?, instructions, expectsCode, codeLabel? }</code>, <code>{ phase: "failed", message }</code>, or <code>{ phase: "succeeded" }</code>.</p>
+<p>Whenever install or sign-in state changes, the gateway sends an <code>external_agents.changed</code> event with payload <code>{ "agent": ManagedAgent }</code>. Only clients with the <code>operator.write</code> scope receive it. Clients with only <code>operator.read</code> get catalog entries with the sign-in link, device code, and CLI text removed.</p>
 <h2 id="select-an-acp-agent-for-a-session">Select an ACP agent for a session</h2>
 <p>The model selector below the chat text field includes installed ACP agents, labeled with the protocol and agent name, such as <code>ACP: Copilot</code>. Selecting an ACP entry binds that chat session to the external agent. Select any normal model in the same menu to unbind the ACP agent and return the session to the provider-backed Moltis agent.</p>
 <p>Binding is per session. You can bind one chat session to <code>ACP: Copilot</code>, another to <code>ACP: Claude</code>, and leave other sessions on the normal Moltis agent.</p>

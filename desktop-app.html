@@ -443,6 +443,44 @@ Discord installation, Slack Events API and Teams webhook setup. Your browser
 may ask you to sign in to the selected server. If sign-in opens chat, click
 the wizard button in Desktop again. After setup, return to Channels and
 refresh to check the connection status.</p>
+<h2 id="coding-agents">Coding agents</h2>
+<p>Open <strong>Settings → Agents → Coding Agents</strong> to install ACP coding agents on
+the connected gateway and sign them in. The gateway runs every agent and
+login command. The app never starts them on your computer, so the same
+screen works for <strong>This computer</strong> and for a remote server.</p>
+<p>Agents with a subscription come first under <strong>Memberships</strong>: Codex
+(ChatGPT Plus/Pro), Claude (Pro/Max), Antigravity (Google AI Pro/Ultra),
+GitHub Copilot, Kimi and Muse. <strong>Other agents</strong> follow, such as Gemini CLI
+(API key only) and OpenCode. Each row shows the installed version and a
+state: signed in, needs sign-in, not installed, installing or install failed.</p>
+<ul>
+<li><strong>Install</strong> runs the gateway’s pinned recipe. The row shows each step
+while it runs. If it fails, the row shows the reason and <strong>Retry</strong>.
+Agents that cannot be installed from a client, such as Antigravity, show
+what to run on the host instead.</li>
+<li><strong>Sign in</strong> lists the agent’s methods. A browser method opens the
+sign-in page. A device code is shown large with <strong>Copy code</strong>. When the
+agent asks for an authorization code or an API key, paste it into the
+masked field and choose <strong>Submit</strong>. The field clears as soon as it is
+sent. <strong>Cancel</strong> stops a sign-in that is still waiting.</li>
+<li>Rows update live from the gateway’s <code>external_agents.changed</code> events.
+While an install or sign-in runs, the app also checks every 1.5 seconds.</li>
+</ul>
+<p><strong>Settings → AI Providers</strong> shows the same <strong>Memberships</strong> list first.
+Below it, <strong>Use a membership as a model provider</strong> signs Moltis’s own
+assistant in to ChatGPT or GitHub Copilot. With a remote gateway, the
+browser may end on a page that cannot load after you approve access. Copy
+that page’s full address into <strong>Finish signing in</strong> and choose <strong>Finish</strong>.</p>
+<p>Installed ACP agents also appear under <strong>ACP agents</strong> in the chat model
+picker. Choosing one binds the current chat to that agent. Choosing a
+normal model unbinds it. If the bound agent is not signed in, or its last
+error asks you to sign in, a card above the message box offers the same
+sign-in methods and a link to <strong>Coding agents</strong>.</p>
+<p>An older gateway without these methods shows <strong>Update Moltis on your
+gateway</strong> and a read-only list of the agents it reports. Demo Mode
+simulates the catalog, installs and every sign-in method. See
+<a href="/external-agents.html#install-and-sign-in-agents-remotely">External Agents</a>
+for the gateway side.</p>
 <h2 id="desktop-windows">Desktop windows</h2>
 <p>To start a chat, click <strong>+</strong> beside <strong>Recents</strong>, choose <strong>New chat</strong>,
 or press ⌘N. Use the arrows above the Moltis menu to revisit chats, or
@@ -555,7 +593,7 @@ Choose <strong>Review in Chat</strong> to see the complete command in its sessio
 <ul>
 <li><strong>Agents (<code>⌘2</code>)</strong>: Persona CRUD, workspace file editor (<code>SOUL.md</code>,
 <code>AGENTS.md</code>, <code>TOOLS.md</code>, etc.) with Markdown preview, presets &#x26; modes, and
-external ACP agents.</li>
+<a href="#coding-agents">coding agents</a> with install and sign-in.</li>
 <li><strong>Projects (<code>⌘3</code>)</strong>: List, auto-detect, add/edit/delete, and context viewer.</li>
 <li><strong>Skills (<code>⌘4</code>)</strong>: Installed &#x26; bundled skills, category toggles, security
 scans with the scanner’s full report, git repos, and ClawHub search &#x26; install.</li>
