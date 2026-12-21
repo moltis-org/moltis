@@ -9,7 +9,7 @@ enum ChatEventState: String, Decodable {
     case toolCallStart = "tool_call_start"
     case toolCallEnd = "tool_call_end"
     case delta
-    case final_ = "final"
+    case final
     case error
     case notice
     case retrying

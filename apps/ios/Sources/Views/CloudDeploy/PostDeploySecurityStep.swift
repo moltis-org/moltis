@@ -11,6 +11,7 @@ struct PostDeploySecurityStep: View {
     @State private var copiedRecovery = false
     @State private var showChangePassword = false
     @State private var currentPassword = ""
+    @State private var passkeyPassword = ""
     @State private var newPassword = ""
     @State private var confirmPassword = ""
 
@@ -22,7 +23,9 @@ struct PostDeploySecurityStep: View {
                 savedPasswordSection(generated)
             }
 
-            passkeySection
+            if !model.authStatus.hasPasskey {
+                passkeySection
+            }
             customPasswordSection
 
             if let recoveryKey = model.vaultRecoveryKey {
@@ -119,35 +122,38 @@ struct PostDeploySecurityStep: View {
                             .font(.body.weight(.semibold))
                         StatusPill(text: "Recommended", color: MoltisTokens.Brand.accent, look: .tinted)
                     }
-                    Text("Sign into \(model.serverHost) with Face ID or iCloud Keychain — no password typing.")
+                    Text("Use Face ID or iCloud Keychain to sign in to \(model.serverHost).")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
             }
             .padding(.vertical, MoltisTokens.Space.xxs)
 
+            if model.bootstrapPassword == nil {
+                SecureField("Current Server Password", text: $passkeyPassword)
+                    .textContentType(.password)
+            }
+
             Button {
-                Task { await model.openPasskeySetupInSafari() }
+                let password = model.bootstrapPassword ?? passkeyPassword
+                passkeyPassword = ""
+                model.addPasskey(password: password)
             } label: {
-                Label(
-                    model.authStatus.hasPasskey ? "Manage Passkeys in Safari" : "Add Passkey in Safari",
-                    systemImage: "person.badge.key.fill"
-                )
-                .frame(maxWidth: .infinity)
+                Label("Add Passkey", systemImage: "person.badge.key.fill")
+                    .frame(maxWidth: .infinity)
             }
             .moltisButtonKind(.prominent)
             .tint(MoltisTokens.Brand.accent)
             .controlSize(.regular)
-            .disabled(model.isBusy)
+            .disabled(model.isBusy || (model.bootstrapPassword == nil && passkeyPassword.isEmpty))
             .accessibilityIdentifier("onboarding-add-passkey")
         } header: {
             Text("Passwordless Web Sign-In")
         } footer: {
             if model.bootstrapPassword != nil {
-                Text("Tip: Copy the generated password above first so you can sign into \(model.serverHost) "
-                     + "and register a Face ID passkey in one step.")
+                Text("Moltis uses the generated password automatically. Confirm the passkey to return here.")
             } else {
-                Text("Opens \(model.serverHost)/settings/security in an in-app Safari sheet with WebAuthn support.")
+                Text("Enter your current server password to authorize this passkey.")
             }
         }
     }

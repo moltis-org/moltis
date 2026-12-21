@@ -94,6 +94,12 @@ final class CloudInitTests: XCTestCase {
         XCTAssertTrue(cloudInit.contains("- /opt/moltis/setup.sh"))
 
         let files = decodeWriteFiles(from: cloudInit)
+        let page = try XCTUnwrap(files["/opt/moltis/ios-passkey.html"])
+        XCTAssertTrue(page.contains("navigator.credentials.create"))
+        XCTAssertTrue(page.contains("moltis://passkey/"))
+        XCTAssertFalse(page.contains(secret))
+        XCTAssertFalse(page.contains("/api/auth/"))
+        XCTAssertLessThan(cloudInit.utf8.count, 64 * 1024)
         assertComposeAndCaddyHardening(
             compose: try XCTUnwrap(files["/opt/moltis/compose.yml"]),
             caddy: try XCTUnwrap(files["/opt/moltis/Caddyfile"])
@@ -120,6 +126,7 @@ final class CloudInitTests: XCTestCase {
             "moltis-data:/data",
             "moltis-home:/root",
             "caddy:2-alpine",
+            "./ios-passkey.html:/srv/ios-passkey.html:ro",
             "BOOTSTRAP_SECRET"
         ]
         for expected in composeChecks {
@@ -131,6 +138,8 @@ final class CloudInitTests: XCTestCase {
             "{$MOLTIS_DOMAIN}",
             "path /bootstrap/info",
             "path /bootstrap/status",
+            "handle /ios-passkey.html",
+            "header X-Moltis-Passkey \"1\"",
             "header Authorization \"Bearer {$BOOTSTRAP_SECRET}\"",
             "Cache-Control \"no-store\"",
             "reverse_proxy moltis:13131"

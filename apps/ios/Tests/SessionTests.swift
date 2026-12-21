@@ -122,7 +122,9 @@ final class SessionTests: XCTestCase {
         chat.beginSessionRestore(key: "main")
         chat.messages = [ChatMessage(role: .user, text: "recent")]
         let event = #"{"sessionKey":"main","state":"final","runId":"r1","text":"reply"}"#
-        chat.handleChatEvent(try JSONDecoder().decode(ChatEventPayload.self, from: Data(event.utf8)))
+        let payload = try JSONDecoder().decode(ChatEventPayload.self, from: Data(event.utf8))
+        XCTAssertEqual(payload.state, .final)
+        chat.handleChatEvent(payload)
         chat.installHistory([
             ["role": "user", "content": "older"],
             ["role": "user", "content": "recent"],

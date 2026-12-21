@@ -8,6 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Cancel pending passkey registration when leaving setup so the sign-in sheet stays closed.
+
+- Save Identity & Timezone independently of the setup WebSocket and show recovery steps if setup is interrupted.
+
+- Keep setup buttons compact above the keyboard and prevent the progress spinner from resizing them while saving.
+
+- Add a passkey during setup on new DigitalOcean servers without copying the generated password or starting web onboarding.
+
+- Open Security & Passkey automatically after DigitalOcean pairing succeeds, including when you resume an interrupted deployment.
+
 - Allow up to five minutes for the DigitalOcean gateway to start before reporting a slow cold install, and keep waiting on the server so Resume Pairing works once the gateway is up.
 
 - Harden DigitalOcean cloud-init deployments: persistently block the cloud metadata endpoint (`169.254.169.254`) and unsolicited external ingress to Docker-published ports via `DOCKER-USER`, configure `host.docker.internal` for sibling headless browser containers, pass `MOLTIS_EXTERNAL_URL` for public HTTPS passkey origins, provision a 2 GB swapfile, and eliminate a brief `"Server Not Ready"` flash when dismissing post-deploy assistant onboarding.
@@ -21,9 +31,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - Model Providers now lists every provider your gateway offers. Sign in to ChatGPT (Codex) or GitHub Copilot memberships from the phone (browser sign-in with redirect paste, or device code), add, rotate or remove any API key, and see which providers are active.
-- New Coding Agents screen (Settings → Assistant & Models, and search) to install ACP coding agents such as Claude Code, Gemini CLI and Codex on the gateway and sign in with your Claude, Gemini, ChatGPT or Copilot plan, with live install and sign-in progress.
+- New Coding Agents screen (Settings → Assistant & Models, and search) to install ACP coding agents such as Claude Code, Gemini CLI and Codex on the gateway and sign in with your Claude, ChatGPT or Copilot plan (Gemini uses an API key or a one-time sign-in on the server), with live install and sign-in progress.
 - The model picker lists installed coding agents. Pick one to run the current chat on it; the chat header shows the bound agent.
-- 6-step native iOS post-deploy onboarding wizard with a compact circular progress ring (`1/6`–`6/6`) header: Security & Passkey (clearly highlighting the generated random server password + Face ID passkey via Safari and optional password update), Identity & iPhone-detected Timezone, Language Models (proper vector brand icons, Memberships including GitHub Copilot / Copilot Enterprise / OpenAI Codex / Kimi Code, expandable More Providers covering all 14+ cloud providers + Custom URL, and ACP coding agents), Voice (TTS & STT with all Moltis cloud and self-hosted providers), Channels (all 8 channels with authentic icons and inline bot-token setup guides), and Ready summary with Morning Brief routine.
+- 6-step native iOS post-deploy onboarding wizard with a compact circular progress ring (`1/6`–`6/6`) header: Security & Passkey (clearly highlighting the generated random server password + Face ID passkey in the app and optional password update), Identity & iPhone-detected Timezone, Language Models (proper vector brand icons, Memberships including GitHub Copilot / Copilot Enterprise / OpenAI Codex / Kimi Code, expandable More Providers covering all 14+ cloud providers + Custom URL, and ACP coding agents), Voice (TTS & STT with all Moltis cloud and self-hosted providers), Channels (all 8 channels with authentic icons and inline bot-token setup guides), and Ready summary with Morning Brief routine.
 - Searchable 6-category Gateway Settings (`Assistant & Models`, `Channels & Voice`, `Tools & Integrations`, `Automation`, `Security & Access`, `System & Data`) with pinned shortcuts, interactive controls in both connected and Demo Mode, and a dedicated offline-safe `App Preferences` screen under `This iPhone`.
 - Redesigned iOS 26 navigation shell with `Home`, `Spaces`, `Routines`, and detached `Search` tabs, floating Liquid Glass `AskAccessoryBar`, half-height `AccountSheet` with Quick Tiles and usage summary, iPad `NavigationSplitView`, and Face ID / Touch ID App Lock.
 - Attention-first `Home` inbox with Morning Brief recap banner, inline command approval and channel OTP resolution, unread `StatusRail`, and animated `WorkingOrbit`.

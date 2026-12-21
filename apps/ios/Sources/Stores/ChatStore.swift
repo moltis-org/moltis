@@ -232,14 +232,14 @@ extension ChatStore {
             return
         }
         if let runID = payload.runId, let activeID = currentRunId, runID != activeID,
-           state == .final_ || state == .aborted || state == .error { return }
+           state == .final || state == .aborted || state == .error { return }
 
         switch state {
         case .userMessage:
             receiveUserMessage(payload)
         case .delta:
             appendDelta(payload)
-        case .final_:
+        case .final:
             receiveFinal(payload)
         case .error:
             receiveError(payload.error?.message ?? payload.message ?? "Unknown error")
@@ -511,7 +511,7 @@ extension ChatStore {
     func installHistory(_ history: [[String: Any]], replying: Bool, thinkingText: String?) {
         messages = history.compactMap(ChatMessage.init(history:))
         let ended = restoringEvents?.contains {
-            $0.state == .final_ || $0.state == .error || $0.state == .aborted || $0.state == .sessionCleared
+            $0.state == .final || $0.state == .error || $0.state == .aborted || $0.state == .sessionCleared
         } == true
         replayRestoreEvents()
         if !replying, !isStreaming { liveActivityManager.dismiss() }

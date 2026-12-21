@@ -238,7 +238,7 @@ final class ConnectionStore: ObservableObject {
         guard state != .revoked else { return }
         switch event {
         case "chat":
-            if payload.state == .final_, let runID = payload.runId, let key = payload.sessionKey, let server {
+            if payload.state == .final, let runID = payload.runId, let key = payload.sessionKey, let server {
                 SessionNotifications.post(.reply, server: server, key: key, eventID: runID)
             }
             chatStore.handleChatEvent(payload)

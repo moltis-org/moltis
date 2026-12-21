@@ -20,6 +20,7 @@ enum MoltisCloudInit {
         case invalidServerName(String)
         case invalidDomain(String)
         case invalidBootstrapSecret
+        case missingPasskeyPage
 
         var errorDescription: String? {
             switch self {
@@ -29,6 +30,8 @@ enum MoltisCloudInit {
                 "Invalid custom domain '\(domain)'."
             case .invalidBootstrapSecret:
                 "Invalid bootstrap secret."
+            case .missingPasskeyPage:
+                "The app is missing its passkey registration page."
             }
         }
     }
@@ -134,6 +137,10 @@ enum MoltisCloudInit {
 
         let composeB64 = Data(composeYAML.utf8).base64EncodedString()
         let caddyB64 = Data(caddyfile.utf8).base64EncodedString()
+        guard let page = Bundle.main.url(forResource: "MoltisPasskey", withExtension: "html") else {
+            throw ValidationError.missingPasskeyPage
+        }
+        let passkeyB64 = try Data(contentsOf: page).base64EncodedString()
         let setupB64 = Data(
             setupScript(
                 serverName: serverName,
@@ -157,6 +164,10 @@ enum MoltisCloudInit {
             permissions: "0644"
             encoding: b64
             content: \(caddyB64)
+          - path: /opt/moltis/ios-passkey.html
+            permissions: "0644"
+            encoding: b64
+            content: \(passkeyB64)
           - path: /opt/moltis/setup.sh
             permissions: "0700"
             encoding: b64
@@ -219,6 +230,7 @@ enum MoltisCloudInit {
                 ipv4_address: \(caddyStaticIP)
             volumes:
               - ./Caddyfile:/etc/caddy/Caddyfile:ro
+              - ./ios-passkey.html:/srv/ios-passkey.html:ro
               - ./bootstrap:/bootstrap:ro
               - caddy-data:/data
               - caddy-config:/config
@@ -240,12 +252,25 @@ enum MoltisCloudInit {
           caddy-config:
         """
     }
+}
+
+extension MoltisCloudInit {
+    private static let passkeyPolicy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+        + "frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 
     static let caddyfile = """
     {$MOLTIS_DOMAIN} {
     \theader {
     \t\tStrict-Transport-Security "max-age=31536000"
     \t\t-Server
+    \t}
+    \thandle /ios-passkey.html {
+    \t\theader Cache-Control "no-store"
+    \t\theader X-Moltis-Passkey "1"
+    \t\theader Referrer-Policy "no-referrer"
+    \t\theader Content-Security-Policy "\(passkeyPolicy)"
+    \t\troot * /srv
+    \t\tfile_server
     \t}
     \troute /bootstrap* {
     \t\t@bootstrap_info {

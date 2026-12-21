@@ -3,6 +3,7 @@
 import argparse
 import os
 import re
+import signal
 import socket
 import subprocess
 import tempfile
@@ -21,16 +22,19 @@ from ios_pairing_evidence import (
 )
 
 TEST = "GatewayTests/testSavedHostRestoresSessionOverNewSocket"
+IDENTITY_TEST = "GatewayTests/testIdentitySaveAfterTimeout"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("simulator", help="UDID of a disposable iPhone simulator")
+    parser.add_argument("--identity-save", action="store_true", help="Exercise onboarding timeout and retry")
     args = parser.parse_args()
+    test = IDENTITY_TEST if args.identity_save else TEST
     root = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix="moltis-ios-") as directory:
         bundle = Path(directory, "session.xcresult")
-        client = gateway_client(args.simulator, bundle, TEST)
+        client = gateway_client(args.simulator, bundle, test)
         config = Path(directory, "config")
         config.mkdir()
         Path(config, "moltis.toml").write_text(
@@ -115,7 +119,12 @@ def main():
             class RestartGateway(BaseHTTPRequestHandler):
                 def do_POST(self):
                     nonlocal daemon
-                    if self.path != "/restart":
+                    if args.identity_save and self.path in ("/pause", "/resume"):
+                        daemon.send_signal(signal.SIGSTOP if self.path == "/pause" else signal.SIGCONT)
+                        self.send_response(204)
+                        self.end_headers()
+                        return
+                    if args.identity_save or self.path != "/restart":
                         self.send_error(404)
                         return
                     daemon.terminate()
@@ -148,12 +157,14 @@ def main():
                         raise RuntimeError(
                             "Gateway XCTest failed" + failure_locations(bundle)
                         )
-                    simulator_evidence(test_results(bundle), args.simulator, TEST)
-                    print("PASS", TEST)
+                    simulator_evidence(test_results(bundle), args.simulator, test)
+                    print("PASS", test)
                 finally:
                     control.shutdown()
                     thread.join()
         finally:
+            if args.identity_save:
+                daemon.send_signal(signal.SIGCONT)
             daemon.terminate()
             try:
                 daemon.wait(timeout=5)
