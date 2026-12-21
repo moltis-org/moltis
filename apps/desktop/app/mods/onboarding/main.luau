@@ -37,11 +37,15 @@ local function trim(value: string?): string
 	return (string.gsub(value or "", "^%s*(.-)%s*$", "%1"))
 end
 
+local function review_state(): any
+	return { range = "all", chats = {}, picked = {}, ideas = {}, unavailable = 0, suggest = false }
+end
+
 local function initial(): any
 	return {
 		steps = { "llm", "skills", "remote", "channel", "identity", "summary" },
 		step = "llm", reached = 1, serial = 0, pending = {}, failed = {}, results = {},
-		selected = {}, imported = {}, histories = {}, draft = {}, saving = false, secret = "",
+		selected = {}, imported = {}, histories = {}, review = review_state(), draft = {}, saving = false, secret = "",
 	}
 end
 
@@ -161,10 +165,28 @@ local function complete_write(s: any, data: any): { any }
 		return load_networks(s)
 	end
 	if s.step == "import" then
+		local review = s.review
+		if #review.ideas > 0 and data.memories ~= nil then
+			local summary = tostring(data.memories) .. " saved · " .. tostring(data.skipped) .. " already saved"
+			s.histories[s.source] = summary
+			if data.memory_errors > 0 then
+				s.error = "Some memories could not be saved. Check your selection and retry."
+			else
+				for i = #review.ideas, 1, -1 do
+					if review.ideas[i].approved then table.remove(review.ideas, i) end
+				end
+			end
+			return {}
+		end
 		if data.imported ~= nil then
 			s.histories[s.source] = tostring(data.imported) .. " chats imported · " .. tostring(data.skipped)
-				.. " skipped · " .. tostring(data.failed) .. " failed · " .. tostring(data.memories) .. " memory notes"
-			if data.memory_errors > 0 then s.error = "Some memory notes could not be saved." end
+				.. " skipped · " .. tostring(data.failed) .. " failed"
+			if (data.changed or 0) > 0 then s.error = "Some chats changed or disappeared. Refresh to review them again." end
+			if data.memory_errors > 0 then s.error = "Some chats could not be reviewed." end
+			if review.suggest then
+				review.ideas, review.limited = data.suggestions or {}, data.limited
+				if #review.ideas == 0 then s.histories[s.source] ..= " · No new suggestions" end
+			end
 			return { target(s, { refresh_sessions = true }) }
 		end
 		local total = data.total_imported or 0
@@ -200,6 +222,11 @@ local function reply(s: any, msg: any): { any }
 			s.draft.agent = s.draft.agent or s.agent or "Moltis"
 			s.draft.owner = s.draft.owner or s.owner or ""
 		end
+	elseif key == "preview" then
+		local review = s.review
+		for _, chat in data.chats or {} do table.insert(review.chats, chat) end
+		review.after = data.next
+		review.unavailable += (data.failed or 0) + (data.skipped or 0)
 	elseif key == "write" then
 		return complete_write(s, data)
 	elseif key == "identity" then
@@ -322,12 +349,44 @@ local function update(s: any, msg: any)
 		end
 	elseif s.step == "import" then
 		s.error = nil
+		local review = s.review
 		if event.source then
-			s.source, s.selected, s.learn = event.source, {}, false
+			s.source, s.selected, s.review = event.source, {}, review_state()
+			s.pending.preview, s.failed.preview = nil, nil
 		elseif action == "learn" then
-			s.learn = not s.learn
-		elseif action == "history" then
-			return s, { request(s, "write", "history.import", { source = s.source, memory = s.learn == true }) }
+			review.suggest = not review.suggest
+		elseif event.range then
+			review.range = event.range
+			if event.range == "chosen" then
+				review.chats, review.picked, review.after, review.unavailable = {}, {}, nil, 0
+				return s, { request(s, "preview", "history.preview", { source = s.source }) }
+			end
+		elseif action == "more-chats" and review.after and not s.pending.preview then
+			return s, { request(s, "preview", "history.preview", { source = s.source, after = review.after }) }
+		elseif event.chat then
+			local chat = review.chats[event.chat]
+			if chat then review.picked[chat.key] = if review.picked[chat.key] then nil else chat.revision end
+		elseif event.idea then
+			local idea = review.ideas[event.idea]
+			if idea then idea.approved = not idea.approved end
+		elseif type(action) == "string" and string.sub(action, 1, 5) == "edit:" then
+			local idea = review.ideas[tonumber(string.sub(action, 6))]
+			if idea then idea.text = event.value or "" end
+		elseif action == "skip-ideas" then
+			review.ideas = {}
+		elseif action == "save-ideas" then
+			local approved = {}
+			for _, idea in review.ideas do
+				if idea.approved then table.insert(approved, { key = idea.key, id = idea.id, text = idea.text }) end
+			end
+			if #approved > 0 then return s, { request(s, "write", "history.remember", { items = approved }) } end
+		elseif action == "history" and #review.ideas == 0 then
+			local options: any = { suggest = review.suggest, recent = review.range == "recent" }
+			if review.range == "chosen" then
+				if not next(review.picked) then return s end
+				options.selection = review.picked
+			end
+			return s, { request(s, "write", "history.import", { source = s.source, memory = false, review = options }) }
 		elseif event.field then
 			s.selected[event.field] = if s.selected[event.field] then nil else true
 		elseif action == "import" and next(s.selected) and not s.imported[s.source] then
@@ -615,6 +674,58 @@ local function available(value: any): boolean
 	return value == true or (type(value) == "number" and value > 0)
 end
 
+local function memory_review(s: any): any
+	local rows, active = {}, false
+	for i, idea in s.review.ideas do
+		active = active or idea.approved == true
+		local source = idea.title .. (if idea.mentions > 1 then " · " .. tostring(idea.mentions) .. " mentions" else "")
+		table.insert(rows, ui.column { style = { gap = 6 },
+			ui.row { msg = { idea = i }, class = "setup-action", align = "center", style = { gap = 10 },
+				icon(if idea.approved then "circle-check" else "circle", orange),
+				text(idea.category, 15, ink, "semibold"), text(source, 13, dim) },
+			ui.input { id = "idea-" .. idea.id, value = idea.text, change = "edit:" .. tostring(i),
+				style = { background = panel, color = ink, padding = { 10, 12 }, border = true, border_color = edge, radius = 9, font_size = 15 } },
+		})
+	end
+	return ui.column { style = { gap = 12 },
+		group("Review suggested memories", nil),
+		text("Select details to remember. Edit the text below each source. Saved text may go to your embedding provider.", 14, dim, nil, true),
+		s.review.limited and text("First 64 suggestions. Choose fewer chats to see more.", 13, dim),
+		ui.column { style = { gap = 12 }, table.unpack(rows) },
+		ui.row { ui.spacer(), button("Skip remaining", "skip-ideas"), button("Save selected memories", active and "save-ideas", true) },
+	}
+end
+
+local function chat_review(s: any, count: number): any
+	local review, rows = s.review, {}
+	if #review.ideas > 0 then return memory_review(s) end
+	local choosing = review.range == "chosen"
+	if choosing then
+		for i, chat in review.chats do
+			local sub = tostring(chat.messages) .. " messages" .. (if chat.existing then " · Already imported" else "")
+			table.insert(rows, card(nil, chat.title, sub, { chat = i }, review.picked[chat.key] ~= nil))
+		end
+	end
+	return ui.column { style = { gap = 10 },
+		group("Conversation history · " .. tostring(count) .. " found", nil),
+		ui.row { wrap = true, gap = "small",
+			button("All chats", { range = "all" }, review.range == "all"),
+			button("Last 30 days", { range = "recent" }, review.range == "recent"),
+			button("Choose chats", { range = "chosen" }, choosing) },
+		review.range == "recent" and text("Chats without dates are skipped.", 13, dim),
+		choosing and ui.column { style = { gap = 6 },
+			ui.column { style = { gap = 6 }, table.unpack(rows) },
+			if s.pending.preview then text("Looking for chats…", 14, dim)
+			elseif s.failed.preview then text(s.failed.preview, 14, "setup-error", nil, true)
+			elseif review.after then link("Show more chats", "more-chats") else nil,
+			review.unavailable > 0 and text(tostring(review.unavailable) .. " empty or unreadable", 13, dim),
+			link("Refresh preview", { range = "chosen" }),
+		},
+		card(tile("book-open", 4), "Suggest memories from my messages", "Review and edit after import. Only approved details are saved.", "learn", review.suggest, true),
+		ui.row { ui.spacer(), button("Import conversations", not busy(s) and (not choosing or next(review.picked)) and "history", true) },
+	}
+end
+
 local function import_page(s: any, width: number): any
 	local tabs, items = {}, {}
 	local data = s.results[s.source] or {}
@@ -635,15 +746,10 @@ local function import_page(s: any, width: number): any
 	return ui.column { style = { gap = 14 },
 		ui.row { wrap = true, justify = "center", gap = "small", table.unpack(tabs) },
 		archive and ui.column { style = { gap = 10 },
-			group("Conversation history", nil),
-			if archive.count then ui.column { style = { gap = 8 },
-				text(tostring(archive.count) .. " chats found on this computer. Existing chats stay unchanged.", 14, dim, nil, true),
-				card(tile("book-open", 4), "Build memory from my messages", nil, "learn", s.learn == true),
-				s.learn and text("Short personal excerpts may be sent to your embedding provider.", 13, dim, nil, true),
-				ui.row { ui.spacer(), button("Import conversations", not busy(s) and "history", true) },
-				s.histories[s.source] and text(s.histories[s.source], 14, ink, nil, true),
-			} else text("Could not read conversation history.", 14, "setup-error") },
-		if s.imported[s.source] then text(tostring(s.imported[s.source]) .. " imported", 15, colors[5][1])
+			s.histories[s.source] and text(s.histories[s.source], 14, ink, nil, true),
+			if archive.count then chat_review(s, archive.count) else text("Could not read conversation history.", 14, "setup-error") },
+		if #s.review.ideas > 0 then nil
+		elseif s.imported[s.source] then text(tostring(s.imported[s.source]) .. " imported", 15, colors[5][1])
 		elseif s.pending[s.source] then text("Looking for settings…", 14, dim)
 		elseif #items == 0 then text(s.failed[s.source] or (if archive then "No other settings found." else "Nothing available to import."), 14, dim, nil, true)
 		else ui.column { style = { gap = 12 }, grid(items, width),

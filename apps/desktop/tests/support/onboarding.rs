@@ -435,8 +435,103 @@ fn native_onboarding_history_requires_separate_consent() -> Result<(), Box<dyn E
         writes[0].2.get("params"),
         Some(&Data::map([
             ("source", "codex".into()),
-            ("memory", false.into())
+            ("memory", false.into()),
+            (
+                "review",
+                Data::map([("suggest", false.into()), ("recent", false.into())])
+            ),
         ]))
+    );
+    respond(
+        &mut ws,
+        writes[0].2.get("id").ok_or("no write ID")?.clone(),
+        Data::map([
+            ("imported", Data::Integer(3)),
+            ("skipped", Data::Integer(0)),
+            ("failed", Data::Integer(0)),
+            ("memory_errors", Data::Integer(0)),
+        ]),
+    );
+    ws.take_outbox();
+    send(&mut ws, Data::map([("range", "chosen".into())]));
+    let reads = ws.take_outbox();
+    assert_eq!(
+        reads[0].2.get("rpc").and_then(Data::as_str),
+        Some("history.preview")
+    );
+    respond(
+        &mut ws,
+        reads[0].2.get("id").ok_or("missing preview")?.clone(),
+        Data::map([(
+            "chats",
+            Data::List(vec![Data::map([
+                ("key", "import:demo".into()),
+                ("revision", "v1".into()),
+                ("title", "Tea preferences".into()),
+                ("messages", Data::Integer(2)),
+            ])]),
+        )]),
+    );
+    assert!(screen(&ws)?.contains("Tea preferences"));
+    send(&mut ws, "history");
+    assert!(ws.take_outbox().is_empty());
+    send(&mut ws, Data::map([("chat", Data::Integer(1))]));
+    send(&mut ws, "learn");
+    send(&mut ws, "history");
+    let writes = ws.take_outbox();
+    let options = writes[0]
+        .2
+        .get("params")
+        .and_then(|p| p.get("review"))
+        .ok_or("no review")?;
+    assert_eq!(
+        options.get("selection"),
+        Some(&Data::map([("import:demo", "v1".into())]))
+    );
+    assert_eq!(options.get("suggest"), Some(&Data::Bool(true)));
+    respond(
+        &mut ws,
+        writes[0].2.get("id").ok_or("no import ID")?.clone(),
+        Data::map([
+            ("imported", Data::Integer(0)),
+            ("skipped", Data::Integer(1)),
+            ("failed", Data::Integer(0)),
+            ("memory_errors", Data::Integer(0)),
+            (
+                "suggestions",
+                Data::List(vec![Data::map([
+                    ("id", "tea".into()),
+                    ("key", "import:demo".into()),
+                    ("title", "Tea preferences".into()),
+                    ("category", "About you".into()),
+                    ("text", "I prefer tea".into()),
+                    ("mentions", Data::Integer(2)),
+                ])]),
+            ),
+        ]),
+    );
+    ws.take_outbox();
+    assert!(screen(&ws)?.contains("Review suggested memories"));
+    send(&mut ws, "save-ideas");
+    assert!(ws.take_outbox().is_empty());
+    send(&mut ws, Data::map([("idea", Data::Integer(1))]));
+    edit(&mut ws, "edit:1", "I prefer green tea");
+    send(&mut ws, "save-ideas");
+    let writes = ws.take_outbox();
+    assert_eq!(
+        writes[0].2.get("rpc").and_then(Data::as_str),
+        Some("history.remember")
+    );
+    assert_eq!(
+        writes[0].2.get("params"),
+        Some(&Data::map([(
+            "items",
+            Data::List(vec![Data::map([
+                ("key", "import:demo".into()),
+                ("id", "tea".into()),
+                ("text", "I prefer green tea".into())
+            ])])
+        )]))
     );
     Ok(())
 }

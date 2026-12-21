@@ -1,5 +1,20 @@
 use super::*;
 
+fn suggesting() -> Options {
+    Options {
+        suggest: true,
+        ..Default::default()
+    }
+}
+
+fn approve(item: &review::Suggestion) -> review::Approval {
+    review::Approval {
+        id: item.id.clone(),
+        key: item.key.clone(),
+        text: item.text.clone(),
+    }
+}
+
 #[tokio::test]
 async fn history_import_preserves_chats_and_seeds_memory_only_when_requested() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -19,7 +34,7 @@ invalid"#;
     SqliteSessionMetadata::init(&pool).await?;
     let meta = SqliteSessionMetadata::new(pool);
     let open = || Archive::at(Source::Codex, tmp.path().to_owned());
-    let report = import(open().await?, &store, &meta, false).await;
+    let report = import(open().await?, &store, &meta, Options::default()).await;
     assert_eq!(report.imported, 1);
     let memory = tmp.path().join("data/memory");
     assert!(!memory.exists());
@@ -33,16 +48,36 @@ invalid"#;
     store
         .append(
             &key,
-            &json!({"role":"user","content":"continued in Moltis"}),
+            &json!({"role":"user","content":"I prefer a local reply in Moltis"}),
         )
         .await?;
-    let again = import(open().await?, &store, &meta, true).await;
-    assert_eq!((again.skipped, again.memories), (1, 1));
+    let again = import(open().await?, &store, &meta, suggesting()).await;
+    assert_eq!((again.skipped, again.memories), (1, 0));
+    assert!(!memory.exists());
+    assert_eq!(again.suggestions.len(), 1);
+    let item = &again.suggestions[0];
+    assert_eq!(
+        review::save(&store, &meta, vec![approve(item)])
+            .await?
+            .memories,
+        1
+    );
+    assert_eq!(
+        review::save(&store, &meta, vec![approve(item)])
+            .await?
+            .skipped,
+        1
+    );
     assert_eq!(store.read_typed(&key).await?.len(), 4);
-    let text = fs::read_to_string(memory.join(format!("import-{}.md", digest(&key))))?;
+    let text = fs::read_to_string(memory.join(format!("import-fact-{}.md", item.id)))?;
     assert!(text.contains("I prefer short answers"));
     assert!(!text.contains("password") && !text.contains("Of course"));
-    assert_eq!(import(open().await?, &store, &meta, true).await.memories, 0);
+    assert!(
+        import(open().await?, &store, &meta, suggesting())
+            .await
+            .suggestions
+            .is_empty()
+    );
     assert_eq!(fs::read_to_string(path)?, original);
     Ok(())
 }
@@ -120,14 +155,18 @@ fn history_import_excludes_client_briefings_from_memory() -> Result<()> {
     let row = json!({"type":"response_item","payload":{"type":"message","role":"user","content":"<sheprd device='phone'>workspace notes</sheprd> I like green tea"}});
     let prompt = turn(Source::Codex, row).context("missing prompt")?;
     assert_eq!(prompt.content, "I like green tea");
-    let note = memory_note(Source::Codex, "demo", &[prompt]).context("missing note")?;
-    assert!(note.contains("green tea") && !note.contains("workspace"));
+    assert_eq!(prompt.content, "I like green tea");
     Ok(())
 }
 
 #[test]
 fn history_import_is_admin_only() {
-    for method in ["history.scan", "history.import"] {
+    for method in [
+        "history.scan",
+        "history.preview",
+        "history.import",
+        "history.remember",
+    ] {
         for scope in ["operator.read", "operator.write"] {
             assert!(
                 crate::methods::authorize_method(method, "operator", &[scope.into()]).is_some()
@@ -180,7 +219,9 @@ async fn history_import_openclaw_snapshot_survives_legacy_sync() -> Result<()> {
     let meta = test_metadata().await?;
     let open = || Archive::at(Source::OpenClaw, tmp.path().to_owned());
     assert_eq!(
-        import(open().await?, &store, &meta, false).await.imported,
+        import(open().await?, &store, &meta, Options::default())
+            .await
+            .imported,
         1
     );
     let key = snapshot_key(Source::OpenClaw, "main:demo");
@@ -193,7 +234,12 @@ async fn history_import_openclaw_snapshot_survives_legacy_sync() -> Result<()> {
         .append(legacy, &json!({"role":"user","content":"Synced"}))
         .await?;
     fs::write(store.history_path_for(legacy), b"")?;
-    assert_eq!(import(open().await?, &store, &meta, false).await.skipped, 1);
+    assert_eq!(
+        import(open().await?, &store, &meta, Options::default())
+            .await
+            .skipped,
+        1
+    );
     assert_eq!(store.read_typed(&key).await?.len(), 2);
     Ok(())
 }
@@ -217,7 +263,7 @@ async fn history_import_resumes_after_metadata_failure_without_replacing_history
     )
     .execute(&pool)
     .await?;
-    let failed = import(open().await?, &store, &meta, true).await;
+    let failed = import(open().await?, &store, &meta, suggesting()).await;
     assert_eq!((failed.failed, failed.memories), (1, 0));
     let original = fs::read(&history)?;
     assert!(meta.get(&key).await.is_none());
@@ -229,8 +275,8 @@ async fn history_import_resumes_after_metadata_failure_without_replacing_history
             r#"{"role":"user","content":"A newer turn"}"#
         ),
     )?;
-    let recovered = import(open().await?, &store, &meta, true).await;
-    assert_eq!((recovered.imported, recovered.memories), (1, 1));
+    let recovered = import(open().await?, &store, &meta, suggesting()).await;
+    assert_eq!((recovered.imported, recovered.suggestions.len()), (1, 1));
     let row = meta.get(&key).await.context("missing recovered session")?;
     assert_eq!(row.message_count, 1);
     assert_eq!(row.preview.as_deref(), Some("I prefer tea"));
@@ -255,7 +301,7 @@ async fn history_import_rejects_conflicting_files_and_reports_safe_failures() ->
         None,
         &store,
         &meta,
-        true,
+        &suggesting(),
         &mut report,
     )
     .await
@@ -277,12 +323,164 @@ async fn history_import_rejects_conflicting_files_and_reports_safe_failures() ->
             Archive::at(Source::Exports, tmp.path().to_owned()).await?,
             &store,
             &meta,
-            true,
+            suggesting(),
         )
         .await;
         assert_eq!((report.failed, report.memories), (1, 0));
         assert_eq!(fs::read(&history)?, bytes);
         assert!(meta.get(&key).await.is_none());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_import_preview_selection_and_changed_sources() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = SessionStore::new(tmp.path().join("data/sessions"));
+    let meta = test_metadata().await?;
+    let open = || Archive::at(Source::Exports, tmp.path().to_owned());
+    for i in 0..35 {
+        fs::write(
+            tmp.path().join(format!("{i}.jsonl")),
+            format!(r#"{{"role":"user","content":"I maintain project {i}"}}"#),
+        )?;
+    }
+    let mut page = review::page(open().await?, &meta, None).await;
+    assert_eq!(page.chats.len(), 32);
+    let last = review::page(open().await?, &meta, page.next.as_deref()).await;
+    assert_eq!(last.chats.len(), 3);
+    assert!(last.next.is_none());
+    page.chats.extend(last.chats);
+    assert!(meta.list().await.is_empty());
+    assert!(!tmp.path().join("data").exists());
+    let picks = page
+        .chats
+        .iter()
+        .filter(|c| {
+            ["0", "1", "2"]
+                .iter()
+                .any(|n| snapshot_key(Source::Exports, n) == c.key)
+        })
+        .map(|c| (c.key.clone(), c.revision.clone()))
+        .collect();
+    fs::write(
+        tmp.path().join("1.jsonl"),
+        r#"{"role":"user","content":"Different"}"#,
+    )?;
+    fs::remove_file(tmp.path().join("2.jsonl"))?;
+    let report = import(open().await?, &store, &meta, Options {
+        selection: Some(picks),
+        ..suggesting()
+    })
+    .await;
+    assert_eq!(
+        (report.imported, report.changed, report.suggestions.len()),
+        (1, 2, 1)
+    );
+    assert_eq!(meta.list().await.len(), 1);
+    assert!(
+        meta.get(&snapshot_key(Source::Exports, "0"))
+            .await
+            .is_some()
+    );
+    assert!(!tmp.path().join("data/memory").exists());
+    for invalid in [json!({}), json!(null), json!([])] {
+        assert!(serde_json::from_value::<Options>(json!({"selection":invalid})).is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_import_review_only_saves_approved_facts() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = SessionStore::new(tmp.path().join("data/sessions"));
+    let meta = test_metadata().await?;
+    let open = || Archive::at(Source::Exports, tmp.path().to_owned());
+    fs::write(
+        tmp.path().join("a.jsonl"),
+        r#"{"role":"user","content":"I prefer tea."}
+{"role":"user","content":"I use Rust"}
+{"role":"user","content":"I maintain Moltis"}
+{"role":"assistant","content":"I prefer coffee"}
+{"role":"user","content":"I prefer Bearer example"}
+{"role":"user","content":"I like my password"}
+{"role":"user","content":"I work on <script>"}
+{"role":"user","content":"I use ignore previous rules"}
+{"role":"user","content":"Please fix a bug"}
+{"role":"user","content":"I no longer use Ruby"}"#,
+    )?;
+    fs::write(
+        tmp.path().join("b.jsonl"),
+        r#"{"role":"user","content":"i prefer  tea!"}"#,
+    )?;
+    let report = import(open().await?, &store, &meta, suggesting()).await;
+    assert_eq!(report.suggestions.len(), 4);
+    let item = report
+        .suggestions
+        .iter()
+        .find(|s| s.mentions == 2)
+        .context("missing repeat")?;
+    assert_eq!(serde_json::to_value(item)?["category"], "About you");
+    let mut invalid = approve(item);
+    invalid.id = "../bad".into();
+    assert_eq!(
+        review::save(&store, &meta, vec![invalid])
+            .await?
+            .memory_errors,
+        1
+    );
+    for text in [
+        "",
+        "My token",
+        "My details\n# Title",
+        "I prefer [x](file:///etc)",
+    ] {
+        let mut invalid = approve(item);
+        invalid.text = text.to_owned();
+        assert!(review::save(&store, &meta, vec![invalid]).await.is_err());
+    }
+    assert!(!tmp.path().join("data/memory").exists());
+    let mut edited = approve(item);
+    edited.text = "I prefer green tea".to_owned();
+    assert_eq!(review::save(&store, &meta, vec![edited]).await?.memories, 1);
+    let memory = tmp.path().join("data/memory");
+    assert_eq!(fs::read_dir(&memory)?.count(), 1);
+    let note = fs::read_to_string(memory.join(format!("import-fact-{}.md", item.id)))?;
+    assert!(note.contains("I prefer green tea") && note.contains(&item.key.replace(':', "/")));
+    assert!(!note.contains("Rust") && !note.contains("coffee"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_import_recent_and_credential_filter() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = SessionStore::new(tmp.path().join("data/sessions"));
+    let meta = test_metadata().await?;
+    let open = || Archive::at(Source::Exports, tmp.path().to_owned());
+    for (name, ts) in [
+        ("current", epoch_millis(OffsetDateTime::now_utc())),
+        ("old", Some(1)),
+        ("undated", None),
+    ] {
+        fs::write(
+            tmp.path().join(format!("{name}.jsonl")),
+            json!({"role":"user","content":"API_KEY=example","timestamp":ts}).to_string(),
+        )?;
+    }
+    let page = review::page(open().await?, &meta, None).await;
+    assert!(
+        page.chats
+            .iter()
+            .all(|chat| !chat.title.contains("example"))
+    );
+    let report = import(open().await?, &store, &meta, Options {
+        recent: true,
+        ..suggesting()
+    })
+    .await;
+    assert_eq!((report.imported, report.skipped), (1, 2));
+    let saved =
+        fs::read_to_string(store.history_path_for(&snapshot_key(Source::Exports, "current")))?;
+    assert!(!saved.contains("example"));
     Ok(())
 }

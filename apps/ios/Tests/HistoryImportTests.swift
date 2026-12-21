@@ -42,4 +42,31 @@ final class HistoryImportTests: XCTestCase {
         let partial = HistoryImportView.Report(imported: 0, skipped: 2, failed: 1, memories: 0, memoryErrors: 1)
         XCTAssertEqual(partial.summary, "0 imported · 2 skipped · 1 failed · 1 note error")
     }
+
+    func testChatSelectionSendsOnlyReviewedRevisions() throws {
+        var review = HistoryReview()
+        review.scope = .chosen
+        review.chats = [
+            .init(key: "first", revision: "A", title: "Tea", messages: 1, updated: nil, existing: false),
+            .init(key: "second", revision: "B", title: "Coffee", messages: 2, updated: nil, existing: true)
+        ]
+        review.picked = ["second"]
+        XCTAssertEqual(review.options["selection"] as? [String: String], ["second": "B"])
+        XCTAssertEqual(review.options["suggest"] as? Bool, false)
+        review.scope = .recent
+        XCTAssertNil(review.options["selection"])
+        XCTAssertEqual(review.options["recent"] as? Bool, true)
+    }
+
+    func testSuggestionsRequireExplicitApprovalAndIncludeEdits() throws {
+        let json = """
+        {"id":"tea","key":"a","title":"Drinks","category":"About you","text":"I like tea","mentions":2,"approved":true}
+        """
+        var review = HistoryReview()
+        review.ideas = [try JSONDecoder().decode(MemoryProposal.self, from: Data(json.utf8))]
+        XCTAssertTrue(review.approvals.isEmpty)
+        review.ideas[0].approved = true
+        review.ideas[0].text = "I like green tea"
+        XCTAssertEqual(review.approvals, [["id": "tea", "key": "a", "text": "I like green tea"]])
+    }
 }

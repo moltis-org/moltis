@@ -13,7 +13,14 @@ chats found on the connected Moltis server. A remote server cannot read your
 phone or laptop. Only import archives you trust and have permission to share
 with users of that server.
 
-Select a source, then import. Web can import several sources together.
+On iOS, tap **Review** beside a source. On desktop or web, select a source.
+Web can import several sources together. Choose **All chats** (the default),
+**Last 30 days** (based on the latest recorded message date, excluding undated chats),
+or **Choose chats** for a read-only preview. The preview lists the first prompt,
+message count and whether a copy already exists. Load more to browse in batches of 32.
+Select up to 1,024 chats per source at once. Refreshing clears that source’s picks.
+A selected chat that changes or disappears before copying is reported separately.
+Refresh to review it again.
 These are the default locations on the server.
 
 | Source | History |
@@ -49,13 +56,35 @@ start of the source conversation. It leaves conflicting files untouched.
 For failures, gateway logs include the source, hashed session key and failure
 category without message text or filenames.
 
-**Build memory** is a separate choice and can be enabled on a later import.
-Moltis saves up to 12 short user quotes per conversation, prioritizing stated
-preferences and recent messages. These are searchable notes, not verified
-profile facts. Some likely secrets are filtered out, but excerpts can still
-contain private data. Configured embedding services may receive this text.
-Indexing runs in the background when memory is enabled. Remove the separate
-`memory/import-*.md` notes to forget them. Deleting a chat alone leaves its note.
+Moltis replaces messages matching common credential patterns (such as a bearer
+token, private key or API key assignment) with a placeholder before previewing
+and copying. This filter cannot catch every secret and can hide ordinary text.
+Review sensitive archives before import. Older snapshots are never rewritten.
+
+### Review suggested memories
+
+Enable **Suggest memories** to review details after importing. This is off by
+default. You can run import again on existing copies to request suggestions.
+The gateway checks short, single-line user statements for explicit English
+phrases like “I prefer”, “I maintain”, “I use” or “I no longer”. It groups
+these under About you, Projects, Workflow and Corrections. It combines repeats
+by case, whitespace and trailing periods or exclamation marks. It does not
+infer facts from assistant replies or send messages to a model for analysis.
+The first 64 new suggestions per source are shown. Choose fewer chats to
+review more. Different wording and conflicting statements can appear separately.
+
+Select the details you want to keep, edit the text if necessary, then choose
+**Save selected memories**. Nothing is selected by default. Save up to 64 at a
+time. Short single-line edits (up to 320 UTF-8 bytes) are checked for likely
+credentials and markup. **Skip remaining** leaves those suggestions unsaved.
+The source chat stays in your history either way.
+
+Each approved detail becomes a searchable note with its category and a link to
+a source chat. Repeat imports leave saved notes untouched. Corrections are
+separate notes and do not replace older statements. Configured embedding services
+may receive the approved text during indexing. Remove the corresponding
+`memory/import-fact-*.md` file to forget it. Deleting a chat alone leaves its note.
+The importer does not modify `USER.md` or always-loaded instructions.
 
 ## How Detection Works
 
