@@ -19,6 +19,8 @@ final class CodingAgentStore: ObservableObject {
     @Published private(set) var authCompletedName: String?
 
     private var authInFlight = false
+    /// Whether the gateway has reported the current attempt in progress.
+    private var authAttemptStarted = false
     private weak var connectionStore: ConnectionStore?
     private var demoTasks: [String: Task<Void, Never>] = [:]
     private let logger = Logger(subsystem: "org.moltis.ios", category: "coding-agents")
@@ -150,6 +152,7 @@ final class CodingAgentStore: ObservableObject {
         problem = nil
         authCompletedName = nil
         authInFlight = agent.auth?.isInProgress == true
+        authAttemptStarted = authInFlight
         authAgentID = agent.id
     }
 
@@ -170,6 +173,7 @@ final class CodingAgentStore: ObservableObject {
     func startAuth(agentID: String, methodID: String) async {
         problem = nil
         authInFlight = true
+        authAttemptStarted = false
         if isDemoMode {
             demoStartAuth(agentID: agentID, methodID: methodID)
             return
@@ -232,10 +236,22 @@ final class CodingAgentStore: ObservableObject {
         if agent.installed || agent.install.state != .idle {
             startingInstalls.remove(agent.id)
         }
-        if authInFlight, agent.id == authAgentID, agent.authenticated, agent.auth?.isInProgress != true {
+        guard authInFlight, agent.id == authAgentID else { return }
+        // Judge the current attempt by its own outcome. `authenticated` alone
+        // can still be true from earlier credentials while a new sign-in or key
+        // replacement fails, and a stale `succeeded` from an earlier attempt
+        // may arrive before this attempt has started.
+        switch agent.auth {
+        case .inProgress:
+            authAttemptStarted = true
+        case .succeeded where authAttemptStarted:
             authInFlight = false
             authCompletedName = agent.name
             Task { await connectionStore?.modelStore.loadExternalAgents() }
+        case .failed:
+            authInFlight = false
+        default:
+            break
         }
     }
 
@@ -295,7 +311,7 @@ private extension CodingAgentStore {
 
     func demoFinishAuth(agentID: String) {
         update(agentID) {
-            $0.auth = nil
+            $0.auth = .succeeded
             $0.authenticated = true
         }
     }

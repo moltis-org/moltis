@@ -58,6 +58,11 @@ type State = {
 	acp_revision: number?,
 	acp_session: string?,
 	bound_kind: string?,
+	-- Latest backend the user picked for this session (nil = a normal model),
+	-- applied one request at a time so the last choice wins on slow gateways.
+	acp_want: string?,
+	acp_want_set: boolean?,
+	acp_inflight: boolean?,
 	-- Share link / transient feedback
 	share_url: string?,
 	web_url: string?,
@@ -614,6 +619,23 @@ local function acp_name(state: State, kind: string?): string?
 	return kind
 end
 
+-- Sends the next bind/unbind needed to reach the backend the user picked
+-- last, one request at a time; replies call it again until it settles.
+local function acp_next(state: State): { any }
+	local key = state.acp_session
+	if not key or state.acp_inflight or not state.acp_want_set then return {} end
+	if state.acp_want == state.bound_kind then
+		state.acp_want_set = false
+		return {}
+	end
+	state.acp_inflight = true
+	if state.acp_want then
+		return { acp_rpc("external_agents.bind", { sessionKey = key, kind = state.acp_want },
+			{ acp = "bind", session = key, kind = state.acp_want }) }
+	end
+	return { acp_rpc("external_agents.unbind", { sessionKey = key }, { acp = "unbind", session = key }) }
+end
+
 -- Effects that keep the ACP list and this session's binding current.
 local function acp_sync(state: State, m: any): { any }
 	if state.acp_unsupported or not m or not m.connected then return {} end
@@ -628,6 +650,9 @@ local function acp_sync(state: State, m: any): { any }
 	if key ~= state.acp_session then
 		state.acp_session = key
 		state.bound_kind = nil
+		state.acp_want = nil
+		state.acp_want_set = false
+		state.acp_inflight = false
 		table.insert(effects, acp_rpc("external_agents.status", { sessionKey = key }, { acp = "status", session = key }))
 	end
 	return effects
@@ -1005,30 +1030,42 @@ return mod {
 			if reply.session ~= state.acp_session then return state end
 			if reply.acp == "status" then
 				state.bound_kind = if msg.ok and type(msg.data) == "table" and msg.data.bound then msg.data.kind else nil
-			elseif reply.acp == "bind" then
+			elseif reply.acp == "bind" or reply.acp == "unbind" then
+				state.acp_inflight = false
 				if msg.ok then
-					state.bound_kind = reply.kind
+					state.bound_kind = if reply.acp == "bind" then reply.kind else nil
+				else
+					-- Drop the pending choice so a failing request is not retried forever.
+					state.acp_want_set = false
+					state.error = msg.error
+						or (if reply.acp == "bind" then "Could not switch to that coding agent"
+							else "Could not switch back to the model")
+				end
+				local effects = acp_next(state)
+				if msg.ok and #effects == 0 and reply.acp == "bind" and state.bound_kind == reply.kind then
 					state.notice = `This chat now uses {acp_name(state, reply.kind)}`
-				else
-					state.error = msg.error or "Could not switch to that coding agent"
 				end
-			elseif reply.acp == "unbind" then
-				if msg.ok then
-					state.bound_kind = nil
-				else
-					state.error = msg.error or "Could not switch back to the model"
-				end
+				return state, effects
 			end
 		elseif type(msg) == "table" and type(msg.acp_select) == "string" then
 			local key = state.acp_session
-			if not key or string.sub(key, 1, 5) == "cron:" or msg.acp_select == state.bound_kind then return state end
+			if not key or string.sub(key, 1, 5) == "cron:" then return state end
+			if not state.acp_inflight and msg.acp_select == state.bound_kind then return state end
 			state.error = nil
-			return state, { acp_rpc("external_agents.bind", { sessionKey = key, kind = msg.acp_select },
-				{ acp = "bind", session = key, kind = msg.acp_select }) }
+			state.acp_want = msg.acp_select
+			state.acp_want_set = true
+			return state, acp_next(state)
 		elseif type(msg) == "table" and type(msg.model_selected) == "string" then
 			local key = state.acp_session
-			if not key or not state.bound_kind then return state end
-			return state, { acp_rpc("external_agents.unbind", { sessionKey = key }, { acp = "unbind", session = key }) }
+			if not key then return state end
+			-- Nothing bound and nothing on the way: a plain model switch.
+			if not state.bound_kind and not state.acp_inflight then
+				state.acp_want_set = false
+				return state
+			end
+			state.acp_want = nil
+			state.acp_want_set = true
+			return state, acp_next(state)
 		elseif type(msg) == "table" and msg.reply == "chat-agents" then
 			if msg.ok and type(msg.data) == "table" then
 				local list = if type(msg.data.agents) == "table" then msg.data.agents else msg.data

@@ -64,9 +64,16 @@ final class ProviderStore: ObservableObject {
     // MARK: - API keys
 
     @discardableResult
-    func saveKey(provider: GatewayProvider, apiKey: String) async -> Bool {
+    func saveKey(provider: GatewayProvider, apiKey: String, model: String? = nil) async -> Bool {
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedModel = model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let model: String? = trimmedModel.isEmpty ? nil : trimmedModel
         guard !key.isEmpty || provider.keyOptional else { return false }
+        // Providers without model discovery add no models until one is set.
+        if provider.requiresModel, !provider.configured, model == nil {
+            errorMessage = "\(provider.title) needs a model ID."
+            return false
+        }
         return await perform(token: "save-\(provider.name)", failure: "Could not save \(provider.title) key") {
             if self.isDemoMode {
                 self.markConfigured(provider.name, true)
@@ -74,13 +81,22 @@ final class ProviderStore: ObservableObject {
                 return
             }
             guard let client = self.connectionStore?.wsClient else { return }
-            _ = try await client.send(method: "providers.save_key", params: [
-                "provider": AnyCodable(provider.name),
-                "apiKey": AnyCodable(key)
-            ])
+            _ = try await client.send(method: "providers.save_key", params: Self.saveKeyParams(
+                provider: provider.name, apiKey: key, model: model
+            ))
             self.statusMessage = "Saved \(provider.title) key."
             await self.reloadAfterChange()
         }
+    }
+
+    /// `providers.save_key` params; `model` is sent only when chosen.
+    nonisolated static func saveKeyParams(provider: String, apiKey: String, model: String?) -> [String: AnyCodable] {
+        var params: [String: AnyCodable] = [
+            "provider": AnyCodable(provider),
+            "apiKey": AnyCodable(apiKey)
+        ]
+        if let model { params["model"] = AnyCodable(model) }
+        return params
     }
 
     /// Removes an API key, or signs out of a membership (deletes its OAuth tokens).

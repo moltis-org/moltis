@@ -585,3 +585,34 @@ fn chat_ignores_model_choices_while_unbound() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn chat_applies_the_last_backend_choice_while_a_bind_is_pending() -> Result<()> {
+    let mut h = Harness::new()?;
+    h.connect(json!({"revision": 0, "agents": []}));
+    h.pump();
+    // Pick an agent, then a normal model before the gateway answers the bind.
+    h.ws.send(
+        "moltis",
+        "chat",
+        json_to_data(&json!({"acp_select": "acp-claude"})),
+    );
+    h.ws.send(
+        "moltis",
+        "chat",
+        json_to_data(&json!({"model_selected": "m1"})),
+    );
+    let order: Vec<String> = h
+        .pump()
+        .into_iter()
+        .map(|(_, m, _)| m)
+        .filter(|m| m == "external_agents.bind" || m == "external_agents.unbind")
+        .collect();
+    assert_eq!(order, ["external_agents.bind", "external_agents.unbind"]);
+    assert!(
+        !h.text("chat")?
+            .contains("Sign in to Claude to keep chatting"),
+        "the last choice (a normal model) wins"
+    );
+    Ok(())
+}

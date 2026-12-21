@@ -275,3 +275,53 @@ final class ProvidersAndAgentsTests: XCTestCase {
         XCTAssertEqual(store.currentAuthAgent?.status, .installing)
     }
 }
+
+// MARK: - Review follow-ups
+
+extension ProvidersAndAgentsTests {
+    @MainActor
+    func testFailedResignInWithOldCredentialsDoesNotShowSuccess() async {
+        let connection = ConnectionStore()
+        connection.startDemo()
+        let store = connection.codingAgentStore
+        guard let codex = store.agents.first(where: { $0.id == "codex" }),
+              let method = codex.authMethods.first(where: { $0.kind != .apiKey }) else {
+            return XCTFail("missing demo codex sign-in")
+        }
+        XCTAssertTrue(codex.authenticated)
+        store.openAuth(for: codex)
+        await store.startAuth(agentID: codex.id, methodID: method.id)
+        XCTAssertEqual(store.currentAuthAgent?.status, .signingIn)
+
+        // The new attempt fails while the old credentials are still on disk.
+        store.handleChangedEvent(Data(#"""
+        {"agent": {"id": "codex", "name": "Codex", "installed": true, "installable": true,
+                   "authenticated": true, "membership": "ChatGPT Plus/Pro",
+                   "install": {"state": "succeeded"},
+                   "auth": {"phase": "failed", "message": "Sign-in was denied."}}}
+        """#.utf8))
+        XCTAssertNil(store.authCompletedName)
+        XCTAssertEqual(store.currentAuthAgent?.auth, .failed(message: "Sign-in was denied."))
+    }
+
+    func testSaveKeyParamsIncludeModelOnlyWhenChosen() {
+        let withModel = ProviderStore.saveKeyParams(provider: "venice", apiKey: "k", model: "llama-3.3-70b")
+        XCTAssertEqual(withModel["model"]?.value as? String, "llama-3.3-70b")
+        XCTAssertEqual(withModel["provider"]?.value as? String, "venice")
+        let without = ProviderStore.saveKeyParams(provider: "openai", apiKey: "k", model: nil)
+        XCTAssertNil(without["model"])
+    }
+
+    @MainActor
+    func testRequiredModelIsEnforcedBeforeSaving() async {
+        let connection = ConnectionStore()
+        connection.startDemo()
+        let store = connection.providerStore
+        let venice = GatewayProvider(
+            name: "venice", displayName: "Venice", authType: .apiKey, configured: false, requiresModel: true
+        )
+        let saved = await store.saveKey(provider: venice, apiKey: "k", model: "  ")
+        XCTAssertFalse(saved)
+        XCTAssertEqual(store.errorMessage, "Venice needs a model ID.")
+    }
+}
