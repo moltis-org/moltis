@@ -105,7 +105,7 @@ local GROUPS: { NavGroup } = {
 				icon = "bot",
 				color = "#6366f1",
 				gradient = "180deg, #818cf8, #4f46e5",
-				keywords = "agents personas soul.md agents.md identity.md tools.md memory.md workspace files presets modes acp external coding",
+				keywords = "agents personas soul.md agents.md identity.md tools.md memory.md workspace files presets modes acp external coding agents codex claude copilot sign in",
 			},
 			{
 				id = "projects",
@@ -341,6 +341,17 @@ local DEEP_ENTRIES: { SearchEntry } = {
 		color = "#6366f1",
 		gradient = "180deg, #818cf8, #4f46e5",
 		keywords = "soul.md agents.md identity.md tools.md prompt markdown editor",
+	},
+	{
+		id = "agents_coding",
+		page = "agents",
+		tab = "coding",
+		title = "Coding Agents (ACP)",
+		parent = "Agents",
+		icon = "bot",
+		color = "#6366f1",
+		gradient = "180deg, #818cf8, #4f46e5",
+		keywords = "coding agents acp codex claude code antigravity copilot gemini kimi muse opencode install sign in login membership chatgpt plus pro max device code api key",
 	},
 	{
 		id = "crons_heartbeat",

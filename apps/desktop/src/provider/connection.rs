@@ -53,6 +53,7 @@ const SUBSCRIPTIONS: &[&str] = &[
     events::EXEC_APPROVAL_REQUESTED,
     events::EXEC_APPROVAL_RESOLVED,
     events::MODELS_UPDATED,
+    crate::provider::external_agents::CHANGED_EVENT,
 ];
 
 /// Shared handle to provider state and the active `ManagedClient`.
@@ -1104,6 +1105,14 @@ fn handle_event(ctx: &RuntimeCtx, client: &ManagedClient, generation: u64, frame
             }
         },
         events::MODELS_UPDATED => ctx.refresh_models(generation),
+        crate::provider::external_agents::CHANGED_EVENT => {
+            let mut guard = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.generation != generation || !guard.external_agents.record(payload) {
+                return;
+            }
+            drop(guard);
+            ctx.publish();
+        },
         _ => {},
     }
 }

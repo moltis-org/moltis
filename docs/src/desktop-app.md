@@ -501,6 +501,49 @@ may ask you to sign in to the selected server. If sign-in opens chat, click
 the wizard button in Desktop again. After setup, return to Channels and
 refresh to check the connection status.
 
+## Coding agents
+
+Open **Settings → Agents → Coding Agents** to install ACP coding agents on
+the connected gateway and sign them in. The gateway runs every agent and
+login command. The app never starts them on your computer, so the same
+screen works for **This computer** and for a remote server.
+
+Agents with a subscription come first under **Memberships**: Codex
+(ChatGPT Plus/Pro), Claude (Pro/Max), Antigravity (Google AI Pro/Ultra),
+GitHub Copilot, Kimi and Muse. **Other agents** follow, such as Gemini CLI
+(API key only) and OpenCode. Each row shows the installed version and a
+state: signed in, needs sign-in, not installed, installing or install failed.
+
+- **Install** runs the gateway's pinned recipe. The row shows each step
+  while it runs. If it fails, the row shows the reason and **Retry**.
+  Agents that cannot be installed from a client, such as Antigravity, show
+  what to run on the host instead.
+- **Sign in** lists the agent's methods. A browser method opens the
+  sign-in page. A device code is shown large with **Copy code**. When the
+  agent asks for an authorization code or an API key, paste it into the
+  masked field and choose **Submit**. The field clears as soon as it is
+  sent. **Cancel** stops a sign-in that is still waiting.
+- Rows update live from the gateway's `external_agents.changed` events.
+  While an install or sign-in runs, the app also checks every 1.5 seconds.
+
+**Settings → AI Providers** shows the same **Memberships** list first.
+Below it, **Use a membership as a model provider** signs Moltis's own
+assistant in to ChatGPT or GitHub Copilot. With a remote gateway, the
+browser may end on a page that cannot load after you approve access. Copy
+that page's full address into **Finish signing in** and choose **Finish**.
+
+Installed ACP agents also appear under **ACP agents** in the chat model
+picker. Choosing one binds the current chat to that agent. Choosing a
+normal model unbinds it. If the bound agent is not signed in, or its last
+error asks you to sign in, a card above the message box offers the same
+sign-in methods and a link to **Coding agents**.
+
+An older gateway without these methods shows **Update Moltis on your
+gateway** and a read-only list of the agents it reports. Demo Mode
+simulates the catalog, installs and every sign-in method. See
+[External Agents](external-agents.md#install-and-sign-in-agents-remotely)
+for the gateway side.
+
 ## Desktop windows
 
 To start a chat, click **+** beside **Recents**, choose **New chat**,
@@ -628,7 +671,7 @@ Moltis Desktop includes native views for the entire Moltis Web surface:
 - **Workspace**:
   - **Agents (`⌘2`)**: Persona CRUD, workspace file editor (`SOUL.md`,
     `AGENTS.md`, `TOOLS.md`, etc.) with Markdown preview, presets & modes, and
-    external ACP agents.
+    [coding agents](#coding-agents) with install and sign-in.
   - **Projects (`⌘3`)**: List, auto-detect, add/edit/delete, and context viewer.
   - **Skills (`⌘4`)**: Installed & bundled skills, category toggles, security
     scans with the scanner’s full report, git repos, and ClawHub search & install.

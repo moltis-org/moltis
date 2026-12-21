@@ -10,6 +10,10 @@ local settings_group = use "settings-group"
 local settings_item = use "settings-item"
 local settings_empty = use "settings-empty"
 
+local OAUTH_POLL = "pr-oauth-poll"
+-- About ten minutes of status checks before the card stops waiting.
+local OAUTH_MAX_POLLS = 240
+
 local function resolve_skin(override: string?, window: any): string
 	if override == "macos" or override == "windows" or override == "linux" then
 		return override
@@ -56,6 +60,11 @@ type State = {
 	hf_searching: boolean,
 	detecting: boolean,
 	saving: boolean,
+	-- Gateway-native membership OAuth (ChatGPT, Copilot) waiting to finish.
+	oauth_provider: string?,
+	oauth: { provider: string, url: string?, user_code: string?, device: boolean, polls: number }?,
+	oauth_callback: string,
+	oauth_polling: boolean,
 	notice: string?,
 	error: string?,
 }
@@ -139,9 +148,26 @@ local function initial_state(): State
 		hf_searching = false,
 		detecting = false,
 		saving = false,
+		oauth_provider = nil,
+		oauth = nil,
+		oauth_callback = "",
+		oauth_polling = false,
 		notice = nil,
 		error = nil,
 	}
+end
+
+local function oauth_poll(state: State): { any }
+	if not state.oauth or state.oauth_polling or state.oauth.polls >= OAUTH_MAX_POLLS then return {} end
+	state.oauth_polling = true
+	return { { to = "provider:moltis", msg = { timer = OAUTH_POLL, after_ms = 2500 } } }
+end
+
+local function start_oauth(state: State, provider: string): { any }
+	state.oauth_provider = provider
+	state.oauth = nil
+	state.oauth_callback = ""
+	return { rpc(state, "providers.oauth.start", { provider = provider }, "pr-oauth") }
 end
 
 return mod {
@@ -187,7 +213,7 @@ return mod {
 			state.tab = "providers"
 			state.error, state.notice = nil, nil
 			if msg.oauth then
-				return state, { rpc(state, "providers.oauth.start", { provider = msg.setup_provider }, "pr-oauth") }
+				return state, start_oauth(state, msg.setup_provider)
 			end
 			if msg.setup_provider ~= "" then state.config_provider = msg.setup_provider end
 			return state, load_all(state)
@@ -201,6 +227,12 @@ return mod {
 			return state, load_all(state)
 		end
 		if type(msg) ~= "table" then return state end
+		if msg.timer == OAUTH_POLL then
+			state.oauth_polling = false
+			if not state.oauth then return state end
+			state.oauth.polls += 1
+			return state, { rpc(state, "providers.oauth.status", { provider = state.oauth.provider }, "pr-oauth-status") }
+		end
 		local target = msg.reply or msg
 		if type(target) ~= "table" or target.generation ~= state.generation
 			or target.epoch ~= state.epoch or target.server_id ~= state.server_id then return state end
@@ -295,7 +327,19 @@ return mod {
 		elseif msg.remove_key then
 			return state, { rpc(state, "providers.remove_key", { provider = msg.remove_key }, "pr-mutated") }
 		elseif msg.start_oauth then
-			return state, { rpc(state, "providers.oauth.start", { provider = msg.start_oauth }, "pr-oauth") }
+			return state, start_oauth(state, msg.start_oauth)
+		elseif msg.msg == "oauth-callback" then
+			state.oauth_callback = msg.value or ""
+		elseif msg.msg == "oauth-cancel" then
+			state.oauth = nil
+			state.oauth_callback = ""
+		elseif msg.msg == "oauth-complete" and state.oauth then
+			local callback = string.gsub(state.oauth_callback, "^%s*(.-)%s*$", "%1")
+			-- The pasted address carries the one-time code: never keep it.
+			state.oauth_callback = ""
+			if callback == "" then return state end
+			state.error = nil
+			return state, { rpc(state, "providers.oauth.complete", { provider = state.oauth.provider, callback = callback }, "pr-oauth-complete") }
 		elseif msg.toggle_model then
 			local method = if msg.disabled then "models.enable" else "models.disable"
 			return state, { rpc(state, method, { modelId = msg.toggle_model }, "pr-mutated") }
@@ -339,19 +383,45 @@ return mod {
 				state.error = msg.error or "Failed to save provider"
 			end
 		elseif msg.reply == "pr-oauth" then
-			if msg.ok and type(msg.data) == "table" then
+			local provider = state.oauth_provider
+			if msg.ok and type(msg.data) == "table" and provider then
 				if msg.data.alreadyAuthenticated then
 					state.notice = "Already signed in"
 					return state, reload_catalog(state)
 				end
-				local url = msg.data.authUrl or msg.data.verificationUriComplete or msg.data.verificationUri
+				local url = msg.data.verificationUriComplete or msg.data.verificationUri or msg.data.authUrl
 				if type(url) == "string" and string.match(url, "^https?://") then
-					state.notice = if msg.data.userCode then "Enter code " .. msg.data.userCode .. " in your browser." else "Complete sign-in in your browser."
-					return state, { { to = "app:open", msg = url } }
+					local code = msg.data.userCode
+					state.oauth = {
+						provider = provider,
+						url = url,
+						user_code = if type(code) == "string" and string.match(code, "^[%w%-]+$") then code else nil,
+						device = msg.data.deviceFlow == true,
+						polls = 0,
+					}
+					local effects = oauth_poll(state)
+					table.insert(effects, { to = "app:open", msg = url })
+					return state, effects
 				end
 				state.error = "Provider returned no verification URL"
 			else
 				state.error = msg.error or "Could not start OAuth"
+			end
+		elseif msg.reply == "pr-oauth-status" then
+			if not state.oauth then return state end
+			if msg.ok and type(msg.data) == "table" and msg.data.authenticated then
+				state.notice = `Signed in to {state.oauth.provider}`
+				state.oauth = nil
+				return state, reload_catalog(state)
+			end
+			return state, oauth_poll(state)
+		elseif msg.reply == "pr-oauth-complete" then
+			if msg.ok and state.oauth then
+				state.notice = `Signed in to {state.oauth.provider}`
+				state.oauth = nil
+				return state, reload_catalog(state)
+			elseif not msg.ok then
+				state.error = msg.error or "Could not finish signing in"
 			end
 		elseif msg.reply == "pr-test" then
 			if msg.ok then
@@ -418,6 +488,48 @@ return mod {
 			return message
 		end
 		local provider_rows: { any } = {}
+		local membership_rows: { any } = {}
+		for _, p in state.providers do
+			local oauth = (p.authType or p.auth_type) == "oauth"
+			if oauth then
+				local configured = p.configured == true
+				table.insert(membership_rows, settings_item {
+					title = p.displayName or p.display_name or p.name or "",
+					description = "Moltis’s own assistant uses this plan directly, signed in on your gateway.",
+					icon = "credit-card",
+					badge = status_pill {
+						label = if configured then "Signed in" else "Not signed in",
+						tone = if configured then "success" else "neutral",
+						dot = configured,
+					},
+					ui.button { if configured then "Sign in again" else "Sign in", icon = "log-in", small = true,
+						variant = if configured then "ghost" else "primary", msg = action({ start_oauth = p.name or p.id }) },
+				})
+			end
+		end
+		local oauth_card = state.oauth and (function()
+			local o = state.oauth :: any
+			return settings_group {
+				title = "Finish signing in",
+				padded = true,
+				skin = skin,
+				ui.text { if o.device then "Enter this code on the page that opened in your browser."
+					else "Approve access in your browser. With a remote gateway the browser may then show a page that cannot load: copy that page’s full address and paste it here.",
+					size = "small", tone = "muted", wrap = true },
+				o.user_code and ui.row { align = "center", gap = "normal",
+					ui.column { grow = true, ui.text { o.user_code, weight = "bold", style = { font_size = 24, font = "mono" } } },
+					ui.button { "Copy code", icon = "copy", small = true, variant = "outline", copy = o.user_code } },
+				not o.device and ui.row { gap = "small", align = "center",
+					ui.input { secret = true, value = if state.oauth_callback == "" then "" else nil, placeholder = "Paste the address from your browser (http://localhost…/callback?code=…)",
+						change = action("oauth-callback"), submit = action("oauth-complete"), grow = true },
+					ui.button { "Finish", icon = "check", small = true, variant = "primary", disabled = state.oauth_callback == "", msg = action("oauth-complete") } },
+				ui.row { gap = "small", align = "center",
+					ui.icon { name = "loader-circle", size = "small", spin = true },
+					ui.column { grow = true, ui.text { "Waiting for the gateway to confirm…", size = "small", tone = "muted" } },
+					o.url and ui.button { "Open sign-in page", icon = "external-link", small = true, variant = "outline", to = "app:open", msg = o.url },
+					ui.button { "Cancel", small = true, variant = "ghost", msg = action("oauth-cancel") } },
+			}
+		end)()
 		for _, p in state.providers do
 			local name = p.name or p.id or ""
 			local configured = p.configured == true
@@ -549,6 +661,14 @@ return mod {
 					ui.button { if state.saving then "Adding…" else "Add Provider", icon = "plus", small = true, variant = "primary", disabled = state.saving, msg = action("save-custom") },
 					ui.button { "Cancel", small = true, variant = "outline", msg = action("toggle-custom") },
 				},
+			},
+			state.tab == "providers" and ui.mount { "coding-agents", id = "memberships", props = { variant = "memberships", skin = skin } },
+			oauth_card,
+			state.tab == "providers" and #membership_rows > 0 and settings_group {
+				title = "Use a membership as a model provider",
+				subtitle = "Sign in here to use ChatGPT or GitHub Copilot as models for Moltis’s own assistant.",
+				skin = skin,
+				table.unpack(membership_rows),
 			},
 			state.tab == "providers" and (#provider_rows > 0 and settings_group { title = "Configured & Available Providers", skin = skin, table.unpack(provider_rows) }
 				or settings_empty { icon = "layers", skin = skin, title = if state.loading then "Loading providers…" else "No providers available" }),
