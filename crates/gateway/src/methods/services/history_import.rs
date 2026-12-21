@@ -12,7 +12,7 @@ use {
     serde_json::{Value, json},
     sha2::{Digest, Sha256},
     sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions},
-    time::{OffsetDateTime, format_description::well_known::Rfc3339},
+    time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339},
 };
 
 use super::{BroadcastOpts, MethodContext, MethodRegistry, ServiceError, broadcast};
@@ -69,6 +69,28 @@ struct Report {
     failed: usize,
     memories: usize,
     memory_errors: usize,
+}
+
+// Deliberately omit underlying errors: source names, SQL values and message
+// text can contain private information. Only these categories reach logs.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+enum Failure {
+    #[error("could not read conversation")]
+    Read,
+    #[error("conversation exceeds text or turn limit")]
+    Oversized,
+    #[error("could not publish or verify history")]
+    History,
+    #[error("could not save session metadata")]
+    Metadata,
+    #[error("could not save memory note")]
+    Memory,
+}
+
+impl Failure {
+    fn log(&self, source: Source, key: &str) {
+        tracing::warn!(source = source.title(), session = key, reason = %self, "Conversation import failed");
+    }
 }
 
 struct Archive {
@@ -253,22 +275,28 @@ impl Content {
     }
 }
 
+fn epoch_millis(date: OffsetDateTime) -> Option<u64> {
+    (date - OffsetDateTime::UNIX_EPOCH)
+        .whole_milliseconds()
+        .try_into()
+        .ok()
+}
+
 fn millis(timestamp: &Value) -> Option<u64> {
     if let Some(s) = timestamp.as_str() {
-        return (OffsetDateTime::parse(s, &Rfc3339)
-            .ok()?
-            .unix_timestamp_nanos()
-            / 1_000_000)
-            .try_into()
-            .ok();
+        return epoch_millis(OffsetDateTime::parse(s, &Rfc3339).ok()?);
     }
     let n = timestamp.as_f64()?;
-    let ms = if n < 1e12 {
-        n * 1000.
+    // Archives use Unix seconds (including fractions) or millisecond timestamps.
+    if !(0.0..i64::MAX as f64).contains(&n) {
+        return None;
+    }
+    let duration = if n < 1e12 {
+        Duration::checked_seconds_f64(n)?
     } else {
-        n
+        Duration::milliseconds(n as i64)
     };
-    (0.0..i64::MAX as f64).contains(&ms).then_some(ms as u64)
+    duration.whole_milliseconds().try_into().ok()
 }
 
 fn turn(source: Source, mut record: Value) -> Option<Turn> {
@@ -347,7 +375,10 @@ fn read_file(source: Source, path: &Path) -> Result<Vec<Turn>> {
             && let Some(t) = turn(source, record)
         {
             bytes += t.content.len();
-            ensure!(bytes <= 64 * 1024 * 1024 && turns.len() < 100_000);
+            ensure!(
+                bytes <= 64 * 1024 * 1024 && turns.len() < 100_000,
+                Failure::Oversized
+            );
             turns.push(t);
         }
     }
@@ -367,7 +398,10 @@ async fn read_hermes(db: &mut SqliteConnection, id: &str) -> Result<Vec<Turn>> {
             continue;
         }
         bytes += content.len();
-        ensure!(bytes <= 64 * 1024 * 1024 && turns.len() < 100_000);
+        ensure!(
+            bytes <= 64 * 1024 * 1024 && turns.len() < 100_000,
+            Failure::Oversized
+        );
         turns.push(Turn {
             role,
             content,
@@ -456,39 +490,95 @@ fn publish(path: &Path, write: impl FnOnce(&mut fs::File) -> Result<()>) -> Resu
     }
 }
 
+// The legacy OpenClaw watcher owns oc:* and rewrites those files. All
+// manual snapshots, including OpenClaw, live in a separate namespace.
+fn snapshot_key(source: Source, id: &str) -> String {
+    format!("import:{}", digest(&format!("{}:{id}", source.title())))
+}
+
+// Publication and the SQLite insert cannot be atomic together. A retry may
+// finish publishing metadata only for an exact, complete snapshot of this
+// archive (possibly since extended). Never replace or remove an existing file.
+fn publish_history(path: &Path, mut turns: Vec<Turn>) -> Result<Vec<Turn>> {
+    let created = publish(path, |file| {
+        let mut writer = std::io::BufWriter::new(file);
+        for turn in &turns {
+            serde_json::to_writer(&mut writer, turn)?;
+            writer.write_all(b"\n")?;
+        }
+        writer.flush()?;
+        Ok(())
+    })?;
+    if !created {
+        ensure!(path.symlink_metadata()?.is_file());
+        let mut reader = BufReader::new(fs::File::open(path)?);
+        let mut count = 0;
+        let mut expected = Vec::new();
+        let mut actual = [0; 8192];
+        for turn in &turns {
+            if reader.fill_buf()?.is_empty() {
+                break;
+            }
+            expected.clear();
+            serde_json::to_writer(&mut expected, turn)?;
+            expected.push(b'\n');
+            for chunk in expected.chunks(actual.len()) {
+                let buf = &mut actual[..chunk.len()];
+                reader.read_exact(buf)?;
+                ensure!(buf == chunk);
+            }
+            count += 1;
+        }
+        ensure!(reader.fill_buf()?.is_empty() && count > 0);
+        turns.truncate(count);
+    }
+    Ok(turns)
+}
+
+#[cfg_attr(feature = "tracing", tracing::instrument(name = "history.import_one", skip_all, fields(source = source.title())))]
 async fn import_one(
     source: Source,
-    entry: Entry,
+    entry: &Entry,
     db: Option<&mut SqliteConnection>,
     store: &SessionStore,
     metadata: &SqliteSessionMetadata,
     memory: bool,
     report: &mut Report,
-) -> Result<()> {
-    let key = if source == Source::OpenClaw {
-        format!("oc:{}", entry.id)
-    } else {
-        format!(
-            "import:{}",
-            digest(&format!("{}:{}", source.title(), entry.id))
-        )
-    };
-    let history = store.history_path_for(&key);
-    let exists = metadata.get(&key).await.is_some();
+) -> Result<(), Failure> {
+    let key = snapshot_key(source, &entry.id);
+    let key = key.as_str();
+    let exists = metadata.get(key).await.is_some();
     if exists && !memory {
         report.skipped += 1;
         return Ok(());
     }
     let turns = if let Some(db) = db {
-        read_hermes(db, &entry.id).await?
+        read_hermes(db, &entry.id).await
     } else {
-        tokio::task::spawn_blocking(move || read_file(source, &entry.path)).await??
-    };
-    let Some(first) = turns.iter().find(|t| t.role == Role::User) else {
+        let path = entry.path.clone();
+        tokio::task::spawn_blocking(move || read_file(source, &path))
+            .await
+            .map_err(|_| Failure::Read)?
+    }
+    .map_err(|e| e.downcast::<Failure>().unwrap_or(Failure::Read))?;
+    if !turns.iter().any(|t| t.role == Role::User) {
         report.skipped += 1;
         return Ok(());
+    }
+    let turns = if exists {
+        turns
+    } else {
+        let path = store.history_path_for(key);
+        tokio::task::spawn_blocking(move || publish_history(&path, turns))
+            .await
+            .map_err(|_| Failure::History)?
+            .map_err(|_| Failure::History)?
     };
-    let note = memory.then(|| memory_note(source, &key, &turns)).flatten();
+    let first = turns
+        .iter()
+        .find(|t| t.role == Role::User)
+        .ok_or(Failure::History)?;
+    let note = memory.then(|| memory_note(source, key, &turns)).flatten();
     if exists {
         report.skipped += 1;
     } else {
@@ -506,50 +596,32 @@ async fn import_one(
             .last()
             .map(|t| t.content.chars().take(180).collect())
             .unwrap_or_default();
-        let count = u32::try_from(turns.len())?;
-        let start = turns.iter().find_map(|t| t.created_at).unwrap_or_else(|| {
-            (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as u64
-        });
+        let count = u32::try_from(turns.len()).map_err(|_| Failure::Oversized)?;
+        let start = turns
+            .iter()
+            .find_map(|t| t.created_at)
+            .unwrap_or_else(|| epoch_millis(OffsetDateTime::now_utc()).unwrap_or_default());
         let end = turns
             .iter()
             .rev()
             .find_map(|t| t.created_at)
             .unwrap_or(start)
             .max(start);
-        let path = history.clone();
-        let created = tokio::task::spawn_blocking(move || {
-            publish(&path, |file| {
-                let mut writer = std::io::BufWriter::new(file);
-                for t in turns {
-                    serde_json::to_writer(&mut writer, &t)?;
-                    writer.write_all(b"\n")?;
-                }
-                writer.flush()?;
-                Ok(())
-            })
-        })
-        .await??;
-        if !created {
-            report.skipped += 1;
-            return Ok(());
-        }
-        match metadata
-            .insert_imported(&key, &label, &preview, start, end, count)
+        if metadata
+            .insert_imported(key, &label, &preview, start, end, count)
             .await
+            .map_err(|_| Failure::Metadata)?
         {
-            Ok(true) => report.imported += 1,
-            Ok(false) => report.skipped += 1,
-            Err(error) => {
-                let _ = tokio::fs::remove_file(history).await;
-                return Err(error.into());
-            },
+            report.imported += 1;
+        } else {
+            report.skipped += 1;
         }
     }
     if let Some(note) = note {
         let path = store
             .base_dir
             .with_file_name("memory")
-            .join(format!("import-{}.md", digest(&key)));
+            .join(format!("import-{}.md", digest(key)));
         match tokio::task::spawn_blocking(move || {
             publish(&path, |f| Ok(f.write_all(note.as_bytes())?))
         })
@@ -557,12 +629,16 @@ async fn import_one(
         {
             Ok(Ok(true)) => report.memories += 1,
             Ok(Ok(false)) => {},
-            _ => report.memory_errors += 1,
+            _ => {
+                Failure::Memory.log(source, key);
+                report.memory_errors += 1;
+            },
         }
     }
     Ok(())
 }
 
+#[cfg_attr(feature = "tracing", tracing::instrument(name = "history.import_archive", skip_all, fields(source = archive.source.title(), entries = archive.entries.len())))]
 async fn import(
     archive: Archive,
     store: &SessionStore,
@@ -576,9 +652,9 @@ async fn import(
     } = archive;
     let mut report = Report::default();
     for entry in entries {
-        if import_one(
+        if let Err(failure) = import_one(
             source,
-            entry,
+            &entry,
             db.as_mut(),
             store,
             metadata,
@@ -586,15 +662,44 @@ async fn import(
             &mut report,
         )
         .await
-        .is_err()
         {
+            failure.log(source, &snapshot_key(source, &entry.id));
             report.failed += 1;
         }
     }
     report
 }
 
+#[cfg_attr(
+    feature = "tracing",
+    tracing::instrument(name = "history.import", skip_all)
+)]
 async fn run(ctx: MethodContext) -> Result<Value, ServiceError> {
+    #[cfg(feature = "metrics")]
+    let started = std::time::Instant::now();
+    let result = run_import(ctx).await;
+    #[cfg(feature = "metrics")]
+    {
+        use moltis_metrics::{counter, histogram, labels, session};
+        histogram!(session::IMPORT_DURATION_SECONDS).record(started.elapsed().as_secs_f64());
+        if let Ok(report) = &result {
+            for (status, count) in [
+                ("imported", report.imported),
+                ("skipped", report.skipped),
+                ("failed", report.failed),
+                ("memories", report.memories),
+                ("memory_errors", report.memory_errors),
+            ] {
+                counter!(session::IMPORT_TOTAL, labels::STATUS => status).increment(count as u64);
+            }
+        } else {
+            counter!(session::IMPORT_TOTAL, labels::STATUS => "request_errors").increment(1);
+        }
+    }
+    Ok(serde_json::to_value(result?)?)
+}
+
+async fn run_import(ctx: MethodContext) -> Result<Report, ServiceError> {
     let req: Request = serde_json::from_value(ctx.params)?;
     let services = &ctx.state.services;
     let store = services
@@ -622,12 +727,12 @@ async fn run(ctx: MethodContext) -> Result<Value, ServiceError> {
         && let Some(manager) = ctx.state.memory_manager.clone()
     {
         tokio::spawn(async move {
-            if let Err(error) = manager.sync().await {
-                tracing::warn!(%error,"Could not index imported memories");
+            if manager.sync().await.is_err() {
+                tracing::warn!("Could not index imported memories");
             }
         });
     }
-    Ok(serde_json::to_value(report)?)
+    Ok(report)
 }
 
 async fn scan(source: Source) -> Option<Value> {

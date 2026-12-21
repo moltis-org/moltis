@@ -139,3 +139,150 @@ fn history_import_is_admin_only() {
         );
     }
 }
+
+#[test]
+fn history_import_timestamp_units_and_bounds() {
+    let expected = Some(1_767_225_600_125);
+    for timestamp in [
+        json!("2026-01-01T00:00:00.125Z"),
+        json!(1_767_225_600.125),
+        json!(1_767_225_600_125_i64),
+    ] {
+        assert_eq!(millis(&timestamp), expected);
+    }
+    for invalid in [
+        json!("1960-01-01T00:00:00Z"),
+        json!(-1),
+        json!(1e30),
+        json!(null),
+    ] {
+        assert_eq!(millis(&invalid), None);
+    }
+}
+
+async fn test_metadata() -> Result<SqliteSessionMetadata> {
+    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await?;
+    moltis_projects::run_migrations(&pool).await?;
+    SqliteSessionMetadata::init(&pool).await?;
+    Ok(SqliteSessionMetadata::new(pool))
+}
+
+#[tokio::test]
+async fn history_import_openclaw_snapshot_survives_legacy_sync() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("agents/main/agent/sessions");
+    fs::create_dir_all(&dir)?;
+    fs::write(
+        dir.join("demo.jsonl"),
+        r#"{"type":"message","message":{"role":"user","content":"Original"}}"#,
+    )?;
+    let store = SessionStore::new(tmp.path().join("data/sessions"));
+    let meta = test_metadata().await?;
+    let open = || Archive::at(Source::OpenClaw, tmp.path().to_owned());
+    assert_eq!(
+        import(open().await?, &store, &meta, false).await.imported,
+        1
+    );
+    let key = snapshot_key(Source::OpenClaw, "main:demo");
+    assert!(meta.get(&key).await.is_some());
+    store
+        .append(&key, &json!({"role":"user","content":"Local reply"}))
+        .await?;
+    let legacy = "oc:main:demo";
+    store
+        .append(legacy, &json!({"role":"user","content":"Synced"}))
+        .await?;
+    fs::write(store.history_path_for(legacy), b"")?;
+    assert_eq!(import(open().await?, &store, &meta, false).await.skipped, 1);
+    assert_eq!(store.read_typed(&key).await?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_import_resumes_after_metadata_failure_without_replacing_history() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("sample.jsonl");
+    let first = r#"{"role":"user","content":"I prefer tea"}"#;
+    fs::write(&path, first)?;
+    let store = SessionStore::new(tmp.path().join("data/sessions"));
+    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await?;
+    moltis_projects::run_migrations(&pool).await?;
+    SqliteSessionMetadata::init(&pool).await?;
+    let meta = SqliteSessionMetadata::new(pool.clone());
+    let open = || Archive::at(Source::Exports, tmp.path().to_owned());
+    let key = snapshot_key(Source::Exports, "sample");
+    let history = store.history_path_for(&key);
+    sqlx::query(
+        "CREATE TRIGGER interrupt BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT, 'test'); END",
+    )
+    .execute(&pool)
+    .await?;
+    let failed = import(open().await?, &store, &meta, true).await;
+    assert_eq!((failed.failed, failed.memories), (1, 0));
+    let original = fs::read(&history)?;
+    assert!(meta.get(&key).await.is_none());
+    sqlx::query("DROP TRIGGER interrupt").execute(&pool).await?;
+    fs::write(
+        &path,
+        format!(
+            "{first}\n{}\n",
+            r#"{"role":"user","content":"A newer turn"}"#
+        ),
+    )?;
+    let recovered = import(open().await?, &store, &meta, true).await;
+    assert_eq!((recovered.imported, recovered.memories), (1, 1));
+    let row = meta.get(&key).await.context("missing recovered session")?;
+    assert_eq!(row.message_count, 1);
+    assert_eq!(row.preview.as_deref(), Some("I prefer tea"));
+    assert_eq!(fs::read(history)?, original);
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_import_rejects_conflicting_files_and_reports_safe_failures() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = SessionStore::new(tmp.path().join("data/sessions"));
+    let meta = test_metadata().await?;
+    let entry = Entry {
+        id: "private filename".to_owned(),
+        path: tmp.path().join("private filename.jsonl"),
+    };
+    let key = snapshot_key(Source::Exports, &entry.id);
+    let mut report = Report::default();
+    let failure = import_one(
+        Source::Exports,
+        &entry,
+        None,
+        &store,
+        &meta,
+        true,
+        &mut report,
+    )
+    .await
+    .err()
+    .context("expected failure")?;
+    assert_eq!(failure, Failure::Read);
+    assert!(!failure.to_string().contains("private"));
+    assert!(!key.contains("private"));
+    fs::write(&entry.path, r#"{"role":"user","content":"A message"}"#)?;
+    let history = store.history_path_for(&key);
+    fs::create_dir_all(history.parent().context("missing parent")?)?;
+    for bytes in [
+        b"local chat".as_slice(),
+        b"",
+        br#"{"role":"user","content":"A message""#,
+    ] {
+        fs::write(&history, bytes)?;
+        let report = import(
+            Archive::at(Source::Exports, tmp.path().to_owned()).await?,
+            &store,
+            &meta,
+            true,
+        )
+        .await;
+        assert_eq!((report.failed, report.memories), (1, 0));
+        assert_eq!(fs::read(&history)?, bytes);
+        assert!(meta.get(&key).await.is_none());
+    }
+    Ok(())
+}

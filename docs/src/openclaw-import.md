@@ -40,7 +40,14 @@ and sessions over 64 MiB of text or 100,000 turns fail. Chats appear as read,
 with a source label and original times when available. Repeat imports pick up
 new conversations and leave existing copies alone, including local replies.
 This is a snapshot. The older OpenClaw migration below has separate settings,
-incremental updates and transcript indexing.
+incremental updates and transcript indexing. If you also enable that migration,
+OpenClaw chats can appear twice. Only the migration copy receives background updates.
+
+If a copy stops before it appears in the session list, import again to finish
+registering the saved snapshot. Moltis checks that its messages still match the
+start of the source conversation. It leaves conflicting files untouched.
+For failures, gateway logs include the source, hashed session key and failure
+category without message text or filenames.
 
 **Build memory** is a separate choice and can be enabled on a later import.
 Moltis saves up to 12 short user quotes per conversation, prioritizing stated
