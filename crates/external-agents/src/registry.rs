@@ -136,6 +136,9 @@ impl ExternalAgentRegistry {
                     installed,
                     is_acp: kind.is_acp(),
                     version: None,
+                    membership: crate::manage::AgentId::for_kind(*kind)
+                        .and_then(crate::manage::AgentId::membership)
+                        .map(ToOwned::to_owned),
                 });
             }
         }
@@ -405,6 +408,7 @@ mod tests {
         let agents = registry.list_agents().await;
         assert_eq!(agents.len(), 1);
         assert!(agents[0].installed);
+        assert_eq!(agents[0].membership.as_deref(), Some("Claude Pro/Max"));
     }
 
     #[tokio::test]

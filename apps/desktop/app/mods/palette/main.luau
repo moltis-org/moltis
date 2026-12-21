@@ -15,6 +15,7 @@ local PAGES: { { id: string, label: string, icon: string, shortcut: string?, gro
 	{ id = "page:mcp", label = "MCP Servers", icon = "plug", shortcut = "⌘5", group = "Workspace", keywords = "tools protocol stdio sse" },
 	{ id = "page:terminal", label = "Terminal", icon = "terminal", shortcut = "⌘6", group = "Workspace", keywords = "shell bash zsh" },
 	{ id = "page:channels", label = "Channels", icon = "radio", shortcut = "⌘7", group = "Integrations", keywords = "telegram discord slack matrix whatsapp signal nostr otp" },
+	{ id = "page:knowledge", label = "Knowledge", icon = "book-open", group = "Navigation", keywords = "notes library journal workspace vault" },
 	{ id = "page:crons", label = "Crons & Heartbeat", icon = "clock", shortcut = "⌘8", group = "Integrations", keywords = "schedule timer jobs" },
 	{ id = "page:providers", label = "AI Providers", icon = "layers", shortcut = "⌘9", group = "Integrations", keywords = "llm openai anthropic gemini ollama api key" },
 	{ id = "page:connectors", label = "Connectors", icon = "cable", group = "Integrations", keywords = "caldav gmail himalaya sync" },

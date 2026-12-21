@@ -31,16 +31,61 @@ final class SessionStore: ObservableObject {
         isLoading = false
     }
 
+    // MARK: - Demo mode
+
+    func seedDemo(sessions: [ChatSession], projects: [String: String]) {
+        self.sessions = sessions
+        self.projects = projects
+        isLoading = false
+        organizationError = nil
+        sortSessionsInPlace()
+    }
+
     // MARK: - Load sessions
 
     func loadSessions() async {
+        if connectionStore?.isDemoMode == true { return }
         query = ""
         await refresh(loadProjects: true)
     }
 
     func searchSessions(query: String) async {
+        if connectionStore?.isDemoMode == true { return }
         self.query = query
         await refresh(loadProjects: false)
+    }
+
+    /// Queries the gateway for sessions matching `query` without mutating
+    /// `sessions` or retaining a search filter on the Home inbox.
+    func querySessions(query: String) async -> [ChatSession]? {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if connectionStore?.isDemoMode == true {
+            guard !trimmed.isEmpty else { return sessions }
+            let lower = trimmed.lowercased()
+            return sessions.filter { session in
+                session.title.lowercased().contains(lower)
+                    || (session.preview?.lowercased().contains(lower) == true)
+            }
+        }
+        guard let connectionStore, connectionStore.server != nil else { return nil }
+        do {
+            let client = connectionStore.graphqlClient
+            let results = try await trimmed.isEmpty
+                ? client.fetchSessions()
+                : client.searchSessions(query: trimmed)
+            var keys = Set<String>()
+            return results
+                .filter { keys.insert($0.key).inserted }
+                .map(ChatSession.from)
+                .sorted { lhs, rhs in
+                    if lhs.pinned != rhs.pinned { return lhs.pinned }
+                    if (lhs.key == "main") != (rhs.key == "main") { return lhs.key == "main" }
+                    return lhs.updatedAt > rhs.updatedAt
+                }
+        } catch {
+            logger.error("Failed to search chats: \(error.localizedDescription)")
+            return nil
+        }
     }
 
     func scheduleRefresh(projects: Bool) {
@@ -88,8 +133,14 @@ final class SessionStore: ObservableObject {
     }
 
     func organize(_ key: String, pin: Bool? = nil, project: String? = nil, newProject: String? = nil) async {
+        if connectionStore?.isDemoMode == true {
+            organizeDemo(key, pin: pin, project: project, newProject: newProject)
+            return
+        }
+        let isKnownSession = sessions.contains(where: { $0.key == key })
+            || connectionStore?.chatStore.currentSessionKey == key
         guard let connectionStore, connectionStore.canOrganizeChats,
-              let server = connectionStore.server?.id, sessions.contains(where: { $0.key == key }) else { return }
+              let server = connectionStore.server?.id, isKnownSession else { return }
         do {
             var params = ["key": AnyCodable(key)]
             if let name = newProject {
@@ -124,6 +175,20 @@ final class SessionStore: ObservableObject {
 
     func createSession() async -> String? {
         let key = "session:\(UUID().uuidString.lowercased())"
+        if connectionStore?.isDemoMode == true {
+            let newSession = ChatSession(
+                key: key,
+                title: "New Chat",
+                preview: nil,
+                updatedAt: Date(),
+                messageCount: 0,
+                unreadCount: 0,
+                model: connectionStore?.modelStore.selectedModelId ?? DemoFixtures.defaultModelId
+            )
+            sessions.insert(newSession, at: 0)
+            sortSessionsInPlace()
+            return key
+        }
         logger.info("Prepared new session key: \(key, privacy: .public)")
         return key
     }
@@ -131,6 +196,12 @@ final class SessionStore: ObservableObject {
     // MARK: - Delete session
 
     func deleteSession(key: String) async {
+        if connectionStore?.isDemoMode == true {
+            sessions.removeAll { $0.key == key }
+            connectionStore?.chatStore.demoTranscripts.removeValue(forKey: key)
+            connectionStore?.assistantStore.rebuildSpaces()
+            return
+        }
         guard let connectionStore, connectionStore.canDeleteSession else { return }
         do {
             let params: [String: AnyCodable] = ["key": AnyCodable(key)]
@@ -155,6 +226,54 @@ final class SessionStore: ObservableObject {
             sessions[idx].model = model
         }
 
+        sortSessionsInPlace()
+    }
+
+    private func organizeDemo(_ key: String, pin: Bool?, project: String?, newProject: String?) {
+        guard let idx = sessions.firstIndex(where: { $0.key == key }) else { return }
+        if let name = newProject?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            let projectId = name.lowercased().replacingOccurrences(of: " ", with: "-")
+            projects[projectId] = name
+            sessions[idx].projectId = projectId
+        } else if let pin {
+            sessions[idx].pinned = pin
+        } else if let project {
+            sessions[idx].projectId = project.isEmpty ? nil : project
+        }
+        sortSessionsInPlace()
+        connectionStore?.assistantStore.rebuildSpaces()
+    }
+
+    func markSessionRead(_ key: String) {
+        if let idx = sessions.firstIndex(where: { $0.key == key }) {
+            sessions[idx].unreadCount = 0
+        }
+    }
+
+    func recordDemoActivity(
+        for key: String,
+        preview: String?,
+        model: String?,
+        messageCount: Int,
+        titleIfDefault: String?
+    ) {
+        guard let idx = sessions.firstIndex(where: { $0.key == key }) else { return }
+        if let preview {
+            let trimmed = preview.trimmingCharacters(in: .whitespacesAndNewlines)
+            sessions[idx].preview = trimmed.isEmpty ? nil : trimmed
+        } else {
+            sessions[idx].preview = nil
+        }
+        if let model, !model.isEmpty {
+            sessions[idx].model = model
+        }
+        sessions[idx].messageCount = messageCount
+        sessions[idx].updatedAt = Date()
+        if let candidate = titleIfDefault?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !candidate.isEmpty,
+           sessions[idx].title == "New Chat" {
+            sessions[idx].title = String(candidate.prefix(48))
+        }
         sortSessionsInPlace()
     }
 

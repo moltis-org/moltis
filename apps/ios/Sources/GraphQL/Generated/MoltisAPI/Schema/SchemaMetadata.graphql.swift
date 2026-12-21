@@ -28,15 +28,47 @@ extension MoltisAPI {
     static let configuration: any ApolloAPI.SchemaConfiguration.Type = SchemaConfiguration.self
 
     private static let objectTypeMap: [String: ApolloAPI.Object] = [
+      "AgentIdentity": MoltisAPI.Objects.AgentIdentity,
       "AgentMutation": MoltisAPI.Objects.AgentMutation,
+      "AgentQuery": MoltisAPI.Objects.AgentQuery,
       "BoolResult": MoltisAPI.Objects.BoolResult,
+      "ChannelMutation": MoltisAPI.Objects.ChannelMutation,
+      "CronJob": MoltisAPI.Objects.CronJob,
+      "CronMutation": MoltisAPI.Objects.CronMutation,
+      "CronQuery": MoltisAPI.Objects.CronQuery,
+      "CronStatus": MoltisAPI.Objects.CronStatus,
+      "HeartbeatConfig": MoltisAPI.Objects.HeartbeatConfig,
+      "HeartbeatMutation": MoltisAPI.Objects.HeartbeatMutation,
+      "HeartbeatQuery": MoltisAPI.Objects.HeartbeatQuery,
+      "HeartbeatStatus": MoltisAPI.Objects.HeartbeatStatus,
+      "McpQuery": MoltisAPI.Objects.McpQuery,
+      "McpServer": MoltisAPI.Objects.McpServer,
+      "MemoryQuery": MoltisAPI.Objects.MemoryQuery,
+      "MemoryStatus": MoltisAPI.Objects.MemoryStatus,
       "ModelInfo": MoltisAPI.Objects.ModelInfo,
       "ModelQuery": MoltisAPI.Objects.ModelQuery,
       "MutationRoot": MoltisAPI.Objects.MutationRoot,
+      "Project": MoltisAPI.Objects.Project,
+      "ProjectMutation": MoltisAPI.Objects.ProjectMutation,
+      "ProjectQuery": MoltisAPI.Objects.ProjectQuery,
+      "ProviderMutation": MoltisAPI.Objects.ProviderMutation,
       "QueryRoot": MoltisAPI.Objects.QueryRoot,
       "SessionEntry": MoltisAPI.Objects.SessionEntry,
       "SessionQuery": MoltisAPI.Objects.SessionQuery,
-      "StatusInfo": MoltisAPI.Objects.StatusInfo
+      "SkillInfo": MoltisAPI.Objects.SkillInfo,
+      "SkillsQuery": MoltisAPI.Objects.SkillsQuery,
+      "StatusInfo": MoltisAPI.Objects.StatusInfo,
+      "SystemMutation": MoltisAPI.Objects.SystemMutation,
+      "UsageCost": MoltisAPI.Objects.UsageCost,
+      "UsageQuery": MoltisAPI.Objects.UsageQuery,
+      "UsageStatus": MoltisAPI.Objects.UsageStatus,
+      "VoiceConfig": MoltisAPI.Objects.VoiceConfig,
+      "VoiceQuery": MoltisAPI.Objects.VoiceQuery,
+      "VoiceSttConfig": MoltisAPI.Objects.VoiceSttConfig,
+      "VoiceTtsConfig": MoltisAPI.Objects.VoiceTtsConfig,
+      "VoicewakeConfig": MoltisAPI.Objects.VoicewakeConfig,
+      "VoicewakeMutation": MoltisAPI.Objects.VoicewakeMutation,
+      "VoicewakeQuery": MoltisAPI.Objects.VoicewakeQuery
     ]
 
     static func objectType(forTypename typename: String) -> ApolloAPI.Object? {

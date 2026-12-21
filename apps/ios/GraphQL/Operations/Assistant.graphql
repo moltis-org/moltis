@@ -1,0 +1,203 @@
+query FetchAssistantOverview {
+  agents {
+    identity {
+      name
+      emoji
+      theme
+    }
+  }
+  usage {
+    status {
+      totalInputTokens
+      totalOutputTokens
+      sessionCount
+    }
+    cost {
+      cost
+    }
+  }
+  memory {
+    status {
+      enabled
+      fileCount
+      chunkCount
+      backend
+    }
+  }
+  heartbeat {
+    status {
+      config {
+        enabled
+        every
+        model
+        prompt
+        deliver
+        channel
+      }
+      promptSource
+      hasPrompt
+    }
+  }
+}
+
+query FetchRoutines {
+  cron {
+    list {
+      id
+      name
+      enabled
+      deleteAfterRun
+      sessionTarget
+      createdAtMs
+      updatedAtMs
+    }
+    status {
+      running
+      jobCount
+      enabledCount
+      nextRunAtMs
+    }
+  }
+  mcp {
+    list {
+      name
+      displayName
+      enabled
+      status
+      transport
+      toolCount
+    }
+  }
+}
+
+query FetchSkills {
+  skills {
+    list {
+      name
+      description
+      eligible
+      protected
+    }
+  }
+}
+
+query FetchProjects {
+  projects {
+    list {
+      id
+      label
+      directory
+      systemPrompt
+      autoWorktree
+      detected
+    }
+  }
+}
+
+query FetchVoiceConfig {
+  voice {
+    config {
+      tts {
+        enabled
+        provider
+      }
+      stt {
+        enabled
+        provider
+      }
+    }
+  }
+  voicewake {
+    get {
+      enabled
+    }
+  }
+}
+
+mutation RunCronJob($id: String!) {
+  cron {
+    run(id: $id) {
+      ok
+    }
+  }
+}
+
+mutation ToggleCronJob($input: JSON!) {
+  cron {
+    update(input: $input) {
+      ok
+    }
+  }
+}
+
+mutation RunHeartbeat {
+  heartbeat {
+    run {
+      ok
+    }
+  }
+}
+
+mutation ApproveChannelSender($input: JSON!) {
+  channels {
+    approveSender(input: $input) {
+      ok
+    }
+  }
+}
+
+mutation DenyChannelSender($input: JSON!) {
+  channels {
+    denySender(input: $input) {
+      ok
+    }
+  }
+}
+
+mutation UpdateAgentIdentity($input: JSON!) {
+  agents {
+    updateIdentity(input: $input) {
+      ok
+    }
+  }
+}
+
+mutation UpdateAgentSoul($soul: String!) {
+  agents {
+    updateSoul(soul: $soul) {
+      ok
+    }
+  }
+}
+
+mutation SaveProviderKey($input: JSON!) {
+  providers {
+    saveKey(input: $input) {
+      ok
+    }
+  }
+}
+
+mutation SetVoicewake($input: JSON!) {
+  voicewake {
+    set(input: $input) {
+      ok
+    }
+  }
+}
+
+mutation UpsertProject($input: JSON!) {
+  projects {
+    upsert(input: $input) {
+      ok
+    }
+  }
+}
+
+mutation SetTalkMode($mode: String!) {
+  system {
+    talkMode(mode: $mode) {
+      ok
+    }
+  }
+}

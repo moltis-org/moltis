@@ -92,6 +92,8 @@ print(subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=subprocess
         self.assertEqual(first["phase"], "stopped")
         self.assertFalse(first["installed"])
         self.assertFalse(first["setupOpen"])
+        self.assertTrue(first["privateConsole"])
+        self.assertTrue(first["watchFrames"])
         self.assertFalse(first["installerAttached"])
         duplicate = subprocess.run(
             [HELPER, "serve", self.root, "4", "8192", "64"],
@@ -100,7 +102,7 @@ print(subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=subprocess
         self.assertNotEqual(duplicate.returncode, 0)
         self.assertIn("already supervised", duplicate.stderr)
         self.assertEqual(json.loads(self.client("status").stdout)["supervisorID"], first["supervisorID"])
-        for command in ["boot", "install", "shutdown", "poweroff", "unknown"]:
+        for command in ["boot", "install", "shutdown", "poweroff", "unknown", "console", "preview"]:
             result = self.client(command, check=False)
             self.assertNotEqual(result.returncode, 0)
             self.assertTrue(json.loads(result.stdout)["requestError"])

@@ -126,6 +126,31 @@ sudo apt-get install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
   libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan-dev
 ```
 
+### Bringing in Moonframe and Moonbase improvements
+
+From the Moltis repo root (Python 3.11+), use the same Moonframe checkout for
+the desktop framework, Watch frames and Moonbase, the Knowledge app:
+
+```bash
+just moonframe-local          # run Desktop against ../moonframe, including uncommitted edits
+just moonframe-local test     # Knowledge, replies and sidebar tests against that checkout
+just moonframe-local check    # validate the desktop UI without opening a window
+just moonframe-update         # after pushing, pin all three crates to GitHub main
+just moonframe-update my-branch  # or pass a published branch or full commit SHA
+```
+
+Set `MOONFRAME_DIR` to use another local checkout. Local runs use Cargo path
+patches and a separate lockfile under `apps/desktop/target/moonframe-local/`.
+Rerun after changing embedded Luau or Rust. Ordinary builds still use the
+committed pins.
+
+The update command uses the desktop toolchain, tests the new revision and
+restores the manifest on failure. On success, review and commit **both**
+`apps/desktop/Cargo.toml` and `apps/desktop/Cargo.lock`. It never pushes.
+Moonbase's editor, index, Journal and Workspace come from upstream. For changes
+to `components/library-view.luau` or `provider/provider.toml`, compare the
+upstream changes with the Moltis overrides under `apps/desktop/knowledge/`.
+
 ### Verifying SSH reconnect on macOS
 
 To test a staged app's daemon without launching its UI, run the following
@@ -347,7 +372,11 @@ Security** or sign out from the **Servers** page.
 
 With an admin connection to a gateway that supports session-bound guest
 controls, select a chat and choose **Watch**. The panel checks the selected
-session's guest and refreshes its screen every few seconds while running.
+session's guest. On the local All-in-One Mac, compatible guest agents and
+helpers provide a scaled preview in memory. Watch requests the next
+frame a quarter second after each completed refresh. Remote connections
+and older guests keep the slower PNG view. Neither view sends a continuous
+feed to the model.
 Screen capture requires the guest agent and Screen Recording permission
 inside the virtual Mac. **Refresh** checks again after a failure. **Close
 Watch** stops observation without changing who has control.
@@ -378,7 +407,14 @@ agent resume. These buttons transfer ownership. They do not send host
 keystrokes or pointer events. Changing chats or servers, or reconnecting,
 closes the panel. Open Watch again for the new connection.
 
-On the local Mac, when you have control and the guest booted with the
+On a local Mac with a current helper, choose **Take control** and then
+**Open private console** to interact directly with a running guest. This
+works without the guest agent or installer. Watch hides the display while
+the console is open. Close the window to resume Watch. You still have
+control until you choose **Return control**. Authorize a new turn to let
+the model act again. Remote connections cannot open a local window.
+
+When you have local control and the guest booted with the
 diagnostic installer attached, **Open setup console** opens a separate
 private window. Complete setup and grant permissions inside the guest.
 While that window is open, Watch hides the screen and handback is blocked.
@@ -465,6 +501,49 @@ may ask you to sign in to the selected server. If sign-in opens chat, click
 the wizard button in Desktop again. After setup, return to Channels and
 refresh to check the connection status.
 
+## Coding agents
+
+Open **Settings → Agents → Coding Agents** to install ACP coding agents on
+the connected gateway and sign them in. The gateway runs every agent and
+login command. The app never starts them on your computer, so the same
+screen works for **This computer** and for a remote server.
+
+Agents with a subscription come first under **Memberships**: Codex
+(ChatGPT Plus/Pro), Claude (Pro/Max), Antigravity (Google AI Pro/Ultra),
+GitHub Copilot, Kimi and Muse. **Other agents** follow, such as Gemini CLI
+(API key only) and OpenCode. Each row shows the installed version and a
+state: signed in, needs sign-in, not installed, installing or install failed.
+
+- **Install** runs the gateway's pinned recipe. The row shows each step
+  while it runs. If it fails, the row shows the reason and **Retry**.
+  Agents that cannot be installed from a client, such as Antigravity, show
+  what to run on the host instead.
+- **Sign in** lists the agent's methods. A browser method opens the
+  sign-in page. A device code is shown large with **Copy code**. When the
+  agent asks for an authorization code or an API key, paste it into the
+  masked field and choose **Submit**. The field clears as soon as it is
+  sent. **Cancel** stops a sign-in that is still waiting.
+- Rows update live from the gateway's `external_agents.changed` events.
+  While an install or sign-in runs, the app also checks every 1.5 seconds.
+
+**Settings → AI Providers** shows the same **Memberships** list first.
+Below it, **Use a membership as a model provider** signs Moltis's own
+assistant in to ChatGPT or GitHub Copilot. With a remote gateway, the
+browser may end on a page that cannot load after you approve access. Copy
+that page's full address into **Finish signing in** and choose **Finish**.
+
+Installed ACP agents also appear under **ACP agents** in the chat model
+picker. Choosing one binds the current chat to that agent. Choosing a
+normal model unbinds it. If the bound agent is not signed in, or its last
+error asks you to sign in, a card above the message box offers the same
+sign-in methods and a link to **Coding agents**.
+
+An older gateway without these methods shows **Update Moltis on your
+gateway** and a read-only list of the agents it reports. Demo Mode
+simulates the catalog, installs and every sign-in method. See
+[External Agents](external-agents.md#install-and-sign-in-agents-remotely)
+for the gateway side.
+
 ## Desktop windows
 
 To start a chat, click **+** beside **Recents**, choose **New chat**,
@@ -495,6 +574,33 @@ both. Set `projectId` to `null` to remove membership. This method requires
 operator write access. The chat list and session events include both fields.
 
 Open **Settings** at the bottom of the session list or press **⌘,**. Workspace management, integrations, servers, and diagnostics share this window. Closing it returns you to your conversation. **⌘6** opens Terminal in its own window.
+
+## Knowledge
+
+Open **Knowledge** in the sidebar, command palette, or **Workspace → Knowledge**
+menu—including when the local daemon is stopped or before signing in. Library
+searches and edits Markdown and shows backlinks, unlinked mentions and an
+outline. Journal has daily notes and quick capture; Workspace has a file tree
+and tabs. **Back to chat** (or **Back**) returns to the previous view.
+
+The personal vault lives in `Knowledge/` under the desktop's Moltis data directory,
+not on the selected gateway. All profiles on this computer share this vault. Back
+up the files, not the rebuildable search index. Knowledge is separate from agent
+Memory. Selecting a remote server does not sync the vault.
+
+Choose **Save to Knowledge** below a completed answer or the book in the chat
+header. Review the summary, reply or loaded conversation, edit the title, Markdown,
+folder and tags, then choose **Save note**. The reply and transcript modes use
+local text, excluding reasoning and tool output. A duplicate name gets a numeric
+suffix. **Open note** shows the result. The optional conversation link works when
+the original server is selected and the chat is still listed there.
+
+**Generate summary** sends the loaded conversation to the displayed server and
+selected model. **Ask Moltis** uses the open note, not the whole vault: review the
+question, target server and model, and Markdown, then choose **Send**. Both
+actions stream their answer in a separate chat on that server, which may retain
+the content. Cancel before sending to keep it local, or stop waiting to cancel an
+in-flight run. Neither action automatically writes an answer to the vault.
 
 ## Interactive replies
 
@@ -565,7 +671,7 @@ Moltis Desktop includes native views for the entire Moltis Web surface:
 - **Workspace**:
   - **Agents (`⌘2`)**: Persona CRUD, workspace file editor (`SOUL.md`,
     `AGENTS.md`, `TOOLS.md`, etc.) with Markdown preview, presets & modes, and
-    external ACP agents.
+    [coding agents](#coding-agents) with install and sign-in.
   - **Projects (`⌘3`)**: List, auto-detect, add/edit/delete, and context viewer.
   - **Skills (`⌘4`)**: Installed & bundled skills, category toggles, security
     scans with the scanner’s full report, git repos, and ClawHub search & install.
@@ -621,7 +727,7 @@ For a new Mac, plan for 32 GiB of additional guest storage and 10 GiB of tempora
 
 If `guest.status` reports `waitReason=helperUnavailable`, check that the running gateway and its signed helper belong to the same current desktop bundle. For `diskCapacityUnknown`, check storage access on the host. If `inputUncertain=true`, a previous input may have reached the guest. Keep watching, stop the guest and restart it before attempting another turn or control transfer. Never replay the input automatically.
 
-On Apple silicon, the gateway can start a separately signed virtual Mac helper for the current session. Every gateway `guest.*` request requires `expectedSession` matching the selected key. A reconnecting client selects the same session and calls `guest.status` to recover its boot ID, lease and input owner. Taking control rotates the input generation. Returning control keeps the guest running with the same apps and tabs. Browser and native-app input require an available agent inside the guest. [Helper build and RPC reference](https://github.com/moltis-org/moltis/tree/main/apps/virtual-mac)
+On Apple silicon, the gateway can start a separately signed virtual Mac helper for the current session. Every gateway `guest.*` request requires `expectedSession` matching the selected key. A reconnecting client selects the same session and calls `guest.status` to recover its boot ID, lease and input owner. Taking control rotates the input generation. Returning control keeps the guest running with the same apps and tabs. Model input requires an agent inside the guest. The local private console uses the virtual keyboard and pointer directly. On supported hosts, Watch calls `guest.preview` with the selected `expectedSession` and current `generation` for each scaled frame. Closing Watch stops those calls. [Helper build and RPC reference](https://github.com/moltis-org/moltis/tree/main/apps/virtual-mac)
 
 After guest setup, an administrator can authorize one native chat turn on the active WebSocket with `guest.send`. Send `{"expectedSession":"work","generation":"<current UUID>","message":"Open Preview inside this Mac"}` using the generation from `guest.status`. The agent needs both guest permissions and control of the running Mac. Keep the private session selected. This turn exposes only the policy-filtered `virtual_mac` tool. Choose a vision-capable model to receive guest screenshots and keep sensitive content out of the guest. Text-only models receive a notice to stop.
 

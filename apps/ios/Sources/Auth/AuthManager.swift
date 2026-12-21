@@ -409,6 +409,26 @@ final class AuthManager: ObservableObject {
         return server
     }
 
+    /// Saves a newly provisioned cloud server and its Keychain API key.
+    @discardableResult
+    func saveCloudServer(
+        serverURL: URL,
+        apiKey: String,
+        serverName: String,
+        activate: Bool = true
+    ) -> ServerConnection {
+        let baseURL = ServerConnection.normalizedURL(serverURL)
+        let server = savedServer(name: serverName, url: baseURL)
+        server.saveApiKey(apiKey)
+        if activate {
+            upsertAndActivate(server)
+        } else {
+            upsertOnly(server)
+        }
+        logger.info("Saved cloud server \(serverURL.absoluteString)")
+        return server
+    }
+
     /// Switch to a different saved server.
     func switchServer(_ server: ServerConnection) {
         guard server.hasCredential else { return }
@@ -476,7 +496,7 @@ extension AuthManager {
         return ServerConnection(name: name, url: url)
     }
 
-    private func upsertAndActivate(_ server: ServerConnection) {
+    private func upsertOnly(_ server: ServerConnection) {
         var serverToPersist = server
         if let idx = servers.firstIndex(where: { $0.id == server.id }) {
             if serverToPersist.emoji == nil {
@@ -486,7 +506,16 @@ extension AuthManager {
         } else {
             servers.append(serverToPersist)
         }
-        activeServer = serverToPersist
+        saveServers()
+    }
+
+    private func upsertAndActivate(_ server: ServerConnection) {
+        upsertOnly(server)
+        if let stored = servers.first(where: { $0.id == server.id }) {
+            activeServer = stored
+        } else {
+            activeServer = server
+        }
         saveServers()
     }
 

@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Save a Moltis passkey</title>
+<style>
+  :root { color-scheme: light dark; font: 17px/1.45 system-ui; }
+  main { max-width: 24rem; margin: 12vh auto; padding: 1.5rem; text-align: center; overflow-wrap: anywhere; }
+  h1 { font-size: 1.6rem; }
+  button { width: 100%; padding: .8rem; border: none; border-radius: 2rem; background: #bc4119; color: white; font: inherit; }
+</style>
+<main>
+  <h1>Save a Moltis passkey</h1>
+  <strong id="host"></strong>
+  <p id="message" role="status">Open this page from Security &amp; Passkey in Moltis.</p>
+  <button hidden>Save Passkey</button>
+</main>
+<script>
+  // Only public WebAuthn data crosses the system sheet. The app owns the admin session.
+  const button = document.querySelector("button");
+  const message = document.getElementById("message");
+  const decode = s => Uint8Array.from(atob(s.replaceAll("-", "+").replaceAll("_", "/")), c => c.charCodeAt(0));
+  const encode = a => btoa(String.fromCharCode(...new Uint8Array(a)))
+    .replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+  function prepare() {
+    const fragment = location.hash.slice(1);
+    history.replaceState(null, "", location.pathname);
+    if (!fragment || !window.isSecureContext || window.top !== window) return;
+    const {state, publicKey} = JSON.parse(decodeURIComponent(fragment));
+    if (!/^[a-f0-9-]{36}$/i.test(state) || publicKey.rp.id !== location.hostname) return;
+    publicKey.challenge = decode(publicKey.challenge);
+    publicKey.user.id = decode(publicKey.user.id);
+    for (const credential of publicKey.excludeCredentials ?? []) credential.id = decode(credential.id);
+    document.getElementById("host").textContent = location.hostname;
+    message.textContent = "Confirm on your iPhone to return to setup. You won’t need your server password.";
+    button.hidden = false;
+    button.onclick = async () => {
+      button.disabled = true;
+      try {
+        const key = await navigator.credentials.create({publicKey});
+        const credential = {
+          id: key.id, rawId: encode(key.rawId), type: key.type,
+          response: {
+            clientDataJSON: encode(key.response.clientDataJSON),
+            attestationObject: encode(key.response.attestationObject)
+          }
+        };
+        location.replace("moltis://passkey/" + state + "#" + encodeURIComponent(JSON.stringify(credential)));
+      } catch (error) {
+        message.textContent = error.name === "InvalidStateError"
+          ? "This device already has a passkey. Close this sheet to return to Moltis."
+          : "Passkey creation didn’t finish. Try again or close this sheet to return to Moltis.";
+        button.disabled = false;
+      }
+    };
+  }
+  try { prepare(); } catch { button.hidden = true; }
+</script>
+</html>

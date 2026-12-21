@@ -62,9 +62,49 @@ pub fn screenshot(reply: Value, encoded_limit: usize) -> Result<Screenshot, Scre
     Ok(Screenshot { picture, bytes })
 }
 
+/// The optional preview flag is independent of model input permissions.
+/// Older agents continue to support only the original Watch path.
+pub fn preview_supported(reply: Value) -> Result<bool, ScreenshotError> {
+    let flag = reply
+        .get("preview")
+        .map(Value::as_bool)
+        .unwrap_or(Some(false));
+    let hello: Hello = parse_value(reply).map_err(|_| ScreenshotError::Unavailable)?;
+    if hello.version != 1
+        || !hello.screen_recording
+        || hello.width == 0
+        || hello.height == 0
+        || hello.scale <= 0.0
+    {
+        return Err(ScreenshotError::Unavailable);
+    }
+    flag.ok_or(ScreenshotError::Invalid)
+}
+
+pub fn preview(reply: Value) -> Result<sheprd_machine_protocol::FrameReply, ScreenshotError> {
+    parse_value(reply).map_err(|_| ScreenshotError::Unavailable)
+}
+
 #[cfg(test)]
 mod tests {
     use {crate::guest, serde_json::json};
+
+    #[test]
+    fn preview_requires_explicit_support_but_no_keyboard_access()
+    -> Result<(), guest::ScreenshotError> {
+        let mut hello = json!({"ok":true,"version":1,"width":1920,"height":1080,"scale":2,"screen_recording":true});
+        assert!(!guest::preview_supported(hello.clone())?);
+        hello["preview"] = json!(true);
+        assert!(guest::preview_supported(hello.clone())?);
+        assert!(!guest::ready(hello.clone()));
+        hello["preview"] = json!("yes");
+        assert!(guest::preview_supported(hello.clone()).is_err());
+        hello["screen_recording"] = json!(false);
+        hello["preview"] = json!(true);
+        assert!(guest::preview_supported(hello).is_err());
+        assert!(guest::preview(json!({"ok":false, "width":1,"height":1,"hash":"x"})).is_err());
+        Ok(())
+    }
 
     #[test]
     fn observations_match_supervisor_requests() {

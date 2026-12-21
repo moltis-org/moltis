@@ -754,8 +754,13 @@ run_check "local/lint" "$lint_cmd"
 # via include_bytes!.
 if rustup target list --installed 2>/dev/null | grep -q wasm32-wasip2; then
   echo "Building WASM tool components..."
-  cargo build --target wasm32-wasip2 -p moltis-wasm-calc -p moltis-wasm-web-fetch -p moltis-wasm-web-search --release
-  cargo run -p moltis-wasm-precompile --release
+  # The precompiler and host resolve guests relative to CARGO_MANIFEST_DIR.
+  # Keep the caller's cache for other builds, not these checkout-local artifacts.
+  (
+    export CARGO_TARGET_DIR="$PWD/target"
+    cargo build --target wasm32-wasip2 -p moltis-wasm-calc -p moltis-wasm-web-fetch -p moltis-wasm-web-search --release
+    cargo run -p moltis-wasm-precompile --release
+  )
 fi
 
 # Compile all workspace targets (bin + test harnesses) using the same nightly

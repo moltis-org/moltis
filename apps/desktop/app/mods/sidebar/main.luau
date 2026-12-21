@@ -153,7 +153,7 @@ local function update(s: any, msg: any)
 		local selection = if msg == "new-chat" then { new_session = true }
 			else { select_session = action.open_session or s.history[s.cursor] }
 		selection.expected_generation = s.generation
-		return s, { { to = "provider:moltis", msg = selection } }
+		return s, { { to = "provider:moltis", msg = selection }, { to = "shell", msg = { page = "chat" } } }
 	elseif action.fold and prefs then
 		prefs.folded[action.fold] = not prefs.folded[action.fold]
 	elseif action.folder and prefs then
@@ -373,6 +373,7 @@ local function content(s: any, m: any): { any }
 	add(nav("Channels", "radio", { page = "channels" }, "shell", count > 0 and ui.row {
 		class = "sb-badge", height = 19, align = "center", justify = "center", text(tostring(count), 11, "accent", "semibold") }))
 	add(nav("Automations", "calendar-clock", { page = "crons" }, "shell"))
+	add(nav("Knowledge", "book-open", { page = "knowledge" }, "shell"))
 	local more = nav("More", "layout-grid", { menu = "more" })
 	add(if s.menu == "more" then popover(more, {
 		{ id = "palette", label = "Jump to…", icon = "search", shortcut = "cmd-k" },

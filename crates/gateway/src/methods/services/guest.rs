@@ -32,6 +32,7 @@ enum Action {
     TakeControl,
     ReturnControl,
     Observe,
+    Preview,
     HumanInput,
     AgentInput,
     AgentTool,
@@ -104,6 +105,7 @@ pub(crate) fn register(reg: &mut MethodRegistry) {
         ("guest.takeControl", Action::TakeControl),
         ("guest.returnControl", Action::ReturnControl),
         ("guest.observe", Action::Observe),
+        ("guest.preview", Action::Preview),
         ("guest.humanInput", Action::HumanInput),
         ("guest.agentInput", Action::AgentInput),
     ] {
@@ -163,11 +165,27 @@ fn helper_path() -> Result<PathBuf, ErrorShape> {
 async fn dispatch(ctx: MethodContext, action: Action) -> MethodResult {
     let session = selected_session(&ctx.state, &ctx.client_conn_id).await?;
     let params = Params::for_session(ctx.params, &session)?;
+    if matches!(action, Action::Preview) && (params.input.is_some() || params.generation.is_none())
+    {
+        return Err(ErrorShape::new(
+            error_codes::INVALID_REQUEST,
+            "Preview requires only the current generation and expectedSession",
+        ));
+    }
     let helper = helper_path()?;
     let data = absolute_data(&moltis_config::data_dir())?;
-    control(&helper, &data, &session, action, params)
+    let reply = control(&helper, &data, &session, action, params)
         .await
-        .map_err(|err| ErrorShape::new(error_codes::UNAVAILABLE, format!("{err:#}")))
+        .map_err(|err| ErrorShape::new(error_codes::UNAVAILABLE, format!("{err:#}")))?;
+    if matches!(action, Action::Observe | Action::Preview)
+        && selected_session(&ctx.state, &ctx.client_conn_id).await? != session
+    {
+        return Err(ErrorShape::new(
+            error_codes::FORBIDDEN,
+            "Guest selection changed",
+        ));
+    }
+    Ok(reply)
 }
 
 // The helper changes directory to address its Unix socket. Resolve relative
@@ -420,6 +438,8 @@ mod tests {
             .active_sessions
             .insert("http-rpc".into(), "other-session".into());
         for (method, scope, expected) in [
+            ("guest.preview", "operator.admin", "FORBIDDEN"),
+            ("guest.preview", "operator.read", "UNAUTHORIZED"),
             ("guest.boot", "operator.admin", "FORBIDDEN"),
             ("guest.boot", "operator.write", "UNAUTHORIZED"),
             ("guest.send", "operator.admin", "FORBIDDEN"),

@@ -18,6 +18,15 @@ use crate::provider::{
     state::ProviderState,
 };
 
+#[cfg(all(target_os = "macos", feature = "local-daemon"))]
+use super::guest_video::{self, Video};
+
+enum Capture {
+    Still(Frame),
+    #[cfg(all(target_os = "macos", feature = "local-daemon"))]
+    Preview(image::RgbaImage),
+}
+
 struct Panel {
     binding: Binding,
     pending: bool,
@@ -26,7 +35,74 @@ struct Panel {
     delivery: Delivery,
     status: Option<Status>,
     frame: Option<Frame>,
+    #[cfg(all(target_os = "macos", feature = "local-daemon"))]
+    video: Option<Video>,
     error: Option<String>,
+}
+
+impl Panel {
+    fn opening(binding: Binding) -> Self {
+        Self {
+            binding,
+            pending: true,
+            cancelling: false,
+            target: None,
+            delivery: Delivery::WatchOnly,
+            status: None,
+            frame: None,
+            #[cfg(all(target_os = "macos", feature = "local-daemon"))]
+            video: None,
+            error: None,
+        }
+    }
+
+    fn video_name(&self) -> Option<&str> {
+        #[cfg(all(target_os = "macos", feature = "local-daemon"))]
+        return self.video.as_ref().map(Video::name);
+        #[cfg(not(all(target_os = "macos", feature = "local-daemon")))]
+        None
+    }
+
+    fn clear_screen(&mut self) {
+        self.frame = None;
+        #[cfg(all(target_os = "macos", feature = "local-daemon"))]
+        {
+            self.video = None;
+        }
+    }
+
+    fn display(&mut self, capture: Option<Capture>, status: &Status) -> Result<()> {
+        if !status.running() {
+            self.clear_screen();
+            return Ok(());
+        }
+        if !self
+            .status
+            .as_ref()
+            .is_some_and(|old| old.same_control(status))
+        {
+            self.clear_screen();
+        }
+        match capture {
+            None => self.clear_screen(),
+            Some(Capture::Still(frame)) => {
+                self.clear_screen();
+                self.frame = Some(frame);
+            },
+            #[cfg(all(target_os = "macos", feature = "local-daemon"))]
+            Some(Capture::Preview(image)) => {
+                self.frame = None;
+                if let Some(video) = &mut self.video {
+                    video.publish(&image)?;
+                } else {
+                    let mut video = Video::new()?;
+                    video.publish(&image)?;
+                    self.video = Some(video);
+                }
+            },
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -95,6 +171,7 @@ pub fn snapshot(state: &mut ProviderState) -> Option<Value> {
         "turn_blocked": panel.is_some_and(|p| p.delivery == Delivery::PermissionDenied),
         "turn_sent": panel.is_some_and(|p|p.delivery == Delivery::Accepted),
         "error": panel.and_then(|p|p.error.as_ref()),
+        "video": panel.and_then(Panel::video_name),
         "frame": panel.and_then(|p|p.frame.as_ref()).map(Frame::path),
     }))
 }
@@ -152,16 +229,7 @@ pub fn receive(ctx: RuntimeCtx, value: Value, serial: Arc<Semaphore>) {
         match cmd.action {
             Action::Close => guest.panel = None,
             Action::Watch if panel.is_none() || panel.is_some_and(|p| !p.pending) => {
-                guest.panel = Some(Panel {
-                    binding: cmd.binding.clone(),
-                    pending: true,
-                    cancelling: false,
-                    target: None,
-                    delivery: Delivery::WatchOnly,
-                    status: None,
-                    frame: None,
-                    error: None,
-                });
+                guest.panel = Some(Panel::opening(cmd.binding.clone()));
             },
             _ if panel.is_some_and(|p| !p.pending && !p.cancelling)
                 && before
@@ -176,7 +244,7 @@ pub fn receive(ctx: RuntimeCtx, value: Value, serial: Arc<Semaphore>) {
                         p.target = None;
                         Delivery::WatchOnly
                     };
-                    p.frame = None;
+                    p.clear_screen();
                     p.error = None;
                 }
             },
@@ -365,13 +433,14 @@ impl Operation {
                     "Control transfer refused. Refresh Watch."
                 );
             },
-            Action::Setup => {
+            Action::Setup | Action::Console => {
                 self.check(ctx)?;
                 let ctx = ctx.clone();
                 let expected = self.cmd.binding.clone();
                 let revision = self.revision;
                 let socket = self.socket.clone();
                 guest_media::setup(
+                    self.cmd.action,
                     &self.cmd.binding.session,
                     live.generation
                         .as_deref()
@@ -394,7 +463,58 @@ impl Operation {
         Ok(None)
     }
 
+    async fn capture(
+        &self,
+        ctx: &RuntimeCtx,
+        status: &Status,
+        mode: &mut Option<(Status, bool)>,
+    ) -> Result<Capture> {
+        #[cfg(all(target_os = "macos", feature = "local-daemon"))]
+        if self.local
+            && status.watch_frames
+            && status.setup_open == Some(false)
+            && self
+                .socket
+                .hello()
+                .features
+                .methods
+                .iter()
+                .any(|m| m == "guest.preview")
+        {
+            let supported = match mode {
+                Some((prior, supported)) if prior.same_control(status) => *supported,
+                _ => {
+                    let hello = self
+                        .call(ctx, "guest.observe", machine::hello_request())
+                        .await?;
+                    let supported = machine::preview_supported(hello)?;
+                    *mode = Some((status.clone(), supported));
+                    supported
+                },
+            };
+            if supported {
+                let reply = self
+                    .call(
+                        ctx,
+                        "guest.preview",
+                        json!({"generation":status.generation}),
+                    )
+                    .await?;
+                let image =
+                    tokio::task::spawn_blocking(move || guest_video::decode(reply)).await??;
+                return Ok(Capture::Preview(image));
+            }
+        }
+        #[cfg(not(all(target_os = "macos", feature = "local-daemon")))]
+        let _ = (status, mode);
+        let data = self
+            .call(ctx, "guest.observe", machine::screenshot_request())
+            .await?;
+        Ok(Capture::Still(guest_media::frame(data).await?))
+    }
+
     async fn run(mut self, ctx: RuntimeCtx, serial: Arc<Semaphore>) {
+        let mut mode = None;
         let mut first = true;
         let mut checked_session = false;
         let mut missing_permissions = false;
@@ -418,18 +538,12 @@ impl Operation {
                 if !status.running() {
                     return Ok((status, None, None));
                 }
-                let image = self
-                    .call(&ctx, "guest.observe", machine::screenshot_request())
-                    .await;
+                let frame = self.capture(&ctx, &status, &mut mode).await.ok();
                 // A transfer, console or reboot may have intervened during capture.
                 let fresh = self.status(&ctx).await?;
                 if !status.same_control(&fresh) || !fresh.running() {
                     return Ok((fresh, None, None));
                 }
-                let frame = match image {
-                    Ok(data) => guest_media::frame(data).await.ok(),
-                    Err(_) => None,
-                };
                 let error = frame.is_none().then(|| {
                     "Screen unavailable. Check the guest agent and Screen Recording permission."
                         .to_owned()
@@ -469,6 +583,7 @@ impl Operation {
                 None
             };
             drop(permit);
+            let mut interval = Duration::from_secs(2);
             let again = {
                 let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
                 if !self.current(&state) {
@@ -504,14 +619,21 @@ impl Operation {
                         {
                             panel.target = None;
                         }
+                        let displayed = panel.display(frame, &status).is_ok();
                         panel.status = Some(status);
-                        panel.frame = frame;
-                        panel.error = if missing_permissions {
+                        panel.error = if !displayed {
+                            panel.clear_screen();
+                            panel.target = None;
+                            Some("Cannot display the guest preview. Refresh Watch.".to_owned())
+                        } else if missing_permissions {
                             Some("To send a guest turn, enable Screen Recording and Accessibility in the guest and refresh Watch.".to_owned())
                         } else {
                             error
                         };
-                        again
+                        if panel.video_name().is_some() {
+                            interval = Duration::from_millis(250);
+                        }
+                        again && displayed
                     },
                     Err(_) => {
                         panel.cancelling = false;
@@ -519,7 +641,7 @@ impl Operation {
                             panel.target = None;
                             panel.status = None;
                         }
-                        panel.frame = None;
+                        panel.clear_screen();
                         panel.error = Some(panel.delivery.failure().to_owned());
                         false
                     },
@@ -530,7 +652,47 @@ impl Operation {
                 return;
             }
             first = false;
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(interval).await;
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos", feature = "local-daemon"))]
+mod tests {
+    use {super::*, moonframe_frames::Reader};
+
+    #[test]
+    fn guest_video_ring_is_reused_only_within_one_generation() -> Result<()> {
+        let mut panel = Panel::opening(Binding {
+            epoch: 1,
+            server: 1,
+            profile: "local".into(),
+            connection: "conn".into(),
+            session: "private".into(),
+            selection: 1,
+        });
+        let mut status: Status = serde_json::from_value(json!({
+            "phase":"running","installed":true,"owner":"agent","bootID":"boot",
+            "generation":"first","setupOpen":false
+        }))?;
+        let capture = || Some(Capture::Preview(image::RgbaImage::new(4, 4)));
+        panel.display(capture(), &status)?;
+        panel.status = Some(status.clone());
+        let old = panel
+            .video_name()
+            .ok_or_else(|| anyhow::anyhow!("missing video"))?
+            .to_owned();
+        let reader = Reader::open(&old)?;
+        panel.display(capture(), &status)?;
+        assert_eq!(reader.latest(), 2);
+        status.generation = Some("second".into());
+        panel.display(capture(), &status)?;
+        assert!(Reader::open(&old).is_err());
+        assert_ne!(panel.video_name(), Some(old.as_str()));
+        panel.status = Some(status.clone());
+        status.setup_open = Some(true);
+        panel.display(capture(), &status)?;
+        assert!(panel.video_name().is_none());
+        Ok(())
     }
 }

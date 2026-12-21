@@ -410,6 +410,16 @@ ui-e2e-headed:
 # Build all Linux packages (deb + rpm + arch + appimage) for all architectures
 packages-all: deb-all rpm-all arch-pkg-all
 
+# Try ../moonframe (or MOONFRAME_DIR) without changing tracked pins: run, test or check.
+[positional-arguments]
+moonframe-local action="run":
+    python3 scripts/desktop-moonframe.py local "$1"
+
+# Advance Moonframe and Moonbase together to a published branch or full commit SHA.
+[positional-arguments]
+moonframe-update ref="main":
+    python3 scripts/desktop-moonframe.py update "$1"
+
 # Build the native Moonframe desktop app (All-in-One mode, apps/desktop).
 desktop-build: build-web-assets
     MOLTIS_BUILD_FEATURES=portable,embedded-assets ./scripts/cargo-build-moltis.sh --locked
@@ -524,6 +534,60 @@ ios-lint:
 ios-open: ios-generate ios-graphql
     ./scripts/generate-ios-project.sh
     open apps/ios/Moltis.xcodeproj
+
+# Run Python unit tests for the iOS TestFlight and packaging scripts.
+ios-tools-test: ios-generate
+    PYTHONDONTWRITEBYTECODE=1 python3 apps/ios/tools/test_next_build.py
+    PYTHONDONTWRITEBYTECODE=1 python3 apps/ios/tools/test_testflight_notes.py
+    PYTHONDONTWRITEBYTECODE=1 python3 apps/ios/tools/test_app_store_connect.py
+    PYTHONDONTWRITEBYTECODE=1 python3 apps/ios/tools/test_testflight_distribution.py
+    PYTHONDONTWRITEBYTECODE=1 python3 apps/ios/tools/test_signing.py
+    PYTHONDONTWRITEBYTECODE=1 python3 apps/ios/tools/test_testflight.py
+    PYTHONDONTWRITEBYTECODE=1 python3 apps/ios/tools/test_privacy.py
+
+# Archive Moltis for iOS and upload to TestFlight, sourcing `.envrc.local` if present and taking unset credentials from `pass`.
+ios-testflight: ios-generate ios-graphql
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -f .envrc.local ]; then
+        set -a
+        # shellcheck disable=SC1091
+        source .envrc.local
+        set +a
+    fi
+    export APPLE_TEAM_ID="${APPLE_TEAM_ID:-VJAHQVZ96V}"
+    export ASC_KEY_ID="${ASC_KEY_ID:-VACF2WK94S}"
+    need_p12=0
+    if [ -z "${IOS_SIGNING_P12_BASE64:-}" ] && [ -z "${IOS_SIGNING_P12_PATH:-}" ]; then
+        if ! security show-keychain-info login.keychain-db >/dev/null 2>&1; then
+            need_p12=1
+        fi
+    fi
+    if [ -z "${ASC_ISSUER_ID:-}" ] || [ -z "${ASC_KEY_P8:-}" ] || [ "$need_p12" -eq 1 ]; then
+        command -v pass >/dev/null || { echo "Set ASC_ISSUER_ID and ASC_KEY_P8 (and IOS_SIGNING_P12_* if headless), or install pass." >&2; exit 1; }
+    fi
+    if [ -z "${ASC_ISSUER_ID:-}" ]; then
+        raw_issuer=$(pass show apple/app-store-connect-issuer-id)
+        ASC_ISSUER_ID=$(printf '%s\n' "$raw_issuer" | grep -oE '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}' | head -n 1 || true)
+        if [ -z "$ASC_ISSUER_ID" ]; then
+            ASC_ISSUER_ID=$(printf '%s\n' "$raw_issuer" | head -n 1 | tr -d '[:space:]')
+        fi
+        export ASC_ISSUER_ID
+    fi
+    if [ -z "${ASC_KEY_P8:-}" ]; then
+        ASC_KEY_P8=$(pass show "herdr-gpui/apple-api-key-$ASC_KEY_ID")
+        export ASC_KEY_P8
+    fi
+    if [ "$need_p12" -eq 1 ]; then
+        IOS_SIGNING_P12_BASE64=$(pass show herdr-gpui/ios-ci-development-p12-base64 | tr -d '[:space:]')
+        export IOS_SIGNING_P12_BASE64
+        if [ -z "${IOS_SIGNING_P12_PASSWORD:-}" ]; then
+            IOS_SIGNING_P12_PASSWORD=$(pass show herdr-gpui/ios-ci-development-p12-passphrase | head -n 1)
+            export IOS_SIGNING_P12_PASSWORD
+        fi
+    fi
+    echo "Credentials ready (key $ASC_KEY_ID, team $APPLE_TEAM_ID)."
+    sh apps/ios/tools/testflight.sh
 
 # Build the APNS push relay.
 courier-build:

@@ -2,6 +2,7 @@
 //
 // Domain modules:
 // - location:      GatewayLocationRequester trait impl
+// - browser_image:  non-blocking browser container image pull
 // - helpers:        utility fns, env helpers, mem probe, diagnostics
 // - startup:        OpenClaw, warmup, WebAuthn sync, Tailscale, feature stubs
 // - prepared:       PreparedGatewayCore struct definition
@@ -13,6 +14,7 @@
 // - init_code_index:  code index config-only initialization
 // - init_memory:      memory system / embedding provider setup
 
+mod browser_image;
 mod helpers;
 mod hooks;
 mod init_channels;

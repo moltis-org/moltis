@@ -472,6 +472,7 @@ pub const KNOWN_EVENTS: &[&str] = &[
     "node.pair.requested",
     "node.pair.resolved",
     "node.invoke.request",
+    "external_agents.changed",
 ];
 
 // ── Roles and scopes ─────────────────────────────────────────────────────────

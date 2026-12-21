@@ -8,12 +8,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Cancel pending passkey registration when leaving setup so the sign-in sheet stays closed.
+
+- Save Identity & Timezone independently of the setup WebSocket and show recovery steps if setup is interrupted.
+
+- Keep setup buttons compact above the keyboard and prevent the progress spinner from resizing them while saving.
+
+- Add a passkey during setup on new DigitalOcean servers without copying the generated password or starting web onboarding.
+
+- Open Security & Passkey automatically after DigitalOcean pairing succeeds, including when you resume an interrupted deployment.
+
+- Allow up to five minutes for the DigitalOcean gateway to start before reporting a slow cold install, and keep waiting on the server so Resume Pairing works once the gateway is up.
+
+- Harden DigitalOcean cloud-init deployments: persistently block the cloud metadata endpoint (`169.254.169.254`) and unsolicited external ingress to Docker-published ports via `DOCKER-USER`, configure `host.docker.internal` for sibling headless browser containers, pass `MOLTIS_EXTERNAL_URL` for public HTTPS passkey origins, provision a 2 GB swapfile, and eliminate a brief `"Server Not Ready"` flash when dismissing post-deploy assistant onboarding.
+
+- Hide the idle `"Looking for Moltis nearby…"` scanning pill on the Connect screen while Bonjour runs in the background; only show the pill when a local gateway is discovered or Local Network access is off.
+
 - Keep prompt text and tool arguments off the Lock Screen and Dynamic Island. Reject ambiguous relay addresses and malformed invitation expiry times.
 
 - Stop automatic and manual retries after a confirmed device revocation. Keep retry available after a network drop.
 
 ### Added
 
+- Model Providers puts memberships first: sign in with your ChatGPT, Claude, Antigravity or GitHub Copilot plan from the phone (the matching coding agent is installed on the gateway first when needed). ChatGPT and Copilot can also be used directly as model providers for Moltis's own assistant (browser sign-in with redirect paste, or device code). Add, rotate or remove any API key the gateway supports.
+- New Coding Agents screen (Settings → Assistant & Models, and search), grouped into Memberships and Other Agents, to install ACP coding agents such as Codex, Claude Code and Antigravity on the gateway and sign in with your ChatGPT, Claude, Antigravity or Copilot plan, with live install and sign-in progress.
+- The model picker lists installed coding agents. Pick one to run the current chat on it; the chat header shows the bound agent.
+- 6-step native iOS post-deploy onboarding wizard with a compact circular progress ring (`1/6`–`6/6`) header: Security & Passkey (clearly highlighting the generated random server password + Face ID passkey in the app and optional password update), Identity & iPhone-detected Timezone, Language Models (proper vector brand icons, Memberships including GitHub Copilot / Copilot Enterprise / OpenAI Codex / Kimi Code, expandable More Providers covering all 14+ cloud providers + Custom URL, and ACP coding agents), Voice (TTS & STT with all Moltis cloud and self-hosted providers), Channels (all 8 channels with authentic icons and inline bot-token setup guides), and Ready summary with Morning Brief routine.
+- Searchable 6-category Gateway Settings (`Assistant & Models`, `Channels & Voice`, `Tools & Integrations`, `Automation`, `Security & Access`, `System & Data`) with pinned shortcuts, interactive controls in both connected and Demo Mode, and a dedicated offline-safe `App Preferences` screen under `This iPhone`.
+- Redesigned iOS 26 navigation shell with `Home`, `Spaces`, `Routines`, and detached `Search` tabs, floating Liquid Glass `AskAccessoryBar`, half-height `AccountSheet` with Quick Tiles and usage summary, iPad `NavigationSplitView`, and Face ID / Touch ID App Lock.
+- Attention-first `Home` inbox with Morning Brief recap banner, inline command approval and channel OTP resolution, unread `StatusRail`, and animated `WorkingOrbit`.
+- Rich chat experience with pure-SwiftUI Markdown and copyable fenced code blocks, collapsible Thinking & Tool call timeline, expandable `TurnCompletion` metrics, `::next` follow-up pills, `PinnedPrompt`, Liquid Glass `ComposerBar` with `+` `ComposerPalette` (Photos, Camera, Files, Skills, Commands, Shortcuts), and redesigned glass approval cards.
+- Muse-inspired Living `Spaces` with routine context filters (`Morning`, `Work`, `Weekend`, `Travel`), interactive checklists, metrics, and chat-driven Space creation backed by Moltis projects and GraphQL.
+- `Routines` hub surfacing Moltis Heartbeat, scheduled Crons, connected Channels, MCP servers, Memory index status, and Skills.
+- Full-screen Voice `TalkView` with reactive waveform orb, live captions, Passive Note Capture mode, and `PersonaStudioView` for editing assistant identity, theme, Voice Wake, and `SOUL.md`.
+- One-tap DigitalOcean VM deployment directly from iOS (RFC 7591 + PKCE OAuth or Keychain API token, Ubuntu 24.04 + Caddy Let's Encrypt HTTPS + Docker sandbox cloud-init, live step-by-step progress with Dynamic Island Live Activity, post-deploy LLM provider onboarding, and droplet management/destroy).
 - Pin chats and organize them into shared projects from the chat list. New projects need only a name.
 - Pair with Moltis Desktop on iOS 26 or later through Sheprd Relay, compare codes on both devices and reconnect using device-only Keychain credentials.
 - Attach a file from Files, preview its name and size, and see attachments in restored chats.

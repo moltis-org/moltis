@@ -6,17 +6,24 @@ import os
 @MainActor
 final class ConnectionStore: ObservableObject {
     @Published var state: ConnectionState = .disconnected
+    @Published private(set) var isDemoMode = false
     @Published var serverVersion: String?
     @Published var serverHost: String?
     @Published var agentName: String?
     @Published var agentEmoji: String?
     @Published private var features: HelloOkPayload.Features?
 
-    var canOrganizeChats: Bool { state.isConnected && features?.methods?.contains("sessions.organize") == true }
-    var canListProjects: Bool { state.isConnected && features?.methods?.contains("projects.list") == true }
-    var canCreateProject: Bool { state.isConnected && features?.methods?.contains("projects.upsert") == true }
-    var canChangeModel: Bool { state.isConnected && features?.canChangeModel == true }
-    var canDeleteSession: Bool { state.isConnected && features?.canDeleteSession == true }
+    var canOrganizeChats: Bool {
+        isDemoMode || (state.isConnected && features?.methods?.contains("sessions.organize") == true)
+    }
+    var canListProjects: Bool {
+        isDemoMode || (state.isConnected && features?.methods?.contains("projects.list") == true)
+    }
+    var canCreateProject: Bool {
+        isDemoMode || (state.isConnected && features?.methods?.contains("projects.upsert") == true)
+    }
+    var canChangeModel: Bool { isDemoMode || (state.isConnected && features?.canChangeModel == true) }
+    var canDeleteSession: Bool { isDemoMode || (state.isConnected && features?.canDeleteSession == true) }
 
     let wsClient = MoltisWSClient()
     let graphqlClient = MoltisGraphQLClient()
@@ -38,6 +45,9 @@ final class ConnectionStore: ObservableObject {
     lazy var chatStore: ChatStore = ChatStore(connectionStore: self)
     lazy var sessionStore: SessionStore = SessionStore(connectionStore: self)
     lazy var modelStore: ModelStore = ModelStore(connectionStore: self)
+    lazy var assistantStore = AssistantStore(connectionStore: self)
+    lazy var providerStore = ProviderStore(connectionStore: self)
+    lazy var codingAgentStore = CodingAgentStore(connectionStore: self)
 
     private(set) var server: ServerConnection?
     private var initialSelection: String?
@@ -53,10 +63,17 @@ final class ConnectionStore: ObservableObject {
         autoReconnect: Bool = true, relayAccess: RelayAccess? = nil
     ) async {
         guard state != .revoked else { return }
+        isDemoMode = false
         state = .connecting
         self.autoReconnect = autoReconnect
         self.relayAccess = server.isRelay ? .chat : relayAccess
-        if self.server?.id != server.id { sessionStore.reset() }
+        if self.server?.id != server.id {
+            sessionStore.reset()
+            assistantStore.reset()
+            providerStore.reset()
+            codingAgentStore.reset()
+        }
+        assistantStore.configure(serverId: server.id)
         self.server = server
         var server = server
         if server.isRelay {
@@ -85,6 +102,9 @@ final class ConnectionStore: ObservableObject {
         }
         await wsClient.onEvent { [weak self] event, payload in
             Task { @MainActor in self?.handleEvent(event: event, payload: payload) }
+        }
+        await wsClient.onPayloadEvent { [weak self] event, data in
+            Task { @MainActor in self?.handlePayloadEvent(event: event, data: data) }
         }
         guard !Task.isCancelled else { return }
         await openSocket(server, authManager: authManager)
@@ -144,8 +164,12 @@ final class ConnectionStore: ObservableObject {
 
     func disconnect() async {
         connectionAttempt = UUID()
+        isDemoMode = false
         server = nil
         sessionStore.reset()
+        assistantStore.reset()
+        providerStore.reset()
+        codingAgentStore.reset()
         chatStore.connectionLost()
         await wsClient.disconnect()
         if let proxy = relayProxy {
@@ -172,6 +196,9 @@ final class ConnectionStore: ObservableObject {
             if let server { SessionNotifications.clear(serverID: server.id) }
             server = nil
             sessionStore.reset()
+            assistantStore.reset()
+            providerStore.reset()
+            codingAgentStore.reset()
             approvals.select(nil)
             chatStore.connectionLost()
             httpClient.invalidateAndCancel()
@@ -198,6 +225,8 @@ final class ConnectionStore: ObservableObject {
             await chatStore.switchSession(key: key)
             await sessionStore.loadSessions()
             await modelStore.loadModels()
+            Task { await modelStore.loadExternalAgents() }
+            Task { await assistantStore.refreshAll() }
             // Location sharing reconnection is handled by MoltisApp via
             // .onChange(of: connectionStore.state).
         }
@@ -209,7 +238,7 @@ final class ConnectionStore: ObservableObject {
         guard state != .revoked else { return }
         switch event {
         case "chat":
-            if payload.state == .final_, let runID = payload.runId, let key = payload.sessionKey, let server {
+            if payload.state == .final, let runID = payload.runId, let key = payload.sessionKey, let server {
                 SessionNotifications.post(.reply, server: server, key: key, eventID: runID)
             }
             chatStore.handleChatEvent(payload)
@@ -224,6 +253,9 @@ final class ConnectionStore: ObservableObject {
             Task { await approvals.refresh() }
         case "session", "projects.changed":
             sessionStore.scheduleRefresh(projects: event == "projects.changed")
+            if event == "projects.changed" {
+                Task { await assistantStore.refreshSpaces() }
+            }
         case "models.updated":
             Task { await modelStore.loadModels() }
         default:
@@ -248,6 +280,33 @@ final class ConnectionStore: ObservableObject {
 }
 
 extension ConnectionStore {
+    func startDemo() {
+        connectionAttempt = UUID()
+        isDemoMode = true
+        server = nil
+        relayAccess = nil
+        state = .connected
+        serverVersion = "demo"
+        serverHost = "demo.moltis.local"
+        agentName = DemoFixtures.identity.name
+        agentEmoji = DemoFixtures.identity.emoji
+
+        let now = Date()
+        sessionStore.seedDemo(
+            sessions: DemoFixtures.makeSessions(now: now),
+            projects: DemoFixtures.makeProjectLabels()
+        )
+        modelStore.seedDemo(
+            models: DemoFixtures.models,
+            selectedModelId: DemoFixtures.defaultModelId,
+            externalAgents: DemoFixtures.externalAgents
+        )
+        providerStore.seedDemo(providers: DemoFixtures.providers)
+        codingAgentStore.seedDemo(agents: DemoFixtures.managedAgents)
+        assistantStore.seedDemo(now: now)
+        chatStore.seedDemo(transcripts: DemoFixtures.makeTranscripts(now: now))
+    }
+
     private func connectionFailureMessage(error: Error, server: ServerConnection) async -> String {
         if server.isRelay { return RelayError.offline.localizedDescription }
         let nsError = error as NSError

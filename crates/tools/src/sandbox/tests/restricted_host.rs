@@ -881,3 +881,99 @@ fn test_filter_restricted_host_grep_result_strips_credential_matches() {
     assert_eq!(files.len(), 1);
     assert_eq!(files[0], ok_path);
 }
+
+#[tokio::test]
+async fn test_restricted_host_write_nested_and_shared_config_data_dirs() {
+    let tmp_root = tempfile::tempdir_in("/tmp").unwrap();
+    let home = tmp_root.path().join("home");
+
+    // 1. Nested layout: data_dir inside config_dir (e.g. MOLTIS_CONFIG_DIR=/tmp/.../moltis,
+    //    MOLTIS_DATA_DIR=/tmp/.../moltis/data).
+    let cfg_dir = tmp_root.path().join("moltis");
+    let data_dir = cfg_dir.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let nested_memory = data_dir.join("MEMORY.md");
+    let checked = check_restricted_host_write_path_with_dirs(
+        &nested_memory.display().to_string(),
+        &data_dir,
+        Some(&cfg_dir),
+        Some(&home.join(".config").join("moltis")),
+        Some(&home),
+    )
+    .expect("nested data_dir workspace write must be allowed in restricted-host sandbox");
+    let denied = file_system::native_host_write_file(&checked.display().to_string(), b"# Memory\n")
+        .await
+        .unwrap();
+    assert!(denied.is_none(), "workspace write should succeed");
+    assert_eq!(
+        std::fs::read_to_string(&nested_memory).unwrap(),
+        "# Memory\n"
+    );
+
+    for blocked in [
+        cfg_dir.join("moltis.toml"),
+        cfg_dir.join("custom.json"),
+        cfg_dir.join("certs/server-key.pem"),
+        cfg_dir.join("local-llm.json"),
+        data_dir.join("certs/server-key.pem"),
+        data_dir.join("hooks/evil/handler.sh"),
+        data_dir.join("local-llm.json"),
+        data_dir.join("moltis.toml"),
+    ] {
+        assert!(
+            check_restricted_host_write_path_with_dirs(
+                &blocked.display().to_string(),
+                &data_dir,
+                Some(&cfg_dir),
+                Some(&home.join(".config").join("moltis")),
+                Some(&home),
+            )
+            .is_err(),
+            "nested layout must block restricted-host write to {}",
+            blocked.display()
+        );
+    }
+
+    // 2. Shared layout: config_dir == data_dir.
+    let shared = tmp_root.path().join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+
+    let shared_memory = shared.join("MEMORY.md");
+    let checked = check_restricted_host_write_path_with_dirs(
+        &shared_memory.display().to_string(),
+        &shared,
+        Some(&shared),
+        Some(&home.join(".config").join("moltis")),
+        Some(&home),
+    )
+    .expect("shared config/data workspace write must be allowed in restricted-host sandbox");
+    let denied = file_system::native_host_write_file(&checked.display().to_string(), b"ok\n")
+        .await
+        .unwrap();
+    assert!(denied.is_none(), "shared workspace write should succeed");
+    assert_eq!(std::fs::read_to_string(&shared_memory).unwrap(), "ok\n");
+
+    for blocked in [
+        shared.join("certs/ca-key.pem"),
+        shared.join("certs/server-key.pem"),
+        shared.join("certs/server.pem"),
+        shared.join("local-llm.json"),
+        shared.join("moltis.toml"),
+        shared.join("oauth_tokens.json"),
+        shared.join("hooks/guard/handler.sh"),
+    ] {
+        assert!(
+            check_restricted_host_write_path_with_dirs(
+                &blocked.display().to_string(),
+                &shared,
+                Some(&shared),
+                Some(&home.join(".config").join("moltis")),
+                Some(&home),
+            )
+            .is_err(),
+            "shared layout must block restricted-host write to {}",
+            blocked.display()
+        );
+    }
+}

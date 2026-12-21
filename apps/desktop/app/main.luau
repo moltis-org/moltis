@@ -27,6 +27,7 @@ local MENUS: { { title: string, items: { any } } } = {
 			{ label = "Skills", msg = { page = "skills" }, shortcut = "secondary-4" },
 			{ label = "MCP Servers", msg = { page = "mcp" }, shortcut = "secondary-5" },
 			{ label = "Terminal", msg = { page = "terminal" }, shortcut = "secondary-6" },
+			{ label = "Knowledge", msg = { page = "knowledge" } },
 			"-",
 			{ label = "Channels", msg = { page = "channels" }, shortcut = "secondary-7" },
 			{ label = "Crons & Heartbeat", msg = { page = "crons" }, shortcut = "secondary-8" },
@@ -68,6 +69,7 @@ local MENUS: { { title: string, items: { any } } } = {
 
 type State = {
 	sidebar: boolean,
+	knowledge: boolean?,
 	before_welcome: { width: number, height: number }?,
 }
 
@@ -76,12 +78,24 @@ local function setup_window(state: State, m: any, phase: string?): any
 	if not phase or phase == "connecting" or phase == "reconnecting" or m.phase.starting or m.phase.busy then
 		return nil
 	end
-	local welcome = (phase == "needs_login" and m.can_start_desktop)
+	local welcome = not state.knowledge and ((phase == "needs_login" and m.can_start_desktop)
 		or ((phase == "onboarding" or phase == "local_not_running") and m.allows_local and not m.demo
-			and not m.phase.error and m.phase.can_install ~= false)
+			and not m.phase.error and m.phase.can_install ~= false))
 	if not welcome and not state.before_welcome then return nil end
 	return ui.row { height = 0, shrink = false,
 		ui.view { name = "setup-window", props = if welcome then { welcome = true } else { restore = state.before_welcome } },
+	}
+end
+
+local function knowledge_pane(inset: number, back_label: string): any
+	return ui.column {
+		grow = true, gap = "none",
+		ui.row { height = 42, drag = true, align = "center", padding = "small",
+			inset > 0 and ui.row { width = inset, shrink = false },
+			ui.icon { "book-open" }, ui.text { "Knowledge", weight = "semibold" },
+			ui.spacer(), ui.text { "Personal vault · This computer", tone = "muted" },
+			ui.button { back_label, icon = "arrow-left", small = true, variant = "ghost", msg = { page = "chat" } } },
+		ui.mount "moonbase:app",
 	}
 end
 
@@ -113,6 +127,7 @@ return mod {
 		elseif msg == "toggle-sidebar" then
 			state.sidebar = not state.sidebar
 		elseif msg == "new-chat" then
+			state.knowledge = false
 			return state, {
 				LEAVE_CHANNELS,
 				LEAVE_SERVERS,
@@ -128,7 +143,18 @@ return mod {
 				{ to = "sidebar", msg = "focus-search" },
 			}
 		elseif type(msg) == "table" and type(msg.page) == "string" then
-			if msg.page == "chat" then
+			if msg.page == "knowledge" then
+				state.knowledge = true
+				if msg.path then
+					return state, {
+						{ to = "moonbase:app", msg = { layout = "library" } },
+						{ to = "moonbase:app", msg = { section = "all" } },
+						{ to = "moonbase:app", msg = { open = msg.path } },
+					}
+				end
+				return state
+			elseif msg.page == "chat" then
+				state.knowledge = false
 				return state, { LEAVE_CHANNELS, LEAVE_SERVERS, { to = "app:command", msg = "activate" } }
 			elseif msg.page == "terminal" then
 				return state, { LEAVE_CHANNELS, LEAVE_SERVERS, { to = "app:window", msg = { open = "terminal" } } }
@@ -141,15 +167,29 @@ return mod {
 		local m = app.moltis
 		local phase = m and m.phase and m.phase.kind
 		local sizing = app.window.platform == "macos" and setup_window(state, m, phase)
+		local inset = if app.window.platform == "macos" and not app.window.fullscreen then 74 else 0
 		if m and (m.local_setup or phase == "onboarding" or phase == "local_not_running" or phase == "needs_login"
 			or (phase == "connecting" and m.active_server and m.active_server.is_local)) then
+			if state.knowledge then
+				return ui.column {
+					grow = true,
+					gap = "none",
+					sizing,
+					knowledge_pane(inset, "Back"),
+					ui.mount "palette",
+					ui.mount "tray",
+				}
+			end
 			return ui.column {
 				grow = true,
 				gap = "none",
 				sizing,
-				not m.local_setup and ui.row { height = 36, shrink = false, drag = true,
-					style = { background = if m.can_start_desktop or phase == "local_not_running" or phase == "onboarding" then "setup-bg" else nil } },
+				not m.local_setup and ui.row { height = 36, shrink = false, drag = true, align = "center", padding = "small",
+					style = { background = if m.can_start_desktop or phase == "local_not_running" or phase == "onboarding" then "setup-bg" else nil },
+					ui.spacer(),
+					ui.button { "Knowledge", icon = "book-open", small = true, variant = "ghost", msg = { page = "knowledge" } } },
 				ui.mount(if m.local_setup then "onboarding" else "chat"),
+				ui.mount "palette",
 				ui.mount "tray",
 			}
 		end
@@ -172,7 +212,7 @@ return mod {
 				},
 				ui.pane {
 					class = "moltis-main-pane",
-					ui.mount "chat",
+					if state.knowledge then knowledge_pane(0, "Back to chat") else ui.mount "chat",
 				},
 			},
 			ui.mount "palette",

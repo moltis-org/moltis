@@ -6,6 +6,7 @@
 -- Local Daemon / TLS TOFU / Sign-in flows.
 
 local agent_chat = use "agent-chat"
+local knowledge_draft = use "knowledge-draft"
 local menu = use "menu"
 
 type GuestTurn = {
@@ -19,6 +20,11 @@ type GuestTurn = {
 }
 
 type State = {
+	draft: any?,
+	saving: boolean?,
+	note_error: string?,
+	saved_path: string?,
+	epoch: number?,
 	guest_turn: GuestTurn?,
 	guest_draft: string?,
 	guest_editor: number,
@@ -44,6 +50,19 @@ type State = {
 	inspector_loading: boolean,
 	raw_prompt: string?,
 	full_context: string?,
+	-- ACP coding agents: the installed ones offered in the model picker and
+	-- the one this session is bound to, if any.
+	acp_agents: { any },
+	acp_loaded: boolean,
+	acp_unsupported: boolean,
+	acp_revision: number?,
+	acp_session: string?,
+	bound_kind: string?,
+	-- Latest backend the user picked for this session (nil = a normal model),
+	-- applied one request at a time so the last choice wins on slow gateways.
+	acp_want: string?,
+	acp_want_set: boolean?,
+	acp_inflight: boolean?,
 	-- Share link / transient feedback
 	share_url: string?,
 	web_url: string?,
@@ -505,7 +524,7 @@ local function guest_panel(state: State, guest: any): any
 	if guest.pending then
 		label = "Checking this session’s virtual Mac…"
 	elseif private then
-		label = "Setup is private. Close the console to resume Watch."
+		label = "The console is private. Close it to resume Watch."
 	elseif running then
 		label = if not guest.control then "Virtual Mac is running" elseif human then "You have control" else "Moltis has control"
 	elseif status and status.phase == "stopped" then
@@ -539,6 +558,11 @@ local function guest_panel(state: State, guest: any): any
 				"Take control", small = true, variant = "primary",
 				to = "provider:moltis", msg = guest_action(guest, "take"),
 			},
+			control and human and guest.local_setup and status.privateConsole and not status.installerAttached and status.setupOpen == false and ui.button {
+				"Open private console", small = true, variant = "outline",
+				tooltip = "Use the guest keyboard and pointer while Watch is hidden",
+				to = "provider:moltis", msg = guest_action(guest, "console"),
+			},
 			control and human and guest.local_setup and status.installerAttached and ui.button {
 				"Open setup console", small = true, variant = "outline",
 				tooltip = "Open the virtual Mac’s display on this Mac for private setup",
@@ -568,7 +592,10 @@ local function guest_panel(state: State, guest: any): any
 		},
 		not guest.pending and lifecycle and lifecycle.hint and ui.text { lifecycle.hint, size = "small", wrap = true },
 		guest.error and ui.text { guest.error, size = "small", wrap = true },
-		running and not private and guest.frame and ui.image {
+		running and not private and guest.video and ui.video {
+			source = guest.video, height = if state.guest_draft ~= nil then 140 else 260,
+		},
+		running and not private and not guest.video and guest.frame and ui.image {
 			src = guest.frame, height = if state.guest_draft ~= nil then 140 else 260, fit = "contain",
 		},
 		guest.turn_sent and ui.text {
@@ -577,6 +604,103 @@ local function guest_panel(state: State, guest: any): any
 		},
 		state.guest_turn and turn_editor(state, state.guest_turn),
 	}
+end
+
+local ACP_PREFIX = "acp-agent:"
+
+local function acp_rpc(method: string, params: any, id: any): any
+	return { to = "provider:moltis", msg = { rpc = method, params = params, id = id } }
+end
+
+local function acp_name(state: State, kind: string?): string?
+	for _, agent in state.acp_agents do
+		if agent.kind == kind then return agent.name or agent.kind end
+	end
+	return kind
+end
+
+-- Sends the next bind/unbind needed to reach the backend the user picked
+-- last, one request at a time; replies call it again until it settles.
+local function acp_next(state: State): { any }
+	local key = state.acp_session
+	if not key or state.acp_inflight or not state.acp_want_set then return {} end
+	if state.acp_want == state.bound_kind then
+		state.acp_want_set = false
+		return {}
+	end
+	state.acp_inflight = true
+	if state.acp_want then
+		return { acp_rpc("external_agents.bind", { sessionKey = key, kind = state.acp_want },
+			{ acp = "bind", session = key, kind = state.acp_want }) }
+	end
+	return { acp_rpc("external_agents.unbind", { sessionKey = key }, { acp = "unbind", session = key }) }
+end
+
+-- Effects that keep the ACP list and this session's binding current.
+local function acp_sync(state: State, m: any): { any }
+	if state.acp_unsupported or not m or not m.connected then return {} end
+	local effects: { any } = {}
+	local changed = m.external_agents_changed and m.external_agents_changed.revision
+	if not state.acp_loaded or changed ~= state.acp_revision then
+		state.acp_loaded = true
+		state.acp_revision = changed
+		table.insert(effects, acp_rpc("external_agents.list", {}, "chat-acp-list"))
+	end
+	local key = m.selected_session or "main"
+	if key ~= state.acp_session then
+		state.acp_session = key
+		state.bound_kind = nil
+		state.acp_want = nil
+		state.acp_want_set = false
+		state.acp_inflight = false
+		table.insert(effects, acp_rpc("external_agents.status", { sessionKey = key }, { acp = "status", session = key }))
+	end
+	return effects
+end
+
+-- The model picker also offers installed ACP agents; choosing one binds the
+-- session to it (the provider routes `acp-agent:` choices here).
+local function chat_with_acp(chat: any, state: State): any
+	if not chat or not chat.view or (#state.acp_agents == 0 and not state.bound_kind) then return chat end
+	local session = state.acp_session or ""
+	if string.sub(session, 1, 5) == "cron:" then return chat end
+	local base = chat.view.model
+	local picker = if base then table.clone(base) else { id = "model", name = "Model", send = "setting", kind = "select", choices = {} }
+	local choices = table.clone(picker.choices or {})
+	for _, agent in state.acp_agents do
+		table.insert(choices, { id = ACP_PREFIX .. agent.kind, name = agent.name or agent.kind,
+			description = agent.membership or "Coding agent on your gateway", group = "ACP agents" })
+	end
+	picker.choices = choices
+	local projected = table.clone(chat)
+	projected.view = table.clone(chat.view)
+	if state.bound_kind then
+		picker.current = ACP_PREFIX .. state.bound_kind
+		picker.current_name = acp_name(state, state.bound_kind)
+		projected.view.effort = nil
+	elseif not base then
+		picker.current = ""
+		picker.current_name = "Choose a model"
+	end
+	projected.view.model = picker
+	return projected
+end
+
+-- Whether the latest error in the transcript reads like the agent needs to
+-- sign in, so the sign-in card shows even when the catalog still says yes.
+local function auth_error(chat: any): boolean
+	local rows = chat and chat.view and chat.view.rows or {}
+	for index = #rows, math.max(1, #rows - 3), -1 do
+		local row = rows[index]
+		if row.type == "notice" and row.level == "error" and type(row.text) == "string" then
+			local text = string.lower(row.text)
+			for _, needle in { "auth", "sign in", "signed in", "log in", "login", "logged in", "credential", "api key", "unauthorized", "401" } do
+				if string.find(text, needle, 1, true) then return true end
+			end
+			return false
+		end
+	end
+	return false
 end
 
 -- Only the two outer records change. Keep transcript rows shared as they stream.
@@ -655,6 +779,8 @@ local function session_header(state: State, m: any, app: any, empty: boolean): a
 				tooltip = "Watch this session’s virtual Mac",
 				to = "provider:moltis", msg = guest_action(m.guest, "watch"),
 			},
+			not empty and ui.button { icon = "book-open", variant = "ghost", tooltip = "Save conversation to Knowledge",
+				msg = { save_knowledge = true, session = session_key, generation = m.generation, epoch = m.data_epoch } },
 			if empty then ui.button { icon = "lock", variant = "ghost", tooltip = "Privacy and security",
 				to = "shell", msg = { page = "settings" } }
 			else ui.button { icon = "share", variant = "ghost", tooltip = "Create share link",
@@ -772,6 +898,9 @@ local function initial_state(): State
 		inspector_loading = false,
 		raw_prompt = nil,
 		full_context = nil,
+		acp_agents = {},
+		acp_loaded = false,
+		acp_unsupported = false,
 		share_url = nil,
 		notice = nil,
 		error = nil,
@@ -821,6 +950,10 @@ return mod {
 				if not msg.value.connected then return state end
 			end
 			local m = msg.value
+			if not m or m.selected_session ~= state.session_key or m.data_epoch ~= state.epoch then
+				state.draft, state.saving, state.saved_path, state.note_error = nil, nil, nil, nil
+			end
+			state.epoch = m and m.data_epoch
 			local target = guest_target(m)
 			local same = same_turn(state.guest_turn, target)
 			if target and target.token == state.consumed_turn then
@@ -845,12 +978,16 @@ return mod {
 			end
 			state.web_url = m and m.web_url
 			state.session_key = m and m.selected_session
+			local effects = acp_sync(state, m)
 			if m and m.connected and not state.agents_loaded then
 				state.agents_loaded = true
-				return state, { { to = "provider:moltis", msg = { rpc = "agents.list", params = {}, id = "chat-agents" } } }
+				table.insert(effects, { to = "provider:moltis", msg = { rpc = "agents.list", params = {}, id = "chat-agents" } })
 			elseif m and not m.connected then
 				state.agents_loaded = false
+				state.acp_loaded = false
+				state.acp_session = nil
 			end
+			if #effects > 0 then return state, effects end
 		elseif type(msg) == "table" and msg.editor ~= nil then
 			local turn = state.guest_turn
 			if not turn or msg.editor ~= state.guest_editor or turn.checking or state.consumed_turn == turn.token then return state end
@@ -876,6 +1013,59 @@ return mod {
 					} } } }
 				end
 			end
+		elseif type(msg) == "table" and msg.reply == "chat-acp-list" then
+			if msg.ok and type(msg.data) == "table" then
+				local list = if type(msg.data.agents) == "table" then msg.data.agents else msg.data
+				state.acp_agents = {}
+				for _, agent in list do
+					if type(agent) == "table" and agent.installed and agent.isAcp and type(agent.kind) == "string" then
+						table.insert(state.acp_agents, agent)
+					end
+				end
+			elseif type(msg.error) == "string" and string.find(string.lower(msg.error), "unknown method", 1, true) then
+				state.acp_unsupported = true
+			end
+		elseif type(msg) == "table" and type(msg.reply) == "table" and msg.reply.acp then
+			local reply = msg.reply
+			if reply.session ~= state.acp_session then return state end
+			if reply.acp == "status" then
+				state.bound_kind = if msg.ok and type(msg.data) == "table" and msg.data.bound then msg.data.kind else nil
+			elseif reply.acp == "bind" or reply.acp == "unbind" then
+				state.acp_inflight = false
+				if msg.ok then
+					state.bound_kind = if reply.acp == "bind" then reply.kind else nil
+				else
+					-- Drop the pending choice so a failing request is not retried forever.
+					state.acp_want_set = false
+					state.error = msg.error
+						or (if reply.acp == "bind" then "Could not switch to that coding agent"
+							else "Could not switch back to the model")
+				end
+				local effects = acp_next(state)
+				if msg.ok and #effects == 0 and reply.acp == "bind" and state.bound_kind == reply.kind then
+					state.notice = `This chat now uses {acp_name(state, reply.kind)}`
+				end
+				return state, effects
+			end
+		elseif type(msg) == "table" and type(msg.acp_select) == "string" then
+			local key = state.acp_session
+			if not key or string.sub(key, 1, 5) == "cron:" then return state end
+			if not state.acp_inflight and msg.acp_select == state.bound_kind then return state end
+			state.error = nil
+			state.acp_want = msg.acp_select
+			state.acp_want_set = true
+			return state, acp_next(state)
+		elseif type(msg) == "table" and type(msg.model_selected) == "string" then
+			local key = state.acp_session
+			if not key then return state end
+			-- Nothing bound and nothing on the way: a plain model switch.
+			if not state.bound_kind and not state.acp_inflight then
+				state.acp_want_set = false
+				return state
+			end
+			state.acp_want = nil
+			state.acp_want_set = true
+			return state, acp_next(state)
 		elseif type(msg) == "table" and msg.reply == "chat-agents" then
 			if msg.ok and type(msg.data) == "table" then
 				local list = if type(msg.data.agents) == "table" then msg.data.agents else msg.data
@@ -1009,7 +1199,29 @@ return mod {
 			else
 				state.error = msg.error or "Failed to share session"
 			end
+		elseif type(msg) == "table" and msg.save_knowledge then
+			if state.draft or (msg.session and msg.session ~= state.session_key) or (msg.generation and msg.generation ~= state.generation)
+				or (msg.epoch and msg.epoch ~= state.epoch) then return state end
+			state.saved_path, state.note_error = nil, nil
+			return state, { { to = "provider:moltis", msg = { knowledge_draft = msg.save_knowledge,
+				expected_generation = state.generation, reply_epoch = state.epoch, chat = state.session_key } } }
+		elseif type(msg) == "table" and msg.reply == "knowledge-draft" then
+			local d = msg.draft
+			if not d then state.note_error = "No completed reply available to save." return state end
+			if d.session ~= state.session_key or d.generation ~= state.generation or d.epoch ~= state.epoch then return state end
+			state.inspector_open, state.draft = false, d
+		elseif msg == "cancel-note" and not state.saving then
+			state.draft, state.note_error = nil, nil
+		elseif type(msg) == "table" and msg.create_note and state.draft and msg.create_note == state.draft.id and not state.saving then
+			state.saving, state.note_error = true, nil
+			return state, { { to = "provider:moonbase:app", msg = { id = state.draft.id,
+				create = { path = msg.path, text = msg.text, unique = true } } } }
+		elseif type(msg) == "table" and state.saving and state.draft and msg.reply == state.draft.id then
+			state.saving = false
+			if msg.ok and msg.path then state.saved_path, state.draft = msg.path, nil
+			else state.note_error = msg.error or "Could not save note." end
 		elseif type(msg) == "table" and msg.toggle_inspector then
+			if state.draft then return state end
 			state.inspector_open = not state.inspector_open
 			if state.inspector_open then
 				state.inspector_loading = true
@@ -1098,6 +1310,11 @@ return mod {
 
 		local current_agent = (m.selected_session_info and m.selected_session_info.agent_id) or state.default_agent
 		local chat, selected_name = chat_with_agents(m.active_chat, state.agents, current_agent)
+		chat = chat_with_acp(chat, state)
+		local sign_in_card = m.connected and state.bound_kind and not state.acp_unsupported and ui.mount {
+			"coding-agents", id = "chat",
+			props = { variant = "sign_in", kind = state.bound_kind, force = auth_error(chat) },
+		}
 		local agent_name = selected_name or (m.identity and m.identity.name) or "Moltis"
 		local needs_model = m.connected and m.active_server and m.active_server.is_local
 			and type(m.models) == "table" and #m.models == 0
@@ -1148,12 +1365,15 @@ return mod {
 				},
 			},
 			session_header(state, m, app, empty),
+			state.saved_path and ui.row { align = "center", class = "notice-ok", ui.icon { "check" }, ui.text { "Saved to Knowledge" },
+				ui.button { "Open note", small = true, variant = "ghost", to = "shell", msg = { page = "knowledge", path = state.saved_path } } },
+			state.note_error and not state.draft and ui.text { state.note_error, tone = "danger" },
 			m.guest and m.guest.open and guest_panel(state, m.guest),
 			ui.row {
 				grow = true,
 				gap = "none",
 				ui.spacer(),
-				ui.column { width = if state.inspector_open then nil else 720, grow = state.inspector_open, gap = "none",
+				ui.column { width = if state.inspector_open or state.draft then nil else 720, grow = state.inspector_open or state.draft ~= nil, gap = "none",
 					empty and ui.spacer(),
 					empty and ui.column { align = "center", style = { gap = 15 },
 						ui.row { align = "center", gap = "none",
@@ -1161,6 +1381,7 @@ return mod {
 							ui.image { src = "../onboarding/art/mascot-v2.png", width = 84, height = 70, fit = "contain" },
 							ui.column { ui.text { "✦", style = { font_size = 19, color = "setup-completed-border" } }, ui.row { height = 24 } } },
 						ui.text { "What’s on your mind?", weight = "semibold", style = { font_size = 27 } } },
+					sign_in_card,
 					ui.column { grow = not empty, height = if empty then 151 else nil,
 						agent_chat {
 							id = m.chat_instance_id, chat = session_key, agent = current_agent,
@@ -1177,6 +1398,7 @@ return mod {
 					empty and ui.spacer() },
 				ui.spacer(),
 				state.inspector_open and inspector_drawer(state, session_key),
+				state.draft and knowledge_draft { id = state.draft.id, draft = state.draft, saving = state.saving == true, error = state.note_error },
 			},
 		}
 	end,

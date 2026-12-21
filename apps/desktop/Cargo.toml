@@ -39,37 +39,39 @@ name = "ca_distrust"
 path = "../../crates/client/tests/ca_distrust.rs"
 
 [workspace.dependencies]
-anyhow               = "1"
-base64               = "0.22"
-futures              = "0.3"
-gethostname          = "1"
-keyring              = "3"
-sheprd-chat-protocol = { git = "https://github.com/sheprd-labs/sheprd", rev = "cd41b563a26bc71f5b88707a7a8c5a4714fe7536" }
-sheprd-mods          = { git = "https://github.com/sheprd-labs/sheprd", rev = "cd41b563a26bc71f5b88707a7a8c5a4714fe7536" }
-# Moonframe: the native GPUI + Luau desktop framework. Pinned to a commit of
-# https://github.com/moonframehq/moonframe; to hack on both locally, add:
-#   [patch."https://github.com/moonframehq/moonframe"]
-#   moonframe = { path = "/path/to/moonframe/crates/moonframe" }
-moltis-client        = { default-features = false, path = "../../crates/client" }
-moltis-config        = { path = "../../crates/config" }
-moltis-desktop-chat  = { path = "chat" }
-moltis-desktop-cloud = { path = "cloud" }
-moltis-metrics       = { path = "../../crates/metrics" }
-moltis-protocol      = { path = "../../crates/protocol" }
-moonframe            = { default-features = false, features = ["diagram", "dock", "markdown", "messaging", "prose", "status-item", "tokio", "updates"], git = "https://github.com/moonframehq/moonframe", rev = "97be218773cb35e0d574e526e3bb65a67ccb2b41" }
-rcgen                = "0.13"
-reqwest              = { default-features = false, features = ["json", "rustls"], version = "0.13" }
-rustls               = { features = ["ring"], version = "0.23" }
-secrecy              = { features = ["serde"], version = "0.8" }
-serde                = { features = ["derive"], version = "1" }
-serde_json           = "1"
-sha2                 = "0.10"
-tempfile             = "3"
-thiserror            = "2"
-time                 = { features = ["formatting", "local-offset", "macros"], version = "0.3" }
-tokio                = { features = ["macros", "process", "rt-multi-thread", "sync", "time"], version = "1" }
-tracing              = "0.1"
-uuid                 = { features = ["v4"], version = "1" }
+anyhow                = "1"
+base64                = "0.22"
+futures               = "0.3"
+gethostname           = "1"
+image                 = { default-features = false, features = ["jpeg"], version = "0.25" }
+keyring               = "3"
+moltis-client         = { default-features = false, path = "../../crates/client" }
+moltis-config         = { path = "../../crates/config" }
+moltis-desktop-chat   = { path = "chat" }
+moltis-desktop-cloud  = { path = "cloud" }
+moltis-metrics        = { path = "../../crates/metrics" }
+moltis-protocol       = { path = "../../crates/protocol" }
+moonframe-frames      = { git = "https://github.com/moonframehq/moonframe", rev = "f9753e96b9bab55a6031036b5645cc479a72d438" }
+sheprd-chat-protocol  = { git = "https://github.com/sheprd-labs/sheprd", rev = "cd41b563a26bc71f5b88707a7a8c5a4714fe7536" }
+sheprd-machine-screen = { git = "https://github.com/sheprd-labs/sheprd", rev = "76796a45822d8733fe8f9e75754484c061507c99" }
+sheprd-mods           = { git = "https://github.com/sheprd-labs/sheprd", rev = "cd41b563a26bc71f5b88707a7a8c5a4714fe7536" }
+# Keep Moonframe pins together: `just moonframe-update`. Preview with `just moonframe-local`.
+moonbase   = { git = "https://github.com/moonframehq/moonframe", rev = "f9753e96b9bab55a6031036b5645cc479a72d438" }
+moonframe  = { default-features = false, features = ["diagram", "dock", "markdown", "messaging", "prose", "status-item", "tokio", "updates"], git = "https://github.com/moonframehq/moonframe", rev = "f9753e96b9bab55a6031036b5645cc479a72d438" }
+rcgen      = "0.13"
+reqwest    = { default-features = false, features = ["json", "rustls"], version = "0.13" }
+rustls     = { features = ["ring"], version = "0.23" }
+secrecy    = { features = ["serde"], version = "0.8" }
+serde      = { features = ["derive"], version = "1" }
+serde_json = "1"
+sha2       = "0.10"
+tempfile   = "3"
+thiserror  = "2"
+time       = { features = ["formatting", "local-offset", "macros"], version = "0.3" }
+tokio      = { features = ["macros", "process", "rt-multi-thread", "sync", "time"], version = "1" }
+toml       = "1"
+tracing    = "0.1"
+uuid       = { features = ["v4"], version = "1" }
 
 [dependencies]
 anyhow               = { workspace = true }
@@ -81,6 +83,7 @@ moltis-config        = { workspace = true }
 moltis-desktop-chat  = { workspace = true }
 moltis-desktop-cloud = { workspace = true }
 moltis-protocol      = { features = ["guest"], workspace = true }
+moonbase             = { workspace = true }
 moonframe            = { workspace = true }
 reqwest              = { workspace = true }
 secrecy              = { workspace = true }
@@ -95,7 +98,10 @@ tracing              = { optional = true, workspace = true }
 uuid                 = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-keyring = { features = ["apple-native"], workspace = true }
+image                 = { optional = true, workspace = true }
+keyring               = { features = ["apple-native"], workspace = true }
+moonframe-frames      = { optional = true, workspace = true }
+sheprd-machine-screen = { optional = true, workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { features = ["sync-secret-service"], workspace = true }
@@ -106,6 +112,7 @@ keyring = { features = ["windows-native"], workspace = true }
 [dev-dependencies]
 rcgen  = { features = ["x509-parser"], workspace = true }
 rustls = { workspace = true }
+toml   = { workspace = true }
 
 [features]
 # Offscreen window screenshot capture for visual QA & E2E verification.
@@ -114,6 +121,9 @@ capture = ["moonframe/capture"]
 default = ["local-daemon", "mdns", "metrics", "ssh", "studio", "tracing"]
 # All-in-One mode: manage/bundle a local moltis daemon + local terminal & ACP agents.
 local-daemon = [
+  "dep:image",
+  "dep:moonframe-frames",
+  "dep:sheprd-machine-screen",
   "moltis-client/local",
   "moonframe/acp",
   "moonframe/alacritty",
@@ -121,6 +131,7 @@ local-daemon = [
   "moonframe/docs",
   "moonframe/shell",
   "moonframe/speech",
+  "moonframe/video",
 ]
 # Discover Moltis daemons on the local network via mDNS/Bonjour.
 mdns    = ["moltis-client/mdns"]

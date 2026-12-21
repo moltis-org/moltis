@@ -44,6 +44,7 @@ pub struct MoltisProvider {
     demo: Arc<Mutex<demo::DemoBackend>>,
     task: Option<ConnectionTask>,
     playback: crate::provider::voice::Playback,
+    knowledge_runs: crate::provider::knowledge::KnowledgeRuns,
     guest_serial: Arc<tokio::sync::Semaphore>,
 }
 
@@ -56,6 +57,7 @@ impl MoltisProvider {
             demo: Arc::new(Mutex::new(demo::DemoBackend::new())),
             task: None,
             playback: Default::default(),
+            knowledge_runs: Default::default(),
             guest_serial: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
@@ -66,6 +68,7 @@ impl MoltisProvider {
 
     fn enter_demo(&mut self, host: &Handle) {
         self.task = None;
+        self.knowledge_runs.cancel_all();
         *self.demo.lock().unwrap_or_else(|e| e.into_inner()) = demo::DemoBackend::new();
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -107,6 +110,7 @@ impl MoltisProvider {
 
     fn start_connection(&mut self, host: &Handle) {
         self.task = None;
+        self.knowledge_runs.cancel_all();
         let (profile, generation) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.generation += 1;
@@ -1161,6 +1165,51 @@ impl AsyncNative for MoltisProvider {
                 return;
             }
         }
+        if from == "chat" && obj.contains_key("knowledge_draft") {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let draft = super::knowledge::draft(&state, msg["knowledge_draft"].as_str());
+            Self::reply_json(
+                host,
+                from,
+                &json!({"reply":"knowledge-draft", "draft": draft}),
+            );
+            return;
+        }
+        if let Some(source) = msg["knowledge_source"].as_str() {
+            let session = {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                super::knowledge::resolve(&state, source)
+            };
+            if let Some(key) = session {
+                self.select_session(host, &key).await;
+                host.send("shell", json_to_data(&json!({"page":"chat"})));
+            } else {
+                Self::reply_json(
+                    host,
+                    from,
+                    &json!({"reply":"missing-source", "ok":false, "error":"Select the original server and check that the conversation still exists."}),
+                );
+            }
+            return;
+        }
+        if obj.contains_key("knowledge_review") {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            host.send_to_origin(
+                host.origin(),
+                from,
+                json_to_data(&super::knowledge::review(&state)),
+            );
+            return;
+        }
+        if let Some(cancel_id) = obj.get("knowledge_cancel") {
+            self.knowledge_runs.cancel(from, cancel_id);
+            return;
+        }
+        if let Some(prompt) = msg["knowledge_prompt"].as_str() {
+            self.knowledge_runs
+                .send_prompt(self.ctx(host), from, &msg, prompt);
+            return;
+        }
         if obj.contains_key("voice") {
             let ctx = self.ctx(host);
             self.playback.receive(ctx, from, &msg);
@@ -1219,6 +1268,9 @@ impl AsyncNative for MoltisProvider {
                 guard.generation
             };
             self.ctx(host).refresh_models(generation);
+            return;
+        }
+        if super::external_agents::route(host, from, obj) {
             return;
         }
         if obj.contains_key("answer") && obj.contains_key("permission") {

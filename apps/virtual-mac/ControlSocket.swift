@@ -1,10 +1,10 @@
 import Darwin
 import Foundation
 
-struct HelperError: LocalizedError {
+package struct HelperError: LocalizedError {
     let message: String
-    init(_ message: String) { self.message = message }
-    var errorDescription: String? { message }
+    package init(_ message: String) { self.message = message }
+    package var errorDescription: String? { message }
 }
 
 private func systemError(_ operation: String) -> HelperError {
@@ -127,7 +127,7 @@ final class ControlSocket {
         // A partial frame must never monopolize the accept loop. Bound both
         // the number of peers and the total time allowed to submit a request.
         let slots = DispatchSemaphore(value: 8)
-        let commands = DispatchQueue(label: "org.moltis.virtual-mac.commands")
+        let commands = DispatchQueue(label: "machine-host.commands")
         DispatchQueue.global(qos: .userInitiated).async {
             while true {
                 let peer = accept(self.fd, nil, nil)

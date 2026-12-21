@@ -540,15 +540,46 @@ fn check_fs_allow_paths(path: &str, fs_allow_paths: &[std::path::PathBuf]) -> Re
 /// and control-plane files are unconditionally blocked (both before and after
 /// symlink resolution).
 pub(crate) fn check_restricted_host_write_path(path: &str) -> Result<std::path::PathBuf> {
-    if let Some(reason) =
-        crate::fs::protected_paths::protected_fs_mutation_reason(std::path::Path::new(path))
-    {
+    let data_dir = moltis_config::data_dir();
+    let config_dir = moltis_config::config_dir();
+    let user_global_config_dir = moltis_config::user_global_config_dir();
+    let home_dir = moltis_config::home_dir();
+    check_restricted_host_write_path_with_dirs(
+        path,
+        &data_dir,
+        config_dir.as_deref(),
+        user_global_config_dir.as_deref(),
+        home_dir.as_deref(),
+    )
+}
+
+pub(crate) fn check_restricted_host_write_path_with_dirs(
+    path: &str,
+    data_dir: &std::path::Path,
+    config_dir: Option<&std::path::Path>,
+    user_global_config_dir: Option<&std::path::Path>,
+    home_dir: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf> {
+    if let Some(reason) = crate::fs::protected_paths::protected_reason_with_dirs(
+        std::path::Path::new(path),
+        data_dir,
+        config_dir,
+        home_dir,
+        true,
+    ) {
         return Err(Error::message(format!(
             "restricted-host sandbox: {reason} ('{path}')"
         )));
     }
-    let checked = check_restricted_host_path(path)?;
-    if let Some(reason) = crate::fs::protected_paths::protected_fs_mutation_reason(&checked) {
+    let config_dirs: Vec<std::path::PathBuf> = [config_dir, user_global_config_dir]
+        .into_iter()
+        .flatten()
+        .map(std::path::Path::to_path_buf)
+        .collect();
+    let checked = check_restricted_host_path_with_dirs(path, data_dir, &config_dirs, home_dir)?;
+    if let Some(reason) = crate::fs::protected_paths::protected_reason_with_dirs(
+        &checked, data_dir, config_dir, home_dir, true,
+    ) {
         return Err(Error::message(format!(
             "restricted-host sandbox: {reason} ('{path}')"
         )));
@@ -618,6 +649,10 @@ const RESTRICTED_HOST_DENIED_FILENAMES: &[&str] = &[
     "credentials.json",
     "provider_keys.json",
     "oauth_tokens.json",
+    "oauth_providers.json",
+    "mcp_oauth_registrations.json",
+    "kimi_device_id",
+    "local-llm.json",
     "mcp-servers.json",
     "moltis.toml",
     "moltis.yaml",
@@ -687,19 +722,62 @@ fn is_denied_moltis_credential_path(
 ) -> bool {
     let norm_data = normalize_path(data_dir);
     let canon_data = std::fs::canonicalize(&norm_data).ok();
+    let mut data_variants = vec![norm_data.clone()];
+    if let Some(ref cd) = canon_data
+        && cd != &norm_data
+    {
+        data_variants.push(cd.clone());
+    }
 
     // Always block the Moltis config directory (and user-global ~/.config/moltis)
-    // whenever it is distinct from data_dir. Even if config_dir is under /tmp or
-    // nested inside data_dir, it holds provider_keys.json, moltis.toml, and
-    // oauth_tokens.json.
+    // whenever it does not enclose data_dir. Even if config_dir is under /tmp or
+    // nested inside data_dir, it holds provider_keys.json, moltis.toml, certs/,
+    // and oauth_tokens.json. When config_dir equals or encloses data_dir, keep
+    // paths in config_dir outside data_dir blocked while relying on the
+    // sensitive file/subdir checks below for paths inside data_dir.
     for cfg_dir in config_dirs {
         let norm_cfg = normalize_path(cfg_dir);
-        let same_as_data = norm_cfg == norm_data
-            || canon_data
-                .as_ref()
-                .is_some_and(|cd| std::fs::canonicalize(&norm_cfg).ok().as_ref() == Some(cd));
-        if !same_as_data && path_matches_dir(target, &norm_cfg) {
-            return true;
+        let canon_cfg = std::fs::canonicalize(&norm_cfg).ok();
+        let mut cfg_variants = vec![norm_cfg.clone()];
+        if let Some(ref cc) = canon_cfg
+            && cc != &norm_cfg
+        {
+            cfg_variants.push(cc.clone());
+        }
+
+        let mut data_rels_in_cfg: Vec<std::path::PathBuf> = Vec::new();
+        for data_base in &data_variants {
+            for cfg_base in &cfg_variants {
+                if let Ok(rel) = data_base.strip_prefix(cfg_base) {
+                    let rel_buf = rel.to_path_buf();
+                    if !data_rels_in_cfg.contains(&rel_buf) {
+                        data_rels_in_cfg.push(rel_buf);
+                    }
+                }
+            }
+        }
+
+        if data_rels_in_cfg.is_empty() {
+            if path_matches_dir(target, &norm_cfg) {
+                return true;
+            }
+            continue;
+        }
+
+        let same_as_data = data_rels_in_cfg
+            .iter()
+            .any(|rel| rel.as_os_str().is_empty());
+        if !same_as_data {
+            for cfg_base in &cfg_variants {
+                if let Ok(rel_target) = target.strip_prefix(cfg_base) {
+                    let inside_data = data_rels_in_cfg
+                        .iter()
+                        .any(|data_rel| rel_target.starts_with(data_rel));
+                    if !inside_data {
+                        return true;
+                    }
+                }
+            }
         }
     }
 
