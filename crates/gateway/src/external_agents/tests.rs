@@ -21,6 +21,7 @@ struct FakeAgentState {
     prompts: std::sync::Mutex<Vec<String>>,
     models: std::sync::Mutex<Vec<Option<String>>>,
     efforts: std::sync::Mutex<Vec<Option<String>>>,
+    envs: std::sync::Mutex<Vec<HashMap<String, String>>>,
     shutdowns: std::sync::atomic::AtomicUsize,
 }
 
@@ -57,6 +58,11 @@ impl ExternalAgentTransport for FakeTransport {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push(spec.effort.clone());
+        self.state
+            .envs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(spec.env.clone());
         Ok(Box::new(FakeSession {
             state: Arc::clone(&self.state),
             external_session_id: format!("fake-session-{start_index}"),
@@ -349,6 +355,76 @@ async fn selected_external_agent_model_is_passed_to_runtime() {
 }
 
 #[tokio::test]
+async fn saved_api_keys_are_injected_at_session_start_below_config_env() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+    let session_store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
+    let metadata = Arc::new(SqliteSessionMetadata::new(sqlite_pool().await));
+    let agent_state = Arc::new(FakeAgentState::default());
+    let mut config = ExternalAgentsConfig {
+        enabled: true,
+        ..ExternalAgentsConfig::default()
+    };
+    config.agents.insert(
+        "codex".to_string(),
+        moltis_config::schema::ExternalAgentConfig {
+            env: HashMap::from([("EXTRA".to_string(), "from-config".to_string())]),
+            ..Default::default()
+        },
+    );
+    let mut registry = ExternalAgentRegistry::new();
+    registry.register(Box::new(FakeTransport {
+        state: Arc::clone(&agent_state),
+    }));
+    let mut service =
+        GatewayExternalAgentService::with_registry(config, Arc::clone(&metadata), registry);
+    service.manager = AgentManager::new(AgentHost {
+        home: None,
+        data_dir: data_dir.path().to_path_buf(),
+        search_path: std::ffi::OsString::new(),
+        inherit_env: false,
+    });
+    let external_agents = Arc::new(service);
+
+    external_agents
+        .auth_start(serde_json::json!({ "id": "codex", "methodId": "api_key" }))
+        .await
+        .expect("start api key sign-in");
+    external_agents
+        .auth_submit(serde_json::json!({ "id": "codex", "code": "sk-proj-saved" }))
+        .await
+        .expect("save api key");
+    external_agents
+        .bind(serde_json::json!({ "sessionKey": "main", "kind": "codex" }))
+        .await
+        .expect("bind external agent");
+    let chat = test_chat_service(
+        Arc::clone(&external_agents),
+        Arc::clone(&metadata),
+        Arc::clone(&session_store),
+    )
+    .await;
+    chat.send(serde_json::json!({ "sessionKey": "main", "text": "hello" }))
+        .await
+        .expect("send external prompt");
+
+    let envs = agent_state
+        .envs
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    assert_eq!(envs.len(), 1);
+    assert_eq!(
+        envs[0].get("OPENAI_API_KEY").map(String::as_str),
+        Some("sk-proj-saved")
+    );
+    assert_eq!(
+        envs[0].get("EXTRA").map(String::as_str),
+        Some("from-config")
+    );
+}
+
+#[tokio::test]
 async fn list_returns_empty_when_external_agents_disabled() {
     let metadata = Arc::new(SqliteSessionMetadata::new(sqlite_pool().await));
     let agent_state = Arc::new(FakeAgentState::default());
@@ -616,6 +692,63 @@ async fn idle_live_external_sessions_are_evicted_before_reuse() {
 
     assert_eq!(agent_state.shutdowns.load(Ordering::SeqCst), 1);
     assert_eq!(agent_state.starts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn live_external_session_restarts_after_saved_key_changes() {
+    use {
+        moltis_external_agents::manage::{AgentId, credentials::save_api_key},
+        secrecy::SecretString,
+    };
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let metadata = Arc::new(SqliteSessionMetadata::new(sqlite_pool().await));
+    let agent_state = Arc::new(FakeAgentState::default());
+    let mut registry = ExternalAgentRegistry::new();
+    registry.register(Box::new(FakeTransport {
+        state: Arc::clone(&agent_state),
+    }));
+    let external_agents = Arc::new(GatewayExternalAgentService::with_registry_in(
+        ExternalAgentsConfig {
+            enabled: true,
+            ..ExternalAgentsConfig::default()
+        },
+        Arc::clone(&metadata),
+        registry,
+        data_dir.path().to_path_buf(),
+    ));
+    external_agents
+        .bind(serde_json::json!({ "sessionKey": "main", "kind": "codex" }))
+        .await
+        .expect("bind external agent");
+
+    for _ in 0..2 {
+        drop(
+            external_agents
+                .session_for_binding("main", AgentTransportKind::Codex)
+                .await
+                .expect("live session"),
+        );
+    }
+    assert_eq!(agent_state.starts.load(Ordering::SeqCst), 1);
+
+    // Replacing the saved key must reach a chat that already started.
+    save_api_key(
+        data_dir.path(),
+        AgentId::Codex,
+        &SecretString::new("sk-new".into()),
+    )
+    .expect("save key");
+    for _ in 0..2 {
+        drop(
+            external_agents
+                .session_for_binding("main", AgentTransportKind::Codex)
+                .await
+                .expect("restarted session"),
+        );
+    }
+    assert_eq!(agent_state.starts.load(Ordering::SeqCst), 2);
+    assert_eq!(agent_state.shutdowns.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

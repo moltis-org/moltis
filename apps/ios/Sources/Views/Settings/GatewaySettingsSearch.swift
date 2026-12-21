@@ -71,7 +71,15 @@ enum SettingsSearchIndex {
         SettingsSearchEntry(
             id: "model-providers", title: "Model Providers", subtitle: "API keys and connections",
             symbol: "key.fill", section: .gateway(.assistant), route: .modelProviders,
-            aliases: ["anthropic", "openai", "openrouter", "google", "api key", "provider"]
+            aliases: [
+                "anthropic", "openai", "openrouter", "google", "api key", "provider",
+                "membership", "subscription", "chatgpt", "copilot", "sign in"
+            ]
+        ),
+        SettingsSearchEntry(
+            id: "coding-agents", title: "Coding Agents", subtitle: "Install and sign in to ACP agents",
+            symbol: "terminal.fill", section: .gateway(.assistant), route: .codingAgents,
+            aliases: ["acp", "claude code", "gemini cli", "codex", "agent install", "claude subscription"]
         ),
         SettingsSearchEntry(
             id: "agents", title: "Agents", subtitle: "Assistant presets and overrides",

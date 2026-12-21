@@ -158,7 +158,8 @@ private extension GatewaySettingsCategory {
         switch self {
         case .assistant: [
             .init("Default Model", "sparkles", "Sonnet 4.6"),
-            .init("Model Providers", "key.fill", "Anthropic"),
+            .init("Model Providers", "key.fill", "ChatGPT +2"),
+            .init("Coding Agents", "terminal.fill", "2 ready"),
             .init("Agents", "person.2.fill", "2"),
             .init("Persona", "signature", "Atlas"),
             .init("Memory", "brain.head.profile", "On"),

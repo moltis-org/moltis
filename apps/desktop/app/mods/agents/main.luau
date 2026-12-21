@@ -1,6 +1,6 @@
 -- Agents workspace: manage Moltis agent personas, edit workspace prompt files
 -- (SOUL.md, AGENTS.md, IDENTITY.md, TOOLS.md, MEMORY.md) with live Markdown
--- preview, browse presets & modes, and inspect external ACP coding agents.
+-- preview, browse presets & modes, and install and sign in coding agents (ACP).
 
 local markdown = use "markdown"
 local settings_tabs = use "settings-tabs"
@@ -16,7 +16,6 @@ type State = {
 	default_id: string,
 	presets: { any },
 	modes: { any },
-	external_agents: { any },
 	-- Create / Edit agent form
 	show_form: boolean,
 	editing_id: string?,
@@ -67,7 +66,6 @@ local function load_all(state: State): { any }
 		rpc("agents.list", {}, "ag-list"),
 		rpc("agents.presets_list", {}, "ag-presets"),
 		rpc("modes.list", {}, "ag-modes"),
-		rpc("external_agents.list", {}, "ag-external"),
 	}
 	if state.tab == "files" then
 		table.insert(requests, rpc("agents.files.list", { agent_id = state.files_agent }, `ag-files-list:{state.files_agent}`))
@@ -386,47 +384,18 @@ local function presets_tab(state: State): any
 	}
 end
 
-local function external_tab(state: State): any
-	local cards: { any } = {}
-	for _, ext in state.external_agents do
-		local available = ext.available == true or ext.installed == true or ext.status == "available"
-		table.insert(
-			cards,
-			ui.row {
-				key = ext.id or ext.name or "",
-				class = "page-card",
-				align = "center",
-				ui.icon { name = "terminal", size = "normal" },
-				ui.column {
-					grow = true,
-					gap = "none",
-					ui.row {
-						align = "center",
-						gap = "small",
-						ui.text { ext.name or ext.id, weight = "semibold" },
-						ui.row {
-							class = "tag-pill",
-							state = if available then "success" else "warning",
-							ui.text { if available then "Available" else (ext.status or "Unavailable"), size = "small" },
-						},
-					},
-					ext.command and ui.text { ext.command, size = "small", tone = "muted" },
-					ext.description and ui.text { ext.description, size = "small", tone = "muted", wrap = true },
-				},
-			}
-		)
-	end
+-- Coding agents (ACP) live in their own mod so the AI Providers page and the
+-- chat can mount the same install and sign-in flow.
+local function coding_tab(skin: string): any
 	return ui.column {
-		gap = "small",
-		ui.text { "External ACP Coding Agents", weight = "semibold" },
+		gap = "normal",
 		ui.text {
-			"Coding agents discovered on the Moltis daemon host (Claude Code, Codex, Gemini, OpenCode, etc.) that Moltis can delegate to over ACP.",
+			"Coding agents run on your Moltis gateway and chat over ACP. Install them and sign in with a membership or an API key, without a terminal on the host.",
 			size = "small",
 			tone = "muted",
 			wrap = true,
 		},
-		#cards > 0 and ui.column { gap = "small", table.unpack(cards) }
-			or ui.text { "No external ACP agents reported by this daemon.", size = "small", tone = "muted" },
+		ui.mount { "coding-agents", id = "agents", props = { variant = "full", skin = skin } },
 	}
 end
 
@@ -438,7 +407,6 @@ local function initial_state(): State
 		default_id = "main",
 		presets = {},
 		modes = {},
-		external_agents = {},
 		show_form = false,
 		editing_id = nil,
 		form_id = "",
@@ -491,7 +459,7 @@ return mod {
 				return state, load_all(state)
 			end
 		elseif type(msg) == "table" and msg.tab then
-			state.tab = msg.tab
+			state.tab = if msg.tab == "external" then "coding" else msg.tab
 			state.notice = nil
 			state.error = nil
 			local effects: { any } = {}
@@ -627,10 +595,6 @@ return mod {
 			if msg.ok and type(msg.data) == "table" then
 				state.modes = if type(msg.data.modes) == "table" then msg.data.modes else msg.data
 			end
-		elseif type(msg) == "table" and msg.reply == "ag-external" then
-			if msg.ok and type(msg.data) == "table" then
-				state.external_agents = if type(msg.data.agents) == "table" then msg.data.agents else msg.data
-			end
 		elseif type(msg) == "table" and msg.reply == "ag-identity" then
 			if msg.ok and type(msg.data) == "table" and type(msg.data.soul) == "string" then
 				state.form_soul = msg.data.soul
@@ -698,7 +662,7 @@ return mod {
 				scroll = true,
 				settings_hero {
 					title = "Agents",
-					description = "Manage personas, workspace prompt files, presets, and external ACP coding agents.",
+					description = "Manage personas, workspace prompt files, presets, and coding agents.",
 					icon = "bot",
 					color = "#6366f1",
 					gradient = "180deg, #818cf8, #4f46e5",
@@ -716,7 +680,7 @@ return mod {
 		local body = if state.tab == "files"
 			then files_tab(state)
 			elseif state.tab == "presets" then presets_tab(state)
-			elseif state.tab == "external" then external_tab(state)
+			elseif state.tab == "coding" then coding_tab(skin)
 			else agents_tab(state)
 
 		return ui.column {
@@ -725,7 +689,7 @@ return mod {
 			scroll = state.tab ~= "files",
 			settings_hero {
 				title = "Agents",
-				description = "Manage personas, workspace prompt files, presets, and external ACP coding agents.",
+				description = "Manage personas, workspace prompt files, presets, and coding agents.",
 				icon = "bot",
 				color = "#6366f1",
 				gradient = "180deg, #818cf8, #4f46e5",
@@ -742,7 +706,7 @@ return mod {
 						{ id = "agents", label = `Personas ({#state.agents})`, msg = { tab = "agents", sync = true } },
 						{ id = "files", label = "Workspace Files", msg = { tab = "files", sync = true } },
 						{ id = "presets", label = `Presets & Modes ({#state.presets})`, msg = { tab = "presets", sync = true } },
-						{ id = "external", label = `External ACP ({#state.external_agents})`, msg = { tab = "external", sync = true } },
+						{ id = "coding", label = "Coding Agents", msg = { tab = "coding", sync = true } },
 					},
 				},
 			},

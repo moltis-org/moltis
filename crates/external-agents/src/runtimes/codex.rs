@@ -11,12 +11,15 @@ use {
     serde_json::{Value, json},
     tokio::{
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
-        process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
+        process::{Child, ChildStderr, ChildStdin, ChildStdout},
     },
 };
 
 use crate::{
-    runtimes::{env::inject_managed_files_dir, process::build_process_input},
+    runtimes::{
+        env::{agent_command, inject_managed_files_dir},
+        process::build_process_input,
+    },
     transport::{ExternalAgentSession, ExternalAgentTransport},
     types::{
         AgentTransportKind, ContextSnapshot, ExternalAgentEvent, ExternalAgentSpec,
@@ -50,7 +53,7 @@ impl ExternalAgentTransport for CodexTransport {
 
     #[cfg_attr(feature = "tracing", tracing::instrument(skip(self)))]
     async fn is_available(&self) -> bool {
-        which::which(BINARY_NAME).is_ok()
+        crate::manage::paths::resolve_program(BINARY_NAME).is_some()
     }
 
     fn supported_kinds(&self) -> &[AgentTransportKind] {
@@ -106,7 +109,7 @@ impl CodexAppServerSession {
         timeout_secs: Option<u64>,
     ) -> anyhow::Result<Self> {
         let timeout = Duration::from_secs(timeout_secs.unwrap_or(300));
-        let mut command = Command::new(binary);
+        let mut command = agent_command(&binary, &env);
         command.args(args);
         if let Some(working_dir) = &working_dir {
             command.current_dir(working_dir);

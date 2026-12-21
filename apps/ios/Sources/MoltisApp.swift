@@ -128,6 +128,8 @@ private struct ServerChatView: View {
             .environmentObject(connectionStore.sessionStore)
             .environmentObject(connectionStore.modelStore)
             .environmentObject(connectionStore.assistantStore)
+            .environmentObject(connectionStore.providerStore)
+            .environmentObject(connectionStore.codingAgentStore)
             .environmentObject(locationSharingStore)
             .task {
                 locationSharingStore.configure(connectionStore: connectionStore)
@@ -183,6 +185,8 @@ private struct DemoChatView: View {
             .environmentObject(connectionStore.sessionStore)
             .environmentObject(connectionStore.modelStore)
             .environmentObject(connectionStore.assistantStore)
+            .environmentObject(connectionStore.providerStore)
+            .environmentObject(connectionStore.codingAgentStore)
             .environmentObject(locationSharingStore)
             .onDisappear {
                 Task { await connectionStore.disconnect() }

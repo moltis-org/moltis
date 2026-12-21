@@ -535,6 +535,7 @@ mod channels;
 #[cfg(feature = "connectors")]
 mod connectors;
 mod core;
+mod external_agents;
 mod feedback;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod guest;
@@ -560,6 +561,7 @@ pub(super) fn register(reg: &mut MethodRegistry) {
     #[cfg(feature = "connectors")]
     connectors::register(reg);
     core::register(reg);
+    external_agents::register(reg);
     system::register(reg);
     admin::register(reg);
     history_import::register(reg);

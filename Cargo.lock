@@ -7877,19 +7877,21 @@ dependencies = [
  "anyhow",
  "async-trait",
  "futures",
+ "moltis-common",
  "moltis-config",
  "moltis-metrics",
  "moltis-sessions",
+ "secrecy 0.8.0",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tokio-stream",
  "tokio-test",
  "tokio-util",
  "tracing",
- "which 8.0.2",
 ]
 
 [[package]]

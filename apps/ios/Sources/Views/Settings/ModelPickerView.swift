@@ -6,6 +6,7 @@ struct ModelPickerLabel: View {
     let editable: Bool
 
     private var selection: (model: String, provider: String) {
+        if let agent = modelStore.boundAgent { return (agent.name, "Coding agent") }
         guard let id = modelStore.selectedModelId else {
             return editable ? ("Choose model", "Provider and model") : ("Default", "Host model")
         }
@@ -54,13 +55,58 @@ struct ModelPickerView: View {
                 ProgressView("Loading models...")
             }
 
+            if let error = modelStore.backendError {
+                Section {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(MoltisTokens.StatusInk.blocked)
+                }
+            }
+
+            if !modelStore.selectableAgents.isEmpty {
+                Section {
+                    ForEach(modelStore.selectableAgents) { agent in
+                        Button {
+                            Task {
+                                if await modelStore.bindAgent(agent) { dismiss() }
+                            }
+                        } label: {
+                            HStack(spacing: MoltisTokens.Space.lg) {
+                                SettingsIcon(symbol: "terminal.fill", color: .indigo)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(agent.name)
+                                        .font(.body)
+                                        .foregroundStyle(.primary)
+                                    Text(agent.version.map { "ACP agent · \($0)" } ?? "ACP agent")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if modelStore.boundAgentKind == agent.kind {
+                                    Image(systemName: "checkmark")
+                                        .foregroundStyle(.blue)
+                                }
+                            }
+                        }
+                        .disabled(modelStore.isSwitchingBackend)
+                    }
+                } header: {
+                    Text("Coding Agents")
+                } footer: {
+                    Text(
+                        "The chat runs on this agent on your gateway, using its own sign-in. "
+                            + "Pick a model below to switch back."
+                    )
+                }
+            }
+
             ForEach(modelStore.modelsByProvider, id: \.provider) { group in
                 Section(group.provider) {
                     ForEach(group.models) { model in
                         Button {
                             Task {
                                 await modelStore.selectModel(id: model.id)
-                                dismiss()
+                                if modelStore.backendError == nil { dismiss() }
                             }
                         } label: {
                             HStack {
@@ -77,19 +123,27 @@ struct ModelPickerView: View {
 
                                 Spacer()
 
-                                if model.id == modelStore.selectedModelId {
+                                if modelStore.boundAgentKind == nil, model.id == modelStore.selectedModelId {
                                     Image(systemName: "checkmark")
                                         .foregroundStyle(.blue)
                                 }
                             }
                         }
+                        .disabled(modelStore.isSwitchingBackend)
                     }
                 }
             }
         }
         .navigationTitle("Models")
+        .overlay {
+            if modelStore.isSwitchingBackend {
+                ProgressView().controlSize(.large)
+            }
+        }
+        .task { await modelStore.loadExternalAgents() }
         .refreshable {
             await modelStore.loadModels()
+            await modelStore.loadExternalAgents()
         }
     }
 }

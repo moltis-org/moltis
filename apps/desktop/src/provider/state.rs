@@ -140,6 +140,7 @@ pub struct ProviderState {
     pub models: Option<Vec<ModelEntry>>,
     pub model_revision: u64,
     pub projects_revision: u64,
+    pub external_agents: crate::provider::external_agents::AgentUpdates,
     pub active_model: Option<String>,
     pub contexts: HashMap<String, ContextTokenUsage>,
     pub voice_player: Result<PathBuf, &'static str>,
@@ -189,6 +190,7 @@ impl ProviderState {
             models: None,
             model_revision: 0,
             projects_revision: 0,
+            external_agents: Default::default(),
             active_model: None,
             contexts: HashMap::new(),
             voice_player: crate::provider::voice::find_player(),
@@ -223,6 +225,7 @@ impl ProviderState {
         self.voice_enabled = false;
         self.feedback_enabled = false;
         self.cloud_tickets = Default::default();
+        self.external_agents.clear();
         self.transcripts.invalidate();
     }
 
@@ -477,6 +480,7 @@ impl ProviderState {
             "generation": self.generation,
             "data_epoch": self.data_epoch,
             "projects_revision": self.projects_revision,
+            "external_agents_changed": self.external_agents.to_json(),
             "demo": self.demo,
             "allows_local": self.mode.allows_local_daemon(),
             "can_start_desktop": self.can_start_desktop(),
