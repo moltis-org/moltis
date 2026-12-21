@@ -47,6 +47,9 @@ interface HistoryImportProps {
 }
 type Range = "All chats" | "Last 30 days" | "Choose chats";
 
+const pageSize = 5;
+const saveBatchSize = 64;
+
 function toggle(values: string[], id: string): string[] {
 	return values.includes(id) ? values.filter((v) => v !== id) : [...values, id];
 }
@@ -77,6 +80,8 @@ export function HistoryImport({ onBusy, onImported }: HistoryImportProps): VNode
 	const [results, setResults] = useState<string[]>([]);
 	const [ideas, setIdeas] = useState<Suggestion[]>([]);
 	const [approved, setApproved] = useState<string[]>([]);
+	const [filter, setFilter] = useState("All");
+	const [page, setPage] = useState(0);
 	const [error, setError] = useState("");
 	useEffect(() => {
 		if (!connected.value) return;
@@ -94,6 +99,33 @@ export function HistoryImport({ onBusy, onImported }: HistoryImportProps): VNode
 	const chosen = (source: string) => (pages[source]?.chats ?? []).filter((c) => picked.includes(c.key));
 	const overLimit = choosing && archives.some((s) => chosen(s.source).length > 1024);
 	const ready = !overLimit && archives.some((s) => !choosing || chosen(s.source).length > 0);
+
+	const counts = new Map<string, number>([["All", ideas.length]]);
+	for (const idea of ideas) counts.set(idea.category, (counts.get(idea.category) ?? 0) + 1);
+	counts.set("Selected", approved.length);
+	const selectedIDs = new Set(approved);
+	const filtered = ideas.filter((idea) => {
+		if (filter === "Selected") return selectedIDs.has(idea.id);
+		return filter === "All" || filter === idea.category;
+	});
+	const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
+	const current = Math.min(page, pageCount - 1);
+	const visible = filtered.slice(current * pageSize, (current + 1) * pageSize);
+	const pageSelected = visible.length > 0 && visible.every((idea) => selectedIDs.has(idea.id));
+
+	function showFilter(name: string): void {
+		setFilter(name);
+		setPage(0);
+	}
+
+	function togglePage(): void {
+		const next = new Set(approved);
+		for (const { id } of visible) {
+			if (pageSelected) next.delete(id);
+			else next.add(id);
+		}
+		setApproved([...next]);
+	}
 
 	function busy(label: string): void {
 		setRunning(label);
@@ -149,6 +181,7 @@ export function HistoryImport({ onBusy, onImported }: HistoryImportProps): VNode
 			}
 			setIdeas([...proposals.values()].sort((a, b) => a.category.localeCompare(b.category)));
 			setApproved([]);
+			showFilter("All");
 			if (memory && !proposals.size) setResults((lines) => [...lines, "No new memories to review."]);
 			onImported?.();
 		} finally {
@@ -156,24 +189,37 @@ export function HistoryImport({ onBusy, onImported }: HistoryImportProps): VNode
 		}
 	}
 	async function save(): Promise<void> {
-		const items = ideas.filter((idea) => approved.includes(idea.id)).map(({ id, key, text }) => ({ id, key, text }));
+		const items = ideas.filter((idea) => selectedIDs.has(idea.id)).map(({ id, key, text }) => ({ id, key, text }));
 		setError("");
-		busy("Saving memories…");
+		const completed = new Set<string>();
+		let saved = 0;
+		let skipped = 0;
 		try {
-			const res = await sendRpc<Report>("history.remember", { items }, 120000);
-			if (!(res.ok && res.payload)) {
-				setError(res.error?.message || "Could not save memories.");
-				return;
+			// Several sources can yield more than one RPC's worth of approvals.
+			for (let offset = 0; offset < items.length; offset += saveBatchSize) {
+				const batch = items.slice(offset, offset + saveBatchSize);
+				busy(`Saving memories… ${offset} of ${items.length}`);
+				const res = await sendRpc<Report>("history.remember", { items: batch }, 120000);
+				if (!(res.ok && res.payload)) {
+					setError(res.error?.message || "Could not save memories.");
+					return;
+				}
+				const r = res.payload;
+				saved += r.memories;
+				skipped += r.skipped;
+				if (r.memory_errors) {
+					setError(`${r.memory_errors} could not be saved. Review your selection and retry.`);
+					return;
+				}
+				for (const { id } of batch) completed.add(id);
 			}
-			const r = res.payload;
-			setResults((lines) => [...lines, `${r.memories} saved · ${r.skipped} already saved`]);
-			if (r.memory_errors) {
-				setError(`${r.memory_errors} could not be saved. Review your selection and retry.`);
-				return;
-			}
-			setIdeas(ideas.filter((idea) => !approved.includes(idea.id)));
-			setApproved([]);
 		} finally {
+			if (saved || skipped) setResults((lines) => [...lines, `${saved} saved · ${skipped} already saved`]);
+			if (completed.size) {
+				setIdeas(ideas.filter((idea) => !completed.has(idea.id)));
+				setApproved(approved.filter((id) => !completed.has(id)));
+				showFilter(completed.size === approved.length ? "All" : "Selected");
+			}
 			busy("");
 		}
 	}
@@ -305,13 +351,41 @@ export function HistoryImport({ onBusy, onImported }: HistoryImportProps): VNode
 					<p className="text-xs text-[var(--muted)]">
 						Choose or edit details to remember. Saved text may go to your embedding provider.
 					</p>
-					<div className="flex flex-col gap-3 max-h-72 overflow-y-auto">
-						{ideas.map((idea) => (
+					<div className="flex flex-wrap gap-2">
+						{[...counts].map(([name, count]) => (
+							<button
+								type="button"
+								key={name}
+								aria-pressed={filter === name}
+								className={`model-card ${filter === name ? "selected" : ""}`}
+								onClick={() => showFilter(name)}
+							>
+								{name} · {count}
+							</button>
+						))}
+					</div>
+					<div className="flex items-center justify-between gap-2">
+						<span className="text-xs text-[var(--muted)]">
+							{visible.length
+								? `Showing ${current * pageSize + 1}–${current * pageSize + visible.length} of ${filtered.length}`
+								: "No memories selected yet."}
+						</span>
+						<button
+							type="button"
+							className="provider-btn provider-btn-secondary"
+							disabled={!visible.length}
+							onClick={togglePage}
+						>
+							{pageSelected ? "Clear page" : "Select page"}
+						</button>
+					</div>
+					<div className="flex flex-col gap-3">
+						{visible.map((idea) => (
 							<div key={idea.id} className="flex items-center gap-3">
 								<input
 									type="checkbox"
 									aria-label={`Remember ${idea.text}`}
-									checked={approved.includes(idea.id)}
+									checked={selectedIDs.has(idea.id)}
 									onChange={() => setApproved(toggle(approved, idea.id))}
 								/>
 								<div className="flex flex-col gap-1 flex-1 min-w-0">
@@ -333,16 +407,37 @@ export function HistoryImport({ onBusy, onImported }: HistoryImportProps): VNode
 							</div>
 						))}
 					</div>
+					{pageCount > 1 && (
+						<div className="flex items-center justify-between gap-2">
+							<button
+								type="button"
+								className="provider-btn provider-btn-secondary"
+								disabled={current === 0}
+								onClick={() => setPage(current - 1)}
+							>
+								Previous
+							</button>
+							<span className="text-xs">
+								Page {current + 1} of {pageCount}
+							</span>
+							<button
+								type="button"
+								className="provider-btn provider-btn-secondary"
+								disabled={current + 1 === pageCount}
+								onClick={() => setPage(current + 1)}
+							>
+								Next
+							</button>
+						</div>
+					)}
 					<div className="flex flex-wrap gap-2">
 						<button
 							type="button"
 							className="provider-btn"
-							disabled={
-								!approved.length || approved.length > 64 || ideas.some((i) => approved.includes(i.id) && !i.text.trim())
-							}
+							disabled={!approved.length || ideas.some((i) => selectedIDs.has(i.id) && !i.text.trim())}
 							onClick={save}
 						>
-							{running || "Save selected memories"}
+							{running || `Save selected memories (${approved.length})`}
 						</button>
 						<button
 							type="button"
@@ -355,7 +450,6 @@ export function HistoryImport({ onBusy, onImported }: HistoryImportProps): VNode
 							Skip remaining
 						</button>
 					</div>
-					{approved.length > 64 && <p>Save up to 64 memories at a time.</p>}
 				</>
 			)}
 			{error && (

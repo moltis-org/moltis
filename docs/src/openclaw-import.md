@@ -73,9 +73,14 @@ infer facts from assistant replies or send messages to a model for analysis.
 The first 64 new suggestions per source are shown. Choose fewer chats to
 review more. Different wording and conflicting statements can appear separately.
 
-Select the details you want to keep, edit the text if necessary, then choose
-**Save selected memories**. Nothing is selected by default. Save up to 64 at a
-time. Short single-line edits (up to 320 UTF-8 bytes) are checked for likely
+Review five suggestions at a time. Filter by category or switch to **Selected**
+to check your choices across pages. On iOS, tap the filter at the top of the
+list. **Select page** and **Clear page** affect only the displayed suggestions.
+Edits and selections stay with each suggestion as you change pages or filters.
+
+Nothing is selected by default. Saving includes your selections across all
+pages and categories. For multiple sources, the web app saves in batches of
+up to 64. Short single-line edits (up to 320 UTF-8 bytes) are checked for likely
 credentials and markup. **Skip remaining** leaves those suggestions unsaved.
 The source chat stays in your history either way.
 

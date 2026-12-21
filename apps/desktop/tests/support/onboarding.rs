@@ -489,6 +489,31 @@ fn native_onboarding_history_requires_separate_consent() -> Result<(), Box<dyn E
         Some(&Data::map([("import:demo", "v1".into())]))
     );
     assert_eq!(options.get("suggest"), Some(&Data::Bool(true)));
+    let suggestions = (0..48)
+        .map(|index| {
+            let id = if index == 0 {
+                "tea".to_owned()
+            } else {
+                format!("item{index}")
+            };
+            Data::map([
+                ("id", id.into()),
+                ("key", "import:demo".into()),
+                ("title", format!("Preference {index}").into()),
+                (
+                    "category",
+                    if index % 2 == 0 {
+                        "About you"
+                    } else {
+                        "Workflow"
+                    }
+                    .into(),
+                ),
+                ("text", "I prefer tea".into()),
+                ("mentions", Data::Integer(2)),
+            ])
+        })
+        .collect();
     respond(
         &mut ws,
         writes[0].2.get("id").ok_or("no import ID")?.clone(),
@@ -497,17 +522,7 @@ fn native_onboarding_history_requires_separate_consent() -> Result<(), Box<dyn E
             ("skipped", Data::Integer(1)),
             ("failed", Data::Integer(0)),
             ("memory_errors", Data::Integer(0)),
-            (
-                "suggestions",
-                Data::List(vec![Data::map([
-                    ("id", "tea".into()),
-                    ("key", "import:demo".into()),
-                    ("title", "Tea preferences".into()),
-                    ("category", "About you".into()),
-                    ("text", "I prefer tea".into()),
-                    ("mentions", Data::Integer(2)),
-                ])]),
-            ),
+            ("suggestions", Data::List(suggestions)),
         ]),
     );
     ws.take_outbox();
@@ -516,6 +531,25 @@ fn native_onboarding_history_requires_separate_consent() -> Result<(), Box<dyn E
     assert!(ws.take_outbox().is_empty());
     send(&mut ws, Data::map([("idea", Data::Integer(1))]));
     edit(&mut ws, "edit:1", "I prefer green tea");
+    assert!(screen(&ws)?.contains("Page 1 of 10"));
+    assert!(!screen(&ws)?.contains("Preference 47"));
+    send(&mut ws, Data::map([("memoryFilter", "Workflow".into())]));
+    send(&mut ws, "next-ideas");
+    assert!(screen(&ws)?.contains("Page 2 of 5"));
+    assert!(screen(&ws)?.contains("Preference 11"));
+    send(&mut ws, "toggle-page");
+    assert!(screen(&ws)?.contains("6 of 48 selected"));
+    send(&mut ws, Data::map([("memoryFilter", "Selected".into())]));
+    assert!(screen(&ws)?.contains("Page 1 of 2"));
+    send(&mut ws, "next-ideas");
+    send(&mut ws, "toggle-page");
+    assert!(screen(&ws)?.contains("5 of 48 selected"));
+    send(&mut ws, Data::map([("memoryFilter", "Workflow".into())]));
+    send(&mut ws, "next-ideas");
+    send(&mut ws, "toggle-page");
+    send(&mut ws, "toggle-page");
+    assert!(screen(&ws)?.contains("1 of 48 selected"));
+    assert!(ws.take_outbox().is_empty());
     send(&mut ws, "save-ideas");
     let writes = ws.take_outbox();
     assert_eq!(

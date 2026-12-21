@@ -37,9 +37,9 @@ final class HistoryImportTests: XCTestCase {
     }
 
     func testImportSummaryOmitsEmptyCountsAndKeepsFailures() {
-        let success = HistoryImportView.Report(imported: 3, skipped: 0, failed: 0, memories: 1, memoryErrors: 0)
+        let success = HistoryReview.Report(imported: 3, skipped: 0, failed: 0, memories: 1, memoryErrors: 0)
         XCTAssertEqual(success.summary, "3 imported · 1 note")
-        let partial = HistoryImportView.Report(imported: 0, skipped: 2, failed: 1, memories: 0, memoryErrors: 1)
+        let partial = HistoryReview.Report(imported: 0, skipped: 2, failed: 1, memories: 0, memoryErrors: 1)
         XCTAssertEqual(partial.summary, "0 imported · 2 skipped · 1 failed · 1 note error")
     }
 
@@ -68,5 +68,37 @@ final class HistoryImportTests: XCTestCase {
         review.ideas[0].approved = true
         review.ideas[0].text = "I like green tea"
         XCTAssertEqual(review.approvals, [["id": "tea", "key": "a", "text": "I like green tea"]])
+    }
+
+    func testReviewKeepsEditsAndSelectionsAcrossPagesAndFilters() {
+        var review = HistoryReview()
+        review.ideas = (0..<48).map { index in
+            MemoryProposal(id: "\(index)", key: "chat", category: index.isMultiple(of: 2) ? "Projects" : "Workflow",
+                           title: "Tools", mentions: 1, text: "Preference \(index)")
+        }
+        XCTAssertEqual(review.pageCount, 10)
+        XCTAssertTrue(review.approvals.isEmpty)
+        review.movePage(20)
+        XCTAssertEqual(review.visibleIDs, ["45", "46", "47"])
+        review.toggleApproval(ids: review.visibleIDs)
+        review.ideas[47].text = "Edited"
+        review.filter = .category("Projects")
+        XCTAssertEqual(review.page, 0)
+        XCTAssertEqual(review.pageCount, 5)
+        XCTAssertEqual(review.visibleIDs, ["0", "2", "4", "6", "8"])
+        review.toggleApproval(ids: review.visibleIDs)
+        XCTAssertTrue(review.pageSelected)
+        review.filter = .selected
+        XCTAssertEqual(review.approvals.count, 8)
+        XCTAssertEqual(review.approvals.last?["text"], "Edited")
+        review.movePage(1)
+        review.toggleApproval(ids: review.visibleIDs)
+        XCTAssertEqual(review.page, 0)
+        XCTAssertEqual(review.approvals.compactMap { $0["id"] }, ["0", "2", "4", "6", "8"])
+        review.toggleApproval(ids: review.visibleIDs)
+        XCTAssertTrue(review.visibleIDs.isEmpty)
+        XCTAssertTrue(review.approvals.isEmpty)
+        review.filter = .all
+        XCTAssertEqual(review.ideas[47].text, "Edited")
     }
 }

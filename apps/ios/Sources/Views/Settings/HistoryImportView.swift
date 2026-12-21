@@ -32,27 +32,6 @@ struct HistoryScan: Decodable {
 }
 
 struct HistoryImportView: View {
-    struct Report: Decodable {
-        let imported: Int
-        let skipped: Int
-        let failed: Int
-        let memories: Int
-        let memoryErrors: Int
-        var changed: Int?
-        var limited: Bool?
-        var suggestions: [MemoryProposal]?
-
-        var summary: String {
-            var parts = ["\(imported) imported"]
-            if skipped > 0 { parts.append("\(skipped) skipped") }
-            if failed > 0 { parts.append("\(failed) failed") }
-            if let changed, changed > 0 { parts.append("\(changed) changed or missing") }
-            if memories > 0 { parts.append(memories == 1 ? "1 note" : "\(memories) notes") }
-            if memoryErrors > 0 { parts.append(memoryErrors == 1 ? "1 note error" : "\(memoryErrors) note errors") }
-            return parts.joined(separator: " · ")
-        }
-    }
-
     @Environment(\.dynamicTypeSize) private var typeSize
     @EnvironmentObject private var connection: ConnectionStore
     @Environment(\.dismiss) private var dismiss
@@ -80,6 +59,7 @@ struct HistoryImportView: View {
                         options(archive)
                     } else {
                         memories
+                        if typeSize.isAccessibilitySize { memoryActions }
                     }
                 } else {
                     Section("From \(connection.server?.name ?? "this server")") {
@@ -93,6 +73,9 @@ struct HistoryImportView: View {
                     Text("Review chats before copying them. Your originals and existing chats stay unchanged.")
                         .font(.footnote).foregroundStyle(.secondary).listRowBackground(Color.clear)
                 }
+            }
+            .safeAreaInset(edge: .bottom) {
+                if !review.ideas.isEmpty && !typeSize.isAccessibilitySize { memoryActions }
             }
             .disabled(running != nil)
             .navigationTitle(heading)
@@ -235,44 +218,102 @@ struct HistoryImportView: View {
             }
         }
     }
+}
 
+private extension HistoryImportView {
     @ViewBuilder
-    private var memories: some View {
+    var memories: some View {
+        let visible = review.visibleIDs
         Section {
-            if let notice { Text(notice).font(.subheadline) }
-            Text("Select details to remember. Tap the text to edit. Saved text may go to your embedding provider.")
-                .font(.footnote).foregroundStyle(.secondary)
-        }
-        Section("Suggested memories") {
+            let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout())
+            layout {
+                Menu {
+                    Picker("Show memories", selection: $review.filter) {
+                        ForEach(review.filters, id: \.self) { filter in
+                            Text("\(filter.title) (\(review.matching(filter).count))").tag(filter)
+                        }
+                    }
+                } label: {
+                    Label("\(review.filter.title) (\(review.matching(review.filter).count))",
+                          systemImage: "line.3.horizontal.decrease.circle")
+                }
+                .buttonStyle(.borderless)
+                Spacer()
+                Button(review.pageSelected ? "Clear page" : "Select page") {
+                    review.toggleApproval(ids: visible)
+                }
+                .buttonStyle(.borderless)
+                .disabled(visible.isEmpty)
+            }
+            .font(.subheadline.weight(.semibold))
+            if visible.isEmpty {
+                Button("No selection yet. Show all memories") { review.filter = .all }
+            }
             ForEach($review.ideas) { $idea in
-                HStack(spacing: 12) {
-                    Button {
-                        idea.approved.toggle()
-                    } label: {
-                        Image(systemName: idea.approved ? "checkmark.circle.fill" : "circle")
-                            .font(.title2).frame(minWidth: 32, minHeight: 44)
-                    }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("Remember \(idea.text)")
-                    .accessibilityAddTraits(idea.approved ? .isSelected : [])
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(idea.category).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                        TextField("Memory", text: $idea.text, axis: .vertical)
-                        Text(idea.title + (idea.mentions > 1 ? " · \(idea.mentions) mentions" : ""))
-                            .font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                    }
+                if visible.contains(idea.id) { memoryRow($idea) }
+            }
+        } header: {
+            Text("\(review.approvals.count) of \(review.ideas.count) selected")
+        } footer: {
+            Text("Tap text to edit. Saved text may go to your embedding provider.")
+        }
+    }
+
+    private func memoryRow(_ binding: Binding<MemoryProposal>) -> some View {
+        let idea = binding.wrappedValue
+        return HStack(spacing: 12) {
+            Button {
+                review.toggleApproval(ids: [idea.id])
+            } label: {
+                Image(systemName: idea.approved ? "checkmark.circle.fill" : "circle")
+                    .font(.title2).frame(minWidth: 32, minHeight: 44)
+                    .foregroundStyle(idea.approved ? Color.accentColor : Color.secondary)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Remember \(idea.text)")
+            .accessibilityAddTraits(idea.approved ? .isSelected : [])
+            VStack(alignment: .leading, spacing: 4) {
+                TextField("Memory", text: binding.text, axis: .vertical)
+                Text([idea.category, idea.title == idea.text ? nil : idea.title,
+                      idea.mentions > 1 ? "\(idea.mentions) mentions" : nil]
+                    .compactMap { $0 }.joined(separator: " · "))
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
+        }
+    }
+
+    private var memoryActions: some View {
+        let selected = review.approvals.count
+        return VStack(spacing: 8) {
+            if let notice { Text(notice).font(.footnote).foregroundStyle(.secondary) }
+            if review.pageCount > 1 {
+                HStack {
+                    Button("Previous page", systemImage: "chevron.left") { review.movePage(-1) }
+                        .disabled(review.page == 0)
+                    Text("Page \(review.page + 1) of \(review.pageCount)")
+                        .font(.subheadline.monospacedDigit()).frame(maxWidth: .infinity)
+                    Button("Next page", systemImage: "chevron.right") { review.movePage(1) }
+                        .disabled(review.page + 1 >= review.pageCount)
+                }
+                .labelStyle(.iconOnly)
+                .buttonStyle(.bordered)
+            }
+            let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout())
+            layout {
+                Button("Skip remaining") { reset() }
+                Spacer()
+                if running == "save" {
+                    ProgressView("Saving…")
+                } else {
+                    Button("Save selected (\(selected))") { Task { await save() } }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(selected == 0)
                 }
             }
         }
-        Section {
-            if running == "save" {
-                ProgressView("Saving…")
-            } else {
-                Button("Save selected memories (\(review.approvals.count))") { Task { await save() } }
-                    .disabled(review.approvals.isEmpty)
-                Button("Skip remaining") { reset() }
-            }
-        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 10)
+        .background(.regularMaterial)
     }
 }
 
@@ -303,7 +344,7 @@ private extension HistoryImportView {
         error = nil
         defer { running = nil }
         do {
-            let result: Report = try await request("history.import", params: [
+            let result: HistoryReview.Report = try await request("history.import", params: [
                 "source": AnyCodable(item.source), "memory": AnyCodable(false), "review": AnyCodable(review.options)
             ])
             reports[item.id] = result.summary
@@ -312,7 +353,8 @@ private extension HistoryImportView {
                 if review.suggest { reports[item.id] = result.summary + " · No new suggestions" }
                 reset()
             } else {
-                notice = result.summary + (result.limited == true ? " · First 64 suggestions" : "")
+                notice = item.title + " · " + result.summary
+                if result.limited == true { notice? += " · First 64 suggestions. Choose fewer chats to see more." }
             }
             await connection.sessionStore.loadSessions()
         } catch { self.error = error.localizedDescription }
@@ -324,7 +366,9 @@ private extension HistoryImportView {
         error = nil
         defer { running = nil }
         do {
-            let result: Report = try await request("history.remember", params: ["items": AnyCodable(review.approvals)])
+            let result: HistoryReview.Report = try await request("history.remember", params: [
+                "items": AnyCodable(review.approvals)
+            ])
             let message = "\(result.memories) saved · \(result.skipped) already saved"
             reports[archive.id] = (reports[archive.id] ?? "") + " · " + message
             notice = message
@@ -333,6 +377,7 @@ private extension HistoryImportView {
                 return
             }
             review.ideas.removeAll(where: \.approved)
+            review.filter = .all
             if review.ideas.isEmpty { reset() }
         } catch { self.error = error.localizedDescription }
     }
