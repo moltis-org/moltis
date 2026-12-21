@@ -162,6 +162,8 @@ struct ManagedAgent: Decodable, Hashable, Identifiable, Sendable {
     var authenticated: Bool
     var version: String?
     var loginHint: String?
+    /// Subscription the agent signs in with (e.g. "ChatGPT Plus/Pro"); nil for API-key-only agents.
+    var membership: String?
     var authMethods: [ManagedAgentAuthMethod]
     var install: ManagedAgentInstall
     var auth: ManagedAgentAuthState?
@@ -175,6 +177,7 @@ struct ManagedAgent: Decodable, Hashable, Identifiable, Sendable {
         authenticated: Bool,
         version: String? = nil,
         loginHint: String? = nil,
+        membership: String? = nil,
         authMethods: [ManagedAgentAuthMethod] = [],
         install: ManagedAgentInstall = ManagedAgentInstall(),
         auth: ManagedAgentAuthState? = nil
@@ -187,13 +190,14 @@ struct ManagedAgent: Decodable, Hashable, Identifiable, Sendable {
         self.authenticated = authenticated
         self.version = version
         self.loginHint = loginHint
+        self.membership = membership
         self.authMethods = authMethods
         self.install = install
         self.auth = auth
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, kinds, installed, installable, authenticated, version, loginHint
+        case id, name, kinds, installed, installable, authenticated, version, loginHint, membership
         case authMethods, install, auth
     }
 
@@ -207,12 +211,31 @@ struct ManagedAgent: Decodable, Hashable, Identifiable, Sendable {
         authenticated = try container.decodeIfPresent(Bool.self, forKey: .authenticated) ?? false
         version = try container.decodeIfPresent(String.self, forKey: .version)
         loginHint = try container.decodeIfPresent(String.self, forKey: .loginHint)
+        // Lenient: a missing, null or non-string value means "no membership".
+        let membership = try? container.decodeIfPresent(String.self, forKey: .membership)
+        self.membership = membership?.isEmpty == false ? membership : nil
         authMethods = try container.decodeIfPresent([ManagedAgentAuthMethod].self, forKey: .authMethods) ?? []
         install = try container.decodeIfPresent(ManagedAgentInstall.self, forKey: .install) ?? ManagedAgentInstall()
         auth = try container.decodeIfPresent(ManagedAgentAuthState.self, forKey: .auth)
     }
 
     var isInstalling: Bool { install.state == .running }
+
+    var isMembership: Bool { membership != nil }
+
+    /// Product name people know the subscription by.
+    var membershipTitle: String {
+        switch id {
+        case "codex": "ChatGPT"
+        case "claude": "Claude"
+        case "antigravity": "Antigravity"
+        case "copilot": "GitHub Copilot"
+        case "gemini": "Gemini"
+        case "kimi": "Kimi"
+        case "muse": "Muse"
+        default: name
+        }
+    }
 
     /// Whether an install or sign-in is running and the screen should keep refreshing.
     var hasActiveWork: Bool { isInstalling || auth?.isInProgress == true }
@@ -248,6 +271,18 @@ enum ManagedAgentStatus: Equatable {
 /// Response of `external_agents.catalog`.
 struct ManagedAgentCatalog: Decodable {
     var agents: [ManagedAgent]
+}
+
+/// Catalog split into membership agents and the rest, both in catalog order.
+struct ManagedAgentGroups: Equatable {
+    var memberships: [ManagedAgent] = []
+    var others: [ManagedAgent] = []
+
+    init(_ agents: [ManagedAgent]) {
+        for agent in agents {
+            if agent.isMembership { memberships.append(agent) } else { others.append(agent) }
+        }
+    }
 }
 
 /// Payload of the `external_agents.changed` gateway event.

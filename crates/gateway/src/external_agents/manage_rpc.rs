@@ -197,11 +197,16 @@ mod tests {
         let value = catalog(&manager(dir.path())).await.unwrap();
         let agents = value["agents"].as_array().unwrap();
         assert_eq!(agents.len(), AgentId::ALL.len());
-        assert_eq!(agents[0]["id"], "claude");
+        assert_eq!(agents[0]["id"], "codex");
         assert_eq!(
-            agents[1]["kinds"],
+            agents[0]["kinds"],
             serde_json::json!(["acp-codex", "codex"])
         );
+        assert_eq!(agents[0]["membership"], "ChatGPT Plus/Pro");
+        assert_eq!(agents[1]["id"], "claude");
+        assert_eq!(agents[2]["id"], "antigravity");
+        let pi = agents.iter().find(|a| a["id"] == "pi").unwrap();
+        assert!(pi["membership"].is_null());
     }
 
     #[tokio::test]

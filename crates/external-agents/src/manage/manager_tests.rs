@@ -75,7 +75,9 @@ async fn catalog_lists_every_identity_with_wire_shape() {
             .all(|a| !a.installed && !a.authenticated && a.auth.is_none())
     );
 
-    let claude = serde_json::to_value(&agents[0]).unwrap();
+    assert_eq!(agents[0].id, AgentId::Codex);
+    let claude = serde_json::to_value(&agents[1]).unwrap();
+    assert_eq!(claude["membership"], "Claude Pro/Max");
     assert_eq!(claude["id"], "claude");
     assert_eq!(claude["name"], "Claude");
     assert_eq!(
@@ -97,6 +99,17 @@ async fn catalog_lists_every_identity_with_wire_shape() {
     assert_eq!(claude["authMethods"][1]["kind"], "api_key");
     assert!(claude.get("auth").is_none());
     assert!(claude.get("version").is_none());
+
+    let gemini =
+        serde_json::to_value(agents.iter().find(|a| a.id == AgentId::Gemini).unwrap()).unwrap();
+    assert!(gemini["membership"].is_null());
+    let agy = agents
+        .iter()
+        .find(|a| a.id == AgentId::Antigravity)
+        .unwrap();
+    assert_eq!(agy.membership.as_deref(), Some("Google AI Pro/Ultra"));
+    assert!(!agy.installable);
+    assert_eq!(agy.kinds, [AgentTransportKind::AcpAntigravity]);
 
     let kiro = agents.iter().find(|a| a.id == AgentId::Kiro).unwrap();
     assert!(!kiro.installable);

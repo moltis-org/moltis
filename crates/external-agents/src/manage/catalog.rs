@@ -25,11 +25,13 @@ pub const DEVICE_AUTH_METHOD: &str = "device_auth";
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AgentId {
-    Claude,
     Codex,
+    Claude,
+    Antigravity,
     Copilot,
     Gemini,
     Kimi,
+    Muse,
     Opencode,
     Pi,
     Augment,
@@ -51,12 +53,16 @@ pub struct LoginSpec {
 }
 
 impl AgentId {
+    /// Catalog order: subscription-backed agents first, then API-key and
+    /// manually configured agents.
     pub const ALL: &'static [Self] = &[
-        Self::Claude,
         Self::Codex,
+        Self::Claude,
+        Self::Antigravity,
         Self::Copilot,
         Self::Gemini,
         Self::Kimi,
+        Self::Muse,
         Self::Opencode,
         Self::Pi,
         Self::Augment,
@@ -76,6 +82,8 @@ impl AgentId {
             Self::Copilot => "copilot",
             Self::Gemini => "gemini",
             Self::Kimi => "kimi",
+            Self::Antigravity => "antigravity",
+            Self::Muse => "muse",
             Self::Opencode => "opencode",
             Self::Pi => "pi",
             Self::Augment => "augment",
@@ -96,6 +104,8 @@ impl AgentId {
             Self::Copilot => "GitHub Copilot",
             Self::Gemini => "Gemini",
             Self::Kimi => "Kimi",
+            Self::Antigravity => "Antigravity",
+            Self::Muse => "Muse Code",
             Self::Opencode => "OpenCode",
             Self::Pi => "Pi",
             Self::Augment => "Augment",
@@ -118,6 +128,8 @@ impl AgentId {
             Self::Copilot => &[K::AcpCopilot],
             Self::Gemini => &[K::AcpGemini],
             Self::Kimi => &[K::AcpKimi],
+            Self::Antigravity => &[K::AcpAntigravity],
+            Self::Muse => &[K::AcpMuse],
             Self::Opencode => &[K::AcpOpencode, K::Opencode],
             Self::Pi => &[K::AcpPi, K::PiAgent],
             Self::Augment => &[K::AcpAugment],
@@ -149,6 +161,8 @@ impl AgentId {
             Self::Copilot => &["copilot"],
             Self::Gemini => &["gemini"],
             Self::Kimi => &["kimi"],
+            Self::Antigravity => &["agy"],
+            Self::Muse => &["muse"],
             Self::Opencode => &["opencode"],
             Self::Pi => &["pi-acp", "pi"],
             Self::Augment => &["auggie"],
@@ -174,6 +188,33 @@ impl AgentId {
             Self::Opencode => Some("opencode"),
             Self::Pi => Some("pi"),
             _ => None,
+        }
+    }
+
+    /// Subscription this agent can sign in with from a phone, for clients
+    /// that list memberships. `None` for agents only usable with API keys or
+    /// manual host setup.
+    #[must_use]
+    pub fn membership(self) -> Option<&'static str> {
+        match self {
+            Self::Codex => Some("ChatGPT Plus/Pro"),
+            Self::Claude => Some("Claude Pro/Max"),
+            Self::Antigravity => Some("Google AI Pro/Ultra"),
+            Self::Copilot => Some("GitHub Copilot"),
+            Self::Kimi => Some("Kimi"),
+            Self::Muse => Some("Muse"),
+            // Gemini's Google sign-in only runs inside the interactive agent,
+            // so from a phone it is API-key only.
+            Self::Gemini
+            | Self::Opencode
+            | Self::Pi
+            | Self::Augment
+            | Self::Kiro
+            | Self::Openclaw
+            | Self::Openhands
+            | Self::MinimaxCode
+            | Self::Stakpak
+            | Self::FastAgent => None,
         }
     }
 
@@ -210,6 +251,12 @@ impl AgentId {
                 "Save a Gemini API key, or sign in with Google on the host: run `gemini` once."
             },
             Self::Kimi => "Sign in with Kimi, or save a Kimi API key. On the host: `kimi login`.",
+            Self::Antigravity => {
+                "Install the standalone Antigravity CLI (`agy`) on the gateway host, preferably in ~/.local/bin (an IDE launcher named `agy` may not support ACP; check `agy acp --help`). Then sign in with Google, or run `agy acp --login` on the host."
+            },
+            Self::Muse => {
+                "Install the Muse Code CLI (`muse`) on the gateway host, then sign in with Muse or save a Muse API key. On the host: `muse login`."
+            },
             Self::Opencode => "Save a provider API key, or run `opencode auth login` on the host.",
             Self::Pi => "Save a provider API key, or run `pi` on the host and use /login.",
             Self::Augment => "Install `auggie` on the host and run `auggie login`.",
@@ -288,6 +335,24 @@ impl AgentId {
                 ),
                 api_key("Kimi"),
             ],
+            // `agy acp --login` is Antigravity's dedicated sign-in mode, not
+            // the interactive agent. It expects no pasted code; submit is
+            // refused unless the CLI itself asks for one.
+            Self::Antigravity => vec![cli(
+                OAUTH_METHOD,
+                "Sign in with Google",
+                "Uses your Google AI plan. Opens Antigravity sign-in.",
+                AuthMethodKind::OAuth,
+            )],
+            Self::Muse => vec![
+                cli(
+                    OAUTH_METHOD,
+                    "Sign in with Muse",
+                    "Starts `muse login` on the gateway host, then paste the code shown.",
+                    AuthMethodKind::OAuth,
+                ),
+                api_key("Muse"),
+            ],
             Self::Opencode => vec![
                 api_key("Anthropic, OpenAI or Gemini"),
                 cli(
@@ -325,6 +390,8 @@ impl AgentId {
             Self::Copilot => "GITHUB_TOKEN",
             Self::Gemini => "GEMINI_API_KEY",
             Self::Kimi => "KIMI_API_KEY",
+            Self::Antigravity => "GEMINI_API_KEY",
+            Self::Muse => "MUSE_API_KEY",
             Self::Opencode | Self::Pi => "ANTHROPIC_API_KEY, OPENAI_API_KEY or GEMINI_API_KEY",
             Self::Augment => "AUGMENT_SESSION_AUTH",
             Self::Stakpak => "STAKPAK_API_KEY",
@@ -370,6 +437,8 @@ impl AgentId {
             },
             (Self::Copilot, DEVICE_AUTH_METHOD) => Some(spec("copilot", &["login"], false)),
             (Self::Kimi, DEVICE_AUTH_METHOD) => Some(spec("kimi", &["login"], false)),
+            (Self::Antigravity, OAUTH_METHOD) => Some(spec("agy", &["acp", "--login"], false)),
+            (Self::Muse, OAUTH_METHOD) => Some(spec("muse", &["login"], true)),
             (Self::Opencode, OAUTH_METHOD) => Some(spec("opencode", &["auth", "login"], true)),
             _ => None,
         }
@@ -417,11 +486,13 @@ mod tests {
     fn catalog_has_expected_ids() {
         let ids: Vec<_> = AgentId::ALL.iter().map(|a| a.as_str()).collect();
         assert_eq!(ids, [
-            "claude",
             "codex",
+            "claude",
+            "antigravity",
             "copilot",
             "gemini",
             "kimi",
+            "muse",
             "opencode",
             "pi",
             "augment",
@@ -473,7 +544,7 @@ mod tests {
             .map(|a| a.as_str())
             .collect();
         assert_eq!(installable, [
-            "claude", "codex", "copilot", "gemini", "kimi", "opencode", "pi"
+            "codex", "claude", "copilot", "gemini", "kimi", "opencode", "pi"
         ]);
     }
 
@@ -502,6 +573,68 @@ mod tests {
         assert!(AgentId::Claude.auth_method("device_auth").is_err());
         assert!(AgentId::Pi.auth_method("oauth").is_err());
         assert!(AgentId::Kiro.auth_method("api_key").is_err());
+    }
+
+    #[test]
+    fn memberships_come_first_and_have_phone_sign_in() {
+        let memberships: Vec<_> = AgentId::ALL
+            .iter()
+            .filter_map(|a| a.membership().map(|m| (a.as_str(), m)))
+            .collect();
+        assert_eq!(memberships, [
+            ("codex", "ChatGPT Plus/Pro"),
+            ("claude", "Claude Pro/Max"),
+            ("antigravity", "Google AI Pro/Ultra"),
+            ("copilot", "GitHub Copilot"),
+            ("kimi", "Kimi"),
+            ("muse", "Muse"),
+        ]);
+        for agent in AgentId::ALL.iter().filter(|a| a.membership().is_some()) {
+            assert!(
+                agent
+                    .auth_methods()
+                    .iter()
+                    .any(|m| m.kind != AuthMethodKind::ApiKey),
+                "{agent} membership without a CLI sign-in"
+            );
+        }
+        // The membership block is contiguous at the front (Gemini sits in it
+        // as API-key only).
+        let last_membership = AgentId::ALL
+            .iter()
+            .rposition(|a| a.membership().is_some())
+            .unwrap();
+        assert_eq!(AgentId::ALL[last_membership], AgentId::Muse);
+    }
+
+    #[test]
+    fn antigravity_and_muse_entries() {
+        assert_eq!(AgentId::Antigravity.kinds(), &[
+            AgentTransportKind::AcpAntigravity
+        ]);
+        assert_eq!(AgentId::Muse.kinds(), &[AgentTransportKind::AcpMuse]);
+        assert!(!AgentId::Antigravity.installable());
+        assert!(!AgentId::Muse.installable());
+        assert_eq!(AgentId::Antigravity.programs(), &["agy"]);
+        assert_eq!(AgentId::Muse.programs(), &["muse"]);
+
+        let agy = AgentId::Antigravity.login_spec("oauth").unwrap();
+        assert_eq!(
+            (agy.program, agy.args, agy.expects_code),
+            ("agy", &["acp", "--login"][..], false)
+        );
+        assert!(AgentId::Antigravity.auth_method("api_key").is_err());
+        let muse = AgentId::Muse.login_spec("oauth").unwrap();
+        assert_eq!(
+            (muse.program, muse.args, muse.expects_code),
+            ("muse", &["login"][..], true)
+        );
+        assert_eq!(AgentId::Muse.api_key_env_var("k"), "MUSE_API_KEY");
+        assert_eq!(
+            AgentId::Codex.auth_methods()[0].name,
+            "Sign in with ChatGPT"
+        );
+        assert!(AgentId::Antigravity.login_hint().contains("~/.local/bin"));
     }
 
     #[test]

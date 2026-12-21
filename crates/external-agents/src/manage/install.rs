@@ -189,7 +189,9 @@ pub fn unix_install_script(agent: AgentId) -> Option<String> {
         AgentId::Pi => (true, PI_BODY),
         AgentId::Opencode => (false, OPENCODE_BODY),
         AgentId::Kimi => (false, KIMI_BODY),
-        AgentId::Augment
+        AgentId::Antigravity
+        | AgentId::Muse
+        | AgentId::Augment
         | AgentId::Kiro
         | AgentId::Openclaw
         | AgentId::Openhands

@@ -25,6 +25,8 @@ Supported agent kinds:
 | `acp-minimax-code` | `mcode acp` | MiniMax Code ACP mode. |
 | `acp-stakpak` | `stakpak acp` | Stakpak ACP mode. |
 | `acp-fast-agent` | `fast-agent-acp` | fast-agent ACP server. |
+| `acp-antigravity` | `agy acp` | Google Antigravity CLI. A standalone `agy` in `~/.local/bin` is preferred over an IDE launcher with the same name. |
+| `acp-muse` | `muse acp` | Muse Code CLI. |
 
 ## Default ACP detection
 
@@ -46,6 +48,8 @@ External agent discovery is enabled by default. Moltis checks for the built-in A
 | `ACP: MiniMax Code` | `acp-minimax-code` | `mcode acp` |
 | `ACP: Stakpak` | `acp-stakpak` | `stakpak acp` |
 | `ACP: fast-agent` | `acp-fast-agent` | `fast-agent-acp` |
+| `ACP: Antigravity` | `acp-antigravity` | `agy acp` |
+| `ACP: Muse Code` | `acp-muse` | `muse acp` |
 
 Installed ACP agents appear automatically alongside normal models in each chat session's composer selector. Missing commands are hidden, so a fresh install with no ACP agents available continues to show only provider-backed models.
 
@@ -123,6 +127,14 @@ args = ["acp"]
 [external_agents.agents.acp-fast-agent]
 binary = "fast-agent-acp"
 args = []
+
+[external_agents.agents.acp-antigravity]
+binary = "agy"
+args = ["acp"]
+
+[external_agents.agents.acp-muse]
+binary = "muse"
+args = ["acp"]
 ```
 
 Claude ACP support is not provided by plain `claude`; Moltis detects the separate `claude-agent-acp` adapter binary. Install it from the upstream package/repository and ensure that binary is on the Moltis service `$PATH`, or set `binary = "/absolute/path/to/claude-agent-acp"`.
@@ -172,20 +184,28 @@ binary = "codex"
 
 ## Install and sign in agents remotely
 
-The iOS app (or any operator client) can install coding agents on the gateway host and sign them in headlessly, so you can use your Claude, ChatGPT, GitHub Copilot, or Gemini subscriptions through those agents without a terminal on the host.
+The iOS app (or any operator client) can install coding agents on the gateway host and sign them in headlessly, so you can use your ChatGPT, Claude, Google AI, GitHub Copilot, Kimi, or Muse subscriptions through those agents without a terminal on the host.
 
 Agents are grouped by login identity. For example `claude` covers both `acp-claude` and the native `claude-code` kind, and `codex` covers `acp-codex` and `codex`.
 
-| Id | Kinds | One-tap install | Sign-in methods |
-|----|-------|-----------------|-----------------|
-| `claude` | `acp-claude`, `claude-code` | Claude CLI + `claude-agent-acp` | Claude account (`claude auth login`, paste code), Anthropic API key |
-| `codex` | `acp-codex`, `codex` | `@openai/codex` + `codex-acp` | ChatGPT device code (`codex login --device-auth`), OpenAI API key |
-| `copilot` | `acp-copilot` | `@github/copilot` | GitHub device code (`copilot login`), GitHub token |
-| `gemini` | `acp-gemini` | `@google/gemini-cli` | Gemini API key (Google sign-in: run `gemini` once on the host) |
-| `kimi` | `acp-kimi` | `kimi-cli` via `uv` | Kimi device code, Kimi API key |
-| `opencode` | `acp-opencode`, `opencode` | OpenCode binary | Provider API key, `opencode auth login` |
-| `pi` | `acp-pi`, `pi-agent` | `pi-coding-agent` + `pi-acp` | Provider API key |
-| `augment`, `kiro`, `openclaw`, `openhands`, `minimax-code`, `stakpak`, `fast-agent` | matching `acp-*` kind | no | none (a login hint explains the manual steps) |
+The catalog lists subscription-backed agents first:
+
+| Id | Membership | Kinds | One-tap install | Sign-in methods |
+|----|------------|-------|-----------------|-----------------|
+| `codex` | ChatGPT Plus/Pro | `acp-codex`, `codex` | `@openai/codex` + `codex-acp` | Sign in with ChatGPT (device code, `codex login --device-auth`), OpenAI API key |
+| `claude` | Claude Pro/Max | `acp-claude`, `claude-code` | Claude CLI + `claude-agent-acp` | Claude account (`claude auth login`, paste code), Anthropic API key |
+| `antigravity` | Google AI Pro/Ultra | `acp-antigravity` | no, install the standalone `agy` CLI yourself | Sign in with Google (`agy acp --login`) |
+| `copilot` | GitHub Copilot | `acp-copilot` | `@github/copilot` | GitHub device code (`copilot login`), GitHub token |
+| `gemini` | none (API key only from a client) | `acp-gemini` | `@google/gemini-cli` | Gemini API key (Google sign-in: run `gemini` once on the host) |
+| `kimi` | Kimi | `acp-kimi` | `kimi-cli` via `uv` | Kimi device code, Kimi API key |
+| `muse` | Muse | `acp-muse` | no, install the `muse` CLI yourself | Sign in with Muse (`muse login`, paste code), Muse API key |
+| `opencode` | none | `acp-opencode`, `opencode` | OpenCode binary | Provider API key, `opencode auth login` |
+| `pi` | none | `acp-pi`, `pi-agent` | `pi-coding-agent` + `pi-acp` | Provider API key |
+| `augment`, `kiro`, `openclaw`, `openhands`, `minimax-code`, `stakpak`, `fast-agent` | none | matching `acp-*` kind | no | none (a login hint explains the manual steps) |
+
+The membership column is reported as `membership` in the catalog and in `external_agents.list`, so clients can show a Memberships list. It is `null` for agents that can only use API keys or manual host setup. Gemini is `null` because its Google sign-in only runs inside the interactive agent, which Moltis never drives from a client.
+
+Antigravity notes: Moltis searches `~/.local/bin` (and, on macOS, `/opt/homebrew/bin` and `/usr/local/bin`) for `agy` before the rest of `$PATH`, because the Antigravity IDE can install a launcher with the same name that may not speak ACP. Check `agy acp --help` on the host. Signed-in state comes from `GEMINI_API_KEY`, `~/.gemini/antigravity/credentials.json`, or `~/.gemini/oauth_creds.json`. Sign-in links are only shown for `accounts.google.com` and `google.com`; for Muse, only for `muse.ai`. Muse credentials are read from `MUSE_API_KEY` or `~/.muse/credentials.json`.
 
 ### How installs work
 
@@ -214,7 +234,7 @@ All payloads are camelCase JSON.
 | `external_agents.auth.submit` | write | `{ "id", "code" }` | `ManagedAgent` (code is a pasted code or an API key) |
 | `external_agents.auth.cancel` | write | `{ "id" }` | `{ "ok": true }` |
 
-`ManagedAgent` is `{ id, name, kinds, installed, installable, authenticated, version?, loginHint, authMethods: [{ id, name, description?, kind: "oauth" | "device_code" | "api_key" }], install: { state: "idle" | "running" | "failed" | "succeeded", detail? }, auth? }`. `auth` is tagged by `phase`: `{ phase: "in_progress", methodId, url?, userCode?, instructions, expectsCode, codeLabel? }`, `{ phase: "failed", message }`, or `{ phase: "succeeded" }`.
+`ManagedAgent` is `{ id, name, kinds, installed, installable, authenticated, membership, version?, loginHint, authMethods: [{ id, name, description?, kind: "oauth" | "device_code" | "api_key" }], install: { state: "idle" | "running" | "failed" | "succeeded", detail? }, auth? }`. `auth` is tagged by `phase`: `{ phase: "in_progress", methodId, url?, userCode?, instructions, expectsCode, codeLabel? }`, `{ phase: "failed", message }`, or `{ phase: "succeeded" }`.
 
 Whenever install or sign-in state changes, the gateway sends an `external_agents.changed` event with payload `{ "agent": ManagedAgent }`. Only clients with the `operator.write` scope receive it. Clients with only `operator.read` get catalog entries with the sign-in link, device code, and CLI text removed.
 

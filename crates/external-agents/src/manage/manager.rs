@@ -234,6 +234,7 @@ impl AgentManager {
             authenticated: probe.authenticated,
             version,
             login_hint: agent.login_hint().to_owned(),
+            membership: agent.membership().map(ToOwned::to_owned),
             auth_methods: agent.auth_methods(),
             install,
             auth,

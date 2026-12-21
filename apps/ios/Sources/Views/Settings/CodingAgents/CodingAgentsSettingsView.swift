@@ -6,7 +6,10 @@ struct CodingAgentsSettingsView: View {
     @EnvironmentObject var connectionStore: ConnectionStore
     @EnvironmentObject var store: CodingAgentStore
 
+    @State private var presentsAuth = false
+
     private var online: Bool { connectionStore.isDemoMode || connectionStore.state.isConnected }
+    private var groups: ManagedAgentGroups { store.groups }
 
     var body: some View {
         List {
@@ -17,35 +20,26 @@ struct CodingAgentsSettingsView: View {
                 }
             }
 
-            Section {
-                if store.unsupported {
+            if store.unsupported {
+                Section {
                     Text("Update Moltis on your gateway to install or sign in to coding agents from this iPhone.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                } else if !store.agents.isEmpty {
-                    ForEach(store.agents) { agent in
-                        CodingAgentRow(
-                            agent: agent, isStarting: store.startingInstalls.contains(agent.id), enabled: online
-                        )
-                    }
-                } else if store.isLoading || !store.hasLoaded {
-                    HStack(spacing: MoltisTokens.Space.md) {
-                        ProgressView().controlSize(.small)
-                        Text("Checking coding agents…").foregroundStyle(.secondary)
-                    }
-                } else {
-                    Text("This gateway does not offer any coding agents.")
-                        .foregroundStyle(.secondary)
                 }
-            } header: {
-                Text("Agents on \(connectionStore.agentName ?? "your gateway")")
-            } footer: {
-                if !store.unsupported {
-                    Text(
-                        "Agents run on your gateway host. Sign in with your Claude, Gemini, ChatGPT or Copilot "
-                            + "plan, then pick the agent from a chat's model picker."
-                    )
-                }
+            } else if store.agents.isEmpty {
+                Section { emptyState }
+            } else {
+                agentSection(
+                    groups.memberships,
+                    title: "Memberships",
+                    footer: "Sign in with a ChatGPT, Claude, Antigravity or Copilot plan you already pay for. "
+                        + "Then pick the agent from a chat's model picker."
+                )
+                agentSection(
+                    groups.others,
+                    title: "Other Agents",
+                    footer: "These agents use an API key or a sign-in on your gateway host."
+                )
             }
 
             InlineFeedbackSection(status: nil, error: store.problem)
@@ -55,15 +49,58 @@ struct CodingAgentsSettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await store.refresh() }
         .task(id: connectionStore.state.isConnected) { await store.follow() }
-        .sheet(
-            isPresented: Binding(
-                get: { store.authAgentID != nil },
-                set: { if !$0 { store.dismissAuthSheet() } }
-            )
-        ) {
-            CodingAgentAuthSheet()
-                .environmentObject(store)
+        .codingAgentAuthSheet(isPresented: $presentsAuth, store: store)
+    }
+
+    @ViewBuilder
+    private func agentSection(_ agents: [ManagedAgent], title: String, footer: String) -> some View {
+        if !agents.isEmpty {
+            Section {
+                ForEach(agents) { agent in
+                    CodingAgentRow(
+                        agent: agent, isStarting: store.startingInstalls.contains(agent.id), enabled: online
+                    ) {
+                        store.openAuth(for: agent)
+                        presentsAuth = true
+                    }
+                }
+            } header: {
+                Text(title)
+            } footer: {
+                Text(footer)
+            }
         }
+    }
+
+    @ViewBuilder
+    private var emptyState: some View {
+        if store.isLoading || !store.hasLoaded {
+            HStack(spacing: MoltisTokens.Space.md) {
+                ProgressView().controlSize(.small)
+                Text("Checking coding agents…").foregroundStyle(.secondary)
+            }
+        } else {
+            Text("This gateway does not offer any coding agents.")
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+extension View {
+    /// Presents the agent sign-in sheet for the screen that asked for it. A per-screen
+    /// flag keeps screens lower in the navigation stack from presenting it too.
+    func codingAgentAuthSheet(isPresented: Binding<Bool>, store: CodingAgentStore) -> some View {
+        sheet(
+            isPresented: Binding(
+                get: { isPresented.wrappedValue && store.authAgentID != nil },
+                set: { presented in
+                    guard !presented else { return }
+                    isPresented.wrappedValue = false
+                    store.dismissAuthSheet()
+                }
+            ),
+            content: { CodingAgentAuthSheet().environmentObject(store) }
+        )
     }
 }
 
@@ -72,19 +109,23 @@ struct CodingAgentRow: View {
     let agent: ManagedAgent
     let isStarting: Bool
     let enabled: Bool
+    let onOpenAuth: () -> Void
 
     private var installing: Bool { agent.isInstalling || isStarting }
 
     var body: some View {
         VStack(alignment: .leading, spacing: MoltisTokens.Space.sm) {
             HStack(spacing: MoltisTokens.Space.lg) {
-                SettingsIcon(symbol: "terminal.fill", color: iconColor)
+                OnboardingBrandIcon(spec: agent.brandIcon, size: MoltisTokens.Size.settingsTile)
                 VStack(alignment: .leading, spacing: MoltisTokens.Space.xs) {
                     HStack(spacing: MoltisTokens.Space.sm) {
                         Text(agent.name).font(.body.weight(.semibold))
                         if let version = agent.version, !version.isEmpty {
                             Text(version).font(.caption.monospaced()).foregroundStyle(.secondary)
                         }
+                    }
+                    if let membership = agent.membership {
+                        Text(membership).font(.caption).foregroundStyle(.secondary)
                     }
                     badges
                 }
@@ -105,15 +146,6 @@ struct CodingAgentRow: View {
         }
         .padding(.vertical, MoltisTokens.Space.xxs)
         .accessibilityElement(children: .contain)
-    }
-
-    private var iconColor: Color {
-        switch agent.status {
-        case .ready: MoltisTokens.Status.idle
-        case .installFailed: MoltisTokens.Status.blocked
-        case .installing, .signingIn, .signInRequired: MoltisTokens.Status.working
-        case .notInstalled: MoltisTokens.Status.unknown
-        }
     }
 
     @ViewBuilder
@@ -158,7 +190,7 @@ struct CodingAgentRow: View {
             ProgressView().controlSize(.small)
         } else if agent.installed {
             if !agent.authMethods.isEmpty || agent.loginHint != nil {
-                Button(agent.authenticated ? "Re-auth" : "Sign In") { store.openAuth(for: agent) }
+                Button(agent.authenticated ? "Re-auth" : "Sign In", action: onOpenAuth)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .tint(agent.authenticated ? .secondary : MoltisTokens.Brand.accent)

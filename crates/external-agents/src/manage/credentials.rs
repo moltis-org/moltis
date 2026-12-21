@@ -197,6 +197,8 @@ pub fn auth_env_vars(agent: AgentId) -> &'static [&'static str] {
         AgentId::Copilot => &["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"],
         AgentId::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
         AgentId::Kimi => &["KIMI_API_KEY", "MOONSHOT_API_KEY"],
+        AgentId::Antigravity => &["GEMINI_API_KEY"],
+        AgentId::Muse => &["MUSE_API_KEY"],
         AgentId::Opencode | AgentId::Pi => {
             &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"]
         },
@@ -260,6 +262,13 @@ pub fn credential_files(
             ]
         },
         AgentId::Gemini => vec![home.join(".gemini").join("oauth_creds.json")],
+        AgentId::Antigravity => vec![
+            home.join(".gemini")
+                .join("antigravity")
+                .join("credentials.json"),
+            home.join(".gemini").join("oauth_creds.json"),
+        ],
+        AgentId::Muse => vec![home.join(".muse").join("credentials.json")],
         AgentId::Kimi => {
             let kimi_code = env_dir_or(env_lookup, "KIMI_CODE_HOME", || {
                 Some(home.join(".kimi-code"))
@@ -429,6 +438,43 @@ mod tests {
             Some(home.path()),
             data.path(),
             no_env
+        ));
+    }
+
+    #[test]
+    fn detects_antigravity_and_muse_credentials() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let authed = |agent| is_authenticated_in(agent, Some(home.path()), data.path(), no_env);
+        assert!(!authed(AgentId::Antigravity));
+        assert!(!authed(AgentId::Muse));
+        let dir = home.path().join(".gemini/antigravity");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("credentials.json"), "{}").unwrap();
+        assert!(authed(AgentId::Antigravity));
+        assert!(!authed(AgentId::Gemini));
+        std::fs::create_dir_all(home.path().join(".muse")).unwrap();
+        std::fs::write(home.path().join(".muse/credentials.json"), "{}").unwrap();
+        assert!(authed(AgentId::Muse));
+
+        // The shared Gemini CLI OAuth file also signs Antigravity in.
+        let other = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(other.path().join(".gemini")).unwrap();
+        std::fs::write(other.path().join(".gemini/oauth_creds.json"), "{}").unwrap();
+        assert!(is_authenticated_in(
+            AgentId::Antigravity,
+            Some(other.path()),
+            data.path(),
+            no_env
+        ));
+        assert!(is_authenticated_in(AgentId::Muse, None, data.path(), |k| {
+            (k == "MUSE_API_KEY").then(|| "m-key".to_owned())
+        }));
+        assert!(is_authenticated_in(
+            AgentId::Antigravity,
+            None,
+            data.path(),
+            |k| { (k == "GEMINI_API_KEY").then(|| "AIza".to_owned()) }
         ));
     }
 

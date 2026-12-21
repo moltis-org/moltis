@@ -124,6 +124,10 @@ impl GatewayExternalAgentService {
                 "fast-agent-acp",
                 Vec::new(),
             ),
+            (AgentTransportKind::AcpAntigravity, "agy", vec![
+                "acp".to_string(),
+            ]),
+            (AgentTransportKind::AcpMuse, "muse", vec!["acp".to_string()]),
         ] {
             registry.register(Box::new(
                 AcpTransport::for_kind(kind, kind.display_name(), binary.to_string())

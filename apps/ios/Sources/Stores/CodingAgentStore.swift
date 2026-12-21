@@ -40,6 +40,9 @@ final class CodingAgentStore: ObservableObject {
 
     var readyCount: Int { agents.filter { $0.status == .ready }.count }
 
+    /// Membership agents first, then the rest, each in catalog order.
+    var groups: ManagedAgentGroups { ManagedAgentGroups(agents) }
+
     /// Short summary for the settings row.
     var summary: String? {
         guard hasLoaded, !unsupported else { return nil }
@@ -148,6 +151,14 @@ final class CodingAgentStore: ObservableObject {
         authCompletedName = nil
         authInFlight = agent.auth?.isInProgress == true
         authAgentID = agent.id
+    }
+
+    /// Open the sign-in sheet for a membership agent, installing it first when needed.
+    func beginMembership(_ agent: ManagedAgent) async {
+        openAuth(for: agent)
+        guard !agent.installed, agent.installable, !agent.isInstalling,
+              !startingInstalls.contains(agent.id) else { return }
+        await install(agent)
     }
 
     func dismissAuthSheet() {

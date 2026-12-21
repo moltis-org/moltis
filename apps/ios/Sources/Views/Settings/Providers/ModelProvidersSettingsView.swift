@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// Memberships (ChatGPT, Copilot), API keys and local providers from `providers.available`.
+/// Memberships first (coding agents signed in with ChatGPT, Claude, Antigravity, Copilot…),
+/// then gateway-native provider sign-ins, API keys and local providers.
 struct ModelProvidersSettingsView: View {
     @EnvironmentObject var connectionStore: ConnectionStore
     @EnvironmentObject var providerStore: ProviderStore
@@ -11,6 +12,7 @@ struct ModelProvidersSettingsView: View {
     @State private var showAddKey = false
     @State private var editingProvider: GatewayProvider?
     @State private var pendingRemoval: GatewayProvider?
+    @State private var presentsAgentAuth = false
 
     private var groups: ProviderGroups { providerStore.groups }
     private var canEdit: Bool { connectionStore.isDemoMode || connectionStore.state.isConnected }
@@ -33,7 +35,8 @@ struct ModelProvidersSettingsView: View {
                 }
             }
 
-            membershipsSection
+            agentMembershipsSection
+            providerOAuthSection
             apiKeysSection
             localSection
 
@@ -45,7 +48,13 @@ struct ModelProvidersSettingsView: View {
         .task {
             if !providerStore.hasLoaded { await providerStore.load() }
         }
-        .refreshable { await providerStore.load() }
+        .task(id: connectionStore.state.isConnected) { await codingAgentStore.follow() }
+        .refreshable {
+            async let providers: Void = providerStore.load()
+            async let agents: Void = codingAgentStore.refresh()
+            _ = await (providers, agents)
+        }
+        .codingAgentAuthSheet(isPresented: $presentsAgentAuth, store: codingAgentStore)
         .sheet(
             item: $providerStore.signIn,
             onDismiss: { providerStore.cancelSignIn() },
@@ -82,11 +91,63 @@ struct ModelProvidersSettingsView: View {
             Text("Models from \(provider.title) stop working on this gateway until you add it again.")
         }
     }
+}
 
-    // MARK: - Sections
+// MARK: - Sections
+
+extension ModelProvidersSettingsView {
+    @ViewBuilder
+    private var agentMembershipsSection: some View {
+        let memberships = codingAgentStore.groups.memberships
+        Section {
+            if memberships.isEmpty {
+                membershipPlaceholder
+            }
+            ForEach(memberships) { agent in
+                MembershipAgentRow(
+                    agent: agent,
+                    isStarting: codingAgentStore.startingInstalls.contains(agent.id),
+                    enabled: canEdit
+                ) {
+                    presentsAgentAuth = true
+                    Task { await codingAgentStore.beginMembership(agent) }
+                }
+            }
+        } header: {
+            Text("Memberships")
+        } footer: {
+            Text(
+                "Use a subscription you already pay for instead of an API key. "
+                    + "Each one signs in a coding agent on your gateway; pick it from a chat's model picker."
+            )
+        }
+    }
 
     @ViewBuilder
-    private var membershipsSection: some View {
+    private var membershipPlaceholder: some View {
+        if codingAgentStore.unsupported {
+            Text("Update Moltis on your gateway to sign in with ChatGPT, Claude or Antigravity from this iPhone.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        } else if !codingAgentStore.hasLoaded || codingAgentStore.isLoading {
+            HStack(spacing: MoltisTokens.Space.md) {
+                ProgressView().controlSize(.small)
+                Text("Checking memberships…").foregroundStyle(.secondary)
+            }
+        } else {
+            Text("This gateway does not offer membership sign-in.")
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private var providerOAuthSection: some View {
+        if !groups.memberships.isEmpty {
+            providerOAuthRows
+        }
+    }
+
+    private var providerOAuthRows: some View {
         Section {
             ForEach(groups.memberships) { provider in
                 Button {
@@ -97,8 +158,7 @@ struct ModelProvidersSettingsView: View {
                             title: provider.title,
                             symbol: provider.symbol,
                             color: provider.configured
-                                ? MoltisTokens.Status.idle : GatewaySettingsCategory.assistant.tint,
-                            subtitle: provider.membershipSubtitle
+                                ? MoltisTokens.Status.idle : GatewaySettingsCategory.assistant.tint
                         )
                         if provider.configured {
                             ProviderStatePill(configured: true, label: "Signed in")
@@ -128,20 +188,12 @@ struct ModelProvidersSettingsView: View {
                     }
                 }
             }
-
-            SettingsActionRow(
-                title: "Claude & Gemini",
-                detail: codingAgentStore.summary,
-                symbol: "terminal.fill",
-                color: .indigo,
-                subtitle: "Sign in through Coding Agents"
-            ) { onNavigate(.codingAgents) }
         } header: {
-            Text("Memberships")
+            Text("Use Membership as a Model Provider")
         } footer: {
             Text(
-                "Use a subscription you already pay for instead of an API key. "
-                    + "Claude and Gemini plans sign in through their coding agents."
+                "Lets Moltis's own assistant use the subscription directly, without a coding agent. "
+                    + "ChatGPT and Copilot only."
             )
         }
     }

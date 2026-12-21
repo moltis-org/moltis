@@ -157,7 +157,7 @@ final class ProvidersAndAgentsTests: XCTestCase {
         let connection = ConnectionStore()
         connection.startDemo()
         XCTAssertFalse(connection.providerStore.groups.memberships.isEmpty)
-        XCTAssertEqual(connection.codingAgentStore.summary, "1 ready")
+        XCTAssertEqual(connection.codingAgentStore.summary, "2 ready")
         let modelStore = connection.modelStore
         guard let agent = modelStore.selectableAgents.first else { return XCTFail("no demo agents") }
         let bound = await modelStore.bindAgent(agent)
@@ -172,7 +172,7 @@ final class ProvidersAndAgentsTests: XCTestCase {
         let connection = ConnectionStore()
         connection.startDemo()
         let store = connection.codingAgentStore
-        guard let gemini = store.agents.first(where: { $0.id == "acp-gemini" }),
+        guard let gemini = store.agents.first(where: { $0.id == "gemini" }),
               let keyMethod = gemini.authMethods.first(where: { $0.kind == .apiKey }) else {
             return XCTFail("missing demo gemini agent")
         }
@@ -190,11 +190,88 @@ final class ProvidersAndAgentsTests: XCTestCase {
         connection.startDemo()
         let store = connection.codingAgentStore
         let payload = Data(#"""
-        {"agent": {"id": "acp-codex", "name": "Codex", "installed": true, "installable": true,
+        {"agent": {"id": "claude", "name": "Claude Code", "installed": true, "installable": true,
                    "authenticated": true, "install": {"state": "succeeded"}}}
         """#.utf8)
         store.handleChangedEvent(payload)
-        XCTAssertEqual(store.agents.first(where: { $0.id == "acp-codex" })?.status, .ready)
-        XCTAssertEqual(store.agents.filter { $0.id == "acp-codex" }.count, 1)
+        XCTAssertEqual(store.agents.first(where: { $0.id == "claude" })?.status, .ready)
+        XCTAssertEqual(store.agents.filter { $0.id == "claude" }.count, 1)
+        // The event omitted `membership`, so the agent now groups with the others.
+        XCTAssertFalse(store.groups.memberships.contains { $0.id == "claude" })
+    }
+
+    // MARK: - Memberships
+
+    func testDecodesMembershipWhenPresentAndLenientlyWhenMissing() throws {
+        let catalog = try decode(ManagedAgentCatalog.self, """
+        {"agents": [
+          {"id": "codex", "name": "Codex", "installed": true, "membership": "ChatGPT Plus/Pro"},
+          {"id": "gemini", "name": "Gemini CLI", "installed": true, "membership": null},
+          {"id": "kimi", "name": "Kimi", "installed": false, "membership": ""},
+          {"id": "muse", "name": "Muse", "installed": false, "membership": 3},
+          {"id": "opencode", "name": "opencode", "installed": false}
+        ]}
+        """)
+        XCTAssertEqual(catalog.agents.map(\.membership), ["ChatGPT Plus/Pro", nil, nil, nil, nil])
+        XCTAssertEqual(catalog.agents.first?.membershipTitle, "ChatGPT")
+        XCTAssertTrue(catalog.agents[0].isMembership)
+        XCTAssertFalse(catalog.agents[4].isMembership)
+    }
+
+    func testMembershipGroupingKeepsCatalogOrder() throws {
+        let catalog = try decode(ManagedAgentCatalog.self, """
+        {"agents": [
+          {"id": "codex", "name": "Codex", "membership": "ChatGPT Plus/Pro"},
+          {"id": "claude", "name": "Claude Code", "membership": "Claude Pro/Max"},
+          {"id": "antigravity", "name": "Antigravity", "membership": "Google AI Pro/Ultra"},
+          {"id": "copilot", "name": "GitHub Copilot CLI", "membership": "Copilot Pro"},
+          {"id": "gemini", "name": "Gemini CLI"},
+          {"id": "opencode", "name": "opencode"}
+        ]}
+        """)
+        let groups = ManagedAgentGroups(catalog.agents)
+        XCTAssertEqual(groups.memberships.map(\.id), ["codex", "claude", "antigravity", "copilot"])
+        XCTAssertEqual(
+            groups.memberships.map(\.membershipTitle), ["ChatGPT", "Claude", "Antigravity", "GitHub Copilot"]
+        )
+        XCTAssertEqual(groups.others.map(\.id), ["gemini", "opencode"])
+    }
+
+    func testMembershipRowStateFollowsInstallAndAuth() {
+        func agent(installed: Bool, installable: Bool = true, authenticated: Bool = false) -> ManagedAgent {
+            ManagedAgent(
+                id: "x", name: "X", installed: installed, installable: installable,
+                authenticated: authenticated, membership: "Plan"
+            )
+        }
+        XCTAssertEqual(MembershipAgentState(agent(installed: true, authenticated: true)), .signedIn)
+        XCTAssertEqual(MembershipAgentState(agent(installed: true)), .signIn)
+        XCTAssertEqual(MembershipAgentState(agent(installed: false)), .install)
+        XCTAssertEqual(MembershipAgentState(agent(installed: false), installing: true), .installing)
+        XCTAssertEqual(MembershipAgentState(agent(installed: false, installable: false)), .unavailable)
+    }
+
+    @MainActor
+    func testDemoMembershipsAndBeginMembershipInstallsFirst() async {
+        let connection = ConnectionStore()
+        connection.startDemo()
+        let store = connection.codingAgentStore
+        XCTAssertEqual(store.groups.memberships.map(\.id), ["codex", "claude", "antigravity", "copilot"])
+        XCTAssertEqual(
+            store.groups.memberships.map { MembershipAgentState($0) }, [.signedIn, .signIn, .unavailable, .signedIn]
+        )
+
+        guard let antigravity = store.agents.first(where: { $0.id == "antigravity" }) else {
+            return XCTFail("missing demo antigravity")
+        }
+        await store.beginMembership(antigravity)
+        XCTAssertEqual(store.currentAuthAgent?.id, "antigravity")
+        XCTAssertFalse(store.startingInstalls.contains("antigravity"))
+
+        guard let opencode = store.agents.first(where: { $0.id == "opencode" }) else {
+            return XCTFail("missing demo opencode")
+        }
+        await store.beginMembership(opencode)
+        XCTAssertEqual(store.currentAuthAgent?.status, .installing)
     }
 }

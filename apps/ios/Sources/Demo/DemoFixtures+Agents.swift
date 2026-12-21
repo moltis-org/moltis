@@ -25,35 +25,12 @@ extension DemoFixtures {
         ExternalAgentInfo(kind: "acp-codex", name: "Codex", installed: false, isAcp: true)
     ]
 
+    /// Catalog order mirrors the gateway: memberships first.
     static let managedAgents: [ManagedAgent] = [
         ManagedAgent(
-            id: "acp-claude", name: "Claude Code", kinds: ["acp-claude"],
-            installed: true, installable: true, authenticated: true, version: "2.1.3",
-            loginHint: "Run `claude /login` on the gateway host.",
-            authMethods: [
-                ManagedAgentAuthMethod(
-                    id: "claude-ai", name: "Claude subscription",
-                    description: "Pro or Max plan", kind: .oauth
-                ),
-                ManagedAgentAuthMethod(id: "anthropic-api-key", name: "Anthropic API key", kind: .apiKey)
-            ]
-        ),
-        ManagedAgent(
-            id: "acp-gemini", name: "Gemini CLI", kinds: ["acp-gemini"],
-            installed: true, installable: true, authenticated: false, version: "0.21.0",
-            loginHint: "Run `gemini` on the gateway host and choose Login with Google.",
-            authMethods: [
-                ManagedAgentAuthMethod(
-                    id: "oauth-personal", name: "Google account",
-                    description: "Gemini subscription or free tier", kind: .oauth
-                ),
-                ManagedAgentAuthMethod(id: "gemini-api-key", name: "Gemini API key", kind: .apiKey)
-            ]
-        ),
-        ManagedAgent(
-            id: "acp-codex", name: "Codex", kinds: ["acp-codex", "codex"],
-            installed: false, installable: true, authenticated: false,
-            loginHint: "Run `codex login` on the gateway host.",
+            id: "codex", name: "Codex", kinds: ["acp-codex", "codex"],
+            installed: true, installable: true, authenticated: true, version: "0.77.0",
+            loginHint: "Run `codex login` on the gateway host.", membership: "ChatGPT Plus/Pro",
             authMethods: [
                 ManagedAgentAuthMethod(
                     id: "chatgpt", name: "ChatGPT account", description: "Plus, Pro or Team", kind: .oauth
@@ -62,9 +39,39 @@ extension DemoFixtures {
             ]
         ),
         ManagedAgent(
-            id: "acp-copilot", name: "GitHub Copilot CLI", kinds: ["acp-copilot"],
+            id: "claude", name: "Claude Code", kinds: ["acp-claude", "claude-code"],
+            installed: true, installable: true, authenticated: false, version: "2.1.3",
+            loginHint: "Run `claude /login` on the gateway host.", membership: "Claude Pro/Max",
+            authMethods: [
+                ManagedAgentAuthMethod(
+                    id: "claude-ai", name: "Claude subscription", description: "Pro or Max plan", kind: .oauth
+                ),
+                ManagedAgentAuthMethod(id: "anthropic-api-key", name: "Anthropic API key", kind: .apiKey)
+            ]
+        ),
+        ManagedAgent(
+            id: "antigravity", name: "Antigravity", kinds: ["acp-antigravity"],
+            installed: false, installable: false, authenticated: false,
+            loginHint: "Install Antigravity on the gateway host, then sign in with Google there.",
+            membership: "Google AI Pro/Ultra",
+            authMethods: [ManagedAgentAuthMethod(id: "google", name: "Google account", kind: .oauth)]
+        ),
+        ManagedAgent(
+            id: "copilot", name: "GitHub Copilot CLI", kinds: ["acp-copilot"],
+            installed: true, installable: true, authenticated: true, version: "0.0.369",
+            membership: "Copilot Pro/Business",
+            authMethods: [ManagedAgentAuthMethod(id: "github", name: "GitHub device login", kind: .deviceCode)]
+        ),
+        ManagedAgent(
+            id: "gemini", name: "Gemini CLI", kinds: ["acp-gemini"],
+            installed: true, installable: true, authenticated: false, version: "0.21.0",
+            loginHint: "To use a Google account, run `gemini` on the gateway host and choose Login with Google.",
+            authMethods: [ManagedAgentAuthMethod(id: "gemini-api-key", name: "Gemini API key", kind: .apiKey)]
+        ),
+        ManagedAgent(
+            id: "opencode", name: "opencode", kinds: ["acp-opencode", "opencode"],
             installed: false, installable: true, authenticated: false,
-            authMethods: [ManagedAgentAuthMethod(id: "github", name: "GitHub device login", kind: .deviceCode)],
+            authMethods: [ManagedAgentAuthMethod(id: "api-key", name: "Provider API key", kind: .apiKey)],
             install: ManagedAgentInstall(state: .failed, detail: "npm exited with status 1: EACCES")
         )
     ]

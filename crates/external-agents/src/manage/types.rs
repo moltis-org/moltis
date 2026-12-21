@@ -146,6 +146,9 @@ pub struct ManagedAgent {
     pub installed: bool,
     pub installable: bool,
     pub authenticated: bool,
+    /// Subscription this agent signs in with (e.g. "Claude Pro/Max"), or
+    /// `null` for agents only usable with API keys or manual host setup.
+    pub membership: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     pub login_hint: String,

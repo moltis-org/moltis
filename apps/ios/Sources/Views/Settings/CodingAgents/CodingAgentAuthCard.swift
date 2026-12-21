@@ -25,23 +25,16 @@ struct CodingAgentAuthCard: View {
                 }
             }
 
-            switch agent.auth {
-            case .inProgress(let progress):
-                inProgress(progress)
-            case .failed(let message):
-                Label(message, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(MoltisTokens.StatusInk.blocked)
-                methodButtons
-            case .succeeded, .unknown, nil:
-                Text(
-                    agent.authenticated
-                        ? "Sign in again or replace the API key \(agent.name) uses."
-                        : "Choose how \(agent.name) signs in on your gateway."
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                methodButtons
+            if let membership = agent.membership {
+                Label(membership, systemImage: "creditcard.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+
+            if agent.installed {
+                authContent
+            } else {
+                installContent
             }
 
             loginHint
@@ -54,6 +47,62 @@ struct CodingAgentAuthCard: View {
         )
         .sheet(item: $safari) { destination in
             SafariView(url: destination.url).ignoresSafeArea()
+        }
+    }
+
+    @ViewBuilder
+    private var authContent: some View {
+        switch agent.auth {
+        case .inProgress(let progress):
+            inProgress(progress)
+        case .failed(let message):
+            Label(message, systemImage: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(MoltisTokens.StatusInk.blocked)
+            methodButtons
+        case .succeeded, .unknown, nil:
+            Text(
+                agent.authenticated
+                    ? "Sign in again or replace the API key \(agent.name) uses."
+                    : "Choose how \(agent.name) signs in on your gateway."
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            methodButtons
+        }
+    }
+
+    /// Shown until the agent is installed on the gateway; sign-in follows automatically.
+    @ViewBuilder
+    private var installContent: some View {
+        if agent.isInstalling || store.startingInstalls.contains(agent.id) {
+            HStack(spacing: MoltisTokens.Space.md) {
+                ProgressView().controlSize(.small)
+                Text(agent.install.detail ?? "Installing \(agent.name) on your gateway…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        } else if agent.installable {
+            if agent.install.state == .failed, let detail = agent.install.detail, !detail.isEmpty {
+                Label(detail, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(MoltisTokens.StatusInk.blocked)
+            }
+            Button {
+                Task { await store.install(agent) }
+            } label: {
+                Label(
+                    agent.install.state == .failed ? "Retry Install" : "Install \(agent.name)",
+                    systemImage: "arrow.down.circle.fill"
+                )
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(MoltisTokens.Brand.accent)
+        } else {
+            Label("\(agent.name) is not installed on your gateway.", systemImage: "shippingbox")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -161,7 +210,7 @@ struct CodingAgentAuthCard: View {
     private var loginHint: some View {
         if let hint = agent.loginHint, !hint.isEmpty {
             VStack(alignment: .leading, spacing: MoltisTokens.Space.xs) {
-                Text(agent.authMethods.isEmpty ? "Sign in on the gateway host" : "Or sign in on the gateway host")
+                Text(loginHintTitle)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Text((try? AttributedString(markdown: hint)) ?? AttributedString(hint))
@@ -170,6 +219,11 @@ struct CodingAgentAuthCard: View {
                     .textSelection(.enabled)
             }
         }
+    }
+
+    private var loginHintTitle: String {
+        if !agent.installed, !agent.installable { return "Set it up on the gateway host" }
+        return agent.authMethods.isEmpty ? "Sign in on the gateway host" : "Or sign in on the gateway host"
     }
 
     private func submit() {

@@ -47,7 +47,8 @@ fn allowed_auth_domains(agent: AgentId) -> &'static [&'static str] {
         AgentId::Claude => &["claude.ai", "claude.com", "anthropic.com"],
         AgentId::Codex => &["openai.com", "chatgpt.com"],
         AgentId::Copilot => &["github.com"],
-        AgentId::Gemini => &["accounts.google.com", "google.com"],
+        AgentId::Gemini | AgentId::Antigravity => &["accounts.google.com", "google.com"],
+        AgentId::Muse => &["muse.ai"],
         AgentId::Kimi => &["kimi.com", "moonshot.cn", "moonshot.ai"],
         AgentId::Opencode | AgentId::Pi => &[
             "opencode.ai",
@@ -198,6 +199,39 @@ mod tests {
         assert!(!is_allowed_auth_url(
             AgentId::Kiro,
             "https://github.com/login/device"
+        ));
+    }
+
+    #[test]
+    fn antigravity_and_muse_allowlists() {
+        assert!(is_allowed_auth_url(
+            AgentId::Antigravity,
+            "https://accounts.google.com/o/oauth2/v2/auth?client_id=x"
+        ));
+        assert!(!is_allowed_auth_url(
+            AgentId::Antigravity,
+            "https://accounts.google.com.evil.io/"
+        ));
+        assert!(!is_allowed_auth_url(
+            AgentId::Antigravity,
+            "https://muse.ai/login"
+        ));
+        assert!(is_allowed_auth_url(
+            AgentId::Muse,
+            "https://app.muse.ai/device"
+        ));
+        assert!(is_allowed_auth_url(AgentId::Muse, "https://muse.ai/login"));
+        assert!(!is_allowed_auth_url(
+            AgentId::Muse,
+            "https://amuse.ai/login"
+        ));
+        assert!(!is_allowed_auth_url(
+            AgentId::Muse,
+            "https://muse.ai.example/"
+        ));
+        assert!(!is_allowed_auth_url(
+            AgentId::Muse,
+            "https://accounts.google.com/"
         ));
     }
 

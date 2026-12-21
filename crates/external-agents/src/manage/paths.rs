@@ -62,7 +62,38 @@ pub fn find_program(program: &str, path: &OsStr) -> Option<PathBuf> {
     if program.is_empty() || program.contains(['/', '\\']) {
         return None;
     }
-    std::env::split_paths(path).find_map(|dir| executable(&dir, program))
+    let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
+    if program == ANTIGRAVITY_PROGRAM {
+        return antigravity_ordered(&dirs)
+            .into_iter()
+            .find_map(|dir| executable(dir, program));
+    }
+    dirs.iter().find_map(|dir| executable(dir, program))
+}
+
+/// Antigravity's standalone CLI and its IDE share the `agy` name, and the IDE
+/// launcher may not speak ACP.
+const ANTIGRAVITY_PROGRAM: &str = "agy";
+
+/// Orders `dirs` so standalone CLI install locations (`~/.local/bin`, then
+/// Homebrew/`/usr/local/bin` on macOS) are searched before anything else,
+/// such as an IDE's bundled launcher earlier on `PATH`.
+fn antigravity_ordered(dirs: &[PathBuf]) -> Vec<&PathBuf> {
+    let rank = |dir: &Path| -> u8 {
+        if dir.ends_with(".local/bin") {
+            0
+        } else if cfg!(target_os = "macos")
+            && (dir == Path::new("/opt/homebrew/bin") || dir == Path::new("/usr/local/bin"))
+        {
+            1
+        } else {
+            2
+        }
+    };
+    let mut ordered: Vec<&PathBuf> = dirs.iter().collect();
+    // Stable sort keeps PATH order within each rank.
+    ordered.sort_by_key(|dir| rank(dir));
+    ordered
 }
 
 /// Resolves `program` to an absolute path using [`default_search_path`].
@@ -140,6 +171,31 @@ mod tests {
         let joined = search_path(None, None);
         let dirs: Vec<PathBuf> = std::env::split_paths(&joined).collect();
         assert_eq!(dirs.len(), SYSTEM_DIRS.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prefers_standalone_agy_over_ide_launcher_earlier_on_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let ide = tempfile::tempdir().unwrap();
+        let local_bin = home.path().join(".local/bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        for dir in [ide.path(), local_bin.as_path()] {
+            for name in ["agy", "muse"] {
+                let exe = dir.join(name);
+                std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+                std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        // Explicit PATH so host-installed `agy` copies cannot interfere.
+        let path = std::env::join_paths([ide.path(), local_bin.as_path()]).unwrap();
+        assert_eq!(find_program("agy", &path), Some(local_bin.join("agy")));
+        // Other programs keep plain PATH order.
+        assert_eq!(find_program("muse", &path), Some(ide.path().join("muse")));
+        // Without a standalone install the IDE launcher is still found.
+        std::fs::remove_file(local_bin.join("agy")).unwrap();
+        assert_eq!(find_program("agy", &path), Some(ide.path().join("agy")));
     }
 
     #[cfg(unix)]
