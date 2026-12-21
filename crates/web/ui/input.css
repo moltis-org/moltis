@@ -1646,15 +1646,15 @@
     background: var(--accent-subtle);
   }
 
-  /* Attachment preview strip above input area */
+  /* Attachment preview strip inside the composer, above the input line */
   .media-preview-strip {
     display: flex;
     gap: 8px;
-    padding: 8px 16px;
+    padding: 0 0 10px;
     overflow-x: auto;
     flex-wrap: wrap;
-    background: var(--surface);
-    border-top: 1px solid var(--border);
+    background: transparent;
+    border-top: 0;
   }
   .media-preview-strip.hidden {
     display: none;
@@ -1664,7 +1664,7 @@
     align-items: center;
     gap: 6px;
     padding: 4px 8px;
-    background: var(--surface2);
+    background: var(--surface);
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     max-width: 200px;

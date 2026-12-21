@@ -834,6 +834,29 @@ test.describe("Chat input and slash commands", () => {
 		await expect(page.locator(".media-preview-item")).toContainText("calendar.ics");
 		await expect(page.locator(".media-preview-item")).toContainText("30 B");
 
+		const previewLayout = await page.evaluate(() => {
+			const composer = document.querySelector(".chat-composer");
+			const strip = document.querySelector(".media-preview-strip");
+			const input = document.querySelector("#chatInput");
+			const messages = document.querySelector("#messages");
+			if (!(composer && strip && input && messages)) return null;
+			const composerRect = composer.getBoundingClientRect();
+			const stripRect = strip.getBoundingClientRect();
+			const inputRect = input.getBoundingClientRect();
+			return {
+				inComposer: composer.contains(strip),
+				notInMessages: !messages.contains(strip),
+				aboveInput: stripRect.bottom <= inputRect.top + 1,
+				insideComposer: stripRect.top >= composerRect.top && stripRect.bottom <= composerRect.bottom,
+			};
+		});
+		expect(previewLayout).toEqual({
+			inComposer: true,
+			notInMessages: true,
+			aboveInput: true,
+			insideComposer: true,
+		});
+
 		await page.locator("#chatInput").fill("please inspect this");
 		await page.locator("#chatInput").press("Enter");
 		await expect(page.locator(".document-container")).toContainText("calendar.ics");

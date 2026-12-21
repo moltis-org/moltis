@@ -191,10 +191,14 @@ function onPaste(e: ClipboardEvent): void {
 export function initMediaDrop(msgBox: HTMLElement, inputArea: HTMLElement): void {
 	chatMsgBoxRef = msgBox;
 
-	// Create preview strip above the input row (not inside it)
+	// Render pending attachments inside the composer, directly above the input line.
 	previewStrip = document.createElement("div");
 	previewStrip.className = "media-preview-strip hidden";
-	if (inputArea?.parentElement) {
+	const composer = inputArea?.querySelector<HTMLElement>(".chat-composer");
+	const inputLine = composer?.querySelector<HTMLElement>(".chat-composer-input-line");
+	if (composer && inputLine) {
+		composer.insertBefore(previewStrip, inputLine);
+	} else if (inputArea?.parentElement) {
 		inputArea.parentElement.insertBefore(previewStrip, inputArea);
 	}
 
