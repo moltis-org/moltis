@@ -695,6 +695,63 @@ async fn idle_live_external_sessions_are_evicted_before_reuse() {
 }
 
 #[tokio::test]
+async fn live_external_session_restarts_after_saved_key_changes() {
+    use {
+        moltis_external_agents::manage::{AgentId, credentials::save_api_key},
+        secrecy::SecretString,
+    };
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let metadata = Arc::new(SqliteSessionMetadata::new(sqlite_pool().await));
+    let agent_state = Arc::new(FakeAgentState::default());
+    let mut registry = ExternalAgentRegistry::new();
+    registry.register(Box::new(FakeTransport {
+        state: Arc::clone(&agent_state),
+    }));
+    let external_agents = Arc::new(GatewayExternalAgentService::with_registry_in(
+        ExternalAgentsConfig {
+            enabled: true,
+            ..ExternalAgentsConfig::default()
+        },
+        Arc::clone(&metadata),
+        registry,
+        data_dir.path().to_path_buf(),
+    ));
+    external_agents
+        .bind(serde_json::json!({ "sessionKey": "main", "kind": "codex" }))
+        .await
+        .expect("bind external agent");
+
+    for _ in 0..2 {
+        drop(
+            external_agents
+                .session_for_binding("main", AgentTransportKind::Codex)
+                .await
+                .expect("live session"),
+        );
+    }
+    assert_eq!(agent_state.starts.load(Ordering::SeqCst), 1);
+
+    // Replacing the saved key must reach a chat that already started.
+    save_api_key(
+        data_dir.path(),
+        AgentId::Codex,
+        &SecretString::new("sk-new".into()),
+    )
+    .expect("save key");
+    for _ in 0..2 {
+        drop(
+            external_agents
+                .session_for_binding("main", AgentTransportKind::Codex)
+                .await
+                .expect("restarted session"),
+        );
+    }
+    assert_eq!(agent_state.starts.load(Ordering::SeqCst), 2);
+    assert_eq!(agent_state.shutdowns.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn send_failure_evicts_live_external_session() {
     let dir = tempfile::tempdir().unwrap();
     let session_store = Arc::new(SessionStore::new(dir.path().to_path_buf()));

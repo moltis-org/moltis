@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod credentials;
 pub mod error;
 pub mod install;
+pub mod lines;
 pub mod login;
 pub mod manager;
 pub mod output;

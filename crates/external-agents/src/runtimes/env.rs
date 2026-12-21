@@ -1,14 +1,27 @@
-use std::path::PathBuf;
+use std::{collections::HashMap, ffi::OsStr, path::PathBuf};
 
 use tokio::process::Command;
 
-use crate::manage::paths::{default_search_path, resolve_program};
+use crate::manage::paths::{default_search_path, resolve_program, resolve_program_in};
 
-/// Builds a command for `binary`, resolved to an absolute path on the
-/// extended agent search path. The gateway often runs as a service whose
-/// `PATH` misses per-user install directories such as `~/.local/bin`.
-pub(crate) fn agent_command(binary: &str) -> Command {
-    Command::new(resolve_program(binary).unwrap_or_else(|| PathBuf::from(binary)))
+/// Builds a command for `binary` whose child environment will be `env`.
+///
+/// When the agent config sets `PATH`, the program is looked up on that
+/// `PATH` (the one the child will run with), so a configured toolchain wins
+/// over the gateway's. Otherwise it is resolved to an absolute path on the
+/// extended agent search path, because the gateway often runs as a service
+/// whose `PATH` misses per-user install directories such as `~/.local/bin`.
+/// Unresolved names are left for the OS to look up on the child's `PATH`.
+pub(crate) fn agent_command(binary: &str, env: &HashMap<String, String>) -> Command {
+    let configured_path = env
+        .get("PATH")
+        .map(String::as_str)
+        .filter(|path| !path.trim().is_empty());
+    let resolved = match configured_path {
+        Some(path) => resolve_program_in(binary, OsStr::new(path)),
+        None => resolve_program(binary),
+    };
+    Command::new(resolved.unwrap_or_else(|| PathBuf::from(binary)))
 }
 
 /// Injects Moltis-provided environment into an agent child process: the
@@ -63,12 +76,38 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn agent_command_resolves_explicit_and_missing_binaries() {
-        let command = agent_command("/bin/sh");
+        let none = HashMap::new();
+        let command = agent_command("/bin/sh", &none);
         assert_eq!(command.as_std().get_program(), "/bin/sh");
-        let command = agent_command("definitely-not-a-moltis-agent");
+        let command = agent_command("definitely-not-a-moltis-agent", &none);
         assert_eq!(
             command.as_std().get_program(),
             "definitely-not-a-moltis-agent"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_command_prefers_configured_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("sh");
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = HashMap::from([("PATH".to_owned(), dir.path().to_string_lossy().into_owned())]);
+        // `sh` also exists in /bin on the default search path; the
+        // configured PATH must win.
+        let command = agent_command("sh", &env);
+        assert_eq!(command.as_std().get_program(), program.as_os_str());
+
+        // Not on the configured PATH: keep the bare name so the OS searches
+        // the child's PATH instead of falling back to the gateway's copy.
+        let empty = tempfile::tempdir().unwrap();
+        let env = HashMap::from([(
+            "PATH".to_owned(),
+            empty.path().to_string_lossy().into_owned(),
+        )]);
+        assert_eq!(agent_command("sh", &env).as_std().get_program(), "sh");
     }
 }

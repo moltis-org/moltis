@@ -15,15 +15,13 @@ use std::{
 
 use {
     moltis_common::process_tree::OwnedProcessTree,
-    tokio::{
-        io::{AsyncBufReadExt, AsyncRead, BufReader},
-        process::Command,
-    },
+    tokio::{io::AsyncRead, process::Command},
 };
 
 use crate::manage::{
     catalog::AgentId,
     error::{ManageError, ManageResult},
+    lines::{MAX_LINE_BYTES, for_each_bounded_line},
     output::strip_ansi,
     types::truncate_detail,
 };
@@ -307,28 +305,22 @@ where
     R: AsyncRead + Unpin,
     F: Fn(String) + Send + Sync + ?Sized,
 {
-    let mut reader = BufReader::new(stream);
-    let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {},
-        }
-        let line = strip_ansi(&String::from_utf8_lossy(&buf));
+    for_each_bounded_line(stream, MAX_LINE_BYTES, |buf| {
+        let line = strip_ansi(&String::from_utf8_lossy(buf));
         let line = line.trim();
         if line.is_empty() {
-            continue;
+            return;
         }
         if let Some(step) = line.strip_prefix(STEP_PREFIX) {
             if let Some(on_step) = &on_step {
                 on_step(truncate_detail(step.trim().to_owned()));
             }
-            continue;
+            return;
         }
         *last_line.lock().unwrap_or_else(PoisonError::into_inner) =
             truncate_detail(line.to_owned());
-    }
+    })
+    .await;
 }
 
 #[cfg(all(test, unix))]

@@ -62,6 +62,10 @@ const LIVE_SESSION_IDLE_TTL: std::time::Duration = std::time::Duration::from_sec
 struct LiveSessionEntry {
     session: LiveExternalAgentSession,
     last_used: std::time::Instant,
+    /// [`moltis_external_agents::manage::SavedEnv::fingerprint`] of the keys
+    /// the process started with; a different value means a key was saved,
+    /// replaced or removed since, so the process must be restarted.
+    saved_env_fingerprint: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -150,9 +154,24 @@ impl GatewayExternalAgentService {
         session_metadata: Arc<moltis_sessions::metadata::SqliteSessionMetadata>,
         registry: ExternalAgentRegistry,
     ) -> Self {
+        Self::with_registry_in(
+            config,
+            session_metadata,
+            registry,
+            std::env::temp_dir().join("moltis-external-agents-test-unused"),
+        )
+    }
+
+    #[cfg(test)]
+    fn with_registry_in(
+        config: ExternalAgentsConfig,
+        session_metadata: Arc<moltis_sessions::metadata::SqliteSessionMetadata>,
+        registry: ExternalAgentRegistry,
+        data_dir: PathBuf,
+    ) -> Self {
         let host = AgentHost {
             home: None,
-            data_dir: std::env::temp_dir().join("moltis-external-agents-test-unused"),
+            data_dir,
             search_path: std::ffi::OsString::new(),
             inherit_env: false,
         };
@@ -183,12 +202,26 @@ impl GatewayExternalAgentService {
             session_key: session_key.to_string(),
             kind,
         };
+        // Keys saved through `external_agents.auth.submit`, read on every
+        // turn so a replaced key reaches chats that already started.
+        let saved_env = self.manager.saved_env_for_kind(kind).await;
+        let saved_env_fingerprint = saved_env.fingerprint();
         let mut live_sessions = self.live_sessions.lock().await;
         if let Some(entry) = live_sessions.get_mut(&key) {
             let is_alive = entry.session.lock().await.is_alive().await;
-            if is_alive {
+            if is_alive && entry.saved_env_fingerprint == saved_env_fingerprint {
                 entry.last_used = std::time::Instant::now();
                 return Ok(Arc::clone(&entry.session));
+            }
+            if is_alive && let Some(stale) = live_sessions.remove(&key) {
+                info!(
+                    session_key,
+                    %kind,
+                    "restarting external agent session after its saved keys changed"
+                );
+                if let Err(error) = stale.session.lock().await.shutdown().await {
+                    warn!(%error, session_key, "failed to shut down external agent session");
+                }
             }
         }
         let entry = self.session_metadata.get(session_key).await;
@@ -196,9 +229,8 @@ impl GatewayExternalAgentService {
             .as_ref()
             .and_then(|entry| selected_external_agent(entry.model.as_deref(), kind));
         let mut spec = self.spec_for_kind(kind, selected)?;
-        // Keys saved through `external_agents.auth.submit`; explicit config
-        // env wins over them.
-        for (name, value) in self.manager.saved_env_for_kind(kind).await.into_pairs() {
+        // Explicit config env wins over saved keys.
+        for (name, value) in saved_env.into_pairs() {
             spec.env
                 .entry(name)
                 .or_insert_with(|| value.expose_secret().clone());
@@ -209,6 +241,7 @@ impl GatewayExternalAgentService {
         live_sessions.insert(key, LiveSessionEntry {
             session: Arc::clone(&session),
             last_used: std::time::Instant::now(),
+            saved_env_fingerprint,
         });
         Ok(session)
     }

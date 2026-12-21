@@ -14,7 +14,7 @@ use {
     moltis_common::process_tree::OwnedProcessTree,
     secrecy::{ExposeSecret, SecretString},
     tokio::{
-        io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
+        io::{AsyncRead, AsyncWriteExt},
         process::{ChildStdin, Command},
         sync::{mpsc, oneshot},
     },
@@ -24,6 +24,7 @@ use crate::manage::{
     catalog::{AgentId, LoginSpec},
     credentials::CredentialFingerprint,
     error::{ManageError, ManageResult},
+    lines::{MAX_LINE_BYTES, for_each_bounded_line},
     output::{extract_device_code, extract_url_for_agent, strip_ansi},
     types::truncate_detail,
 };
@@ -352,15 +353,8 @@ async fn read_login_output<R: AsyncRead + Unpin>(
     shared: Arc<Mutex<Extracted>>,
     events: mpsc::UnboundedSender<LoginEvent>,
 ) {
-    let mut reader = BufReader::new(stream);
-    let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {},
-        }
-        let raw = String::from_utf8_lossy(&buf);
+    for_each_bounded_line(stream, MAX_LINE_BYTES, |buf| {
+        let raw = String::from_utf8_lossy(buf);
         for segment in raw.split('\r') {
             let clean = strip_ansi(segment);
             let clean = clean.trim();
@@ -375,7 +369,8 @@ async fn read_login_output<R: AsyncRead + Unpin>(
                 let _ = events.send(event);
             }
         }
-    }
+    })
+    .await;
 }
 
 #[cfg(test)]

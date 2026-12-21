@@ -576,7 +576,7 @@ async fn run_acp_controller(
     status: Arc<Mutex<ExternalAgentStatus>>,
 ) {
     let startup_result = async {
-        let mut command = agent_command(&binary);
+        let mut command = agent_command(&binary, &spec.env);
         command.args(&spec.args);
         if let Some(working_dir) = &spec.working_dir {
             command.current_dir(working_dir);

@@ -35,6 +35,21 @@ impl SavedEnv {
         self.0.iter().map(|(name, _)| name.as_str()).collect()
     }
 
+    /// Digest of the saved names and values, so callers can tell that the
+    /// keys changed (for example to restart an agent process started with an
+    /// older key) without keeping a copy of the secrets.
+    #[must_use]
+    pub fn fingerprint(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let mut hasher = DefaultHasher::new();
+        for (name, value) in &self.0 {
+            name.hash(&mut hasher);
+            value.expose_secret().hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
     /// Consumes the keys for injection into a child process environment.
     #[must_use]
     pub fn into_pairs(self) -> Vec<(String, SecretString)> {
@@ -326,17 +341,21 @@ pub fn is_authenticated_in(
     {
         return true;
     }
-    agent == AgentId::Claude
-        && home.is_some_and(|home| {
-            std::fs::read_to_string(home.join(".claude.json"))
-                .is_ok_and(|text| text.contains("\"oauthAccount\""))
-        })
+    agent == AgentId::Claude && home.is_some_and(|home| claude_oauth_account_digest(home).is_some())
 }
 
-/// Snapshot of credential file metadata, used to notice a CLI finishing
-/// sign-in even when it keeps running (for example an interactive TUI).
+/// Snapshot of credential state, used to notice a CLI finishing sign-in even
+/// when it keeps running (for example an interactive TUI).
+///
+/// Dedicated credential files are tracked by size and modification time.
+/// Claude's `~/.claude.json` is a general settings file (MCP servers,
+/// preferences, …), so only its `oauthAccount` entry is tracked: editing a
+/// setting while a sign-in waits must not look like a completed sign-in.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct CredentialFingerprint(Vec<(PathBuf, Option<(u64, Option<SystemTime>)>)>);
+pub struct CredentialFingerprint {
+    files: Vec<(PathBuf, Option<(u64, Option<SystemTime>)>)>,
+    claude_oauth_account: Option<u64>,
+}
 
 impl CredentialFingerprint {
     #[must_use]
@@ -345,37 +364,116 @@ impl CredentialFingerprint {
         home: Option<&Path>,
         env_lookup: &impl Fn(&str) -> Option<String>,
     ) -> Self {
-        let mut files = credential_files(agent, home, env_lookup);
-        if agent == AgentId::Claude
-            && let Some(home) = home
-        {
-            files.push(home.join(".claude.json"));
+        let files = credential_files(agent, home, env_lookup)
+            .into_iter()
+            .map(|path| {
+                let meta = std::fs::metadata(&path)
+                    .ok()
+                    .filter(|meta| meta.is_file() && meta.len() > 0)
+                    .map(|meta| (meta.len(), meta.modified().ok()));
+                (path, meta)
+            })
+            .collect();
+        let claude_oauth_account = match (agent, home) {
+            (AgentId::Claude, Some(home)) => claude_oauth_account_digest(home),
+            _ => None,
+        };
+        Self {
+            files,
+            claude_oauth_account,
         }
-        Self(
-            files
-                .into_iter()
-                .map(|path| {
-                    let meta = std::fs::metadata(&path)
-                        .ok()
-                        .filter(|meta| meta.is_file() && meta.len() > 0)
-                        .map(|meta| (meta.len(), meta.modified().ok()));
-                    (path, meta)
-                })
-                .collect(),
-        )
     }
 
-    /// Whether any tracked credential file is present and non-empty.
+    /// Whether any tracked credential is present.
     #[must_use]
     pub fn has_credentials(&self) -> bool {
-        self.0.iter().any(|(_, meta)| meta.is_some())
+        self.claude_oauth_account.is_some() || self.files.iter().any(|(_, meta)| meta.is_some())
     }
+}
+
+/// Digest of the `oauthAccount` object in `~/.claude.json`, or `None` when
+/// the file is missing, unreadable, or holds no account.
+fn claude_oauth_account_digest(home: &Path) -> Option<u64> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let text = std::fs::read_to_string(home.join(".claude.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let account = value
+        .get("oauthAccount")
+        .filter(|account| !account.is_null())?;
+    let mut hasher = DefaultHasher::new();
+    account.to_string().hash(&mut hasher);
+    Some(hasher.finish())
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_env_fingerprint_tracks_key_changes() {
+        let data = tempfile::tempdir().unwrap();
+        let empty = load_saved_env(data.path(), AgentId::Codex).fingerprint();
+        save_api_key(
+            data.path(),
+            AgentId::Codex,
+            &SecretString::new("sk-a".into()),
+        )
+        .unwrap();
+        let first = load_saved_env(data.path(), AgentId::Codex).fingerprint();
+        assert_ne!(empty, first);
+        assert_eq!(
+            first,
+            load_saved_env(data.path(), AgentId::Codex).fingerprint()
+        );
+        save_api_key(
+            data.path(),
+            AgentId::Codex,
+            &SecretString::new("sk-b".into()),
+        )
+        .unwrap();
+        assert_ne!(
+            first,
+            load_saved_env(data.path(), AgentId::Codex).fingerprint()
+        );
+    }
+
+    #[test]
+    fn claude_settings_edits_do_not_look_like_sign_in() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join(".claude.json");
+        std::fs::write(&config, r#"{"theme":"dark"}"#).unwrap();
+        let before = CredentialFingerprint::capture(AgentId::Claude, Some(home.path()), &no_env);
+        assert!(!before.has_credentials());
+
+        std::fs::write(
+            &config,
+            r#"{"theme":"dark","mcpServers":{"x":{"command":"y"}}}"#,
+        )
+        .unwrap();
+        let settings = CredentialFingerprint::capture(AgentId::Claude, Some(home.path()), &no_env);
+        assert_eq!(before, settings);
+        assert!(!settings.has_credentials());
+
+        std::fs::write(
+            &config,
+            r#"{"theme":"dark","oauthAccount":{"emailAddress":"a@b.c"}}"#,
+        )
+        .unwrap();
+        let signed_in = CredentialFingerprint::capture(AgentId::Claude, Some(home.path()), &no_env);
+        assert_ne!(settings, signed_in);
+        assert!(signed_in.has_credentials());
+
+        // Further settings edits after sign-in keep the same fingerprint.
+        std::fs::write(
+            &config,
+            r#"{"theme":"light","oauthAccount":{"emailAddress":"a@b.c"}}"#,
+        )
+        .unwrap();
+        let edited = CredentialFingerprint::capture(AgentId::Claude, Some(home.path()), &no_env);
+        assert_eq!(signed_in, edited);
+    }
 
     fn no_env(_: &str) -> Option<String> {
         None

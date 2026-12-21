@@ -109,7 +109,7 @@ impl CodexAppServerSession {
         timeout_secs: Option<u64>,
     ) -> anyhow::Result<Self> {
         let timeout = Duration::from_secs(timeout_secs.unwrap_or(300));
-        let mut command = agent_command(&binary);
+        let mut command = agent_command(&binary, &env);
         command.args(args);
         if let Some(working_dir) = &working_dir {
             command.current_dir(working_dir);

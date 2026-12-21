@@ -156,7 +156,7 @@ impl ExternalAgentSession for ClaudeCodeSession {
     ) -> anyhow::Result<Pin<Box<dyn Stream<Item = ExternalAgentEvent> + Send>>> {
         self.status = ExternalAgentStatus::Running;
         let input = build_process_input(prompt, context);
-        let mut command = agent_command(&self.binary);
+        let mut command = agent_command(&self.binary, &self.env);
         command.args(self.args_for_turn());
         if let Some(working_dir) = &self.working_dir {
             command.current_dir(working_dir);
