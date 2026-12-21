@@ -329,6 +329,96 @@ async fn cli_oauth_flow_forwards_pasted_code() {
     assert_eq!(std::fs::read_to_string(got).unwrap(), "abc#def");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_rejects_code_until_prompted_and_rejects_non_code_text() {
+    let fx = fixture();
+    // Device flow: the CLI never asks for a code, so nothing may be piped in.
+    write_exe(
+        &fx.bin,
+        "codex",
+        "echo 'Open https://auth.openai.com/codex/device'\necho 'Enter code WDJB-MJHT'\nsleep 5\nexit 0",
+    );
+    fx.manager
+        .start_auth(AgentId::Codex, "device_auth")
+        .await
+        .unwrap();
+    wait_for(&fx.manager, AgentId::Codex, |a| {
+        matches!(
+            &a.auth,
+            Some(AuthState::InProgress {
+                user_code: Some(_),
+                ..
+            })
+        )
+    })
+    .await;
+    let err = fx
+        .manager
+        .submit_auth(AgentId::Codex, SecretString::new("abc".into()))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ManageError::CodeNotExpected), "{err:?}");
+
+    // OAuth flow that prompts: free-form text with spaces or control
+    // characters is refused before it reaches the CLI.
+    write_exe(
+        &fx.bin,
+        "claude",
+        "echo 'Browse to https://claude.ai/oauth/authorize?code=true'\necho 'Paste code here if prompted >'\nread code\nsleep 5",
+    );
+    fx.manager
+        .start_auth(AgentId::Claude, "oauth")
+        .await
+        .unwrap();
+    wait_for(&fx.manager, AgentId::Claude, |a| {
+        a.auth.as_ref().is_some_and(AuthState::expects_code)
+    })
+    .await;
+    for bad in ["run rm -rf /", "abc\u{1b}[A", "abc\tdef", "ab`id`"] {
+        let err = fx
+            .manager
+            .submit_auth(AgentId::Claude, SecretString::new(bad.into()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ManageError::InvalidCode), "{bad:?}: {err:?}");
+    }
+}
+
+#[test]
+fn auth_code_charset_accepts_codes_and_callback_urls_only() {
+    for good in [
+        "abc#def",
+        "WDJB-MJHT",
+        "http://localhost:1455/auth/callback?code=ac_1.x-Y_z&state=s%2Fq",
+    ] {
+        assert!(is_valid_auth_code(good), "{good}");
+    }
+    for bad in [
+        "",
+        "two words",
+        "line\nbreak",
+        "ctl\u{7}",
+        "tick`",
+        "dollar\"quote",
+        "é",
+    ] {
+        assert!(!is_valid_auth_code(bad), "{bad:?}");
+    }
+    assert!(!is_valid_auth_code(&"a".repeat(MAX_AUTH_CODE_BYTES + 1)));
+}
+
+#[test]
+fn gemini_offers_no_interactive_cli_sign_in() {
+    assert!(AgentId::Gemini.login_spec("oauth").is_none());
+    assert!(
+        AgentId::Gemini
+            .auth_methods()
+            .iter()
+            .all(|method| method.kind == AuthMethodKind::ApiKey)
+    );
+}
+
 #[test]
 fn parse_version_prefers_version_tokens() {
     assert_eq!(

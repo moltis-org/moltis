@@ -181,7 +181,7 @@ Agents are grouped by login identity. For example `claude` covers both `acp-clau
 | `claude` | `acp-claude`, `claude-code` | Claude CLI + `claude-agent-acp` | Claude account (`claude auth login`, paste code), Anthropic API key |
 | `codex` | `acp-codex`, `codex` | `@openai/codex` + `codex-acp` | ChatGPT device code (`codex login --device-auth`), OpenAI API key |
 | `copilot` | `acp-copilot` | `@github/copilot` | GitHub device code (`copilot login`), GitHub token |
-| `gemini` | `acp-gemini` | `@google/gemini-cli` | Google sign-in (paste code), Gemini API key |
+| `gemini` | `acp-gemini` | `@google/gemini-cli` | Gemini API key (Google sign-in: run `gemini` once on the host) |
 | `kimi` | `acp-kimi` | `kimi-cli` via `uv` | Kimi device code, Kimi API key |
 | `opencode` | `acp-opencode`, `opencode` | OpenCode binary | Provider API key, `opencode auth login` |
 | `pi` | `acp-pi`, `pi-agent` | `pi-coding-agent` + `pi-acp` | Provider API key |
@@ -195,7 +195,7 @@ Agents are grouped by login identity. For example `claude` covers both `acp-clau
 
 ### How sign-in works
 
-- OAuth and device-code methods run the agent's own login CLI on the host with no browser. Moltis reads its output, strips terminal escapes, and only shows sign-in links whose host is on that agent's allowlist (for example `claude.ai`/`anthropic.com` for Claude, `openai.com`/`chatgpt.com` for Codex, `github.com` for Copilot). Lookalike hosts, custom ports, and `user@host` URLs are rejected. Device codes such as `ABCD-1234` are shown separately. A pasted authorization code is forwarded to the CLI's stdin.
+- OAuth and device-code methods run the agent's own login CLI on the host with no browser. Moltis reads its output, strips terminal escapes, and only shows sign-in links whose host is on that agent's allowlist (for example `claude.ai`/`anthropic.com` for Claude, `openai.com`/`chatgpt.com` for Codex, `github.com` for Copilot). Lookalike hosts, custom ports, and `user@host` URLs are rejected. Device codes such as `ABCD-1234` are shown separately. A pasted authorization code is forwarded to the CLI's stdin only after the CLI has prompted for one, and only as a single token of URL-safe characters (no spaces or control characters). Agents whose sign-in runs inside the interactive agent itself (Gemini) offer only an API key, so pasted text can never reach an agent that can run tools.
 - A sign-in is treated as done when the CLI exits successfully or when the agent's credential files appear. Unfinished sign-ins are stopped after 15 minutes.
 - API keys are saved to `<data_dir>/agent-env/<agent>.env` (directory `0700`, file `0600`) and are never logged. They are added to the agent's environment whenever a session for any of its kinds starts. A value set in `[external_agents.agents.<kind>.env]` overrides a saved key.
 - An agent counts as signed in when Moltis finds a saved key, a known environment variable (such as `ANTHROPIC_API_KEY` or `GH_TOKEN`), or the CLI's own credential files (such as `~/.claude/.credentials.json` or `~/.codex/auth.json`).

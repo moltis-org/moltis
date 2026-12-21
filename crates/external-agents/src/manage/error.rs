@@ -23,6 +23,8 @@ pub enum ManageError {
     InvalidCode,
     #[error("no sign-in is in progress for this agent")]
     NoActiveAuth,
+    #[error("the sign-in is not waiting for a code")]
+    CodeNotExpected,
     #[error("sign-in process does not accept text input")]
     NoStdin,
     #[error("could not send code to sign-in process: {0}")]

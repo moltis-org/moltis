@@ -207,7 +207,7 @@ impl AgentId {
                 "Sign in with GitHub using a device code, or save a GitHub token with Copilot access. On the host: `copilot login`."
             },
             Self::Gemini => {
-                "Sign in with Google, or save a Gemini API key. On the host: run `gemini` once."
+                "Save a Gemini API key, or sign in with Google on the host: run `gemini` once."
             },
             Self::Kimi => "Sign in with Kimi, or save a Kimi API key. On the host: `kimi login`.",
             Self::Opencode => "Save a provider API key, or run `opencode auth login` on the host.",
@@ -274,15 +274,11 @@ impl AgentId {
                 ),
                 api_key("GitHub"),
             ],
-            Self::Gemini => vec![
-                cli(
-                    OAUTH_METHOD,
-                    "Sign in with Google",
-                    "Opens Google sign-in, then paste the authorization code.",
-                    AuthMethodKind::OAuth,
-                ),
-                api_key("Gemini"),
-            ],
+            // Gemini has no headless login subcommand: its OAuth flow runs inside
+            // the interactive agent, so piping a "code" to it would hand a
+            // phone-supplied prompt to an agent that can run shell tools.
+            // Offer only the API key; Google sign-in stays a host login hint.
+            Self::Gemini => vec![api_key("Gemini")],
             Self::Kimi => vec![
                 cli(
                     DEVICE_AUTH_METHOD,
@@ -373,7 +369,6 @@ impl AgentId {
                 Some(spec("codex", &["login", "--device-auth"], false))
             },
             (Self::Copilot, DEVICE_AUTH_METHOD) => Some(spec("copilot", &["login"], false)),
-            (Self::Gemini, OAUTH_METHOD) => Some(spec("gemini", &[], true)),
             (Self::Kimi, DEVICE_AUTH_METHOD) => Some(spec("kimi", &["login"], false)),
             (Self::Opencode, OAUTH_METHOD) => Some(spec("opencode", &["auth", "login"], true)),
             _ => None,

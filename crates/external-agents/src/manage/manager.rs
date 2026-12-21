@@ -431,7 +431,7 @@ impl AgentManager {
         agent: AgentId,
         code: SecretString,
     ) -> ManageResult<ManagedAgent> {
-        let (session_id, is_api_key, input) = {
+        let (session_id, is_api_key, expects_code, input) = {
             let auths = lock(&self.inner.auths);
             let session = auths
                 .get(&agent)
@@ -440,6 +440,7 @@ impl AgentManager {
             (
                 session.id,
                 session.method_id == API_KEY_METHOD,
+                session.state.expects_code(),
                 session.process.as_ref().map(LoginProcess::input),
             )
         };
@@ -459,11 +460,13 @@ impl AgentManager {
                 };
             });
         } else {
-            let trimmed = code.expose_secret().trim();
-            if trimmed.is_empty()
-                || trimmed.len() > MAX_AUTH_CODE_BYTES
-                || trimmed.contains(['\n', '\r'])
-            {
+            // The code is written to a login CLI's stdin: only accept it once
+            // the CLI has prompted for one, and only as a single token of
+            // URL/code characters so it cannot carry commands or keystrokes.
+            if !expects_code {
+                return Err(ManageError::CodeNotExpected);
+            }
+            if !is_valid_auth_code(code.expose_secret().trim()) {
                 return Err(ManageError::InvalidCode);
             }
             let input = input.ok_or(ManageError::NoActiveAuth)?;
@@ -634,6 +637,17 @@ fn parse_version(output: &str) -> Option<String> {
         .map(ToOwned::to_owned)
         .unwrap_or(line);
     Some(truncate_bytes(token, MAX_VERSION_BYTES))
+}
+
+/// Whether `code` looks like a pasted OAuth authorization code or callback
+/// URL: non-empty, bounded, and limited to URL-safe characters (no
+/// whitespace or control characters).
+pub(crate) fn is_valid_auth_code(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= MAX_AUTH_CODE_BYTES
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._~#/:?=&%+-".contains(&byte))
 }
 
 #[cfg(test)]

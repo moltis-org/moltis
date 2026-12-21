@@ -124,6 +124,15 @@ impl AuthState {
     pub fn is_in_progress(&self) -> bool {
         matches!(self, Self::InProgress { .. })
     }
+
+    /// Whether the active sign-in has asked the user for a code or key.
+    #[must_use]
+    pub fn expects_code(&self) -> bool {
+        matches!(self, Self::InProgress {
+            expects_code: true,
+            ..
+        })
+    }
 }
 
 /// Status and controls for one login-identity agent on the gateway host.
