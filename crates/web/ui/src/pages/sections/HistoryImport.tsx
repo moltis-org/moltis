@@ -1,7 +1,6 @@
 import type { VNode } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { sendRpc } from "../../helpers";
-import { fetchSessions } from "../../sessions";
 import { connected } from "../../signals";
 import { targetChecked } from "../../typed-events";
 
@@ -18,7 +17,13 @@ interface Report {
 	memory_errors: number;
 }
 
-export function HistoryImport({ onBusy }: { onBusy?: (busy: boolean) => void }): VNode | null {
+interface HistoryImportProps {
+	onBusy?: (busy: boolean) => void;
+	// Only the main app has the chat DOM required by the sessions module.
+	onImported?: () => void;
+}
+
+export function HistoryImport({ onBusy, onImported }: HistoryImportProps): VNode | null {
 	const [sources, setSources] = useState<Archive[]>([]);
 	const [selected, setSelected] = useState<string[]>([]);
 	const [memory, setMemory] = useState(false);
@@ -50,7 +55,7 @@ export function HistoryImport({ onBusy }: { onBusy?: (busy: boolean) => void }):
 						: res.error?.message || "Could not import conversations";
 				setResults((lines) => [...lines, `${title} · ${summary}`]);
 			}
-			fetchSessions();
+			onImported?.();
 		} finally {
 			setRunning("");
 			onBusy?.(false);
