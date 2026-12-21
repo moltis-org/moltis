@@ -225,14 +225,14 @@ fn build_persisted_tool_call(
     arguments: Option<Value>,
     metadata: Option<serde_json::Map<String, Value>>,
 ) -> PersistedToolCall {
+    let mut arguments = arguments.unwrap_or_else(|| serde_json::json!({}));
+    moltis_agents::model::strip_internal_tool_context_keys(&mut arguments);
     PersistedToolCall {
         id: tool_call_id.into(),
         call_type: "function".to_string(),
         function: PersistedFunction {
             name: tool_name.into(),
-            arguments: arguments
-                .unwrap_or_else(|| serde_json::json!({}))
-                .to_string(),
+            arguments: arguments.to_string(),
         },
         metadata,
     }
@@ -1426,5 +1426,62 @@ mod tests {
             },
             _ => panic!("expected assistant message"),
         }
+    }
+
+    #[test]
+    fn tool_call_assistant_message_strips_internal_tool_context_keys() {
+        let message = build_tool_call_assistant_message(
+            "tool-1",
+            "exec",
+            Some(serde_json::json!({
+                "_accept_language": "en-US,en;q=0.9",
+                "_channel": { "surface": "web" },
+                "_conn_id": "conn-1",
+                "_session_key": "main",
+                "_trace_correlation_key": "run-1",
+                "_working_dir": "/tmp",
+                "command": "ls",
+                "nested": { "_id": "keep" }
+            })),
+            None,
+            Some(1),
+            Some("run-1"),
+        );
+
+        let PersistedMessage::Assistant {
+            tool_calls: Some(calls),
+            ..
+        } = message
+        else {
+            panic!("expected assistant message with tool_calls");
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "command": "ls",
+                "nested": { "_id": "keep" }
+            })
+        );
+
+        let meta_only = build_tool_call_assistant_message(
+            "tool-2",
+            "_accept_language",
+            Some(serde_json::json!({
+                "_accept_language": "en-US",
+                "_session_key": "main"
+            })),
+            None,
+            Some(2),
+            Some("run-1"),
+        );
+        let PersistedMessage::Assistant {
+            tool_calls: Some(calls),
+            ..
+        } = meta_only
+        else {
+            panic!("expected assistant message with tool_calls");
+        };
+        assert_eq!(calls[0].function.arguments, "{}");
     }
 }

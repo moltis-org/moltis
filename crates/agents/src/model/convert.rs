@@ -2,7 +2,7 @@ use crate::{multimodal::parse_data_uri, runner::sanitize_tool_result};
 
 use super::{
     chat::{ChatMessage, ContentPart, UserContent},
-    decode_tool_call_arguments_with_diagnostic,
+    decode_tool_call_arguments_with_diagnostic, strip_internal_tool_context_keys,
     types::{TOOL_CALL_METADATA_KEYS, ToolCall},
 };
 
@@ -220,9 +220,10 @@ fn values_to_chat_messages_inner(
                             .filter_map(|tc| {
                                 let id = tc["id"].as_str()?.to_string();
                                 let name = tc["function"]["name"].as_str()?.to_string();
-                                let decoded = decode_tool_call_arguments_with_diagnostic(
+                                let mut decoded = decode_tool_call_arguments_with_diagnostic(
                                     tc["function"].get("arguments"),
                                 );
+                                strip_internal_tool_context_keys(&mut decoded.arguments);
                                 let metadata = extract_tool_call_metadata(tc);
                                 Some(ToolCall {
                                     id,
