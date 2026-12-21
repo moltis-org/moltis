@@ -118,6 +118,7 @@ final class CloudInitTests: XCTestCase {
             "MOLTIS_DEPLOY_PLATFORM: \"digitalocean\"",
             "/var/run/docker.sock:/var/run/docker.sock",
             "moltis-data:/data",
+            "moltis-home:/root",
             "caddy:2-alpine",
             "BOOTSTRAP_SECRET"
         ]

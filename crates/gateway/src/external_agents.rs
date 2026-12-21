@@ -5,8 +5,13 @@ use std::{
 };
 
 mod helpers;
+mod manage_rpc;
 mod permissions;
 mod security;
+
+pub(crate) use manage_rpc::{
+    CHANGED_EVENT as EXTERNAL_AGENTS_CHANGED_EVENT, redact_sign_in_secrets,
+};
 
 use {
     async_trait::async_trait,
@@ -15,11 +20,13 @@ use {
     moltis_external_agents::{
         AcpPermissionHandler, AgentTransportKind, ContextSnapshot, ExternalAgentEvent,
         ExternalAgentRegistry, ExternalAgentSession, ExternalAgentSpec,
+        manage::{AgentHost, AgentManager},
         runtimes::{acp::AcpTransport, claude_code::ClaudeCodeTransport, codex::CodexTransport},
         types::ContextTurn,
     },
     moltis_service_traits::{ChatService, ExternalAgentService, ServiceResult, SessionService},
     moltis_sessions::{MessageContent, PersistedMessage},
+    secrecy::ExposeSecret,
     serde_json::Value,
     tokio::sync::Mutex,
     tracing::{info, warn},
@@ -42,6 +49,7 @@ use self::{
 
 pub struct GatewayExternalAgentService {
     registry: ExternalAgentRegistry,
+    manager: AgentManager,
     config: ExternalAgentsConfig,
     session_metadata: Arc<moltis_sessions::metadata::SqliteSessionMetadata>,
     live_sessions: Mutex<HashMap<LiveSessionKey, LiveSessionEntry>>,
@@ -67,6 +75,7 @@ impl GatewayExternalAgentService {
         config: ExternalAgentsConfig,
         session_metadata: Arc<moltis_sessions::metadata::SqliteSessionMetadata>,
         approval_manager: Arc<ApprovalManager>,
+        data_dir: PathBuf,
     ) -> Self {
         let mut registry = ExternalAgentRegistry::new();
         registry.register(Box::new(ClaudeCodeTransport::new()));
@@ -124,6 +133,7 @@ impl GatewayExternalAgentService {
         }
         Self {
             registry,
+            manager: AgentManager::new(AgentHost::detect(data_dir)),
             config,
             session_metadata,
             live_sessions: Mutex::new(HashMap::new()),
@@ -136,12 +146,27 @@ impl GatewayExternalAgentService {
         session_metadata: Arc<moltis_sessions::metadata::SqliteSessionMetadata>,
         registry: ExternalAgentRegistry,
     ) -> Self {
+        let host = AgentHost {
+            home: None,
+            data_dir: std::env::temp_dir().join("moltis-external-agents-test-unused"),
+            search_path: std::ffi::OsString::new(),
+            inherit_env: false,
+        };
         Self {
             registry,
+            manager: AgentManager::new(host),
             config,
             session_metadata,
             live_sessions: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Pushes `external_agents.changed` events once the gateway state exists.
+    pub fn spawn_change_broadcaster(
+        &self,
+        gateway: &Arc<tokio::sync::OnceCell<Arc<GatewayState>>>,
+    ) {
+        manage_rpc::spawn_change_broadcaster(self.manager.clone(), gateway);
     }
 
     async fn session_for_binding(
@@ -166,8 +191,14 @@ impl GatewayExternalAgentService {
         let selected = entry
             .as_ref()
             .and_then(|entry| selected_external_agent(entry.model.as_deref(), kind));
-        let spec = self.spec_for_kind(kind, selected)?;
-        let mut spec = spec;
+        let mut spec = self.spec_for_kind(kind, selected)?;
+        // Keys saved through `external_agents.auth.submit`; explicit config
+        // env wins over them.
+        for (name, value) in self.manager.saved_env_for_kind(kind).await.into_pairs() {
+            spec.env
+                .entry(name)
+                .or_insert_with(|| value.expose_secret().clone());
+        }
         spec.session_key = Some(session_key.to_string());
         spec.external_session_id = entry.and_then(|entry| entry.external_session_id);
         let session = Arc::new(Mutex::new(self.registry.start_session(&spec).await?));
@@ -459,6 +490,42 @@ impl ExternalAgentService for GatewayExternalAgentService {
             }),
             "externalSessionId": entry.and_then(|entry| entry.external_session_id),
         }))
+    }
+
+    async fn catalog(&self) -> ServiceResult {
+        if !self.config.enabled {
+            return Ok(serde_json::json!({ "agents": [] }));
+        }
+        manage_rpc::catalog(&self.manager).await
+    }
+
+    async fn install(&self, params: Value) -> ServiceResult {
+        self.ensure_enabled()?;
+        manage_rpc::install(&self.manager, params)
+    }
+
+    async fn auth_start(&self, params: Value) -> ServiceResult {
+        self.ensure_enabled()?;
+        manage_rpc::auth_start(&self.manager, params).await
+    }
+
+    async fn auth_submit(&self, params: Value) -> ServiceResult {
+        self.ensure_enabled()?;
+        manage_rpc::auth_submit(&self.manager, params).await
+    }
+
+    async fn auth_cancel(&self, params: Value) -> ServiceResult {
+        manage_rpc::auth_cancel(&self.manager, params)
+    }
+}
+
+impl GatewayExternalAgentService {
+    fn ensure_enabled(&self) -> Result<(), moltis_service_traits::ServiceError> {
+        if self.config.enabled {
+            Ok(())
+        } else {
+            Err("external agents are disabled".into())
+        }
     }
 }
 

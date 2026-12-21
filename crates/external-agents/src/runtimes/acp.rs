@@ -22,7 +22,7 @@ use {
 };
 
 use crate::{
-    runtimes::env::inject_managed_files_dir,
+    runtimes::env::{agent_command, inject_managed_files_dir},
     transport::{ExternalAgentSession, ExternalAgentTransport},
     types::{
         AcpPermissionHandler, AcpPermissionOption, AcpPermissionOptionKind, AcpPermissionRequest,
@@ -92,7 +92,7 @@ impl ExternalAgentTransport for AcpTransport {
 
     #[cfg_attr(feature = "tracing", tracing::instrument(skip(self)))]
     async fn is_available(&self) -> bool {
-        which::which(&self.binary).is_ok()
+        crate::manage::paths::resolve_program(&self.binary).is_some()
     }
 
     fn supported_kinds(&self) -> &[AgentTransportKind] {
@@ -576,7 +576,7 @@ async fn run_acp_controller(
     status: Arc<Mutex<ExternalAgentStatus>>,
 ) {
     let startup_result = async {
-        let mut command = Command::new(binary);
+        let mut command = agent_command(&binary);
         command.args(&spec.args);
         if let Some(working_dir) = &spec.working_dir {
             command.current_dir(working_dir);

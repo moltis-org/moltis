@@ -7,6 +7,7 @@ import UIKit
 actor MoltisWSClient {
     typealias EventHandler = @Sendable (String, ChatEventPayload) -> Void
     typealias StateHandler = @Sendable (ConnectionState) -> Void
+    typealias PayloadEventHandler = @Sendable (String, Data) -> Void
 
     private let logger = Logger(subsystem: "org.moltis.ios", category: "ws")
 
@@ -20,6 +21,7 @@ actor MoltisWSClient {
     private var pendingRequests: [String: CheckedContinuation<RPCResponse, Error>] = [:]
     private var pendingRequestMethods: [String: String] = [:]
     private var eventHandlers: [EventHandler] = []
+    private var payloadEventHandlers: [PayloadEventHandler] = []
     private var stateHandlers: [StateHandler] = []
     private var receiveTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
@@ -33,6 +35,11 @@ actor MoltisWSClient {
 
     func onEvent(_ handler: @escaping EventHandler) {
         eventHandlers.append(handler)
+    }
+
+    /// Receive the raw JSON payload of non-chat events so stores can decode concrete shapes.
+    func onPayloadEvent(_ handler: @escaping PayloadEventHandler) {
+        payloadEventHandlers.append(handler)
     }
 
     func onStateChange(_ handler: @escaping StateHandler) {
@@ -289,6 +296,9 @@ extension MoltisWSClient {
             payload = .empty
         }
         for handler in eventHandlers { handler(name, payload) }
+        guard name != "chat", !approval, !payloadEventHandlers.isEmpty, let value = frame.payload,
+              let data = try? JSONEncoder().encode(value) else { return }
+        for handler in payloadEventHandlers { handler(name, data) }
     }
 
     // MARK: - Reconnect

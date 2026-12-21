@@ -63,6 +63,7 @@ enum AccountRoute: Hashable {
     case appPreferences
     case modelPicker
     case modelProviders
+    case codingAgents
     case persona
     case memory
     case usage
@@ -155,7 +156,12 @@ struct AccountRouteDestination<PersonaContent: View>: View {
             ModelPickerView()
                 .environmentObject(connectionStore.modelStore)
         case .modelProviders:
-            ModelProvidersSettingsView()
+            ModelProvidersSettingsView(onNavigate: onNavigate)
+                .environmentObject(connectionStore.providerStore)
+                .environmentObject(connectionStore.codingAgentStore)
+        case .codingAgents:
+            CodingAgentsSettingsView()
+                .environmentObject(connectionStore.codingAgentStore)
         case .persona:
             personaDestination()
         case .memory:

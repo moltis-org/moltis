@@ -46,6 +46,8 @@ final class ConnectionStore: ObservableObject {
     lazy var sessionStore: SessionStore = SessionStore(connectionStore: self)
     lazy var modelStore: ModelStore = ModelStore(connectionStore: self)
     lazy var assistantStore = AssistantStore(connectionStore: self)
+    lazy var providerStore = ProviderStore(connectionStore: self)
+    lazy var codingAgentStore = CodingAgentStore(connectionStore: self)
 
     private(set) var server: ServerConnection?
     private var initialSelection: String?
@@ -68,6 +70,8 @@ final class ConnectionStore: ObservableObject {
         if self.server?.id != server.id {
             sessionStore.reset()
             assistantStore.reset()
+            providerStore.reset()
+            codingAgentStore.reset()
         }
         assistantStore.configure(serverId: server.id)
         self.server = server
@@ -98,6 +102,9 @@ final class ConnectionStore: ObservableObject {
         }
         await wsClient.onEvent { [weak self] event, payload in
             Task { @MainActor in self?.handleEvent(event: event, payload: payload) }
+        }
+        await wsClient.onPayloadEvent { [weak self] event, data in
+            Task { @MainActor in self?.handlePayloadEvent(event: event, data: data) }
         }
         guard !Task.isCancelled else { return }
         await openSocket(server, authManager: authManager)
@@ -161,6 +168,8 @@ final class ConnectionStore: ObservableObject {
         server = nil
         sessionStore.reset()
         assistantStore.reset()
+        providerStore.reset()
+        codingAgentStore.reset()
         chatStore.connectionLost()
         await wsClient.disconnect()
         if let proxy = relayProxy {
@@ -188,6 +197,8 @@ final class ConnectionStore: ObservableObject {
             server = nil
             sessionStore.reset()
             assistantStore.reset()
+            providerStore.reset()
+            codingAgentStore.reset()
             approvals.select(nil)
             chatStore.connectionLost()
             httpClient.invalidateAndCancel()
@@ -214,6 +225,7 @@ final class ConnectionStore: ObservableObject {
             await chatStore.switchSession(key: key)
             await sessionStore.loadSessions()
             await modelStore.loadModels()
+            Task { await modelStore.loadExternalAgents() }
             Task { await assistantStore.refreshAll() }
             // Location sharing reconnection is handled by MoltisApp via
             // .onChange(of: connectionStore.state).
@@ -286,8 +298,11 @@ extension ConnectionStore {
         )
         modelStore.seedDemo(
             models: DemoFixtures.models,
-            selectedModelId: DemoFixtures.defaultModelId
+            selectedModelId: DemoFixtures.defaultModelId,
+            externalAgents: DemoFixtures.externalAgents
         )
+        providerStore.seedDemo(providers: DemoFixtures.providers)
+        codingAgentStore.seedDemo(agents: DemoFixtures.managedAgents)
         assistantStore.seedDemo(now: now)
         chatStore.seedDemo(transcripts: DemoFixtures.makeTranscripts(now: now))
     }

@@ -12,6 +12,7 @@ async fn default_registry_includes_minimax_code_acp() {
         ExternalAgentsConfig::default(),
         metadata,
         Arc::new(ApprovalManager::default()),
+        std::env::temp_dir(),
     );
 
     assert!(

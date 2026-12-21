@@ -59,6 +59,12 @@ fn event_scope_guards() -> HashMap<&'static str, &'static [&'static str]> {
     m.insert("device.pair.resolved", [scopes::PAIRING].as_slice());
     m.insert("node.pair.requested", [scopes::PAIRING].as_slice());
     m.insert("node.pair.resolved", [scopes::PAIRING].as_slice());
+    // Carries live sign-in links and device codes: only clients that can
+    // complete the sign-in receive it.
+    m.insert(
+        crate::external_agents::EXTERNAL_AGENTS_CHANGED_EVENT,
+        [scopes::WRITE].as_slice(),
+    );
     m
 }
 
@@ -242,7 +248,16 @@ pub async fn broadcast_tick(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::tick_mem_payload;
+    use super::{event_scope_guards, tick_mem_payload};
+
+    #[test]
+    fn external_agents_changed_requires_write_scope() {
+        let guards = event_scope_guards();
+        assert_eq!(
+            guards.get("external_agents.changed").copied(),
+            Some([moltis_protocol::scopes::WRITE].as_slice())
+        );
+    }
 
     #[test]
     fn tick_mem_payload_omits_llama_cpp_when_zero() {

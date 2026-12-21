@@ -2,11 +2,11 @@ use std::{collections::HashMap, path::PathBuf, pin::Pin, process::Stdio, time::D
 
 use {
     futures::{Stream, stream},
-    tokio::{io::AsyncWriteExt, process::Command},
+    tokio::io::AsyncWriteExt,
 };
 
 use crate::{
-    runtimes::env::inject_managed_files_dir,
+    runtimes::env::{agent_command, inject_managed_files_dir},
     transport::ExternalAgentSession,
     types::{ContextSnapshot, ExternalAgentEvent, ExternalAgentStatus},
 };
@@ -54,7 +54,7 @@ impl ExternalAgentSession for OneShotProcessSession {
     ) -> anyhow::Result<Pin<Box<dyn Stream<Item = ExternalAgentEvent> + Send>>> {
         self.status = ExternalAgentStatus::Running;
         let input = build_process_input(prompt, context);
-        let mut command = Command::new(&self.binary);
+        let mut command = agent_command(&self.binary);
         command.args(&self.args);
         if let Some(working_dir) = &self.working_dir {
             command.current_dir(working_dir);
