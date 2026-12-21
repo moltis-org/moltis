@@ -169,6 +169,12 @@ jobs:
         with:
           toolchain: ${{ env.NIGHTLY_TOOLCHAIN }}
           components: clippy
+      # A cold all-features build (llama-cpp included) took 50-66 minutes.
+      # Only main saves, so PR branches cannot evict or poison it.
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
+        with:
+          shared-key: rust-clippy-v1
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -235,6 +241,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@f7ccc83f9ed1e5b9c81d8a67d7ad1a747e22a561 # master
         with:
           toolchain: ${{ env.NIGHTLY_TOOLCHAIN }}
+      # A cold all-features build (llama-cpp included) took 76-85 minutes.
+      # Only main saves, so PR branches cannot evict or poison it.
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
+        with:
+          shared-key: rust-test-v1
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -601,6 +613,11 @@ jobs:
         with:
           toolchain: ${{ env.NIGHTLY_TOOLCHAIN }}
           components: clippy
+      # Reuse the main Clippy cache; this daily job runs the same command.
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
+        with:
+          shared-key: rust-clippy-v1
+          save-if: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -643,7 +660,9 @@ jobs:
   beta-version:
     name: Prepare beta
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'moltis-org/moltis'
-    needs: [zizmor, fmt, biome, rust-clippy, rust-test, sandbox-runtime-e2e, coverage, e2e, macos-app, ios-app]
+    # Packaging only waits for the cheap gates so it builds alongside the long
+    # Rust jobs. publish-beta still waits for every check before releasing.
+    needs: [zizmor, fmt, biome]
     runs-on: ubuntu-latest
     permissions: {}
     outputs:
@@ -674,7 +693,16 @@ jobs:
 
   publish-beta:
     name: Publish signed beta
-    needs: [beta-version, beta-packages]
+    needs:
+      - beta-version
+      - beta-packages
+      - rust-clippy
+      - rust-test
+      - sandbox-runtime-e2e
+      - coverage
+      - e2e
+      - macos-app
+      - ios-app
     runs-on: ubuntu-latest
     concurrency: website-release-manifest
     permissions:
