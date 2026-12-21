@@ -40,7 +40,10 @@ pub fn detect_at(home_dir: &Path) -> Option<CodexDetection> {
     let config_path = check_file(&home_dir.join("config.toml"));
     let instructions_path = check_file(&home_dir.join("instructions.md"));
 
-    let has_data = config_path.is_some() || instructions_path.is_some();
+    let has_data = config_path.is_some()
+        || instructions_path.is_some()
+        || home_dir.join("sessions").is_dir()
+        || home_dir.join("archived_sessions").is_dir();
 
     if !has_data {
         info!(path = %home_dir.display(), "codex detect: no Codex data found");
@@ -125,5 +128,11 @@ mod tests {
         let detection = detect_at(&codex).unwrap();
         assert!(detection.config_path.is_some());
         assert!(detection.instructions_path.is_some());
+    }
+    #[test]
+    fn detect_history_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("sessions")).unwrap();
+        assert!(detect_at(tmp.path()).is_some());
     }
 }

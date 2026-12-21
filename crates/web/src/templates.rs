@@ -92,6 +92,7 @@ pub(crate) struct GonData {
     /// Whether a Codex CLI installation was detected (for import UI).
     codex_detected: bool,
     /// Whether a Hermes installation was detected (for import UI).
+    exports_detected: bool,
     hermes_detected: bool,
     /// Small recent session snapshot for instant sidebar paint.
     sessions_recent: Vec<serde_json::Value>,
@@ -590,6 +591,9 @@ pub(crate) async fn build_gon_data(gw: &GatewayState) -> GonData {
         openclaw_detected: moltis_gateway::server::openclaw_detected_for_ui(),
         claude_detected: moltis_gateway::server::claude_detected_for_ui(),
         codex_detected: moltis_gateway::server::codex_detected_for_ui(),
+        exports_detected: moltis_config::data_dir()
+            .join("conversation-imports")
+            .is_dir(),
         hermes_detected: moltis_gateway::server::hermes_detected_for_ui(),
         sessions_recent,
         agents,

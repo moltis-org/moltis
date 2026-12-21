@@ -4,6 +4,52 @@ Moltis can automatically detect and import data from an existing [OpenClaw](http
 
 > **Your OpenClaw installation is never modified.** The import is strictly read-only — Moltis copies data into its own directory and does not write to, move, or delete anything under `~/.openclaw/`. You can safely keep using OpenClaw alongside Moltis, and re-import at any time to pick up new data.
 
+## Conversation history
+
+Use **Import** during web or local desktop setup, **Settings → Imports** on the web,
+or **Home → Sort and filter conversations → Import conversations** on iOS.
+An empty iOS Home also offers import directly. An administrator can copy text
+chats found on the connected Moltis server. A remote server cannot read your
+phone or laptop. Only import archives you trust and have permission to share
+with users of that server.
+
+Select a source, then import. Web can import several sources together.
+These are the default locations on the server.
+
+| Source | History |
+| --- | --- |
+| Codex | `~/.codex/sessions` and `archived_sessions` rollouts, also respects `CODEX_HOME` |
+| Claude Code | `~/.claude/projects/<project>/*.jsonl` |
+| Hermes | `~/.hermes/state.db` messages, also respects `HERMES_HOME` |
+| OpenClaw | Agent session JSONL files, including the nested agent layout |
+| Other AI exports | One `.jsonl` file per conversation in `conversation-imports/` under the Moltis data directory |
+
+For other tools, convert the export to one JSON object per line. Give each
+conversation a unique, stable filename. For example, a file named
+`research-1.jsonl` could contain these two lines.
+
+```jsonl
+{"role":"user","content":"I prefer metric units","timestamp":"2026-01-01T12:00:00Z"}
+{"role":"assistant","content":"Understood","timestamp":"2026-01-01T12:00:01Z"}
+```
+
+The scan counts candidate archives. Import copies user and assistant text,
+excluding tools, system instructions, reasoning blocks and attachments. Files
+without usable user text are skipped. Lines larger than 16 MiB are skipped,
+and sessions over 64 MiB of text or 100,000 turns fail. Chats appear as read,
+with a source label and original times when available. Repeat imports pick up
+new conversations and leave existing copies alone, including local replies.
+This is a snapshot. The older OpenClaw migration below has separate settings,
+incremental updates and transcript indexing.
+
+**Build memory** is a separate choice and can be enabled on a later import.
+Moltis saves up to 12 short user quotes per conversation, prioritizing stated
+preferences and recent messages. These are searchable notes, not verified
+profile facts. Some likely secrets are filtered out, but excerpts can still
+contain private data. Configured embedding services may receive this text.
+Indexing runs in the background when memory is enabled. Remove the separate
+`memory/import-*.md` notes to forget them. Deleting a chat alone leaves its note.
+
 ## How Detection Works
 
 Moltis checks for an OpenClaw installation in two locations:

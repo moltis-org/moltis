@@ -397,3 +397,46 @@ fn native_onboarding_signed_in_classic_offers_separate_setup() -> Result<(), Box
     );
     Ok(())
 }
+
+#[test]
+fn native_onboarding_history_requires_separate_consent() -> Result<(), Box<dyn Error>> {
+    let mut ws = desktop()?;
+    discover(
+        &mut ws,
+        Data::map([("codex_detected", true.into())]),
+        Data::map([("setup_required", false.into())]),
+    )?;
+    let reads = ws.take_outbox();
+    let scan = reads
+        .iter()
+        .find(|(_, _, m)| m.get("rpc").and_then(Data::as_str) == Some("history.scan"))
+        .and_then(|(_, _, m)| m.get("id"))
+        .ok_or("missing history scan")?;
+    respond(
+        &mut ws,
+        scan.clone(),
+        Data::map([(
+            "sources",
+            Data::List(vec![Data::map([
+                ("source", "codex".into()),
+                ("count", Data::Integer(3)),
+            ])]),
+        )]),
+    );
+    assert!(screen(&ws)?.contains("Import conversations"));
+    send(&mut ws, "history");
+    let writes = ws.take_outbox();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(
+        writes[0].2.get("rpc").and_then(Data::as_str),
+        Some("history.import")
+    );
+    assert_eq!(
+        writes[0].2.get("params"),
+        Some(&Data::map([
+            ("source", "codex".into()),
+            ("memory", false.into())
+        ]))
+    );
+    Ok(())
+}

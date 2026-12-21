@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::Result;
 
+mod import;
+
 pub use moltis_protocol::ExternalAgentKind;
 
 /// A single session entry in the metadata index.

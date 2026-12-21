@@ -12,7 +12,7 @@ local pages = {
 	summary = { "Summary" },
 }
 local sources = {
-	{ "openclaw", "OpenClaw" }, { "claude", "Claude Code" }, { "codex", "Codex CLI" }, { "hermes", "Hermes" },
+	{ "openclaw", "OpenClaw" }, { "claude", "Claude Code" }, { "codex", "Codex CLI" }, { "hermes", "Hermes" }, { "exports", "Other AI" },
 }
 local imports = {
 	{ "identity", "Identity", "identity_available" }, { "providers", "Provider keys", "providers_available" },
@@ -41,7 +41,7 @@ local function initial(): any
 	return {
 		steps = { "llm", "skills", "remote", "channel", "identity", "summary" },
 		step = "llm", reached = 1, serial = 0, pending = {}, failed = {}, results = {},
-		selected = {}, imported = {}, draft = {}, saving = false, secret = "",
+		selected = {}, imported = {}, histories = {}, draft = {}, saving = false, secret = "",
 	}
 end
 
@@ -88,10 +88,15 @@ local function build_steps(s: any): { any }
 		local id = source[1]
 		if flags[id .. "_detected"] then
 			s.source = s.source or id
-			table.insert(actions, request(s, id, if id == "openclaw" then "openclaw.scan" else id .. ".detect"))
+			if id ~= "exports" then
+				table.insert(actions, request(s, id, if id == "openclaw" then "openclaw.scan" else id .. ".detect"))
+			end
 		end
 	end
-	if s.source then table.insert(steps, "import") end
+	if s.source then
+		table.insert(steps, "import")
+		table.insert(actions, request(s, "history", "history.scan"))
+	end
 	table.insert(steps, "llm")
 	if flags.voice_enabled then
 		table.insert(steps, "voice")
@@ -156,6 +161,12 @@ local function complete_write(s: any, data: any): { any }
 		return load_networks(s)
 	end
 	if s.step == "import" then
+		if data.imported ~= nil then
+			s.histories[s.source] = tostring(data.imported) .. " chats imported · " .. tostring(data.skipped)
+				.. " skipped · " .. tostring(data.failed) .. " failed · " .. tostring(data.memories) .. " memory notes"
+			if data.memory_errors > 0 then s.error = "Some memory notes could not be saved." end
+			return { target(s, { refresh_sessions = true }) }
+		end
 		local total = data.total_imported or 0
 		for _, result in data.categories or {} do
 			if not data.total_imported then total += (result.items_imported or 0) + (result.items_updated or 0) end
@@ -198,7 +209,7 @@ local function reply(s: any, msg: any): { any }
 		d.emoji = d.emoji or data.emoji or "🦀"
 		d.theme = d.theme or data.theme or "Warm and concise"
 	elseif key == "flags" then
-		s.results.flags = { voice_enabled = data.voice_enabled, codex_detected = data.codex_detected,
+		s.results.flags = { voice_enabled = data.voice_enabled, exports_detected = data.exports_detected, codex_detected = data.codex_detected,
 			claude_detected = data.claude_detected, hermes_detected = data.hermes_detected, openclaw_detected = data.openclaw_detected }
 	else
 		s.results[key] = data
@@ -312,7 +323,11 @@ local function update(s: any, msg: any)
 	elseif s.step == "import" then
 		s.error = nil
 		if event.source then
-			s.source, s.selected = event.source, {}
+			s.source, s.selected, s.learn = event.source, {}, false
+		elseif action == "learn" then
+			s.learn = not s.learn
+		elseif action == "history" then
+			return s, { request(s, "write", "history.import", { source = s.source, memory = s.learn == true }) }
 		elseif event.field then
 			s.selected[event.field] = if s.selected[event.field] then nil else true
 		elseif action == "import" and next(s.selected) and not s.imported[s.source] then
@@ -603,6 +618,10 @@ end
 local function import_page(s: any, width: number): any
 	local tabs, items = {}, {}
 	local data = s.results[s.source] or {}
+	local archive = nil
+	for _, item in (s.results.history or {}).sources or {} do
+		if item.source == s.source then archive = item end
+	end
 	for _, source in sources do
 		if s.results.flags[source[1] .. "_detected"] then
 			table.insert(tabs, button(source[2], { source = source[1] }, s.source == source[1]))
@@ -615,9 +634,18 @@ local function import_page(s: any, width: number): any
 	end
 	return ui.column { style = { gap = 14 },
 		ui.row { wrap = true, justify = "center", gap = "small", table.unpack(tabs) },
+		archive and ui.column { style = { gap = 10 },
+			group("Conversation history", nil),
+			if archive.count then ui.column { style = { gap = 8 },
+				text(tostring(archive.count) .. " chats found on this computer. Existing chats stay unchanged.", 14, dim, nil, true),
+				card(tile("book-open", 4), "Build memory from my messages", nil, "learn", s.learn == true),
+				s.learn and text("Short personal excerpts may be sent to your embedding provider.", 13, dim, nil, true),
+				ui.row { ui.spacer(), button("Import conversations", not busy(s) and "history", true) },
+				s.histories[s.source] and text(s.histories[s.source], 14, ink, nil, true),
+			} else text("Could not read conversation history.", 14, "setup-error") },
 		if s.imported[s.source] then text(tostring(s.imported[s.source]) .. " imported", 15, colors[5][1])
 		elseif s.pending[s.source] then text("Looking for settings…", 14, dim)
-		elseif #items == 0 then text(s.failed[s.source] or "Nothing available to import.", 14, dim, nil, true)
+		elseif #items == 0 then text(s.failed[s.source] or (if archive then "No other settings found." else "Nothing available to import."), 14, dim, nil, true)
 		else ui.column { style = { gap = 12 }, grid(items, width),
 			ui.row { ui.spacer(), button("Import selected", next(s.selected) and "import", true) } },
 	}
@@ -643,7 +671,7 @@ local function summary(s: any, m: any, width: number): any
 	end
 	local imported = {}
 	for _, source in sources do
-		if s.imported[source[1]] then table.insert(imported, source[2]) end
+		if s.imported[source[1]] or s.histories[source[1]] then table.insert(imported, source[2]) end
 	end
 	local modes = {}
 	for _, kind in { "stt", "tts" } do

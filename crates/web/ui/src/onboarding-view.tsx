@@ -601,6 +601,7 @@ function OnboardingPage(): VNode {
 		getGon("openclaw_detected") === true ||
 		getGon("claude_detected") === true ||
 		getGon("codex_detected") === true ||
+		getGon("exports_detected") === true ||
 		getGon("hermes_detected") === true;
 	const allLabels = [t("onboarding:steps.security")];
 	if (anyImportDetected) allLabels.push(t("onboarding:steps.import"));

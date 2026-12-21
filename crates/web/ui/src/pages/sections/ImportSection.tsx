@@ -5,6 +5,7 @@ import { useEffect, useState } from "preact/hooks";
 import { TabBar } from "../../components/forms";
 import * as gon from "../../gon";
 import { sendRpc } from "../../helpers";
+import { HistoryImport } from "../../pages/sections/HistoryImport";
 import type { RpcResponse } from "./_shared";
 import { ClaudeImportSection } from "./ClaudeImportSection";
 import { CodexImportSection } from "./CodexImportSection";
@@ -130,12 +131,18 @@ export function ImportSection(): VNode {
 
 	// Only Moltis tab — render directly without tab bar
 	if (tabs.length === 1) {
-		return <div className="flex-1 flex flex-col min-w-0 p-4 gap-4 overflow-y-auto">{renderTab(tabs[0].id)}</div>;
+		return (
+			<div className="flex-1 flex flex-col min-w-0 p-4 gap-4 overflow-y-auto">
+				<HistoryImport />
+				{renderTab(tabs[0].id)}
+			</div>
+		);
 	}
 
 	return (
 		<div className="flex-1 flex flex-col min-w-0 overflow-y-auto">
-			<div className="px-4 pt-4">
+			<div className="px-4 pt-4 flex flex-col gap-4">
+				<HistoryImport />
 				<TabBar tabs={tabs} active={activeTab} onChange={setActiveTab} />
 			</div>
 			<div className="p-4 flex flex-col gap-4">{renderTab(activeTab)}</div>
