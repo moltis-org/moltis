@@ -324,4 +324,29 @@ extension ProvidersAndAgentsTests {
         XCTAssertFalse(saved)
         XCTAssertEqual(store.errorMessage, "Venice needs a model ID.")
     }
+
+    @MainActor
+    func testStartResponseConfirmsAnInstantSignInButStaleEventsDoNot() throws {
+        let connection = ConnectionStore()
+        connection.startDemo()
+        let store = connection.codingAgentStore
+        guard let codex = store.agents.first(where: { $0.id == "codex" }) else {
+            return XCTFail("missing demo codex")
+        }
+        let succeeded = try JSONDecoder().decode(ManagedAgent.self, from: Data(#"""
+        {"id": "codex", "name": "Codex", "installed": true, "installable": true,
+         "authenticated": true, "install": {"state": "succeeded"}, "auth": {"phase": "succeeded"}}
+        """#.utf8))
+
+        // A `succeeded` left over from an earlier attempt arrives first.
+        store.openAuth(for: codex)
+        store.beginAuthAttempt()
+        store.apply(succeeded)
+        XCTAssertNil(store.authCompletedName)
+
+        // The login finished before `auth.start` answered: its response
+        // carries only `succeeded`, which completes this attempt.
+        store.applyAuthStartResponse(succeeded)
+        XCTAssertEqual(store.authCompletedName, "Codex")
+    }
 }

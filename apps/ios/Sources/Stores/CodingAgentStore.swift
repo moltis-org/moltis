@@ -170,17 +170,31 @@ final class CodingAgentStore: ObservableObject {
         authCompletedName = nil
     }
 
-    func startAuth(agentID: String, methodID: String) async {
+    /// Marks a new sign-in attempt as pending until the gateway answers it.
+    func beginAuthAttempt() {
         problem = nil
         authInFlight = true
         authAttemptStarted = false
+    }
+
+    /// Applies the `auth.start` response, which belongs to the current attempt
+    /// even when the login already finished and it carries `succeeded`.
+    func applyAuthStartResponse(_ agent: ManagedAgent) {
+        if agent.id == authAgentID { authAttemptStarted = true }
+        apply(agent)
+    }
+
+    func startAuth(agentID: String, methodID: String) async {
+        beginAuthAttempt()
         if isDemoMode {
             demoStartAuth(agentID: agentID, methodID: methodID)
             return
         }
+        // The start response belongs to this attempt even when the login
+        // already finished (it may carry `succeeded` with no progress step).
         await mutate(agentID: agentID, method: "external_agents.auth.start", params: [
             "id": AnyCodable(agentID), "methodId": AnyCodable(methodID)
-        ])
+        ], startsAttempt: true)
     }
 
     /// Submit a pasted authorization code or API key. The caller clears its field.
@@ -217,11 +231,13 @@ final class CodingAgentStore: ObservableObject {
 
     // MARK: - Private
 
-    private func mutate(agentID: String, method: String, params: [String: AnyCodable]) async {
+    private func mutate(
+        agentID: String, method: String, params: [String: AnyCodable], startsAttempt: Bool = false
+    ) async {
         guard let client = connectionStore?.wsClient else { return }
         do {
             let agent = try await client.request(method, params: params, as: ManagedAgent.self)
-            apply(agent)
+            if startsAttempt { applyAuthStartResponse(agent) } else { apply(agent) }
         } catch {
             problem = error.rpcMessage
         }
@@ -240,7 +256,9 @@ final class CodingAgentStore: ObservableObject {
         // Judge the current attempt by its own outcome. `authenticated` alone
         // can still be true from earlier credentials while a new sign-in or key
         // replacement fails, and a stale `succeeded` from an earlier attempt
-        // may arrive before this attempt has started.
+        // may arrive before this attempt has started. The attempt counts as
+        // started once the gateway reports it in progress or answers
+        // `auth.start` (which may already say `succeeded`).
         switch agent.auth {
         case .inProgress:
             authAttemptStarted = true
