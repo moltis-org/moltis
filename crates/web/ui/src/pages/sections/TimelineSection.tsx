@@ -93,8 +93,11 @@ export function TimelineSection(): VNode {
 				<details className="timeline-advanced mt-4" open>
 					<summary className="cursor-pointer select-none text-xs font-medium text-[var(--text)]">Advanced</summary>
 					<div className="mt-3 overflow-hidden rounded-md border border-[var(--border)]">
-						<div className="grid grid-cols-[64px_minmax(0,1fr)_64px_64px] items-center gap-2 bg-[var(--surface2)] px-3 py-2 text-[11px] uppercase tracking-wide text-[var(--muted)]">
-							<span>Visible</span>
+						<div className="grid grid-cols-[28px_minmax(0,1fr)_48px_48px] items-center gap-1 bg-[var(--surface2)] px-2 py-2 text-[10px] uppercase tracking-normal text-[var(--muted)] sm:grid-cols-[64px_minmax(0,1fr)_64px_64px] sm:gap-2 sm:px-3 sm:text-[11px] sm:tracking-wide">
+							<span>
+								<span className="sm:hidden">Vis.</span>
+								<span className="hidden sm:inline">Visible</span>
+							</span>
 							<span>Category</span>
 							<span className="text-center">Group</span>
 							<span className="text-center">Collapse</span>
@@ -106,7 +109,7 @@ export function TimelineSection(): VNode {
 							return (
 								<div
 									key={id}
-									className="timeline-category-row grid grid-cols-[64px_minmax(0,1fr)_64px_64px] items-center gap-2 border-t border-[var(--border)] px-3 py-2"
+									className="timeline-category-row grid grid-cols-[28px_minmax(0,1fr)_48px_48px] items-center gap-1 border-t border-[var(--border)] px-2 py-2 sm:grid-cols-[64px_minmax(0,1fr)_64px_64px] sm:gap-2 sm:px-3"
 									data-category={id}
 								>
 									<div className="flex items-center justify-center">

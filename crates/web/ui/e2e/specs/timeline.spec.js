@@ -142,6 +142,34 @@ test.describe("Session timeline settings", () => {
 		expect(pageErrors).toEqual([]);
 	});
 
+	test("settings controls stay readable at a 320px viewport", async ({ page }) => {
+		const pageErrors = watchPageErrors(page);
+		await page.setViewportSize({ width: 320, height: 720 });
+		await navigateAndWait(page, "/settings/timeline");
+
+		await expect(page.getByRole("heading", { name: "Timeline", exact: true })).toBeVisible();
+		await expect(page.locator(".timeline-category-row")).toHaveCount(7);
+		for (const id of ["shell", "edits", "thinking", "subagents", "notices", "other-tools", "commentary"]) {
+			const row = page.locator(`.timeline-category-row[data-category="${id}"]`);
+			await expect(row).toBeVisible();
+			const label = row.locator(".truncate");
+			await expect(label).toBeVisible();
+			const metrics = await label.evaluate((el) => ({
+				clientWidth: el.clientWidth,
+				scrollWidth: el.scrollWidth,
+			}));
+			expect(metrics.clientWidth).toBeGreaterThan(20);
+			expect(metrics.scrollWidth).toBeLessThanOrEqual(metrics.clientWidth + 1);
+			await expect(row.locator(".timeline-visibility-btn")).toBeVisible();
+			await expect(row.locator(".timeline-group-toggle")).toBeVisible();
+			await expect(row.locator(".timeline-collapse-toggle")).toBeVisible();
+		}
+		const horizontalOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+		expect(horizontalOverflow).toBeLessThanOrEqual(1);
+
+		expect(pageErrors).toEqual([]);
+	});
+
 	test("chat transcript groups, collapses, and hides categories", async ({ page }) => {
 		const pageErrors = watchPageErrors(page);
 		await openChatWithTimelineSettings(page, TIMELINE_TEST_SETTINGS);
