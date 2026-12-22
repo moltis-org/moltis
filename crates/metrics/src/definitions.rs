@@ -76,6 +76,10 @@ pub mod client {
 
 /// Session metrics
 pub mod session {
+    /// History import outcomes by status, including failures and memory notes.
+    pub const IMPORT_TOTAL: &str = "moltis_session_import_total";
+    /// Elapsed time per history import request.
+    pub const IMPORT_DURATION_SECONDS: &str = "moltis_session_import_duration_seconds";
     /// Total number of sessions created
     pub const CREATED_TOTAL: &str = "moltis_sessions_created_total";
     /// Number of currently active sessions

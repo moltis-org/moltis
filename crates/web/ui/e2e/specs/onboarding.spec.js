@@ -380,6 +380,8 @@ test.describe("Onboarding wizard", () => {
 		await page.goto("/");
 
 		await expect(page).toHaveURL(/\/onboarding/, { timeout: 15_000 });
+		// A chat-only dependency can throw after the redirect, leaving just the fallback alert.
+		await expect(page.locator(".onboarding-card").getByRole("heading").first()).toBeVisible();
 		expect(pageErrors).toEqual([]);
 	});
 

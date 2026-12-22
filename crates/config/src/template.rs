@@ -774,6 +774,8 @@ loopback_http = true                # Plain HTTP on loopback binds: http://local
 # MEMORY / EMBEDDINGS
 # ══════════════════════════════════════════════════════════════════════════════
 
+# Conversation import can save short user excerpts in memory/import-*.md.
+# Choose this separately during setup or in Settings > Imports.
 # [memory]
 # style = "hybrid"                  # "hybrid" | "prompt-only" | "search-only" | "off"
 # agent_write_mode = "hybrid"       # "hybrid" | "prompt-only" | "search-only" | "off"
