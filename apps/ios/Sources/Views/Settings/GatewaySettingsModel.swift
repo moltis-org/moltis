@@ -202,6 +202,7 @@ struct GatewaySettingsSummary {
     let serverHost: String?
     let serverVersion: String?
     let selectedModelId: String?
+    let boundAgentName: String?
     let modelCount: Int
     let identity: AgentIdentitySummary
     let usage: UsageSummary?
@@ -225,6 +226,7 @@ struct GatewaySettingsSummary {
         self.serverHost = connectionStore.serverHost
         self.serverVersion = connectionStore.serverVersion
         self.selectedModelId = modelStore.selectedModelId
+        self.boundAgentName = modelStore.boundAgent?.name
         self.modelCount = modelStore.models.count
         self.identity = assistantStore.identity
         self.usage = assistantStore.usage
@@ -241,6 +243,7 @@ struct GatewaySettingsSummary {
     }
 
     var shortModelName: String {
+        if let boundAgentName { return boundAgentName }
         guard let selectedModelId, !selectedModelId.isEmpty else {
             return modelCount > 0 ? "Default" : "Not set"
         }

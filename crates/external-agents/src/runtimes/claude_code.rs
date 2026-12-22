@@ -4,11 +4,14 @@ use {
     async_trait::async_trait,
     futures::{Stream, stream},
     serde_json::Value,
-    tokio::{io::AsyncWriteExt, process::Command},
+    tokio::io::AsyncWriteExt,
 };
 
 use crate::{
-    runtimes::{env::inject_managed_files_dir, process::build_process_input},
+    runtimes::{
+        env::{agent_command, inject_managed_files_dir},
+        process::build_process_input,
+    },
     transport::{ExternalAgentSession, ExternalAgentTransport},
     types::{
         AgentTransportKind, ContextSnapshot, ExternalAgentEvent, ExternalAgentSpec,
@@ -42,7 +45,7 @@ impl ExternalAgentTransport for ClaudeCodeTransport {
 
     #[cfg_attr(feature = "tracing", tracing::instrument(skip(self)))]
     async fn is_available(&self) -> bool {
-        which::which(BINARY_NAME).is_ok()
+        crate::manage::paths::resolve_program(BINARY_NAME).is_some()
     }
 
     fn supported_kinds(&self) -> &[AgentTransportKind] {
@@ -153,7 +156,7 @@ impl ExternalAgentSession for ClaudeCodeSession {
     ) -> anyhow::Result<Pin<Box<dyn Stream<Item = ExternalAgentEvent> + Send>>> {
         self.status = ExternalAgentStatus::Running;
         let input = build_process_input(prompt, context);
-        let mut command = Command::new(&self.binary);
+        let mut command = agent_command(&self.binary, &self.env);
         command.args(self.args_for_turn());
         if let Some(working_dir) = &self.working_dir {
             command.current_dir(working_dir);

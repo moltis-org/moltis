@@ -112,6 +112,12 @@ fn external_agent_kind_parses_named_acp_variants() {
             ExternalAgentKind::AcpFastAgent,
             "ACP: fast-agent",
         ),
+        (
+            "acp-antigravity",
+            ExternalAgentKind::AcpAntigravity,
+            "ACP: Antigravity",
+        ),
+        ("acp-muse", ExternalAgentKind::AcpMuse, "ACP: Muse Code"),
     ] {
         assert_eq!(raw.parse::<ExternalAgentKind>(), Ok(kind));
         assert_eq!(kind.as_str(), raw);

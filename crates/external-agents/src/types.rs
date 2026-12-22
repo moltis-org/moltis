@@ -182,4 +182,7 @@ pub struct ExternalAgentInfo {
     #[serde(rename = "isAcp")]
     pub is_acp: bool,
     pub version: Option<String>,
+    /// Subscription the agent's login identity can sign in with, if any.
+    #[serde(default)]
+    pub membership: Option<String>,
 }

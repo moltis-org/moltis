@@ -8,6 +8,7 @@
 
 pub mod bridge;
 pub mod error;
+pub mod manage;
 pub mod registry;
 pub mod runtimes;
 pub mod transport;

@@ -466,6 +466,19 @@ pub mod external_agents {
     /// Session shutdown failures
     pub const SESSION_SHUTDOWN_ERRORS_TOTAL: &str =
         "moltis_external_agents_session_shutdown_errors_total";
+    /// Agent install jobs started, by agent id
+    pub const AGENT_INSTALLS_TOTAL: &str = "moltis_external_agents_agent_installs_total";
+    /// Agent install jobs that failed or timed out, by agent id
+    pub const AGENT_INSTALL_ERRORS_TOTAL: &str =
+        "moltis_external_agents_agent_install_errors_total";
+    /// Agent install duration in seconds
+    pub const AGENT_INSTALL_DURATION_SECONDS: &str =
+        "moltis_external_agents_agent_install_duration_seconds";
+    /// Headless agent sign-ins started, by agent id and method
+    pub const AGENT_AUTH_STARTS_TOTAL: &str = "moltis_external_agents_agent_auth_starts_total";
+    /// Headless agent sign-ins finished, by agent id and success
+    pub const AGENT_AUTH_COMPLETIONS_TOTAL: &str =
+        "moltis_external_agents_agent_auth_completions_total";
 }
 
 /// Routing metrics

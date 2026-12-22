@@ -1270,6 +1270,9 @@ impl AsyncNative for MoltisProvider {
             self.ctx(host).refresh_models(generation);
             return;
         }
+        if super::external_agents::route(host, from, obj) {
+            return;
+        }
         if obj.contains_key("answer") && obj.contains_key("permission") {
             self.handle_approval(host, &msg).await;
             return;

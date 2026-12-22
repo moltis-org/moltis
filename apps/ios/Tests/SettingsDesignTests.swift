@@ -69,6 +69,13 @@ final class SettingsDesignTests: XCTestCase {
         XCTAssertEqual(cronGroups.map(\.section), [.gateway(.automation)])
         XCTAssertEqual(cronGroups.first?.items.first?.id, "scheduled-jobs")
 
+        let membershipGroups = SettingsSearchIndex.search("chatgpt")
+        XCTAssertEqual(membershipGroups.first?.items.first?.route, .modelProviders)
+
+        let agentGroups = SettingsSearchIndex.search("acp")
+        XCTAssertEqual(agentGroups.map(\.section), [.gateway(.assistant)])
+        XCTAssertEqual(agentGroups.first?.items.first?.route, .codingAgents)
+
         let modelGroups = SettingsSearchIndex.search("default model")
         XCTAssertEqual(modelGroups.first?.items.first?.id, "chat-model")
         XCTAssertEqual(modelGroups.first?.items.first?.title, "Chat Model")

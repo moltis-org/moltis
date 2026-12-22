@@ -909,6 +909,16 @@ loopback_http = true                # Plain HTTP on loopback binds: http://local
 # binary = "fast-agent-acp"
 # args = []
 
+# Antigravity CLI (Google AI Pro/Ultra). A standalone `agy` in ~/.local/bin is
+# preferred over an IDE launcher of the same name elsewhere on PATH.
+# [external_agents.agents.acp-antigravity]
+# binary = "agy"
+# args = ["acp"]
+
+# [external_agents.agents.acp-muse]
+# binary = "muse"
+# args = ["acp"]
+
 # Cursor also supports ACP with `agent acp`, but `agent` is too generic to
 # auto-detect safely. Configure it manually via the generic ACP entry if needed.
 # [external_agents.agents.acp]
