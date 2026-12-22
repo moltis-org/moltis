@@ -1988,6 +1988,18 @@
     -webkit-mask-image: url("./icons/masks/mask-brain.svg");
     mask-image: url("./icons/masks/mask-brain.svg");
   }
+  .icon-timeline {
+    -webkit-mask-image: url("./icons/masks/timeline.svg");
+    mask-image: url("./icons/masks/timeline.svg");
+  }
+  .icon-eye {
+    -webkit-mask-image: url("./icons/masks/eye.svg");
+    mask-image: url("./icons/masks/eye.svg");
+  }
+  .icon-eye-off {
+    -webkit-mask-image: url("./icons/masks/eye-off.svg");
+    mask-image: url("./icons/masks/eye-off.svg");
+  }
   .icon-users {
     -webkit-mask-image: url("./icons/masks/mask-7ed2efa252c839cf.svg");
     mask-image: url("./icons/masks/mask-7ed2efa252c839cf.svg");
@@ -2405,6 +2417,82 @@
   .cmd-palette-header-kbd {
     display: none;
   }
+}
+
+/* ── Session timeline preferences ─────────────────────────────────── */
+
+.timeline-category-hidden {
+  display: none !important;
+}
+.timeline-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-self: stretch;
+  min-width: 0;
+}
+.timeline-group-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  list-style: none;
+  cursor: pointer;
+  padding: 2px 9px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 0.72rem;
+  user-select: none;
+}
+.timeline-group-summary::-webkit-details-marker {
+  display: none;
+}
+.timeline-group-summary::before {
+  content: "▸";
+  display: inline-block;
+  font-size: 0.7rem;
+  line-height: 1;
+  transition: transform 0.15s;
+}
+.timeline-group[open] > .timeline-group-summary::before {
+  transform: rotate(90deg);
+}
+.timeline-group-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.msg.exec-card.timeline-collapsible > .exec-prompt {
+  cursor: pointer;
+  user-select: none;
+}
+.msg.exec-card.timeline-collapsible > .exec-prompt::after {
+  content: " ▸";
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+.msg.exec-card.timeline-collapsible:not(.timeline-item-collapsed) > .exec-prompt::after {
+  content: " ▾";
+}
+.msg.exec-card.timeline-item-collapsed > :not(.exec-prompt) {
+  display: none;
+}
+.msg.timeline-collapsible.timeline-item-collapsed:not(.exec-card) > * {
+  display: none;
+}
+.msg.timeline-collapsible.timeline-item-collapsed:not(.exec-card)::before {
+  content: "▸ " attr(data-timeline-collapsed-label);
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-style: italic;
+  line-height: 1.5;
+}
+.msg.timeline-collapsible.timeline-item-collapsed:not(.exec-card) {
+  cursor: pointer;
+  font-size: 0;
 }
 
 /* ── Animations ───────────────────────────────────────────────────── */

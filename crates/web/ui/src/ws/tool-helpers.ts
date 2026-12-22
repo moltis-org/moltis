@@ -25,6 +25,7 @@ import { appendMessageActions } from "../message-actions";
 import { navigate } from "../router";
 import * as S from "../state";
 import { sessionStore } from "../stores/session-store";
+import { appendTimelineItem, classifyToolCategory } from "../timeline";
 import type { ChatPayload, ToolCallPayload, ToolResult } from "../types/ws-events";
 import { clearChatEmptyState, hasNonWhitespaceContent, isReasoningAlreadyShown, setSafeMarkdownHtml } from "./shared";
 
@@ -124,12 +125,18 @@ function isToolValidationErrorPayload(p: ChatPayload): boolean {
 	);
 }
 
+function setExecCardState(card: HTMLElement, stateClass: "exec-retry" | "exec-ok" | "exec-err"): void {
+	// Preserve timeline classes (collapsible/collapsed) applied by timeline.ts.
+	card.classList.remove("running", "exec-ok", "exec-err", "exec-retry");
+	card.classList.add("msg", "exec-card", stateClass);
+}
+
 export function completeToolCard(toolCard: HTMLElement, p: ChatPayload, eventSession: string): void {
 	// Use muted "retry" style for validation errors, normal styles otherwise.
 	if (isToolValidationErrorPayload(p)) {
-		toolCard.className = "msg exec-card exec-retry";
+		setExecCardState(toolCard, "exec-retry");
 	} else {
-		toolCard.className = `msg exec-card ${p.success ? "exec-ok" : "exec-err"}`;
+		setExecCardState(toolCard, p.success ? "exec-ok" : "exec-err");
 	}
 
 	const toolSpin = toolCard.querySelector(".exec-status");
@@ -170,7 +177,7 @@ export function clearStaleRunningToolCards(): void {
 		statusEl.remove();
 		if (!card) continue;
 		if (!(card.classList.contains("exec-ok") || card.classList.contains("exec-err"))) {
-			card.className = "msg exec-card exec-ok";
+			setExecCardState(card, "exec-ok");
 		}
 	}
 }
@@ -213,7 +220,7 @@ export function handleToolCallStartDom(p: ChatPayload, eventSession: string): vo
 	// Preserve thinking text as a reasoning disclosure inside the tool card
 	if (thinkingText) appendReasoningDisclosure(card, thinkingText);
 	clearChatEmptyState();
-	S.chatMsgBox?.appendChild(card);
+	appendTimelineItem(card, classifyToolCategory(p.toolName));
 	const endKey = toolCallEventKey(eventSession, p);
 	const pendingEnd = pendingToolCallEnds.get(endKey);
 	if (pendingEnd) {

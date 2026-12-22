@@ -30,6 +30,7 @@ import { routes } from "../routes";
 import { bindSandboxImageEvents, bindSandboxToggleEvents, updateSandboxImageUI, updateSandboxUI } from "../sandbox";
 import { switchSession } from "../sessions";
 import * as S from "../state";
+import { initTimeline, teardownTimeline } from "../timeline";
 import { copyToClipboard } from "../ui";
 import { initVadButton, initVoiceInput, teardownVoiceInput } from "../voice-input";
 import {
@@ -921,6 +922,7 @@ registerPrefix(
 		initVoiceInput(S.$("micBtn") as HTMLButtonElement | null);
 		initVadButton(S.$("vadBtn") as HTMLButtonElement | null);
 		initializeChatMediaDrop();
+		initTimeline();
 		S.chatInput?.focus();
 	},
 	function teardownChat() {
@@ -931,6 +933,7 @@ registerPrefix(
 		S.chatMsgBox?.removeEventListener("copy", handleChatCopy);
 		teardownVoiceInput();
 		teardownMediaDrop();
+		teardownTimeline();
 		unbindReasoningToggle();
 		unbindNodeEvents();
 		slashHideMenu();

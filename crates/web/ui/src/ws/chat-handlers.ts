@@ -28,6 +28,7 @@ import {
 } from "../sessions";
 import * as S from "../state";
 import { markSessionRunStateChanged, sessionStore } from "../stores/session-store";
+import { appendTimelineItem, lastChatItemElement, removeTimelineItem } from "../timeline";
 import type { AbortedPartialState, ChatPayload, CompactPayload, ToolCallPayload } from "../types/ws-events";
 import {
 	clearChatEmptyState,
@@ -233,7 +234,7 @@ function handleChatDelta(p: ChatPayload, isActive: boolean, isChatPage: boolean,
 		S.setStreamEl(document.createElement("div"));
 		S.streamEl!.className = "msg assistant";
 		clearChatEmptyState();
-		S.chatMsgBox?.appendChild(S.streamEl!);
+		appendTimelineItem(S.streamEl!, "commentary");
 	}
 	S.setStreamText(S.streamText + p.text);
 	setSafeMarkdownHtml(S.streamEl!, S.streamText);
@@ -308,7 +309,7 @@ function handleChatFinal(p: ChatPayload, isActive: boolean, isChatPage: boolean,
 		msgEl.textContent = "";
 		if (!msgEl.parentNode) {
 			clearChatEmptyState();
-			S.chatMsgBox?.appendChild(msgEl);
+			appendTimelineItem(msgEl, "commentary");
 		}
 
 		if (p.audio) {
@@ -363,7 +364,7 @@ function handleChatFinal(p: ChatPayload, isActive: boolean, isChatPage: boolean,
 			// (e.g. exec card). Never attach to a user message.
 			let target = resolvedEl;
 			if (!target) {
-				const last = S.chatMsgBox?.lastElementChild as HTMLElement | null;
+				const last = lastChatItemElement();
 				if (last && !last.classList.contains("user")) target = last;
 			}
 			appendFinalFooter(target, p, eventSession);
@@ -396,8 +397,9 @@ function handleChatFinal(p: ChatPayload, isActive: boolean, isChatPage: boolean,
 	S.setVoicePending(false);
 	maybeRefreshFullContext();
 	// Syntax-highlight any code blocks in the completed message.
-	if (S.chatMsgBox?.lastElementChild) {
-		highlightCodeBlocks(S.chatMsgBox.lastElementChild as HTMLElement);
+	const lastRendered = lastChatItemElement();
+	if (lastRendered) {
+		highlightCodeBlocks(lastRendered);
 	}
 	// Move the next queued message from the tray AFTER the response is
 	// fully rendered. This ensures correct ordering: user-msg -> response ->
@@ -443,8 +445,8 @@ function removeCompactingStatus(p: CompactPayload): void {
 	const key = p.sessionKey || "__active__";
 	const el = compactingStatusElements.get(key);
 	compactingStatusElements.delete(key);
-	if (el && el.parentNode === S.chatMsgBox) {
-		S.chatMsgBox?.removeChild(el);
+	if (el?.isConnected) {
+		removeTimelineItem(el);
 	}
 }
 

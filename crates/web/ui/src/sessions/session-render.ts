@@ -34,6 +34,7 @@ import { settingsPath } from "../routes";
 import * as S from "../state";
 import { modelStore } from "../stores/model-store";
 import { sessionStore } from "../stores/session-store";
+import { appendTimelineItem, classifyToolCategory, lastChatItemElement } from "../timeline";
 import type { HistoryMessage } from "../types";
 
 import { computeHistoryTailIndex, ensureHistoryScrollBinding, syncHistoryState } from "./session-history";
@@ -359,7 +360,7 @@ function renderHistoryToolResult(msg: ToolResultMsg): HTMLElement {
 		appendReasoningDisclosure(card, msg.reasoning);
 	}
 
-	if (S.chatMsgBox) S.chatMsgBox.appendChild(card);
+	if (S.chatMsgBox) appendTimelineItem(card, classifyToolCategory(msg.tool_name));
 	return card;
 }
 
@@ -367,7 +368,7 @@ export function appendLastMessageTimestamp(epochMs: number): void {
 	if (!S.chatMsgBox) return;
 	const old = S.chatMsgBox.querySelector(".msg-footer-time");
 	if (old) old.remove();
-	const lastMsg = S.chatMsgBox.lastElementChild;
+	const lastMsg = lastChatItemElement();
 	if (!lastMsg || lastMsg.classList.contains("user")) return;
 	let footer = lastMsg.querySelector(".msg-model-footer") as HTMLElement | null;
 	if (!footer) {
