@@ -30,7 +30,7 @@ import { routes } from "../routes";
 import { bindSandboxImageEvents, bindSandboxToggleEvents, updateSandboxImageUI, updateSandboxUI } from "../sandbox";
 import { switchSession } from "../sessions";
 import * as S from "../state";
-import { initTimeline, teardownTimeline } from "../timeline";
+import { appendChatElement, initTimeline, teardownTimeline } from "../timeline";
 import { copyToClipboard } from "../ui";
 import { initVadButton, initVoiceInput, teardownVoiceInput } from "../voice-input";
 import {
@@ -226,7 +226,7 @@ export function renderCompactCard(data: CompactCardData): void {
 		hintSec.appendChild(hintRow);
 		card.appendChild(hintSec);
 	}
-	S.chatMsgBox.appendChild(card);
+	appendChatElement(card);
 	smartScrollToBottom();
 }
 
@@ -602,7 +602,7 @@ export function showModelNotice(model: ModelNotice): void {
 	if (nameEl) nameEl.textContent = model.displayName || model.id;
 	const providerEl = card.querySelector("[data-provider]");
 	if (providerEl) providerEl.textContent = model.provider || "local";
-	S.chatMsgBox.appendChild(card);
+	appendChatElement(card);
 	smartScrollToBottom();
 }
 

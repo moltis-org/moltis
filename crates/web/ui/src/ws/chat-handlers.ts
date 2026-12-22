@@ -28,7 +28,7 @@ import {
 } from "../sessions";
 import * as S from "../state";
 import { markSessionRunStateChanged, sessionStore } from "../stores/session-store";
-import { appendTimelineItem, lastChatItemElement, removeTimelineItem } from "../timeline";
+import { appendChatElement, appendTimelineItem, lastChatItemElement, removeTimelineItem } from "../timeline";
 import type { AbortedPartialState, ChatPayload, CompactPayload, ToolCallPayload } from "../types/ws-events";
 import {
 	clearChatEmptyState,
@@ -69,7 +69,7 @@ function handleChatThinking(p: ChatPayload, isActive: boolean, isChatPage: boole
 	thinkEl.className = "msg assistant thinking";
 	thinkEl.id = "thinkingIndicator";
 	thinkEl.appendChild(makeThinkingDots());
-	S.chatMsgBox?.appendChild(thinkEl);
+	appendChatElement(thinkEl);
 	smartScrollToBottom();
 }
 
@@ -529,7 +529,7 @@ function handleChatRetrying(p: ChatPayload, isActive: boolean, isChatPage: boole
 		indicator.id = "thinkingIndicator";
 		indicator.appendChild(makeThinkingDots());
 		clearChatEmptyState();
-		S.chatMsgBox?.appendChild(indicator);
+		appendChatElement(indicator);
 	}
 
 	while (indicator.firstChild) indicator.removeChild(indicator.firstChild);

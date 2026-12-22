@@ -2480,19 +2480,43 @@
 .msg.exec-card.timeline-item-collapsed > :not(.exec-prompt) {
   display: none;
 }
-.msg.timeline-collapsible.timeline-item-collapsed:not(.exec-card) > * {
+.msg.timeline-collapsible.timeline-item-collapsed:not(.exec-card) > :not(.timeline-item-toggle) {
   display: none;
 }
-.msg.timeline-collapsible.timeline-item-collapsed:not(.exec-card)::before {
-  content: "▸ " attr(data-timeline-collapsed-label);
+.msg.timeline-collapsible:not(.exec-card) > .timeline-item-toggle {
+  display: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
   color: var(--muted);
   font-size: 0.78rem;
   font-style: italic;
   line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+}
+.msg.timeline-collapsible.timeline-item-collapsed:not(.exec-card) > .timeline-item-toggle {
+  display: inline-flex;
+  align-items: center;
 }
 .msg.timeline-collapsible.timeline-item-collapsed:not(.exec-card) {
   cursor: pointer;
   font-size: 0;
+}
+.timeline-item-toggle::before {
+  content: "▸";
+  margin-right: 4px;
+  font-style: normal;
+}
+.timeline-item-toggle:hover {
+  color: var(--text);
+}
+.timeline-item-toggle:focus-visible,
+.msg.exec-card.timeline-collapsible > .exec-prompt:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 6px;
 }
 
 /* ── Animations ───────────────────────────────────────────────────── */

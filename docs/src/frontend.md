@@ -150,9 +150,9 @@ timeline. Preferences are stored per browser in `localStorage` under
 - Changing any advanced toggle marks the settings as *Custom* until the slider
   is moved again.
 
-Rendering lives in `crates/web/ui/src/timeline.ts` (DOM layout + click
-handling) and `timeline-settings.ts` (preferences + presets), with the settings
-UI in `pages/sections/TimelineSection.tsx`. Chat items receive
+Rendering lives in `crates/web/ui/src/timeline.ts` (DOM layout + click and
+keyboard handling) and `timeline-settings.ts` (preferences + presets), with the
+settings UI in `pages/sections/TimelineSection.tsx`. Chat items receive
 `data-timeline-category` attributes when appended.
 
 ## Asset Serving

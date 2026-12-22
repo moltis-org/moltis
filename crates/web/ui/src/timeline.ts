@@ -18,13 +18,12 @@ const CATEGORY_ATTR = "data-timeline-category";
 const HIDDEN_CLASS = "timeline-category-hidden";
 const COLLAPSIBLE_CLASS = "timeline-collapsible";
 const COLLAPSED_CLASS = "timeline-item-collapsed";
-const COLLAPSED_LABEL_ATTR = "data-timeline-collapsed-label";
+const TOGGLE_CLASS = "timeline-item-toggle";
 const GROUP_CLASS = "timeline-group";
 const GROUP_BODY_CLASS = "timeline-group-body";
 const GROUP_SUMMARY_CLASS = "timeline-group-summary";
 const FLOATING_CLASSES: Record<string, true> = {
 	"new-content-indicator": true,
-	"session-load-indicator": true,
 };
 
 const SHELL_TOOLS: Record<string, true> = { exec: true };
@@ -76,6 +75,45 @@ function collapsedLabelFor(category: TimelineCategoryId): string {
 	}
 }
 
+function syncToggleState(el: HTMLElement, expanded: boolean): void {
+	const prompt = el.querySelector<HTMLElement>(":scope > .exec-prompt");
+	prompt?.setAttribute("aria-expanded", expanded ? "true" : "false");
+	const toggle = el.querySelector<HTMLElement>(`:scope > .${TOGGLE_CLASS}`);
+	toggle?.setAttribute("aria-expanded", expanded ? "true" : "false");
+}
+
+function ensureItemToggle(el: HTMLElement, label: string): void {
+	if (el.classList.contains("exec-card")) {
+		const prompt = el.querySelector<HTMLElement>(":scope > .exec-prompt");
+		if (!prompt) return;
+		prompt.setAttribute("role", "button");
+		prompt.setAttribute("tabindex", "0");
+		syncToggleState(el, false);
+		return;
+	}
+	let toggle = el.querySelector<HTMLButtonElement>(`:scope > .${TOGGLE_CLASS}`);
+	if (!toggle) {
+		toggle = document.createElement("button");
+		toggle.type = "button";
+		toggle.className = TOGGLE_CLASS;
+		el.insertBefore(toggle, el.firstChild);
+	}
+	toggle.textContent = label;
+	syncToggleState(el, false);
+}
+
+function cleanupItemToggle(el: HTMLElement): void {
+	el.querySelectorAll(`:scope > .${TOGGLE_CLASS}`).forEach((toggle) => {
+		toggle.remove();
+	});
+	const prompt = el.querySelector<HTMLElement>(":scope > .exec-prompt");
+	if (prompt) {
+		prompt.removeAttribute("role");
+		prompt.removeAttribute("tabindex");
+		prompt.removeAttribute("aria-expanded");
+	}
+}
+
 function applyCategoryCollapse(
 	el: HTMLElement,
 	category: TimelineCategoryId,
@@ -93,9 +131,9 @@ function applyCategoryCollapse(
 	el.classList.toggle(COLLAPSIBLE_CLASS, collapsible);
 	el.classList.toggle(COLLAPSED_CLASS, collapsible);
 	if (collapsible) {
-		el.setAttribute(COLLAPSED_LABEL_ATTR, collapsedLabelFor(category));
+		ensureItemToggle(el, collapsedLabelFor(category));
 	} else {
-		el.removeAttribute(COLLAPSED_LABEL_ATTR);
+		cleanupItemToggle(el);
 	}
 	if (!grouped) el.classList.toggle(HIDDEN_CLASS, !cfg.visible);
 }
@@ -108,11 +146,29 @@ export function decorateReasoningDisclosure(details: HTMLDetailsElement): void {
 	details.classList.toggle(HIDDEN_CLASS, !cfg.visible);
 }
 
-function lastContentChild(container: HTMLElement): HTMLElement | null {
+function trailingFloatingAnchor(container: HTMLElement): HTMLElement | null {
+	let anchor: HTMLElement | null = null;
 	let el = container.lastElementChild as HTMLElement | null;
 	while (el && FLOATING_CLASSES[el.classList[0] || ""]) {
+		anchor = el;
 		el = el.previousElementSibling as HTMLElement | null;
 	}
+	return anchor;
+}
+
+function lastContentChild(container: HTMLElement): HTMLElement | null {
+	const anchor = trailingFloatingAnchor(container);
+	if (anchor) return anchor.previousElementSibling as HTMLElement | null;
+	return container.lastElementChild as HTMLElement | null;
+}
+
+/** Append a transcript item before floating UI (e.g. the new-messages button). */
+export function appendChatElement(el: HTMLElement): HTMLElement {
+	const box = S.chatMsgBox;
+	if (!box) return el;
+	const anchor = trailingFloatingAnchor(box);
+	if (anchor) box.insertBefore(el, anchor);
+	else box.appendChild(el);
 	return el;
 }
 
@@ -164,8 +220,9 @@ function ensureTimelineGroup(
 	const existing = findTrailingGroup(container, category);
 	if (existing) return existing;
 	const group = createGroupElement(category, cfg);
-	const indicator = Array.from(container.children).find((child) => child.classList.contains("new-content-indicator"));
-	container.insertBefore(group, indicator || null);
+	const anchor = trailingFloatingAnchor(container);
+	if (anchor) container.insertBefore(group, anchor);
+	else container.appendChild(group);
 	return group;
 }
 
@@ -177,7 +234,7 @@ export function appendTimelineItem(el: HTMLElement, category: TimelineCategoryId
 	const box = S.chatMsgBox;
 	if (!box) return el;
 	if (!category) {
-		box.appendChild(el);
+		appendChatElement(el);
 		return el;
 	}
 	markCategory(el, category);
@@ -189,7 +246,7 @@ export function appendTimelineItem(el: HTMLElement, category: TimelineCategoryId
 		updateGroupSummary(group);
 	} else {
 		applyCategoryCollapse(el, category, cfg, false);
-		box.appendChild(el);
+		appendChatElement(el);
 	}
 	return el;
 }
@@ -210,7 +267,7 @@ function unwrapTimelineGroups(container: HTMLElement): void {
 function resetTimelineDecorations(container: HTMLElement): void {
 	container.querySelectorAll<HTMLElement>(`[${CATEGORY_ATTR}]`).forEach((el) => {
 		el.classList.remove(COLLAPSIBLE_CLASS, COLLAPSED_CLASS, HIDDEN_CLASS);
-		el.removeAttribute(COLLAPSED_LABEL_ATTR);
+		cleanupItemToggle(el);
 	});
 }
 
@@ -277,6 +334,19 @@ export function applyTimelineSettingsToChat(): void {
 	});
 }
 
+/** Reveal a collapsed item and open any enclosing timeline group. */
+export function expandTimelineItem(el: HTMLElement): void {
+	if (el.classList.contains(COLLAPSED_CLASS)) {
+		el.classList.remove(COLLAPSED_CLASS);
+		syncToggleState(el, true);
+	}
+	const group = el.closest<HTMLDetailsElement>(`.${GROUP_CLASS}`);
+	if (group) group.open = true;
+	if (el instanceof HTMLDetailsElement && el.classList.contains(GROUP_CLASS)) {
+		el.open = true;
+	}
+}
+
 /** Last rendered chat item, unwrapping an enclosing timeline group if present. */
 export function lastChatItemElement(): HTMLElement | null {
 	const box = S.chatMsgBox;
@@ -328,6 +398,7 @@ export function removeLastChatItem(): void {
 
 let boundBox: HTMLElement | null = null;
 let clickHandler: ((event: MouseEvent) => void) | null = null;
+let keydownHandler: ((event: KeyboardEvent) => void) | null = null;
 
 function handleTimelineClick(event: MouseEvent): void {
 	const target = event.target instanceof Element ? event.target : null;
@@ -336,17 +407,34 @@ function handleTimelineClick(event: MouseEvent): void {
 	if (card) {
 		if (card.classList.contains(COLLAPSED_CLASS)) {
 			card.classList.remove(COLLAPSED_CLASS);
+			syncToggleState(card, true);
 			return;
 		}
 		if (target.closest(".exec-prompt")) {
 			card.classList.add(COLLAPSED_CLASS);
+			syncToggleState(card, false);
 		}
 		return;
 	}
 	const collapsedMsg = target.closest<HTMLElement>(`.msg.${COLLAPSIBLE_CLASS}.${COLLAPSED_CLASS}`);
 	if (collapsedMsg) {
 		collapsedMsg.classList.remove(COLLAPSED_CLASS);
+		syncToggleState(collapsedMsg, true);
 	}
+}
+
+function handleTimelineKeydown(event: KeyboardEvent): void {
+	if (event.key !== "Enter" && event.key !== " ") return;
+	const target = event.target instanceof Element ? event.target : null;
+	if (!target) return;
+	const prompt = target.closest<HTMLElement>(".exec-prompt");
+	if (!prompt) return;
+	const card = prompt.closest<HTMLElement>(`.exec-card.${COLLAPSIBLE_CLASS}`);
+	if (!card) return;
+	event.preventDefault();
+	const collapse = !card.classList.contains(COLLAPSED_CLASS);
+	card.classList.toggle(COLLAPSED_CLASS, collapse);
+	syncToggleState(card, !collapse);
 }
 
 export function initTimeline(): void {
@@ -355,7 +443,9 @@ export function initTimeline(): void {
 	if (!box) return;
 	boundBox = box;
 	clickHandler = handleTimelineClick;
+	keydownHandler = handleTimelineKeydown;
 	box.addEventListener("click", clickHandler);
+	box.addEventListener("keydown", keydownHandler);
 	applyTimelineSettingsToChat();
 }
 
@@ -363,6 +453,10 @@ export function teardownTimeline(): void {
 	if (boundBox && clickHandler) {
 		boundBox.removeEventListener("click", clickHandler);
 	}
+	if (boundBox && keydownHandler) {
+		boundBox.removeEventListener("keydown", keydownHandler);
+	}
 	boundBox = null;
 	clickHandler = null;
+	keydownHandler = null;
 }

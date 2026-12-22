@@ -25,7 +25,7 @@ import { appendMessageActions } from "../message-actions";
 import { navigate } from "../router";
 import * as S from "../state";
 import { sessionStore } from "../stores/session-store";
-import { appendTimelineItem, classifyToolCategory } from "../timeline";
+import { appendTimelineItem, classifyToolCategory, removeTimelineItem } from "../timeline";
 import type { ChatPayload, ToolCallPayload, ToolResult } from "../types/ws-events";
 import { clearChatEmptyState, hasNonWhitespaceContent, isReasoningAlreadyShown, setSafeMarkdownHtml } from "./shared";
 
@@ -203,7 +203,7 @@ export function handleToolCallStartDom(p: ChatPayload, eventSession: string): vo
 		// Remove the element if it's empty (e.g. only whitespace from a
 		// pre-tool-call delta) to avoid leaving an orphaned empty div.
 		if (!S.streamEl.textContent?.trim()) {
-			S.streamEl.remove();
+			removeTimelineItem(S.streamEl);
 		}
 		S.setStreamEl(null);
 		S.setStreamText("");
@@ -293,10 +293,10 @@ export function resolveFinalMessageEl(p: ChatPayload): HTMLElement | null {
 		}
 		if (hasFinalText) return chatAddMsg("assistant", renderMarkdown(finalText), true);
 		// No text (silent reply) -- remove any leftover stream element.
-		if (S.streamEl) S.streamEl.remove();
+		if (S.streamEl) removeTimelineItem(S.streamEl);
 		return null;
 	}
-	if (S.streamEl) S.streamEl.remove();
+	if (S.streamEl) removeTimelineItem(S.streamEl);
 	return null;
 }
 

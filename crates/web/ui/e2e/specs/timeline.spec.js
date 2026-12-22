@@ -23,11 +23,60 @@ const TIMELINE_TEST_SETTINGS = {
 	},
 };
 
+const GROUPED_ECHO_SETTINGS = {
+	detail: 3,
+	custom: true,
+	categories: {
+		shell: { visible: true, group: true, collapse: false },
+		edits: { visible: true, group: true, collapse: false },
+		thinking: { visible: true, group: false, collapse: true },
+		subagents: { visible: true, group: false, collapse: false },
+		notices: { visible: true, group: false, collapse: false },
+		"other-tools": { visible: true, group: true, collapse: false },
+		commentary: { visible: true, group: true, collapse: false },
+	},
+};
+
 function setSliderValue(page, value) {
 	return page.locator("#timelineDetailSlider").evaluate((el, next) => {
 		el.value = String(next);
 		el.dispatchEvent(new Event("input", { bubbles: true }));
 	}, value);
+}
+
+async function openChatWithTimelineSettings(page, settings) {
+	await navigateAndWait(page, "/chats/main");
+	await page.evaluate(({ key, value }) => localStorage.setItem(key, JSON.stringify(value)), {
+		key: TIMELINE_STORAGE_KEY,
+		value: settings,
+	});
+	await page.reload();
+	await waitForWsConnected(page);
+	await waitForChatSessionReady(page);
+	await expectRpcOk(page, "chat.clear", {});
+	await expect.poll(() => page.locator("#messages .msg").count(), { timeout: 10_000 }).toBe(0);
+}
+
+async function sendChatEvent(page, payload) {
+	await expectRpcOk(page, "system-event", { event: "chat", payload: { sessionKey: "main", ...payload } });
+}
+
+async function sendToolCall(page, { runId, id, toolName, args, stdout }) {
+	await sendChatEvent(page, {
+		state: "tool_call_start",
+		runId,
+		toolCallId: id,
+		toolName,
+		arguments: args,
+	});
+	await sendChatEvent(page, {
+		state: "tool_call_end",
+		runId,
+		toolCallId: id,
+		toolName,
+		success: true,
+		result: { stdout, stderr: "", exit_code: 0 },
+	});
 }
 
 test.describe("Session timeline settings", () => {
@@ -95,16 +144,7 @@ test.describe("Session timeline settings", () => {
 
 	test("chat transcript groups, collapses, and hides categories", async ({ page }) => {
 		const pageErrors = watchPageErrors(page);
-		await navigateAndWait(page, "/chats/main");
-		await page.evaluate(({ key, value }) => localStorage.setItem(key, JSON.stringify(value)), {
-			key: TIMELINE_STORAGE_KEY,
-			value: TIMELINE_TEST_SETTINGS,
-		});
-		await page.reload();
-		await waitForWsConnected(page);
-		await waitForChatSessionReady(page);
-		await expectRpcOk(page, "chat.clear", {});
-		await expect.poll(() => page.locator("#messages .msg").count(), { timeout: 10_000 }).toBe(0);
+		await openChatWithTimelineSettings(page, TIMELINE_TEST_SETTINGS);
 
 		// Thinking text is preserved as a reasoning disclosure on the first tool card.
 		await expectRpcOk(page, "system-event", {
@@ -214,8 +254,23 @@ test.describe("Session timeline settings", () => {
 		expect(await editCard.evaluate((el) => el.parentElement?.id)).toBe("messages");
 		await expect(editCard.locator(".exec-output")).toBeHidden();
 
-		await editCard.locator(".exec-prompt").click();
+		const editPrompt = editCard.locator(":scope > .exec-prompt");
+		await expect(editPrompt).toHaveAttribute("role", "button");
+		await expect(editPrompt).toHaveAttribute("tabindex", "0");
+		await expect(editPrompt).toHaveAttribute("aria-expanded", "false");
+		await editPrompt.click();
 		await expect(editCard).not.toHaveClass(/timeline-item-collapsed/);
+		await expect(editPrompt).toHaveAttribute("aria-expanded", "true");
+		await expect(editCard.locator(".exec-output")).toContainText("edited notes.txt");
+
+		// The prompt is keyboard operable: click collapses, Enter expands again.
+		await editPrompt.click();
+		await expect(editCard).toHaveClass(/timeline-item-collapsed/);
+		await expect(editPrompt).toHaveAttribute("aria-expanded", "false");
+		await editPrompt.focus();
+		await page.keyboard.press("Enter");
+		await expect(editCard).not.toHaveClass(/timeline-item-collapsed/);
+		await expect(editPrompt).toHaveAttribute("aria-expanded", "true");
 		await expect(editCard.locator(".exec-output")).toContainText("edited notes.txt");
 
 		// Notices: category is hidden.
@@ -228,6 +283,164 @@ test.describe("Session timeline settings", () => {
 		const assistant = page.locator("#messages .msg.assistant").filter({ hasText: "Here is the answer" });
 		await expect(assistant).toBeVisible();
 		await expect(assistant).not.toHaveClass(/timeline-item-collapsed/);
+
+		expect(pageErrors).toEqual([]);
+	});
+
+	test("collapsed messages are keyboard accessible and search reveals hidden matches", async ({ page }) => {
+		const pageErrors = watchPageErrors(page);
+		await openChatWithTimelineSettings(page, { detail: 0, custom: false });
+
+		await sendToolCall(page, {
+			runId: "run-search",
+			id: "tl-search-1",
+			toolName: "exec",
+			args: { command: "echo search" },
+			stdout: "shell-output-needle",
+		});
+		await sendChatEvent(page, {
+			state: "final",
+			runId: "run-search",
+			text: "answer-needle body",
+			messageIndex: 999972,
+			model: "test-model",
+			provider: "test-provider",
+			replyMedium: "text",
+		});
+
+		const shellGroup = page.locator('.timeline-group[data-timeline-category="shell"]');
+		await expect(shellGroup).toHaveCount(1);
+		expect(await shellGroup.evaluate((el) => el.open)).toBe(false);
+
+		const assistant = page.locator("#messages .msg.assistant").filter({ hasText: "answer-needle body" });
+		await expect(assistant).toHaveClass(/timeline-item-collapsed/);
+
+		// Search highlighting expands a collapsed matched message.
+		await page.evaluate(() => {
+			const chatUi = window.__moltis_modules["chat-ui"];
+			const target = Array.from(document.querySelectorAll("#messages .msg.assistant")).find((node) =>
+				(node.textContent || "").includes("answer-needle body"),
+			);
+			chatUi.highlightAndScroll([target], 0, "answer-needle");
+		});
+		await expect(assistant).not.toHaveClass(/timeline-item-collapsed/);
+		await expect(assistant.locator("mark.search-term-highlight").first()).toBeVisible();
+
+		// Search highlighting a tool card inside a closed group opens the group.
+		await page.evaluate(() => {
+			const chatUi = window.__moltis_modules["chat-ui"];
+			const card = document.querySelector('.timeline-group[data-timeline-category="shell"] .msg.exec-card');
+			chatUi.highlightAndScroll([card], 0, "shell-output-needle");
+		});
+		expect(await shellGroup.evaluate((el) => el.open)).toBe(true);
+		await expect(shellGroup.locator(".exec-output").first()).toBeVisible();
+		await expect(shellGroup.locator("mark.search-term-highlight").first()).toBeVisible();
+
+		// Collapsed notices render a real button and expand via keyboard.
+		await sendChatEvent(page, { state: "notice", message: "notice keyboard text" });
+		const notice = page.locator("#messages .msg.system.system-notice").filter({ hasText: "notice keyboard text" });
+		await expect(notice).toHaveClass(/timeline-item-collapsed/);
+		const noticeToggle = notice.locator(":scope > .timeline-item-toggle");
+		await expect(noticeToggle).toBeVisible();
+		await expect(noticeToggle).toHaveText("Show notice");
+		await expect(noticeToggle).toHaveAttribute("aria-expanded", "false");
+		await noticeToggle.focus();
+		await page.keyboard.press("Space");
+		await expect(notice).not.toHaveClass(/timeline-item-collapsed/);
+		await expect(noticeToggle).toBeHidden();
+		expect(await notice.evaluate((el) => getComputedStyle(el).fontSize)).not.toBe("0px");
+
+		expect(pageErrors).toEqual([]);
+	});
+
+	test("preserves transcript order while the new-messages indicator is visible", async ({ page }) => {
+		const pageErrors = watchPageErrors(page);
+		await openChatWithTimelineSettings(page, { detail: 0, custom: false });
+
+		await page.evaluate(() => {
+			const box = document.getElementById("messages");
+			const filler = document.createElement("div");
+			filler.className = "msg assistant scroll-filler";
+			filler.style.minHeight = "2400px";
+			filler.style.flexShrink = "0";
+			box.appendChild(filler);
+			box.scrollTop = 0;
+		});
+		await expect
+			.poll(() =>
+				page.evaluate(() => {
+					const box = document.getElementById("messages");
+					return box.scrollHeight - box.scrollTop - box.clientHeight;
+				}),
+			)
+			.toBeGreaterThan(500);
+
+		await sendToolCall(page, {
+			runId: "run-order",
+			id: "order-1",
+			toolName: "exec",
+			args: { command: "first" },
+			stdout: "first\n",
+		});
+		await sendChatEvent(page, { state: "notice", message: "middle notice" });
+		await sendToolCall(page, {
+			runId: "run-order",
+			id: "order-2",
+			toolName: "exec",
+			args: { command: "second" },
+			stdout: "second\n",
+		});
+
+		await expect(page.locator("#messages > .new-content-indicator")).toHaveCount(1);
+		const order = await page.evaluate(() => {
+			const box = document.getElementById("messages");
+			return Array.from(box.children)
+				.map((el) => {
+					if (el.classList.contains("timeline-group")) {
+						return `group:${el.getAttribute("data-timeline-category")}`;
+					}
+					if (el.classList.contains("new-content-indicator")) return "indicator";
+					if (el.classList.contains("system-notice")) return "notice";
+					if (el.classList.contains("msg")) return "other";
+					return `tag:${el.tagName}`;
+				})
+				.filter((entry) => entry !== "other" && !entry.startsWith("tag:"));
+		});
+		expect(order).toEqual(["group:shell", "notice", "group:shell", "indicator"]);
+
+		expect(pageErrors).toEqual([]);
+	});
+
+	test("removing a streamed tool-output echo drops the empty commentary group", async ({ page }) => {
+		const pageErrors = watchPageErrors(page);
+		await openChatWithTimelineSettings(page, GROUPED_ECHO_SETTINGS);
+
+		await sendToolCall(page, {
+			runId: "run-echo",
+			id: "tl-echo-1",
+			toolName: "exec",
+			args: { command: "echo echoed-output" },
+			stdout: "echoed-output",
+		});
+		await sendChatEvent(page, { state: "delta", runId: "run-echo", text: "echoed-output" });
+		await expect(page.locator('.timeline-group[data-timeline-category="commentary"]')).toHaveCount(1);
+
+		await sendChatEvent(page, {
+			state: "final",
+			runId: "run-echo",
+			text: "echoed-output",
+			messageIndex: 999975,
+			model: "test-model",
+			provider: "test-provider",
+			replyMedium: "text",
+		});
+
+		await expect(page.locator(".timeline-group")).toHaveCount(1);
+		await expect(page.locator('.timeline-group[data-timeline-category="commentary"]')).toHaveCount(0);
+		await expect(page.locator("#messages .msg.assistant")).toHaveCount(0);
+		const shellGroup = page.locator('.timeline-group[data-timeline-category="shell"]');
+		await expect(shellGroup.locator(".msg.exec-card .msg-model-footer")).toContainText("test-model");
+		await expect(shellGroup.locator(".msg.exec-card .msg-model-footer time.msg-footer-time")).toHaveCount(1);
 
 		expect(pageErrors).toEqual([]);
 	});
