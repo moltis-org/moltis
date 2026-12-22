@@ -30,8 +30,13 @@ function visibilityButton(id: TimelineCategoryId, label: string, visible: boolea
 	return (
 		<button
 			type="button"
-			className="timeline-visibility-btn inline-flex h-6 w-6 flex-shrink-0 cursor-pointer items-center justify-center rounded border border-[var(--border)] bg-transparent text-[var(--muted)] hover:text-[var(--text)]"
+			className={`timeline-visibility-btn inline-flex h-7 w-7 flex-shrink-0 cursor-pointer items-center justify-center rounded-md border transition-colors ${
+				visible
+					? "border-[var(--border)] bg-[var(--surface2)] text-[var(--text-strong)] hover:border-[var(--accent)]"
+					: "border-dashed border-[var(--border)] bg-transparent text-[var(--muted)] hover:border-[var(--accent)] hover:text-[var(--text)]"
+			}`}
 			data-category={id}
+			data-visible={visible ? "true" : "false"}
 			aria-pressed={visible}
 			aria-label={`${visible ? "Hide" : "Show"} ${label}`}
 			title={visible ? `Hide ${label}` : `Show ${label}`}
@@ -40,7 +45,7 @@ function visibilityButton(id: TimelineCategoryId, label: string, visible: boolea
 				rerender();
 			}}
 		>
-			<span className={`icon icon-sm ${visible ? "icon-eye" : "icon-eye-off"}`} aria-hidden="true" />
+			<span className={`icon icon-lg ${visible ? "icon-eye" : "icon-eye-off"}`} aria-hidden="true" />
 		</button>
 	);
 }
@@ -88,7 +93,8 @@ export function TimelineSection(): VNode {
 				<details className="timeline-advanced mt-4" open>
 					<summary className="cursor-pointer select-none text-xs font-medium text-[var(--text)]">Advanced</summary>
 					<div className="mt-3 overflow-hidden rounded-md border border-[var(--border)]">
-						<div className="grid grid-cols-[minmax(0,1fr)_72px_72px] items-center gap-2 bg-[var(--surface2)] px-3 py-2 text-[11px] uppercase tracking-wide text-[var(--muted)]">
+						<div className="grid grid-cols-[64px_minmax(0,1fr)_64px_64px] items-center gap-2 bg-[var(--surface2)] px-3 py-2 text-[11px] uppercase tracking-wide text-[var(--muted)]">
+							<span>Visible</span>
 							<span>Category</span>
 							<span className="text-center">Group</span>
 							<span className="text-center">Collapse</span>
@@ -100,12 +106,18 @@ export function TimelineSection(): VNode {
 							return (
 								<div
 									key={id}
-									className="timeline-category-row grid grid-cols-[minmax(0,1fr)_72px_72px] items-center gap-2 border-t border-[var(--border)] px-3 py-2"
+									className="timeline-category-row grid grid-cols-[64px_minmax(0,1fr)_64px_64px] items-center gap-2 border-t border-[var(--border)] px-3 py-2"
 									data-category={id}
 								>
-									<div className="flex min-w-0 items-center gap-2">
+									<div className="flex items-center justify-center">
 										{visibilityButton(id, label, category.visible)}
-										<span className="truncate text-sm text-[var(--text)]">{label}</span>
+									</div>
+									<div className="flex min-w-0 items-center">
+										<span
+											className={`truncate text-sm ${category.visible ? "text-[var(--text)]" : "text-[var(--muted)]"}`}
+										>
+											{label}
+										</span>
 									</div>
 									<label
 										className={`flex items-center justify-center ${supportsGroup ? "cursor-pointer" : "cursor-default opacity-40"}`}

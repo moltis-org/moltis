@@ -38,6 +38,9 @@ test.describe("Session timeline settings", () => {
 		await expect(page.getByRole("heading", { name: "Timeline", exact: true })).toBeVisible();
 		await expect(page.locator("#timelineDetailSlider")).toBeVisible();
 		await expect(page.locator(".timeline-category-row")).toHaveCount(7);
+		await expect(
+			page.locator(".timeline-category-row").first().locator("xpath=..").getByText("Visible", { exact: true }),
+		).toBeVisible();
 		await expect(page.locator("#timelineDetailCaption")).toHaveText("Full detail preset");
 
 		const thinkingGroup = page.locator('.timeline-group-toggle[data-category="thinking"]');
@@ -59,8 +62,10 @@ test.describe("Session timeline settings", () => {
 
 		const noticesVisibility = page.locator('.timeline-visibility-btn[data-category="notices"]');
 		await expect(noticesVisibility).toHaveAttribute("aria-pressed", "true");
+		await expect(noticesVisibility).toHaveAttribute("data-visible", "true");
 		await noticesVisibility.click();
 		await expect(noticesVisibility).toHaveAttribute("aria-pressed", "false");
+		await expect(noticesVisibility).toHaveAttribute("data-visible", "false");
 
 		const stored = await page.evaluate((key) => {
 			return JSON.parse(localStorage.getItem(key) || "{}");
@@ -77,6 +82,10 @@ test.describe("Session timeline settings", () => {
 		await expect(page.locator("#timelineDetailCaption")).toHaveText("Custom: Uses advanced settings.");
 		await expect(page.locator('.timeline-visibility-btn[data-category="notices"]')).toHaveAttribute(
 			"aria-pressed",
+			"false",
+		);
+		await expect(page.locator('.timeline-visibility-btn[data-category="notices"]')).toHaveAttribute(
+			"data-visible",
 			"false",
 		);
 		await expect(page.locator('.timeline-group-toggle[data-category="shell"]')).not.toBeChecked();
