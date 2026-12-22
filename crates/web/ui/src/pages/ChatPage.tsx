@@ -30,7 +30,7 @@ import { routes } from "../routes";
 import { bindSandboxImageEvents, bindSandboxToggleEvents, updateSandboxImageUI, updateSandboxUI } from "../sandbox";
 import { switchSession } from "../sessions";
 import * as S from "../state";
-import { appendChatElement, initTimeline, teardownTimeline } from "../timeline";
+import { appendChatElement, copyableMessageText, initTimeline, teardownTimeline } from "../timeline";
 import { copyToClipboard } from "../ui";
 import { initVadButton, initVoiceInput, teardownVoiceInput } from "../voice-input";
 import {
@@ -622,7 +622,7 @@ function handleChatCopy(e: ClipboardEvent): void {
 		if (!sel.containsNode(msg, true)) continue;
 		const role = msgRole(msg);
 		if (!role) continue;
-		const text = sel.containsNode(msg, false) ? (msg.textContent || "").trim() : sel.toString().trim();
+		const text = sel.containsNode(msg, false) ? copyableMessageText(msg) : sel.toString().trim();
 		if (text) lines.push(`${role}:\n${text}`);
 	}
 	if (lines.length > 1) {

@@ -113,6 +113,15 @@ export function refreshTimelineItemToggle(el: HTMLElement): void {
 	ensureItemToggle(el, collapsedLabelFor(category));
 }
 
+/** Plain text for copying a message, excluding timeline-only controls. */
+export function copyableMessageText(el: Element): string {
+	const clone = el.cloneNode(true) as Element;
+	clone.querySelectorAll(`.${TOGGLE_CLASS}`).forEach((toggle) => {
+		toggle.remove();
+	});
+	return (clone.textContent || "").trim();
+}
+
 function cleanupItemToggle(el: HTMLElement): void {
 	el.querySelectorAll(`:scope > .${TOGGLE_CLASS}`).forEach((toggle) => {
 		toggle.remove();

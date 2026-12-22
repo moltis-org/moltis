@@ -546,4 +546,53 @@ test.describe("Session timeline settings", () => {
 
 		expect(pageErrors).toEqual([]);
 	});
+
+	test("copied replies omit the timeline toggle label", async ({ page }) => {
+		const pageErrors = watchPageErrors(page);
+		await openChatWithTimelineSettings(page, { detail: 0, custom: false });
+
+		await sendChatEvent(page, {
+			state: "user_message",
+			text: "user prompt",
+			messageIndex: 999993,
+			seq: 999,
+		});
+		await expect(page.locator("#messages .msg.user")).toContainText("user prompt");
+		await sendChatEvent(page, { state: "delta", runId: "run-copy-toggle", text: "collapsed answer" });
+		const assistant = page.locator("#messages .msg.assistant").filter({ hasText: "collapsed answer" });
+		await expect(assistant).toHaveCount(1);
+		await expect(assistant).toHaveClass(/timeline-item-collapsed/);
+		const toggle = assistant.locator(":scope > .timeline-item-toggle");
+		await expect(toggle).toBeVisible();
+		await toggle.click();
+		await expect(assistant).not.toHaveClass(/timeline-item-collapsed/);
+		await expect(toggle).toBeHidden();
+
+		const copied = await page.evaluate(() => {
+			const box = document.getElementById("messages");
+			const range = document.createRange();
+			range.selectNodeContents(box);
+			const selection = window.getSelection();
+			selection.removeAllRanges();
+			selection.addRange(range);
+			const event = new Event("copy", { bubbles: true, cancelable: true });
+			let text = "";
+			Object.defineProperty(event, "clipboardData", {
+				value: {
+					setData: (_type, value) => {
+						text = value;
+					},
+				},
+			});
+			box.dispatchEvent(event);
+			return { text, defaultPrevented: event.defaultPrevented };
+		});
+		expect(copied.defaultPrevented).toBe(true);
+		expect(copied.text).toContain("You:\nuser prompt");
+		expect(copied.text).toContain("Assistant:\n");
+		expect(copied.text).toContain("collapsed answer");
+		expect(copied.text).not.toContain("Show message");
+
+		expect(pageErrors).toEqual([]);
+	});
 });
