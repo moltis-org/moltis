@@ -4,6 +4,93 @@ Moltis can automatically detect and import data from an existing [OpenClaw](http
 
 > **Your OpenClaw installation is never modified.** The import is strictly read-only — Moltis copies data into its own directory and does not write to, move, or delete anything under `~/.openclaw/`. You can safely keep using OpenClaw alongside Moltis, and re-import at any time to pick up new data.
 
+## Conversation history
+
+Use **Import** during web or local desktop setup, **Settings → Imports** on the web,
+or **Home → Sort and filter conversations → Import conversations** on iOS.
+An empty iOS Home also offers import directly. An administrator can copy text
+chats found on the connected Moltis server. A remote server cannot read your
+phone or laptop. Only import archives you trust and have permission to share
+with users of that server.
+
+On iOS, tap **Review** beside a source. On desktop or web, select a source.
+Web can import several sources together. Choose **All chats** (the default),
+**Last 30 days** (based on the latest recorded message date, excluding undated chats),
+or **Choose chats** for a read-only preview. The preview lists the first prompt,
+message count and whether a copy already exists. Load more to browse in batches of 32.
+Select up to 1,024 chats per source at once. Refreshing clears that source’s picks.
+A selected chat that changes or disappears before copying is reported separately.
+Refresh to review it again.
+These are the default locations on the server.
+
+| Source | History |
+| --- | --- |
+| Codex | `~/.codex/sessions` and `archived_sessions` rollouts, also respects `CODEX_HOME` |
+| Claude Code | `~/.claude/projects/<project>/*.jsonl` |
+| Hermes | `~/.hermes/state.db` messages, also respects `HERMES_HOME` |
+| OpenClaw | Agent session JSONL files, including the nested agent layout |
+| Other AI exports | One `.jsonl` file per conversation in `conversation-imports/` under the Moltis data directory |
+
+For other tools, convert the export to one JSON object per line. Give each
+conversation a unique, stable filename. For example, a file named
+`research-1.jsonl` could contain these two lines.
+
+```jsonl
+{"role":"user","content":"I prefer metric units","timestamp":"2026-01-01T12:00:00Z"}
+{"role":"assistant","content":"Understood","timestamp":"2026-01-01T12:00:01Z"}
+```
+
+The scan counts candidate archives. Import copies user and assistant text,
+excluding tools, system instructions, reasoning blocks and attachments. Files
+without usable user text are skipped. Lines larger than 16 MiB are skipped,
+and sessions over 64 MiB of text or 100,000 turns fail. Chats appear as read,
+with a source label and original times when available. Repeat imports pick up
+new conversations and leave existing copies alone, including local replies.
+This is a snapshot. The older OpenClaw migration below has separate settings,
+incremental updates and transcript indexing. If you also enable that migration,
+OpenClaw chats can appear twice. Only the migration copy receives background updates.
+
+If a copy stops before it appears in the session list, import again to finish
+registering the saved snapshot. Moltis checks that its messages still match the
+start of the source conversation. It leaves conflicting files untouched.
+For failures, gateway logs include the source, hashed session key and failure
+category without message text or filenames.
+
+Moltis replaces messages matching common credential patterns (such as a bearer
+token, private key or API key assignment) with a placeholder before previewing
+and copying. This filter cannot catch every secret and can hide ordinary text.
+Review sensitive archives before import. Older snapshots are never rewritten.
+
+### Review suggested memories
+
+Enable **Suggest memories** to review details after importing. This is off by
+default. You can run import again on existing copies to request suggestions.
+The gateway checks short, single-line user statements for explicit English
+phrases like “I prefer”, “I maintain”, “I use” or “I no longer”. It groups
+these under About you, Projects, Workflow and Corrections. It combines repeats
+by case, whitespace and trailing periods or exclamation marks. It does not
+infer facts from assistant replies or send messages to a model for analysis.
+The first 64 new suggestions per source are shown. Choose fewer chats to
+review more. Different wording and conflicting statements can appear separately.
+
+Review five suggestions at a time. Filter by category or switch to **Selected**
+to check your choices across pages. On iOS, tap the filter at the top of the
+list. **Select page** and **Clear page** affect only the displayed suggestions.
+Edits and selections stay with each suggestion as you change pages or filters.
+
+Nothing is selected by default. Saving includes your selections across all
+pages and categories. For multiple sources, the web app saves in batches of
+up to 64. Short single-line edits (up to 320 UTF-8 bytes) are checked for likely
+credentials and markup. **Skip remaining** leaves those suggestions unsaved.
+The source chat stays in your history either way.
+
+Each approved detail becomes a searchable note with its category and a link to
+a source chat. Repeat imports leave saved notes untouched. Corrections are
+separate notes and do not replace older statements. Configured embedding services
+may receive the approved text during indexing. Remove the corresponding
+`memory/import-fact-*.md` file to forget it. Deleting a chat alone leaves its note.
+The importer does not modify `USER.md` or always-loaded instructions.
+
 ## How Detection Works
 
 Moltis checks for an OpenClaw installation in two locations:

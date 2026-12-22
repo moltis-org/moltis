@@ -30,6 +30,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- From Home, administrators can import conversations from Codex, Claude Code, Hermes, OpenClaw and other AI exports on the connected server. Review individual chats or import all history or the last 30 days. You can edit and approve suggested memories from your own messages after import.
 - Model Providers puts memberships first: sign in with your ChatGPT, Claude, Antigravity or GitHub Copilot plan from the phone (the matching coding agent is installed on the gateway first when needed). ChatGPT and Copilot can also be used directly as model providers for Moltis's own assistant (browser sign-in with redirect paste, or device code). Add, rotate or remove any API key the gateway supports.
 - New Coding Agents screen (Settings → Assistant & Models, and search), grouped into Memberships and Other Agents, to install ACP coding agents such as Codex, Claude Code and Antigravity on the gateway and sign in with your ChatGPT, Claude, Antigravity or Copilot plan, with live install and sign-in progress.
 - The model picker lists installed coding agents. Pick one to run the current chat on it; the chat header shows the bound agent.

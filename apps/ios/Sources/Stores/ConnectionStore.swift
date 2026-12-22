@@ -13,6 +13,8 @@ final class ConnectionStore: ObservableObject {
     @Published var agentEmoji: String?
     @Published private var features: HelloOkPayload.Features?
 
+    @Published private(set) var canImportHistory = false
+
     var canOrganizeChats: Bool {
         isDemoMode || (state.isConnected && features?.methods?.contains("sessions.organize") == true)
     }
@@ -64,6 +66,7 @@ final class ConnectionStore: ObservableObject {
     ) async {
         guard state != .revoked else { return }
         isDemoMode = false
+        canImportHistory = false
         state = .connecting
         self.autoReconnect = autoReconnect
         self.relayAccess = server.isRelay ? .chat : relayAccess
@@ -165,6 +168,7 @@ final class ConnectionStore: ObservableObject {
     func disconnect() async {
         connectionAttempt = UUID()
         isDemoMode = false
+        canImportHistory = false
         server = nil
         sessionStore.reset()
         assistantStore.reset()
@@ -190,7 +194,10 @@ final class ConnectionStore: ObservableObject {
         guard state != .revoked, server != nil else { return }
         let wasConnected = state.isConnected
         state = wsState
-        if !wsState.isConnected { features = nil }
+        if !wsState.isConnected {
+            features = nil
+            canImportHistory = false
+        }
         if wsState == .revoked {
             connectionAttempt = UUID()
             if let server { SessionNotifications.clear(serverID: server.id) }
@@ -221,6 +228,8 @@ final class ConnectionStore: ObservableObject {
             let hello = await wsClient.connectedServer
             guard connectionAttempt == attempt, state.isConnected else { return }
             features = hello?.features
+            canImportHistory = hello?.auth?.scopes?.contains("operator.admin") == true
+                && features?.methods?.contains("history.import") == true
             initialSelection = nil
             await chatStore.switchSession(key: key)
             await sessionStore.loadSessions()
@@ -283,6 +292,7 @@ extension ConnectionStore {
     func startDemo() {
         connectionAttempt = UUID()
         isDemoMode = true
+        canImportHistory = false
         server = nil
         relayAccess = nil
         state = .connected

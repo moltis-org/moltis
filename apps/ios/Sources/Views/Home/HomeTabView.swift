@@ -21,6 +21,7 @@ struct HomeTabView: View {
     @State private var selectedProjectId: String?
     @State private var briefDismissed = false
     @State private var projectTarget: String?
+    @State private var importingHistory = false
     @State private var projectName = ""
 
     private var sort: HomeSessionSort {
@@ -73,6 +74,11 @@ struct HomeTabView: View {
 
     var body: some View {
         List {
+            if connectionStore.canImportHistory, !unreadOnly, selectedProjectId == nil,
+               !sessionStore.isLoading, visibleSessions.count == 1,
+               visibleSessions.first?.key == "main", visibleSessions.first?.messageCount == 0 {
+                Button("Import conversations", systemImage: "square.and.arrow.down") { importingHistory = true }
+            }
             if let brief = activeBrief {
                 briefBannerSection(brief)
             }
@@ -111,6 +117,12 @@ struct HomeTabView: View {
             }
         }
         .toolbar { homeToolbar }
+        .sheet(isPresented: $importingHistory) {
+            if let id = connectionStore.server?.id {
+                HistoryImportView(serverID: id)
+            }
+        }
+        .onChange(of: connectionStore.server?.id) { _, _ in importingHistory = false }
         .alert("New Space", isPresented: Binding(
             get: { projectTarget != nil },
             set: { if !$0 { projectTarget = nil } }
@@ -285,7 +297,9 @@ private extension HomeTabView {
                 title: "Start a Conversation",
                 message: "Ask your assistant anything, run tools, or pick up where you left off.",
                 primary: MoltisSurfaceAction(label: "New Chat", perform: onNewChat),
-                secondary: MoltisSurfaceAction(label: "Voice Talk", perform: onOpenVoiceTalk)
+                secondary: connectionStore.canImportHistory
+                    ? MoltisSurfaceAction(label: "Import conversations") { importingHistory = true }
+                    : MoltisSurfaceAction(label: "Voice Talk", perform: onOpenVoiceTalk)
             )
         }
     }
@@ -313,6 +327,9 @@ private extension HomeTabView {
 
     var sortFilterMenu: some View {
         Menu {
+            if connectionStore.canImportHistory {
+                Button("Import conversations", systemImage: "square.and.arrow.down") { importingHistory = true }
+            }
             Section("Sort By") {
                 ForEach(HomeSessionSort.allCases) { option in
                     Button {

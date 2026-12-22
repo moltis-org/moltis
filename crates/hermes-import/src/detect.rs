@@ -58,7 +58,8 @@ pub fn detect_at(home_dir: &Path) -> Option<HermesDetection> {
         || env_path.is_some()
         || skills_dir.is_some()
         || soul_path.is_some()
-        || memory_path.is_some();
+        || memory_path.is_some()
+        || home_dir.join("state.db").is_file();
 
     if !has_data {
         info!(path = %home_dir.display(), "hermes detect: no Hermes data found");
@@ -172,5 +173,11 @@ mod tests {
         assert!(detection.soul_path.is_some());
         assert!(detection.memory_path.is_some());
         assert!(detection.user_path.is_some());
+    }
+    #[test]
+    fn detect_history_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("state.db"), []).unwrap();
+        assert!(detect_at(tmp.path()).is_some());
     }
 }

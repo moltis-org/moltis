@@ -540,6 +540,7 @@ mod feedback;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod guest;
 mod heartbeat_patch;
+mod history_import;
 mod instrumentation;
 mod modes;
 #[cfg(test)]
@@ -563,6 +564,7 @@ pub(super) fn register(reg: &mut MethodRegistry) {
     external_agents::register(reg);
     system::register(reg);
     admin::register(reg);
+    history_import::register(reg);
     feedback::register(reg);
     instrumentation::register(reg);
     #[cfg(feature = "voice")]

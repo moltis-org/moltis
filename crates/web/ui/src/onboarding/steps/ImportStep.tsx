@@ -11,6 +11,7 @@ import { sendRpc } from "../../helpers";
 import { ClaudeImportSection } from "../../pages/sections/ClaudeImportSection";
 import { CodexImportSection } from "../../pages/sections/CodexImportSection";
 import { HermesImportSection } from "../../pages/sections/HermesImportSection";
+import { HistoryImport } from "../../pages/sections/HistoryImport";
 import { OpenClawImportSection } from "../../pages/sections/OpenClawImportSection";
 import { ensureWsConnected } from "../shared";
 
@@ -101,6 +102,7 @@ function getAllTabs(): ImportTabDef[] {
 export function ImportStep({ onNext, onBack }: { onNext: () => void; onBack?: (() => void) | null }): VNode {
 	const detectedTabs = getAllTabs().filter((t) => t.detected);
 	const [activeTab, setActiveTab] = useState(detectedTabs[0]?.id || "openclaw");
+	const [busy, setBusy] = useState(false);
 	const [wsReady, setWsReady] = useState(false);
 	const [badges, setBadges] = useState<Record<string, number>>({});
 
@@ -175,20 +177,22 @@ export function ImportStep({ onNext, onBack }: { onNext: () => void; onBack?: ((
 				We detected existing installations you can import from. This is a read-only copy &mdash; your original files
 				will not be modified. You can re-import at any time from Settings.
 			</p>
+			<HistoryImport onBusy={setBusy} />
 			{tabs.length > 1 ? <TabBar tabs={tabs} active={activeTab} onChange={setActiveTab} /> : null}
-			<div>{renderTab(activeTab)}</div>
+			{tabs.length > 0 && <div>{renderTab(activeTab)}</div>}
 			<div className="flex flex-wrap items-center gap-3 mt-1">
 				{onBack ? (
-					<button type="button" className="provider-btn provider-btn-secondary" onClick={onBack}>
+					<button type="button" className="provider-btn provider-btn-secondary" disabled={busy} onClick={onBack}>
 						Back
 					</button>
 				) : null}
-				<button type="button" className="provider-btn" onClick={onNext}>
+				<button type="button" className="provider-btn" disabled={busy} onClick={onNext}>
 					Continue
 				</button>
 				<button
 					type="button"
 					className="text-xs text-[var(--muted)] cursor-pointer bg-transparent border-none underline"
+					disabled={busy}
 					onClick={onNext}
 				>
 					Skip for now
