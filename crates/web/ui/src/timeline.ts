@@ -83,12 +83,13 @@ function syncToggleState(el: HTMLElement, expanded: boolean): void {
 }
 
 function ensureItemToggle(el: HTMLElement, label: string): void {
+	const expanded = !el.classList.contains(COLLAPSED_CLASS);
 	if (el.classList.contains("exec-card")) {
 		const prompt = el.querySelector<HTMLElement>(":scope > .exec-prompt");
 		if (!prompt) return;
 		prompt.setAttribute("role", "button");
 		prompt.setAttribute("tabindex", "0");
-		syncToggleState(el, false);
+		syncToggleState(el, expanded);
 		return;
 	}
 	let toggle = el.querySelector<HTMLButtonElement>(`:scope > .${TOGGLE_CLASS}`);
@@ -97,9 +98,19 @@ function ensureItemToggle(el: HTMLElement, label: string): void {
 		toggle.type = "button";
 		toggle.className = TOGGLE_CLASS;
 		el.insertBefore(toggle, el.firstChild);
+	} else if (toggle !== el.firstElementChild) {
+		el.insertBefore(toggle, el.firstChild);
 	}
 	toggle.textContent = label;
-	syncToggleState(el, false);
+	syncToggleState(el, expanded);
+}
+
+/** Re-attach the collapse toggle after an item's markup has been replaced (e.g. streamed replies). */
+export function refreshTimelineItemToggle(el: HTMLElement): void {
+	if (!el.classList.contains(COLLAPSIBLE_CLASS)) return;
+	const category = el.getAttribute(CATEGORY_ATTR) as TimelineCategoryId | null;
+	if (!category || category === "thinking") return;
+	ensureItemToggle(el, collapsedLabelFor(category));
 }
 
 function cleanupItemToggle(el: HTMLElement): void {

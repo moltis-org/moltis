@@ -25,7 +25,7 @@ import { appendMessageActions } from "../message-actions";
 import { navigate } from "../router";
 import * as S from "../state";
 import { sessionStore } from "../stores/session-store";
-import { appendTimelineItem, classifyToolCategory, removeTimelineItem } from "../timeline";
+import { appendTimelineItem, classifyToolCategory, refreshTimelineItemToggle, removeTimelineItem } from "../timeline";
 import type { ChatPayload, ToolCallPayload, ToolResult } from "../types/ws-events";
 import { clearChatEmptyState, hasNonWhitespaceContent, isReasoningAlreadyShown, setSafeMarkdownHtml } from "./shared";
 
@@ -347,6 +347,7 @@ export function appendFinalFooter(msgEl: HTMLElement | null, p: ChatPayload, eve
 		hasAudio: !!p.audio,
 		audioWarning: p.audioWarning || undefined,
 	});
+	refreshTimelineItemToggle(msgEl);
 }
 
 // ── Aborted partial rendering ─────────────────────────────────

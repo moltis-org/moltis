@@ -444,4 +444,78 @@ test.describe("Session timeline settings", () => {
 
 		expect(pageErrors).toEqual([]);
 	});
+
+	test("collapsed streamed replies keep their expand toggle through delta, final, and abort", async ({ page }) => {
+		const pageErrors = watchPageErrors(page);
+		await openChatWithTimelineSettings(page, { detail: 0, custom: false });
+
+		const assistants = page.locator("#messages .msg.assistant");
+		await sendChatEvent(page, { state: "delta", runId: "run-stream-final", text: "streaming " });
+		await expect(assistants).toHaveCount(1);
+		const streamed = assistants.first();
+		await expect(streamed).toHaveClass(/timeline-item-collapsed/);
+		const streamedToggle = streamed.locator(":scope > .timeline-item-toggle");
+		await expect(streamedToggle).toBeVisible();
+		await expect(streamedToggle).toHaveText("Show message");
+
+		// A second delta replaces the reply's children; the toggle must survive.
+		await sendChatEvent(page, { state: "delta", runId: "run-stream-final", text: "reply body" });
+		await expect(streamedToggle).toBeVisible();
+		await expect(streamedToggle).toHaveAttribute("aria-expanded", "false");
+		await streamedToggle.click();
+		await expect(streamed).not.toHaveClass(/timeline-item-collapsed/);
+		await expect(streamed).toContainText("streaming reply body");
+		await expect(streamedToggle).toBeHidden();
+		await sendChatEvent(page, {
+			state: "final",
+			runId: "run-stream-final",
+			text: "streaming reply body",
+			messageIndex: 999989,
+			model: "test-model",
+			provider: "test-provider",
+			replyMedium: "text",
+		});
+
+		// Final replaces the streamed content again and keeps the toggle attached.
+		await sendChatEvent(page, { state: "delta", runId: "run-stream-done", text: "final streamed text" });
+		const finalMessage = assistants.filter({ hasText: "final streamed text" });
+		await expect(finalMessage).toHaveCount(1);
+		const finalToggle = finalMessage.locator(":scope > .timeline-item-toggle");
+		await expect(finalToggle).toBeVisible();
+		await sendChatEvent(page, {
+			state: "final",
+			runId: "run-stream-done",
+			text: "final streamed text",
+			messageIndex: 999991,
+			model: "test-model",
+			provider: "test-provider",
+			replyMedium: "text",
+		});
+		await expect(finalMessage).toHaveClass(/timeline-item-collapsed/);
+		await expect(finalToggle).toBeVisible();
+		await expect(finalToggle).toHaveAttribute("aria-expanded", "false");
+		await finalToggle.click();
+		await expect(finalMessage).toContainText("final streamed text");
+		await expect(finalMessage.locator(".msg-model-footer")).toContainText("test-model");
+
+		// Aborted partial replies also restore the toggle after replacing content.
+		await sendChatEvent(page, { state: "delta", runId: "run-stream-abort", text: "aborted partial text" });
+		const abortedMessage = assistants.filter({ hasText: "aborted partial text" });
+		await expect(abortedMessage).toHaveCount(1);
+		const abortToggle = abortedMessage.locator(":scope > .timeline-item-toggle");
+		await expect(abortToggle).toBeVisible();
+		await sendChatEvent(page, {
+			state: "aborted",
+			runId: "run-stream-abort",
+			messageIndex: 999992,
+			partialMessage: { content: "aborted partial text" },
+		});
+		await expect(abortedMessage).toHaveClass(/timeline-item-collapsed/);
+		await expect(abortToggle).toBeVisible();
+		await expect(abortToggle).toHaveAttribute("aria-expanded", "false");
+		await abortToggle.click();
+		await expect(abortedMessage).toContainText("aborted partial text");
+
+		expect(pageErrors).toEqual([]);
+	});
 });

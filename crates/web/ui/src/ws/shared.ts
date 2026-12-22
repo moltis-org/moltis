@@ -5,7 +5,7 @@ import { renderMarkdown } from "../helpers";
 import { setSessionActiveRunId } from "../sessions";
 import * as S from "../state";
 import { sessionStore } from "../stores/session-store";
-import { appendChatElement } from "../timeline";
+import { appendChatElement, refreshTimelineItemToggle } from "../timeline";
 
 // ── Chat empty-state management ───────────────────────────────
 
@@ -70,6 +70,7 @@ export function setSafeMarkdownHtml(el: HTMLElement, text: string): void {
 	const rendered = renderMarkdown(text);
 	el.textContent = "";
 	appendSanitizedHtml(el, rendered);
+	refreshTimelineItemToggle(el);
 }
 
 export function hasNonWhitespaceContent(text: string | null | undefined): boolean {
