@@ -2,9 +2,22 @@ use crate::{multimodal::parse_data_uri, runner::sanitize_tool_result};
 
 use super::{
     chat::{ChatMessage, ContentPart, UserContent},
-    decode_tool_call_arguments_with_diagnostic, strip_internal_tool_context_keys,
+    decode_tool_call_arguments_with_diagnostic,
     types::{TOOL_CALL_METADATA_KEYS, ToolCall},
 };
+
+/// Strip internal runtime metadata keys (leading `_`, e.g. `_session_key`,
+/// `_accept_language`, `_channel`, `_conn_id`, `_working_dir`,
+/// `_trace_correlation_key`, `_spawn_depth`) from top-level tool-call
+/// arguments.
+///
+/// Only removes top-level keys from JSON objects; nested objects and
+/// non-object values are left untouched.
+pub fn strip_internal_tool_context_keys(arguments: &mut serde_json::Value) {
+    if let Some(obj) = arguments.as_object_mut() {
+        obj.retain(|key, _| !key.starts_with('_'));
+    }
+}
 
 /// Extract allowlisted metadata keys from a tool-call JSON object.
 ///
@@ -336,4 +349,129 @@ fn attach_reasoning_to_assistant_tool_call(
         tool_call_id,
         "no assistant message found for reasoning attachment"
     );
+}
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_internal_tool_context_keys_removes_only_top_level_underscore_keys() {
+        let mut args = serde_json::json!({
+            "_": "bare-underscore",
+            "_session_key": "main",
+            "_spawn_depth": 2,
+            "command": "echo hi",
+            "ref_": 42,
+            "nested": {
+                "_id": "keep-nested",
+                "value": 1
+            }
+        });
+        strip_internal_tool_context_keys(&mut args);
+        assert_eq!(
+            args,
+            serde_json::json!({
+                "command": "echo hi",
+                "ref_": 42,
+                "nested": {
+                    "_id": "keep-nested",
+                    "value": 1
+                }
+            })
+        );
+
+        let mut empty = serde_json::json!({});
+        strip_internal_tool_context_keys(&mut empty);
+        assert_eq!(empty, serde_json::json!({}));
+
+        for original in [
+            serde_json::Value::Null,
+            serde_json::json!(true),
+            serde_json::json!(42),
+            serde_json::json!("_not_an_object"),
+            serde_json::json!(["_item", { "_keep": true }]),
+        ] {
+            let mut value = original.clone();
+            strip_internal_tool_context_keys(&mut value);
+            assert_eq!(value, original);
+        }
+    }
+
+    #[test]
+    fn values_to_chat_messages_strips_leaked_internal_tool_context_keys() {
+        let legacy_values = vec![serde_json::json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_mixed",
+                    "type": "function",
+                    "function": {
+                        "name": "exec",
+                        "arguments": "{\"_accept_language\":\"en-US,en;q=0.9\",\"_channel\":{\"surface\":\"telegram\"},\"_conn_id\":\"conn-1\",\"_session_key\":\"main\",\"_spawn_depth\":1,\"_trace_correlation_key\":\"run-1\",\"_working_dir\":\"/tmp\",\"command\":\"ls -la\",\"filter\":{\"_id\":\"nested-keep\"},\"ref_\":14}"
+                    }
+                },
+                {
+                    "id": "call_only_meta",
+                    "type": "function",
+                    "function": {
+                        "name": "_accept_language",
+                        "arguments": "{\"_accept_language\":\"en-US\",\"_channel\":{\"surface\":\"web\"},\"_conn_id\":\"c1\",\"_session_key\":\"main\",\"_trace_correlation_key\":\"run-2\"}"
+                    }
+                },
+                {
+                    "id": "call_native_obj",
+                    "type": "function",
+                    "function": {
+                        "name": "browser",
+                        "arguments": {
+                            "_accept_language": "en-US",
+                            "_session_key": "main",
+                            "action": "click",
+                            "ref_": 7
+                        }
+                    }
+                },
+                {
+                    "id": "call_non_obj",
+                    "type": "function",
+                    "function": {
+                        "name": "weird",
+                        "arguments": [1, 2]
+                    }
+                }
+            ]
+        })];
+
+        for msgs in [
+            values_to_chat_messages(&legacy_values),
+            values_to_chat_messages_with_tool_result_limit(&legacy_values, 4096),
+            provider_values_to_chat_messages(&legacy_values),
+        ] {
+            assert_eq!(msgs.len(), 1);
+            let ChatMessage::Assistant { tool_calls, .. } = &msgs[0] else {
+                panic!("expected Assistant message");
+            };
+            assert_eq!(tool_calls.len(), 4);
+            assert_eq!(
+                tool_calls[0].arguments,
+                serde_json::json!({
+                    "command": "ls -la",
+                    "filter": { "_id": "nested-keep" },
+                    "ref_": 14
+                })
+            );
+            assert_eq!(tool_calls[1].arguments, serde_json::json!({}));
+            assert_eq!(
+                tool_calls[2].arguments,
+                serde_json::json!({
+                    "action": "click",
+                    "ref_": 7
+                })
+            );
+            assert_eq!(tool_calls[3].arguments, serde_json::json!([1, 2]));
+        }
+    }
 }

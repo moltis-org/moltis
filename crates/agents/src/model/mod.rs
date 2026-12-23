@@ -15,8 +15,8 @@ pub use chat::{ChatMessage, ContentPart, UserContent};
 
 mod convert;
 pub use convert::{
-    extract_tool_call_metadata, provider_values_to_chat_messages, values_to_chat_messages,
-    values_to_chat_messages_with_tool_result_limit,
+    extract_tool_call_metadata, provider_values_to_chat_messages, strip_internal_tool_context_keys,
+    values_to_chat_messages, values_to_chat_messages_with_tool_result_limit,
 };
 
 mod stream;
@@ -36,19 +36,6 @@ fn document_absolute_path_from_media_ref(media_ref: &str) -> String {
         .join(media_ref)
         .to_string_lossy()
         .to_string()
-}
-
-/// Strip internal runtime metadata keys (leading `_`, e.g. `_session_key`,
-/// `_accept_language`, `_channel`, `_conn_id`, `_working_dir`,
-/// `_trace_correlation_key`, `_spawn_depth`) from top-level tool-call
-/// arguments.
-///
-/// Only removes top-level keys from JSON objects; nested objects and
-/// non-object values are left untouched.
-pub fn strip_internal_tool_context_keys(arguments: &mut serde_json::Value) {
-    if let Some(obj) = arguments.as_object_mut() {
-        obj.retain(|key, _| !key.starts_with('_'));
-    }
 }
 
 /// Decode tool-call arguments from provider or persisted JSON.
@@ -1335,81 +1322,5 @@ mod tests {
 
         let meta = extract_tool_call_metadata(&tc).expect("should extract");
         assert_eq!(meta["thought_signature"], "sig_google");
-    }
-
-    #[test]
-    fn values_to_chat_messages_strips_leaked_internal_tool_context_keys() {
-        let legacy_values = vec![serde_json::json!({
-            "role": "assistant",
-            "content": "",
-            "tool_calls": [
-                {
-                    "id": "call_mixed",
-                    "type": "function",
-                    "function": {
-                        "name": "exec",
-                        "arguments": "{\"_accept_language\":\"en-US,en;q=0.9\",\"_channel\":{\"surface\":\"telegram\"},\"_conn_id\":\"conn-1\",\"_session_key\":\"main\",\"_spawn_depth\":1,\"_trace_correlation_key\":\"run-1\",\"_working_dir\":\"/tmp\",\"command\":\"ls -la\",\"filter\":{\"_id\":\"nested-keep\"},\"ref_\":14}"
-                    }
-                },
-                {
-                    "id": "call_only_meta",
-                    "type": "function",
-                    "function": {
-                        "name": "_accept_language",
-                        "arguments": "{\"_accept_language\":\"en-US\",\"_channel\":{\"surface\":\"web\"},\"_conn_id\":\"c1\",\"_session_key\":\"main\",\"_trace_correlation_key\":\"run-2\"}"
-                    }
-                },
-                {
-                    "id": "call_native_obj",
-                    "type": "function",
-                    "function": {
-                        "name": "browser",
-                        "arguments": {
-                            "_accept_language": "en-US",
-                            "_session_key": "main",
-                            "action": "click",
-                            "ref_": 7
-                        }
-                    }
-                },
-                {
-                    "id": "call_non_obj",
-                    "type": "function",
-                    "function": {
-                        "name": "weird",
-                        "arguments": [1, 2]
-                    }
-                }
-            ]
-        })];
-
-        for msgs in [
-            values_to_chat_messages(&legacy_values),
-            values_to_chat_messages_with_tool_result_limit(&legacy_values, 4096),
-            provider_values_to_chat_messages(&legacy_values),
-        ] {
-            assert_eq!(msgs.len(), 1);
-            let ChatMessage::Assistant { tool_calls, .. } = &msgs[0] else {
-                panic!("expected Assistant message");
-            };
-            assert_eq!(tool_calls.len(), 4);
-            assert_eq!(
-                tool_calls[0].arguments,
-                serde_json::json!({
-                    "command": "ls -la",
-                    "filter": { "_id": "nested-keep" },
-                    "ref_": 14
-                })
-            );
-            assert_eq!(tool_calls[1].arguments, serde_json::json!({}));
-            assert_eq!(
-                tool_calls[2].arguments,
-                serde_json::json!({
-                    "action": "click",
-                    "ref_": 7
-                })
-            );
-            assert_eq!(tool_calls[3].arguments, serde_json::json!([1, 2]));
-        }
     }
 }
