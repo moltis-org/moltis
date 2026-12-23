@@ -442,14 +442,10 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn write_creates_new_file_with_default_umask_permissions() {
+    async fn write_creates_new_file_with_0600_permissions() {
         use std::os::unix::fs::PermissionsExt as _;
 
         let dir = tempfile::tempdir().unwrap();
-        let reference = dir.path().join("reference.txt");
-        std::fs::write(&reference, "ref").unwrap();
-        let expected_mode = std::fs::metadata(&reference).unwrap().permissions().mode() & 0o777;
-
         let target = dir.path().join("brand-new.txt");
         let tool = WriteTool::new();
         tool.execute(json!({
@@ -461,8 +457,8 @@ mod tests {
 
         let actual = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
         assert_eq!(
-            actual, expected_mode,
-            "WriteTool new file should match default umask mode {expected_mode:04o}, got {actual:04o}"
+            actual, 0o600,
+            "WriteTool new file should default to owner-only 0600, got {actual:04o}"
         );
     }
 }
