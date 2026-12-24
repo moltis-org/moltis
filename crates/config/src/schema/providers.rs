@@ -24,6 +24,7 @@ pub const KNOWN_PROVIDER_NAMES: &[&str] = &[
     "anthropic",
     "openai",
     // OpenAI-compatible providers (table-driven)
+    "aimlapi",
     "alibaba-coding",
     "cerebras",
     "deepinfra",

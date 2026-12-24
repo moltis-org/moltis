@@ -71,6 +71,18 @@ test.describe("MCP page", () => {
 		expect(pageErrors).toEqual([]);
 	});
 
+	test("aimlapi remote server is available in featured list", async ({ page }) => {
+		const pageErrors = watchPageErrors(page);
+		await navigateAndWait(page, "/settings/mcp");
+
+		const card = page.locator(".provider-item").filter({ has: page.getByText("aimlapi", { exact: true }) });
+		await expect(card).toBeVisible();
+		await expect(card.getByText("streamable-http remote")).toBeVisible();
+		await card.getByRole("button", { name: "Configure", exact: true }).click();
+		await expect(page.locator('input[value="https://mcp.aimlapi.com/mcp"]')).toBeVisible();
+		expect(pageErrors).toEqual([]);
+	});
+
 	test("request timeout setting is shown", async ({ page }) => {
 		const pageErrors = watchPageErrors(page);
 		await navigateAndWait(page, "/settings/mcp");

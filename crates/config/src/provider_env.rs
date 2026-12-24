@@ -94,6 +94,7 @@ pub fn normalize_provider_name(value: &str) -> Option<String> {
         "zai-code" | "zai-coding" | "zhipu-code" => "zai-code",
         "alibaba" | "alibaba-coding" | "dashscope-coding" => "alibaba-coding",
         "near-ai" | "near-ai-cloud" => "nearai",
+        "aiml-api" | "aiml" => "aimlapi",
         other => other,
     };
 
@@ -262,6 +263,9 @@ mod tests {
             "nearai",
             "near-ai",
             "near-ai-cloud",
+            "aimlapi",
+            "aiml-api",
+            "aiml",
         ];
 
         for alias in aliases {

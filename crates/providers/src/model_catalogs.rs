@@ -206,6 +206,20 @@ pub(crate) const OPENAI_COMPAT_PROVIDERS: &[OpenAiCompatDef] = &[
         ..OpenAiCompatDef::DEFAULT
     },
     OpenAiCompatDef {
+        config_name: "aimlapi",
+        env_key: "AIMLAPI_API_KEY",
+        env_base_url_key: "AIMLAPI_BASE_URL",
+        default_base_url: "https://api.aimlapi.com/v1",
+        // Models come from the public `/models` catalog (see `aimlapi.rs`).
+        capabilities: OpenAiProviderCapabilities {
+            // Multi-vendor gateway: proxies to OpenAI, Anthropic, Google and
+            // open-weight backends, so strict tool schemas are not assumed.
+            default_strict_tools: false,
+            ..OpenAiProviderCapabilities::DEFAULT
+        },
+        ..OpenAiCompatDef::DEFAULT
+    },
+    OpenAiCompatDef {
         config_name: "cerebras",
         env_key: "CEREBRAS_API_KEY",
         env_base_url_key: "CEREBRAS_BASE_URL",
@@ -565,6 +579,27 @@ mod tests {
         assert!(alibaba.requires_api_key);
         assert!(!alibaba.local_only);
         assert!(alibaba.supports_model_discovery);
+    }
+
+    #[test]
+    fn aimlapi_provider_exists() {
+        let aimlapi = OPENAI_COMPAT_PROVIDERS
+            .iter()
+            .find(|d| d.config_name == "aimlapi")
+            .expect("aimlapi entry must exist");
+        assert_eq!(aimlapi.env_key, "AIMLAPI_API_KEY");
+        assert_eq!(aimlapi.env_base_url_key, "AIMLAPI_BASE_URL");
+        assert_eq!(aimlapi.default_base_url, "https://api.aimlapi.com/v1");
+        let host = reqwest::Url::parse(aimlapi.default_base_url)
+            .expect("valid url")
+            .host_str()
+            .map(str::to_owned);
+        assert_eq!(host.as_deref(), Some("api.aimlapi.com"));
+        assert!(aimlapi.requires_api_key);
+        assert!(!aimlapi.local_only);
+        assert!(aimlapi.supports_model_discovery);
+        assert!(aimlapi.models.is_empty());
+        assert!(!aimlapi.capabilities.default_strict_tools);
     }
 
     #[test]

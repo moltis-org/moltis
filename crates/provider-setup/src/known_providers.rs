@@ -277,6 +277,16 @@ pub fn known_providers() -> Vec<KnownProvider> {
             key_optional: false,
             local_only: false,
         },
+        KnownProvider {
+            name: "aimlapi",
+            display_name: "AI/ML API",
+            auth_type: AuthType::ApiKey,
+            env_key: Some("AIMLAPI_API_KEY"),
+            default_base_url: Some("https://api.aimlapi.com/v1"),
+            requires_model: false,
+            key_optional: false,
+            local_only: false,
+        },
     ];
 
     // Add local-llm provider when the local-llm feature is enabled
@@ -373,6 +383,7 @@ mod tests {
         // All new OpenAI-compatible providers
         assert!(names.contains(&"mistral"), "missing mistral");
         assert!(names.contains(&"openrouter"), "missing openrouter");
+        assert!(names.contains(&"aimlapi"), "missing aimlapi");
         assert!(names.contains(&"cerebras"), "missing cerebras");
         assert!(names.contains(&"minimax"), "missing minimax");
         assert!(names.contains(&"moonshot"), "missing moonshot");
@@ -440,6 +451,7 @@ mod tests {
         let expected = [
             ("mistral", "MISTRAL_API_KEY"),
             ("openrouter", "OPENROUTER_API_KEY"),
+            ("aimlapi", "AIMLAPI_API_KEY"),
             ("cerebras", "CEREBRAS_API_KEY"),
             ("minimax", "MINIMAX_API_KEY"),
             ("moonshot", "MOONSHOT_API_KEY"),
