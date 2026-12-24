@@ -168,6 +168,16 @@ pub fn known_providers() -> Vec<KnownProvider> {
             local_only: false,
         },
         KnownProvider {
+            name: "aimlapi",
+            display_name: "AI/ML API",
+            auth_type: AuthType::ApiKey,
+            env_key: Some("AIMLAPI_API_KEY"),
+            default_base_url: Some("https://api.aimlapi.com/v1"),
+            requires_model: false,
+            key_optional: false,
+            local_only: false,
+        },
+        KnownProvider {
             name: "cerebras",
             display_name: "Cerebras",
             auth_type: AuthType::ApiKey,
@@ -273,16 +283,6 @@ pub fn known_providers() -> Vec<KnownProvider> {
             auth_type: AuthType::ApiKey,
             env_key: Some("OPENCODE_ZEN_API_KEY"),
             default_base_url: Some("https://opencode.ai/zen/v1"),
-            requires_model: false,
-            key_optional: false,
-            local_only: false,
-        },
-        KnownProvider {
-            name: "aimlapi",
-            display_name: "AI/ML API",
-            auth_type: AuthType::ApiKey,
-            env_key: Some("AIMLAPI_API_KEY"),
-            default_base_url: Some("https://api.aimlapi.com/v1"),
             requires_model: false,
             key_optional: false,
             local_only: false,
@@ -472,5 +472,22 @@ mod tests {
             assert_eq!(provider.env_key, Some(env_key), "wrong env_key for {name}");
             assert_eq!(provider.auth_type, AuthType::ApiKey);
         }
+    }
+
+    #[test]
+    fn aimlapi_is_listed_right_after_openrouter() {
+        let providers = known_providers();
+        let pos = |name: &str| {
+            providers
+                .iter()
+                .position(|p| p.name == name)
+                .unwrap_or_else(|| panic!("missing provider: {name}"))
+        };
+        assert_eq!(pos("aimlapi"), pos("openrouter") + 1);
+        let aimlapi = &providers[pos("aimlapi")];
+        assert_eq!(aimlapi.display_name, "AI/ML API");
+        assert_eq!(aimlapi.default_base_url, Some("https://api.aimlapi.com/v1"));
+        assert!(!aimlapi.requires_model);
+        assert!(!aimlapi.is_local_only());
     }
 }
