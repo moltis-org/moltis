@@ -696,6 +696,14 @@ fi
 # but no generator files remain. Clean those up before lint/test.
 repair_stale_llama_build_dirs
 
+# Biome and tsc run at the same time and each install the web UI's packages when
+# they are missing. Install them once first: in a fresh worktree, two `npm ci`
+# in one folder break each other.
+if [[ -z "${LOCAL_VALIDATE_BIOME_CMD:-}" || -z "${LOCAL_VALIDATE_TSC_CMD:-}" ]] \
+  && [[ ! -d crates/web/ui/node_modules ]]; then
+  run_check "local/web-deps" "cd crates/web/ui && npm ci"
+fi
+
 # Run fast independent checks in parallel.
 run_check_async "local/fmt" "$fmt_cmd"
 fmt_pid="$RUN_CHECK_ASYNC_PID"
