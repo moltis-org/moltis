@@ -19,7 +19,10 @@ use {
 use {
     moltis_agents::{
         AgentRunError, UserContent,
-        model::{AgentToolControls, values_to_chat_messages_with_tool_result_limit},
+        model::{
+            AgentToolControls, strip_internal_tool_context_keys,
+            values_to_chat_messages_with_tool_result_limit,
+        },
         prompt::{
             PromptRuntimeContext, build_system_prompt_minimal_runtime_details,
             build_system_prompt_with_session_runtime_details,
@@ -376,9 +379,10 @@ pub(crate) async fn run_with_tools(
                 RunnerEvent::ToolCallStart {
                     id,
                     name,
-                    arguments,
+                    mut arguments,
                     metadata,
                 } => {
+                    strip_internal_tool_context_keys(&mut arguments);
                     tool_args_map.insert(id.clone(), arguments.clone());
                     if let Some(metadata) = metadata {
                         tool_metadata_map.insert(id.clone(), metadata);
@@ -905,9 +909,10 @@ pub(crate) async fn run_with_tools(
                 RunnerEvent::ToolCallRejected {
                     id,
                     name,
-                    arguments,
+                    mut arguments,
                     error,
                 } => {
+                    strip_internal_tool_context_keys(&mut arguments);
                     // Pre-dispatch validation failure — the tool's `execute`
                     // method never ran. Emit as a terminal tool_call_end with
                     // a `rejected: true` marker so the UI can render it
