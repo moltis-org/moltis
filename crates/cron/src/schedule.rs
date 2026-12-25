@@ -1,8 +1,8 @@
-//! Next-run computation for all schedule kinds.
+//! Next-run computation for all schedule kinds, by `moonkit-schedule`.
 
 use {
-    chrono::{DateTime, TimeZone, Utc},
-    cron::Schedule,
+    moonkit_schedule::{Trigger, UnixMillis, Zone},
+    std::num::NonZeroU64,
 };
 
 use crate::{Error, Result, types::CronSchedule};
@@ -11,78 +11,60 @@ use crate::{Error, Result, types::CronSchedule};
 ///
 /// Returns `None` if the schedule has no future runs (e.g. a past one-shot).
 pub fn compute_next_run(schedule: &CronSchedule, now_ms: u64) -> Result<Option<u64>> {
-    match schedule {
-        CronSchedule::At { at_ms } => {
-            if *at_ms > now_ms {
-                Ok(Some(*at_ms))
-            } else {
-                Ok(None) // already past
-            }
-        },
-        CronSchedule::Every {
-            every_ms,
-            anchor_ms,
-        } => {
-            if *every_ms == 0 {
-                return Err(Error::message("every_ms must be > 0"));
-            }
-            let anchor = anchor_ms.unwrap_or(now_ms);
-            if anchor > now_ms {
-                // Anchor is in the future — next run is at the anchor.
-                Ok(Some(anchor))
-            } else {
-                // How many intervals have elapsed since anchor?
-                let elapsed = now_ms - anchor;
-                let intervals = elapsed / every_ms;
-                let next = anchor + (intervals + 1) * every_ms;
-                Ok(Some(next))
-            }
-        },
-        CronSchedule::Cron { expr, tz } => {
-            let schedule: Schedule = expr
-                .parse()
-                .or_else(|_| {
-                    // The `cron` crate requires 7 fields (sec min hour dom month dow year).
-                    // Users typically provide 5 fields (min hour dom month dow).
-                    // Prepend "0" for seconds and append "*" for year.
-                    let padded = format!("0 {expr} *");
-                    padded.parse::<Schedule>()
-                })
-                .map_err(|source| {
-                    Error::external(
-                        format!("invalid cron expression '{expr}': {source}"),
-                        source,
-                    )
-                })?;
+    let next = Trigger::try_from(schedule)?.next_after(instant(now_ms), None);
+    Ok(next.and_then(|at| u64::try_from(at.0).ok()))
+}
 
-            let now_dt = DateTime::from_timestamp_millis(now_ms as i64)
-                .unwrap_or_else(|| Utc.timestamp_millis_opt(0).unwrap());
+/// Instants past what `i64` holds, 292 million years away, read as its last.
+fn instant(ms: u64) -> UnixMillis {
+    UnixMillis(i64::try_from(ms).unwrap_or(i64::MAX))
+}
 
-            let next = if let Some(tz_name) = tz {
-                let tz: chrono_tz::Tz = tz_name
-                    .parse()
-                    .map_err(|_| Error::unknown_timezone(tz_name.clone()))?;
-                let now_local = now_dt.with_timezone(&tz);
-                schedule
-                    .after(&now_local)
-                    .next()
-                    .map(|dt| dt.timestamp_millis() as u64)
-            } else {
-                schedule
-                    .after(&now_dt)
-                    .next()
-                    .map(|dt| dt.timestamp_millis() as u64)
-            };
+impl TryFrom<&CronSchedule> for Trigger {
+    type Error = Error;
 
-            Ok(next)
-        },
+    fn try_from(schedule: &CronSchedule) -> Result<Self> {
+        Ok(match schedule {
+            CronSchedule::At { at_ms } => Self::At {
+                at: instant(*at_ms),
+            },
+            CronSchedule::Every {
+                every_ms,
+                anchor_ms,
+            } => Self::Every {
+                every_ms: NonZeroU64::new(*every_ms)
+                    .ok_or_else(|| Error::message("every_ms must be > 0"))?,
+                anchor: anchor_ms.map(instant),
+            },
+            CronSchedule::Cron { expr, tz } => Self::Cron {
+                expr: expr.parse()?,
+                zone: tz.as_deref().map_or(Ok(Zone::UTC), str::parse)?,
+            },
+        })
+    }
+}
+
+impl From<moonkit_schedule::Error> for Error {
+    fn from(error: moonkit_schedule::Error) -> Self {
+        match error {
+            moonkit_schedule::Error::Zone(timezone) => Self::unknown_timezone(timezone),
+            // Shown to the user or agent who wrote it, with what is wrong in it.
+            moonkit_schedule::Error::Cron { expr, source } => Self::External {
+                context: format!("invalid cron expression '{expr}'"),
+                source,
+            },
+            error => Self::external("invalid schedule", error),
+        }
     }
 }
 
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use {
+        super::*,
+        chrono::{DateTime, TimeZone, Utc},
+    };
 
     #[test]
     fn test_at_future() {
@@ -218,6 +200,42 @@ mod tests {
             .unwrap()
             .timestamp_millis() as u64;
         assert_eq!(next, expected, "next run should be Monday at 17:00 BRT");
+    }
+
+    /// Weekday numbers count from 1 for Sunday, unlike Unix cron. Saved jobs
+    /// rely on it: changing it would move them to another day.
+    #[test]
+    fn test_cron_numeric_weekday_counts_from_sunday() {
+        let schedule = |expr: &str| CronSchedule::Cron {
+            expr: expr.into(),
+            tz: None,
+        };
+        let now_ms = 1_706_745_600_000; // Thursday 2024-02-01T00:00:00Z
+
+        let next = compute_next_run(&schedule("0 9 * * 1"), now_ms);
+        let sunday = compute_next_run(&schedule("0 9 * * SUN"), now_ms);
+        assert_eq!(next.unwrap(), sunday.unwrap());
+        assert!(compute_next_run(&schedule("0 9 * * 0"), now_ms).is_err());
+    }
+
+    #[test]
+    fn test_errors_say_what_is_wrong() {
+        let error = |expr: &str, tz: Option<&str>| {
+            let schedule = CronSchedule::Cron {
+                expr: expr.into(),
+                tz: tz.map(Into::into),
+            };
+            compute_next_run(&schedule, 1000).unwrap_err().to_string()
+        };
+        let message = error("not valid", None);
+        assert!(
+            message.starts_with("invalid cron expression 'not valid': Invalid expression"),
+            "{message}"
+        );
+        assert_eq!(
+            error("0 9 * * *", Some("Mars/Olympus")),
+            "unknown timezone: Mars/Olympus"
+        );
     }
 
     #[test]

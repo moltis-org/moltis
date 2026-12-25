@@ -7817,11 +7817,11 @@ dependencies = [
  "async-trait",
  "chrono",
  "chrono-tz",
- "cron",
  "moltis-agents",
  "moltis-common",
  "moltis-config",
  "moltis-metrics",
+ "moonkit-schedule",
  "rstest",
  "serde",
  "serde_json",
@@ -9162,6 +9162,18 @@ dependencies = [
  "whatsapp-rust",
  "whatsapp-rust-tokio-transport",
  "whatsapp-rust-ureq-http-client",
+]
+
+[[package]]
+name = "moonkit-schedule"
+version = "0.1.0"
+source = "git+https://github.com/moonframehq/moonkit?rev=695743f35380fc69428b86acf486eb2b17a0484f#695743f35380fc69428b86acf486eb2b17a0484f"
+dependencies = [
+ "chrono",
+ "chrono-tz",
+ "cron",
+ "serde",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

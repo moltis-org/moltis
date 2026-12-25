@@ -17,9 +17,6 @@ pub enum Error {
     #[error(transparent)]
     ChronoParse(#[from] chrono::ParseError),
 
-    #[error(transparent)]
-    CronParse(#[from] cron::error::Error),
-
     #[error("unknown timezone: {timezone}")]
     UnknownTimezone { timezone: String },
 
