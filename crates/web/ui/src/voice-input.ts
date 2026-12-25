@@ -774,7 +774,7 @@ function vadMonitorLoop(): void {
 	if (vadMutedForTts || micBtn?.classList.contains("transcribing")) {
 		if (vadMutedForTts && !vadMonitorMuteStart) {
 			vadMonitorMuteStart = Date.now();
-		} else if (vadMutedForTts && Date.now() - vadMonitorMuteStart > 10000) {
+		} else if (vadMutedForTts && Date.now() - vadMonitorMuteStart > 10000 && !isAnyAudioPlaying()) {
 			console.debug("[voice] VAD: TTS mute timeout, force-resuming");
 			vadMutedForTts = false;
 			vadMonitorMuteStart = 0;
@@ -887,6 +887,7 @@ function onTtsPlay(e: Event): void {
 }
 
 function resumeVadAfterTts(): void {
+	vadMonitorMuteStart = 0;
 	vadSpeechDetected = false;
 	vadSilenceStart = 0;
 	vadSpeechStart = 0;
