@@ -289,6 +289,8 @@ rustix              = { features = ["fs"], version = "1.1" }
 secrecy             = { features = ["serde"], version = "0.8" }
 serenity            = { default-features = false, features = ["cache", "client", "gateway", "model", "native_tls_backend"], version = "0.12" }
 
+# When jobs run (moltis-cron), shared with Moonframe.
+moonkit-schedule        = { git = "https://github.com/moonframehq/moonkit", rev = "695743f35380fc69428b86acf486eb2b17a0484f" }
 sheprd-machine-protocol = { git = "https://github.com/sheprd-labs/sheprd", rev = "6b6d0d3984c0c979340f3f97b51b03b195c1d27e" }
 
 sha1           = "0.10"
@@ -374,7 +376,6 @@ cap-fs-ext            = "4.0.2"
 cap-std               = "4.0.2"
 chrono                = "0.4"
 chrono-tz             = { features = ["serde"], version = "0.10" }
-cron                  = "0.13"
 dirs-next             = "2"
 flate2                = "1"
 globset               = "0.4"

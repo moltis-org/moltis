@@ -4,21 +4,21 @@ name              = "moltis-cron"
 version.workspace = true
 
 [dependencies]
-async-trait    = { workspace = true }
-chrono         = { workspace = true }
-chrono-tz      = { workspace = true }
-cron           = { workspace = true }
-moltis-agents  = { workspace = true }
-moltis-common  = { workspace = true }
-moltis-config  = { workspace = true }
-moltis-metrics = { optional = true, workspace = true }
-serde          = { workspace = true }
-serde_json     = { workspace = true }
-sqlx           = { workspace = true }
-thiserror      = { workspace = true }
-tokio          = { workspace = true }
-tracing        = { workspace = true }
-uuid           = { workspace = true }
+async-trait      = { workspace = true }
+chrono           = { workspace = true }
+chrono-tz        = { workspace = true }
+moltis-agents    = { workspace = true }
+moltis-common    = { workspace = true }
+moltis-config    = { workspace = true }
+moltis-metrics   = { optional = true, workspace = true }
+moonkit-schedule = { features = ["cron"], workspace = true }
+serde            = { workspace = true }
+serde_json       = { workspace = true }
+sqlx             = { workspace = true }
+thiserror        = { workspace = true }
+tokio            = { workspace = true }
+tracing          = { workspace = true }
+uuid             = { workspace = true }
 
 [features]
 default = []

@@ -47,6 +47,11 @@ The script runs these checks:
 In PR mode, the PR workflow verifies these contexts and surfaces them as
 checks in the PR.
 
+If GitHub rejects a status, the script carries on and publishes it again at the
+end. It fails if a status still could not be published. A commit is skipped on
+the next run only once all its statuses are on GitHub, so after such a failure
+run the script again.
+
 ## Notes
 
 - The script requires a clean working tree (no uncommitted or untracked

@@ -5,7 +5,10 @@ set -euo pipefail
 ACTIVE_PIDS=()
 CURRENT_PID=""
 RUN_CHECK_ASYNC_PID=""
-STATUS_PUBLISH_ENABLED=1
+# Results GitHub did not accept, one per line. A file, because the async checks
+# publish from subshells.
+UNPUBLISHED_STATUSES="$(mktemp -t local-validate-statuses.XXXXXX)"
+trap 'rm -f "$UNPUBLISHED_STATUSES"' EXIT
 
 # `"${arr[@]+"${arr[@]}"}"` is required throughout this script: bash 3.2 (the
 # default /bin/bash on macOS) treats a plain `"${arr[@]}"` on an empty array as
@@ -505,6 +508,14 @@ cleanup_e2e_ports() {
   done
 }
 
+publish_status() {
+  gh api "repos/$REPO/statuses/$SHA" \
+    -f state="$1" \
+    -f context="$2" \
+    -f description="$3" \
+    -f target_url="https://github.com/$BASE_REPO/pull/$PR_NUMBER" >/dev/null
+}
+
 set_status() {
   local state="$1"
   local context="$2"
@@ -514,18 +525,47 @@ set_status() {
     return 0
   fi
 
-  if [[ "$STATUS_PUBLISH_ENABLED" -eq 0 ]]; then
+  if publish_status "$state" "$context" "$description"; then
     return 0
   fi
 
-  if ! gh api "repos/$REPO/statuses/$SHA" \
-    -f state="$state" \
-    -f context="$context" \
-    -f description="$description" \
-    -f target_url="https://github.com/$BASE_REPO/pull/$PR_NUMBER" >/dev/null; then
-    cat >&2 <<EOF
-Failed to publish status '$context' to $REPO@$SHA.
-Check that your token can write commit statuses for that repository.
+  # One failed request must not stop later statuses. Keep the result to publish
+  # at the end; a missed "pending" is replaced by its result anyway.
+  echo "Could not publish '$context' ($state)." >&2
+  if [[ "$state" != "pending" ]]; then
+    printf '%s\t%s\t%s\n' "$state" "$context" "$description" >>"$UNPUBLISHED_STATUSES"
+  fi
+}
+
+# Publish the results GitHub did not accept the first time. CI waits for every
+# one of them, so fail if any is still missing.
+publish_remaining_statuses() {
+  local state context description
+  local attempt
+  local missing=0
+
+  while IFS=$'\t' read -r state context description <&3; do
+    for attempt in 1 2 3; do
+      if publish_status "$state" "$context" "$description"; then
+        echo "Published '$context' ($state) after a retry."
+        continue 2
+      fi
+      if [[ "$attempt" -lt 3 ]]; then
+        sleep "${LOCAL_VALIDATE_STATUS_RETRY_DELAY:-5}"
+      fi
+    done
+    echo "Failed to publish status '$context' to $REPO@$SHA." >&2
+    missing=1
+  done 3<"$UNPUBLISHED_STATUSES"
+
+  if [[ "$missing" -eq 0 ]]; then
+    return 0
+  fi
+
+  cat >&2 <<EOF
+The checks passed, but CI is still waiting for the statuses above.
+Check that your token can write commit statuses for that repository, then run
+this script again.
 
 Expected token access:
 - classic PAT: repo:status (or repo)
@@ -535,10 +575,7 @@ If this is an org with SSO enforcement, authorize the token for the org.
 If GH_TOKEN is set in your shell, try unsetting it to use your gh auth token:
   unset GH_TOKEN
 EOF
-    STATUS_PUBLISH_ENABLED=0
-    echo "Disabling further status publication for this run; continuing local checks." >&2
-    return 0
-  fi
+  return 1
 }
 
 run_check() {
@@ -685,9 +722,12 @@ else
   fi
 fi
 
-# Skip validation if this exact commit already passed.
+# Skip validation if this exact commit already passed. A local-only pass does not
+# count for a PR: it published no statuses, and CI waits for them.
 VALIDATE_MARKER=".local-validate-ok"
-if [[ -f "$VALIDATE_MARKER" ]] && [[ "$(cat "$VALIDATE_MARKER" 2>/dev/null)" == "$SHA" ]]; then
+validated="$(cat "$VALIDATE_MARKER" 2>/dev/null || true)"
+if [[ "$validated" == "published $SHA" ]] \
+  || [[ "$LOCAL_ONLY" -eq 1 && "$validated" == "local $SHA" ]]; then
   echo "Commit ${SHA:0:7} already validated — skipping."
   exit 0
 fi
@@ -695,6 +735,14 @@ fi
 # macOS local builds can leave stale cmake output dirs where configure was skipped
 # but no generator files remain. Clean those up before lint/test.
 repair_stale_llama_build_dirs
+
+# Biome and tsc run at the same time and each install the web UI's packages when
+# they are missing. Install them once first: in a fresh worktree, two `npm ci`
+# in one folder break each other.
+if [[ -z "${LOCAL_VALIDATE_BIOME_CMD:-}" || -z "${LOCAL_VALIDATE_TSC_CMD:-}" ]] \
+  && [[ ! -d crates/web/ui/node_modules ]]; then
+  run_check "local/web-deps" "cd crates/web/ui && npm ci"
+fi
 
 # Run fast independent checks in parallel.
 run_check_async "local/fmt" "$fmt_cmd"
@@ -834,10 +882,11 @@ if [[ "$zizmor_failed" -ne 0 ]]; then
 fi
 
 # Record successful validation for this commit.
-printf '%s' "$SHA" > "$VALIDATE_MARKER"
-
 if [[ "$LOCAL_ONLY" -eq 1 ]]; then
+  printf 'local %s' "$SHA" > "$VALIDATE_MARKER"
   echo "All local checks passed."
 else
+  publish_remaining_statuses || exit 1
+  printf 'published %s' "$SHA" > "$VALIDATE_MARKER"
   echo "All local validation statuses published successfully."
 fi
