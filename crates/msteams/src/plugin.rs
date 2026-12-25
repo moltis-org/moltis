@@ -86,6 +86,20 @@ fn policy_allowed(
     }
 }
 
+fn build_jwt_validator(
+    cfg: &MsTeamsAccountConfig,
+    http: &reqwest::Client,
+) -> Option<Arc<BotFrameworkJwtValidator>> {
+    if cfg.app_id.is_empty() {
+        return None;
+    }
+    Some(Arc::new(BotFrameworkJwtValidator::new(
+        cfg.app_id.clone(),
+        cfg.effective_jwt_tenant().map(str::to_string),
+        http.clone(),
+    )))
+}
+
 /// Microsoft Teams channel plugin.
 pub struct MsTeamsPlugin {
     accounts: AccountStateMap,
@@ -152,9 +166,28 @@ impl MsTeamsPlugin {
         account_id: &str,
         config: serde_json::Value,
     ) -> ChannelResult<()> {
+        self.apply_account_config_update(account_id, config)
+    }
+
+    fn apply_account_config_update(
+        &self,
+        account_id: &str,
+        config: serde_json::Value,
+    ) -> ChannelResult<()> {
         let parsed: MsTeamsAccountConfig = serde_json::from_value(config)?;
         let mut accounts = self.accounts.write().unwrap_or_else(|e| e.into_inner());
         if let Some(state) = accounts.get_mut(account_id) {
+            let auth_changed = state.config.app_id != parsed.app_id
+                || state.config.app_password.expose_secret() != parsed.app_password.expose_secret()
+                || state.config.effective_oauth_tenant() != parsed.effective_oauth_tenant()
+                || state.config.effective_oauth_scope() != parsed.effective_oauth_scope()
+                || state.config.effective_graph_tenant() != parsed.effective_graph_tenant()
+                || state.config.effective_jwt_tenant() != parsed.effective_jwt_tenant();
+            if auth_changed {
+                state.token_cache = Arc::new(tokio::sync::Mutex::new(None));
+                state.graph_token_cache = Arc::new(tokio::sync::Mutex::new(None));
+                state.jwt_validator = build_jwt_validator(&parsed, &state.http);
+            }
             state
                 .otp
                 .lock()
@@ -909,21 +942,7 @@ impl ChannelPlugin for MsTeamsPlugin {
 
         let http = moltis_common::http_client::build_default_http_client();
 
-        // Create JWT validator if tenant_id is configured.
-        let jwt_validator = if !cfg.app_id.is_empty() {
-            let tenant = if cfg.tenant_id == "botframework.com" {
-                None
-            } else {
-                Some(cfg.tenant_id.clone())
-            };
-            Some(Arc::new(BotFrameworkJwtValidator::new(
-                cfg.app_id.clone(),
-                tenant,
-                http.clone(),
-            )))
-        } else {
-            None
-        };
+        let jwt_validator = build_jwt_validator(&cfg, &http);
 
         info!(account_id, "starting microsoft teams account");
         let mut accounts = self.accounts.write().unwrap_or_else(|e| e.into_inner());
@@ -988,14 +1007,7 @@ impl ChannelPlugin for MsTeamsPlugin {
         account_id: &str,
         config: serde_json::Value,
     ) -> ChannelResult<()> {
-        let parsed: MsTeamsAccountConfig = serde_json::from_value(config)?;
-        let mut accounts = self.accounts.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(state) = accounts.get_mut(account_id) {
-            state.config = parsed;
-            Ok(())
-        } else {
-            Err(ChannelError::unknown_account(account_id))
-        }
+        self.apply_account_config_update(account_id, config)
     }
 
     fn shared_outbound(&self) -> Arc<dyn ChannelOutbound> {
@@ -1180,5 +1192,66 @@ mod tests {
         let pending = provider.pending_otp_challenges("test");
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].peer_id, "user-id");
+    }
+
+    #[tokio::test]
+    async fn start_account_wires_jwt_validator_from_oauth_tenant() {
+        let mut plugin = MsTeamsPlugin::new();
+        let config = serde_json::json!({
+            "app_id": "app-1",
+            "app_password": "secret",
+            "oauth_tenant": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        });
+        plugin
+            .start_account("single-tenant-bot", config)
+            .await
+            .unwrap();
+
+        let validator = plugin.jwt_validator("single-tenant-bot").unwrap();
+        assert_eq!(
+            validator.tenant_id(),
+            Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        );
+    }
+
+    #[tokio::test]
+    async fn update_account_config_refreshes_jwt_validator_and_clears_token_cache() {
+        let mut plugin = MsTeamsPlugin::new();
+        let initial_config = serde_json::json!({
+            "app_id": "app-1",
+            "app_password": "secret",
+        });
+        plugin.start_account("bot", initial_config).await.unwrap();
+
+        assert_eq!(plugin.jwt_validator("bot").unwrap().tenant_id(), None);
+
+        let initial_cache = {
+            let accounts = plugin.accounts.read().unwrap();
+            Arc::clone(&accounts.get("bot").unwrap().token_cache)
+        };
+        *initial_cache.lock().await = Some(crate::auth::CachedAccessToken {
+            token: secrecy::Secret::new("stale-token".into()),
+            expires_at: std::time::Instant::now() + std::time::Duration::from_secs(3600),
+        });
+
+        let updated_config = serde_json::json!({
+            "app_id": "app-1",
+            "app_password": "secret",
+            "tenant_id": "11111111-2222-3333-4444-555555555555",
+        });
+        plugin
+            .update_account_config("bot", updated_config)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            plugin.jwt_validator("bot").unwrap().tenant_id(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+        let token_cache = {
+            let accounts = plugin.accounts.read().unwrap();
+            Arc::clone(&accounts.get("bot").unwrap().token_cache)
+        };
+        assert!(token_cache.lock().await.is_none());
     }
 }
