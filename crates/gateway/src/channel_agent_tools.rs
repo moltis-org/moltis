@@ -3,7 +3,7 @@ use {
     async_trait::async_trait,
     moltis_agents::tool_registry::AgentTool,
     moltis_channels::{
-        gating::{DmPolicy, GroupPolicy, MentionMode},
+        gating::{DmPolicy, GroupPolicy, MentionMatch, MentionMode},
         plugin::ChannelType,
         store::{ChannelStore, StoredChannel},
     },
@@ -93,6 +93,8 @@ struct ChannelSettingsPatch {
     dm_policy: Option<DmPolicy>,
     group_policy: Option<GroupPolicy>,
     mention_mode: Option<MentionMode>,
+    mention_word: Option<Option<String>>,
+    mention_match: Option<MentionMatch>,
     model: Option<Option<String>>,
     model_provider: Option<Option<String>>,
     agent_id: Option<Option<String>>,
@@ -200,8 +202,17 @@ impl AgentTool for UpdateChannelSettingsTool {
                         },
                         "mention_mode": {
                             "type": "string",
-                            "enum": ["mention", "always", "none"],
+                            "enum": ["mention", "always", "none", "word"],
                             "description": "Supported by Telegram, Discord, Slack, Microsoft Teams, and WhatsApp."
+                        },
+                        "mention_word": {
+                            "type": ["string", "null"],
+                            "description": "Case-insensitive trigger word matched when mention_mode is 'word', or null to clear it."
+                        },
+                        "mention_match": {
+                            "type": "string",
+                            "enum": ["start", "contains"],
+                            "description": "How mention_word is matched: 'start' (default) or 'contains'."
                         },
                         "model": {
                             "type": ["string", "null"],
@@ -410,6 +421,24 @@ fn apply_channel_settings_patch(
         )?;
         config.insert("mention_mode".into(), json!(mention_mode));
         changes.push("mention_mode".to_string());
+    }
+    if let Some(mention_word) = &patch.mention_word {
+        ensure_supported(
+            channel_type,
+            "mention_word",
+            supports_mention_mode(channel_type),
+        )?;
+        set_optional_string(config, "mention_word", mention_word);
+        changes.push("mention_word".to_string());
+    }
+    if let Some(mention_match) = &patch.mention_match {
+        ensure_supported(
+            channel_type,
+            "mention_match",
+            supports_mention_mode(channel_type),
+        )?;
+        config.insert("mention_match".into(), json!(mention_match));
+        changes.push("mention_match".to_string());
     }
     if let Some(model) = &patch.model {
         set_optional_string(config, "model", model);
@@ -1026,6 +1055,47 @@ mod tests {
             .expect("captured update payload");
         assert_eq!(updated["config"]["mention_mode"], "mention");
         assert_eq!(updated["config"]["agent_id"], "triage");
+    }
+
+    #[tokio::test]
+    async fn update_channel_settings_updates_word_mention_trigger() {
+        let service = Arc::new(RecordingChannelService::new());
+        let store = Arc::new(MemoryChannelStore::new(vec![stored_channel(
+            "wa-personal",
+            "whatsapp",
+            json!({
+                "paired": true,
+                "group_policy": "allowlist",
+                "group_allowlist": ["1200000000-1376649617@g.us"],
+                "mention_mode": "always",
+                "allowlist": []
+            }),
+        )]));
+        let tool = UpdateChannelSettingsTool::new(
+            service.clone() as Arc<dyn ChannelService>,
+            Some(store as Arc<dyn ChannelStore>),
+        );
+
+        tool.execute(json!({
+            "account_id": "wa-personal",
+            "settings": {
+                "mention_mode": "word",
+                "mention_word": "@Rio",
+                "mention_match": "contains"
+            }
+        }))
+        .await
+        .expect("whatsapp word mention settings should be supported");
+
+        let updated = service
+            .updated
+            .lock()
+            .await
+            .clone()
+            .expect("captured update payload");
+        assert_eq!(updated["config"]["mention_mode"], "word");
+        assert_eq!(updated["config"]["mention_word"], "@Rio");
+        assert_eq!(updated["config"]["mention_match"], "contains");
     }
 
     #[tokio::test]

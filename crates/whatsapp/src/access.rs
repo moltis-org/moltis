@@ -14,8 +14,30 @@ pub fn check_access(
     group_id: Option<&str>,
     bot_mentioned: bool,
 ) -> Result<(), AccessDenied> {
+    check_access_with_text(
+        config,
+        is_group,
+        peer_id,
+        username,
+        group_id,
+        bot_mentioned,
+        None,
+    )
+}
+
+/// Determine if an inbound WhatsApp message should be processed, including
+/// trigger-word matching for [`MentionMode::Word`].
+pub fn check_access_with_text(
+    config: &WhatsAppAccountConfig,
+    is_group: bool,
+    peer_id: &str,
+    username: Option<&str>,
+    group_id: Option<&str>,
+    bot_mentioned: bool,
+    message_text: Option<&str>,
+) -> Result<(), AccessDenied> {
     if is_group {
-        check_group_access(config, group_id, bot_mentioned)
+        check_group_access(config, group_id, bot_mentioned, message_text)
     } else {
         check_dm_access(config, peer_id, username)
     }
@@ -50,6 +72,7 @@ fn check_group_access(
     config: &WhatsAppAccountConfig,
     group_id: Option<&str>,
     bot_mentioned: bool,
+    message_text: Option<&str>,
 ) -> Result<(), AccessDenied> {
     match config.group_policy {
         GroupPolicy::Disabled => return Err(AccessDenied::GroupsDisabled),
@@ -69,6 +92,19 @@ fn check_group_access(
         MentionMode::None => Err(AccessDenied::MentionModeNone),
         MentionMode::Mention => {
             if bot_mentioned {
+                Ok(())
+            } else {
+                Err(AccessDenied::NotMentioned)
+            }
+        },
+        MentionMode::Word => {
+            if message_text.is_some_and(|text| {
+                gating::matches_mention_word(
+                    text,
+                    config.mention_word.as_deref(),
+                    config.mention_match,
+                )
+            }) {
                 Ok(())
             } else {
                 Err(AccessDenied::NotMentioned)
@@ -280,6 +316,65 @@ mod tests {
         assert_eq!(
             check_access(&c, true, "user", None, Some("grp1"), true),
             Err(AccessDenied::MentionModeNone)
+        );
+    }
+
+    #[test]
+    fn group_word_mode_matches_start_and_contains_and_composes_with_allowlist() {
+        let mut c = cfg();
+        c.group_policy = GroupPolicy::Allowlist;
+        c.group_allowlist = vec!["grp1".into()];
+        c.mention_mode = MentionMode::Word;
+        c.mention_word = Some("@Rio".into());
+
+        // Non-allowlisted group is still rejected even with matching word.
+        assert_eq!(
+            check_access_with_text(&c, true, "user", None, Some("grp2"), false, Some("@Rio hi")),
+            Err(AccessDenied::GroupNotOnAllowlist)
+        );
+        // Platform mention alone does NOT bypass word mode.
+        assert_eq!(
+            check_access_with_text(&c, true, "user", None, Some("grp1"), true, Some("hello")),
+            Err(AccessDenied::NotMentioned)
+        );
+        // Start match (default, case-insensitive).
+        assert!(
+            check_access_with_text(&c, true, "user", None, Some("grp1"), false, Some("@rio hi"))
+                .is_ok()
+        );
+        assert_eq!(
+            check_access_with_text(
+                &c,
+                true,
+                "user",
+                None,
+                Some("grp1"),
+                false,
+                Some("hey @Rio")
+            ),
+            Err(AccessDenied::NotMentioned)
+        );
+
+        // Contains mode matches anywhere on word boundaries.
+        c.mention_match = gating::MentionMatch::Contains;
+        assert!(
+            check_access_with_text(
+                &c,
+                true,
+                "user",
+                None,
+                Some("grp1"),
+                false,
+                Some("hey @Rio")
+            )
+            .is_ok()
+        );
+
+        // Missing trigger word fails closed.
+        c.mention_word = None;
+        assert_eq!(
+            check_access_with_text(&c, true, "user", None, Some("grp1"), true, Some("@Rio hi")),
+            Err(AccessDenied::NotMentioned)
         );
     }
 }

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use {
     moltis_channels::{
         config_view::ChannelConfigView,
-        gating::{DmPolicy, GroupPolicy, MentionMode},
+        gating::{DmPolicy, GroupPolicy, MentionMatch, MentionMode},
     },
     moltis_common::secret_serde,
     secrecy::Secret,
@@ -122,6 +122,14 @@ pub struct MatrixAccountConfig {
     /// Mention activation mode for rooms.
     pub mention_mode: MentionMode,
 
+    /// Trigger word matched when `mention_mode = "word"` (case-insensitive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention_word: Option<String>,
+
+    /// How `mention_word` is matched (`"start"` or `"contains"`).
+    #[serde(default)]
+    pub mention_match: MentionMatch,
+
     /// Room allowlist (room IDs or aliases).
     pub room_allowlist: Vec<String>,
 
@@ -194,6 +202,8 @@ impl Default for MatrixAccountConfig {
             dm_policy: DmPolicy::Allowlist,
             room_policy: GroupPolicy::Allowlist,
             mention_mode: MentionMode::Mention,
+            mention_word: None,
+            mention_match: MentionMatch::default(),
             room_allowlist: Vec::new(),
             user_allowlist: Vec::new(),
             operators: Vec::new(),
@@ -228,6 +238,8 @@ impl std::fmt::Debug for MatrixAccountConfig {
             .field("dm_policy", &self.dm_policy)
             .field("room_policy", &self.room_policy)
             .field("mention_mode", &self.mention_mode)
+            .field("mention_word", &self.mention_word)
+            .field("mention_match", &self.mention_match)
             .field("room_allowlist", &self.room_allowlist)
             .field("user_allowlist", &self.user_allowlist)
             .field("operators", &self.operators)
@@ -255,6 +267,7 @@ impl Serialize for RedactedConfig<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let c = self.0;
         let mut count = 17;
+        count += c.mention_word.is_some() as usize;
         count += c.auth_mode.is_some() as usize;
         count += c.password.is_some() as usize;
         count += c.user_id.is_some() as usize;
@@ -289,6 +302,10 @@ impl Serialize for RedactedConfig<'_> {
         s.serialize_field("dm_policy", &c.dm_policy)?;
         s.serialize_field("room_policy", &c.room_policy)?;
         s.serialize_field("mention_mode", &c.mention_mode)?;
+        if c.mention_word.is_some() {
+            s.serialize_field("mention_word", &c.mention_word)?;
+        }
+        s.serialize_field("mention_match", &c.mention_match)?;
         s.serialize_field("room_allowlist", &c.room_allowlist)?;
         s.serialize_field("user_allowlist", &c.user_allowlist)?;
         s.serialize_field("operators", &c.operators)?;

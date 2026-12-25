@@ -17,9 +17,33 @@ pub fn check_access(
     guild_id: Option<&str>,
     bot_mentioned: bool,
 ) -> Result<(), AccessDenied> {
+    check_access_with_text(
+        config,
+        chat_type,
+        peer_id,
+        username,
+        guild_id,
+        bot_mentioned,
+        None,
+    )
+}
+
+/// Determine if an inbound message should be processed, including trigger-word
+/// matching for [`MentionMode::Word`].
+pub fn check_access_with_text(
+    config: &DiscordAccountConfig,
+    chat_type: &ChatType,
+    peer_id: &str,
+    username: Option<&str>,
+    guild_id: Option<&str>,
+    bot_mentioned: bool,
+    message_text: Option<&str>,
+) -> Result<(), AccessDenied> {
     match chat_type {
         ChatType::Dm => check_dm_access(config, peer_id, username),
-        ChatType::Group | ChatType::Channel => check_guild_access(config, guild_id, bot_mentioned),
+        ChatType::Group | ChatType::Channel => {
+            check_guild_access(config, guild_id, bot_mentioned, message_text)
+        },
     }
 }
 
@@ -50,6 +74,7 @@ fn check_guild_access(
     config: &DiscordAccountConfig,
     guild_id: Option<&str>,
     bot_mentioned: bool,
+    message_text: Option<&str>,
 ) -> Result<(), AccessDenied> {
     match config.group_policy {
         GroupPolicy::Disabled => return Err(AccessDenied::GuildsDisabled),
@@ -69,6 +94,19 @@ fn check_guild_access(
         MentionMode::None => Err(AccessDenied::MentionModeNone),
         MentionMode::Mention => {
             if bot_mentioned {
+                Ok(())
+            } else {
+                Err(AccessDenied::NotMentioned)
+            }
+        },
+        MentionMode::Word => {
+            if message_text.is_some_and(|text| {
+                gating::matches_mention_word(
+                    text,
+                    config.mention_word.as_deref(),
+                    config.mention_match,
+                )
+            }) {
                 Ok(())
             } else {
                 Err(AccessDenied::NotMentioned)
@@ -393,6 +431,38 @@ mod tests {
             check_access(&g, &ChatType::Group, "user", None, Some("grp1"), true),
             Err(AccessDenied::GuildNotOnAllowlist),
             "empty guild allowlist must deny previously-allowed guild"
+        );
+    }
+
+    #[test]
+    fn guild_word_mode() {
+        let mut c = cfg();
+        c.mention_mode = MentionMode::Word;
+        c.mention_word = Some("@Rio".into());
+
+        assert!(
+            check_access_with_text(
+                &c,
+                &ChatType::Group,
+                "user",
+                None,
+                Some("grp1"),
+                false,
+                Some("@Rio status"),
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            check_access_with_text(
+                &c,
+                &ChatType::Group,
+                "user",
+                None,
+                Some("grp1"),
+                true,
+                Some("status"),
+            ),
+            Err(AccessDenied::NotMentioned)
         );
     }
 }

@@ -21,7 +21,7 @@ use {
     moltis_channels::{
         ChannelEvent, ChannelType, Error as ChannelError, InboundMediaDownloader,
         InboundMediaSource, Result as ChannelsResult,
-        gating::{DmPolicy, MentionMode},
+        gating::{self, DmPolicy, MentionMode},
         message_log::MessageLogEntry,
         otp::{
             OtpInitResult, OtpVerifyResult, approve_sender_via_otp, emit_otp_challenge,
@@ -786,13 +786,14 @@ impl EventHandler for Handler {
             moltis_common::types::ChatType::Dm
         };
         let guild_id_str = msg.guild_id.map(|g| g.to_string());
-        let basic_access = access::check_access(
+        let basic_access = access::check_access_with_text(
             &config,
             &chat_type,
             &peer_id,
             username.as_deref(),
             guild_id_str.as_deref(),
             bot_mentioned,
+            Some(&msg.content),
         );
 
         // For guild messages, pattern overrides and channel filters can
@@ -813,13 +814,21 @@ impl EventHandler for Handler {
                             category_id.as_deref(),
                         );
 
-                    // A pattern override with mention_mode=always also allows.
-                    let override_always = config
+                    // A pattern override with mention_mode=always or matching word also allows.
+                    let override_allows = config
                         .find_pattern_override(channel_name.as_deref(), category_id.as_deref())
                         .and_then(|po| po.mention_mode.as_ref())
-                        .is_some_and(|mm| *mm == MentionMode::Always);
+                        .is_some_and(|mm| match mm {
+                            MentionMode::Always => true,
+                            MentionMode::Word => gating::matches_mention_word(
+                                &msg.content,
+                                config.mention_word.as_deref(),
+                                config.mention_match,
+                            ),
+                            MentionMode::Mention | MentionMode::None => false,
+                        });
 
-                    filter_match || override_always
+                    filter_match || override_allows
                 },
                 Err(_) => false,
             }
