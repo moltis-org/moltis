@@ -57,6 +57,7 @@ test.describe("Settings navigation", () => {
 				networkAudit: readRuleMask('.settings-nav-item[data-section="network-audit"]::before'),
 				mcp: readRuleMask('.settings-nav-item[data-section="mcp"]::before'),
 				connectors: readRuleMask('.settings-nav-item[data-section="connectors"]::before'),
+				timeline: readRuleMask('.settings-nav-item[data-section="timeline"]::before'),
 				openclawImport: readRuleMask('.settings-nav-item[data-section="import"]::before'),
 				instrumentation: readRuleMask('.settings-nav-item[data-section="instrumentation"]::before'),
 			};
@@ -78,6 +79,7 @@ test.describe("Settings navigation", () => {
 		expect(hasMask(masks.instrumentation)).toBeTruthy();
 		expect(hasMask(masks.mcp)).toBeTruthy();
 		expect(hasMask(masks.connectors)).toBeTruthy();
+		expect(hasMask(masks.timeline)).toBeTruthy();
 		expect(masks.remoteAccess).not.toBe(masks.networkAudit);
 		const generalNavLabels = await page.locator(".settings-sidebar-nav .settings-nav-item").allTextContents();
 		expect(generalNavLabels.indexOf("Files")).toBe(generalNavLabels.indexOf("Projects") + 1);
@@ -103,6 +105,7 @@ test.describe("Settings navigation", () => {
 		{ id: "remote-access", heading: "Remote Access" },
 		{ id: "network-audit", heading: "Network Audit" },
 		{ id: "notifications", heading: "Notifications" },
+		{ id: "timeline", heading: "Timeline" },
 		{ id: "providers", heading: "LLMs" },
 		{ id: "tools", heading: "Tools" },
 		{ id: "channels", heading: "Channels" },
@@ -663,6 +666,7 @@ test.describe("Settings navigation", () => {
 			"Environment",
 			"Memory",
 			"Notifications",
+			"Timeline",
 			"Crons",
 			"Webhooks",
 			"Heartbeat",

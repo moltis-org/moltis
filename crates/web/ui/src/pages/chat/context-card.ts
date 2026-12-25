@@ -3,6 +3,7 @@
 import { smartScrollToBottom } from "../../chat-ui";
 import { formatBytes, formatTokens } from "../../helpers";
 import * as S from "../../state";
+import { appendChatElement } from "../../timeline";
 import { slashInjectStyles } from "./slash-commands";
 
 // ── Types ────────────────────────────────────────────────────
@@ -352,6 +353,6 @@ export function renderContextCard(data: ContextData): void {
 	renderContextSandboxSection(card, data);
 	renderContextPromptMemorySection(card, data);
 	renderContextTokensSection(card, data);
-	S.chatMsgBox.appendChild(card);
+	appendChatElement(card);
 	smartScrollToBottom();
 }

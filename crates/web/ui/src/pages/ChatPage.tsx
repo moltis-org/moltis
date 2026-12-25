@@ -30,6 +30,7 @@ import { routes } from "../routes";
 import { bindSandboxImageEvents, bindSandboxToggleEvents, updateSandboxImageUI, updateSandboxUI } from "../sandbox";
 import { switchSession } from "../sessions";
 import * as S from "../state";
+import { appendChatElement, copyableMessageText, initTimeline, teardownTimeline } from "../timeline";
 import { copyToClipboard } from "../ui";
 import { initVadButton, initVoiceInput, teardownVoiceInput } from "../voice-input";
 import {
@@ -225,7 +226,7 @@ export function renderCompactCard(data: CompactCardData): void {
 		hintSec.appendChild(hintRow);
 		card.appendChild(hintSec);
 	}
-	S.chatMsgBox.appendChild(card);
+	appendChatElement(card);
 	smartScrollToBottom();
 }
 
@@ -601,7 +602,7 @@ export function showModelNotice(model: ModelNotice): void {
 	if (nameEl) nameEl.textContent = model.displayName || model.id;
 	const providerEl = card.querySelector("[data-provider]");
 	if (providerEl) providerEl.textContent = model.provider || "local";
-	S.chatMsgBox.appendChild(card);
+	appendChatElement(card);
 	smartScrollToBottom();
 }
 
@@ -621,7 +622,7 @@ function handleChatCopy(e: ClipboardEvent): void {
 		if (!sel.containsNode(msg, true)) continue;
 		const role = msgRole(msg);
 		if (!role) continue;
-		const text = sel.containsNode(msg, false) ? (msg.textContent || "").trim() : sel.toString().trim();
+		const text = sel.containsNode(msg, false) ? copyableMessageText(msg) : sel.toString().trim();
 		if (text) lines.push(`${role}:\n${text}`);
 	}
 	if (lines.length > 1) {
@@ -921,6 +922,7 @@ registerPrefix(
 		initVoiceInput(S.$("micBtn") as HTMLButtonElement | null);
 		initVadButton(S.$("vadBtn") as HTMLButtonElement | null);
 		initializeChatMediaDrop();
+		initTimeline();
 		S.chatInput?.focus();
 	},
 	function teardownChat() {
@@ -931,6 +933,7 @@ registerPrefix(
 		S.chatMsgBox?.removeEventListener("copy", handleChatCopy);
 		teardownVoiceInput();
 		teardownMediaDrop();
+		teardownTimeline();
 		unbindReasoningToggle();
 		unbindNodeEvents();
 		slashHideMenu();
