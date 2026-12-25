@@ -19,7 +19,7 @@ use moltis_agents::model::{AgentToolControls, ChatMessage, LlmProvider, StreamEv
 
 #[allow(unused_imports)]
 use crate::{
-    anthropic,
+    aimlapi, anthropic,
     config_helpers::{
         configured_models_for_provider, env_value, normalize_unique_models,
         oauth_discovery_enabled, resolve_api_key, should_fetch_models,
@@ -273,6 +273,15 @@ pub async fn fetch_discoverable_models(
                 def.config_name.into(),
                 Box::pin(async move {
                     nearai::fetch_models_from_api(base_url)
+                        .await
+                        .map_err(anyhow::Error::from)
+                }),
+            ));
+        } else if def.config_name == "aimlapi" {
+            tasks.push((
+                def.config_name.into(),
+                Box::pin(async move {
+                    aimlapi::fetch_models_from_api(base_url)
                         .await
                         .map_err(anyhow::Error::from)
                 }),
@@ -546,6 +555,21 @@ fn start_nearai_discovery(
     base_url: String,
 ) -> std::sync::mpsc::Receiver<anyhow::Result<Vec<DiscoveredModel>>> {
     let typed_rx = nearai::start_model_discovery(base_url);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let result = typed_rx
+            .recv()
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result.map_err(anyhow::Error::from));
+        let _ = tx.send(result);
+    });
+    rx
+}
+
+fn start_aimlapi_discovery(
+    base_url: String,
+) -> std::sync::mpsc::Receiver<anyhow::Result<Vec<DiscoveredModel>>> {
+    let typed_rx = aimlapi::start_model_discovery(base_url);
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let result = typed_rx
@@ -1118,6 +1142,8 @@ impl ProviderRegistry {
                     ));
                 } else if def.config_name == "nearai" {
                     pending.push((def.config_name.into(), start_nearai_discovery(base_url)));
+                } else if def.config_name == "aimlapi" {
+                    pending.push((def.config_name.into(), start_aimlapi_discovery(base_url)));
                 } else {
                     pending.push((
                         def.config_name.into(),

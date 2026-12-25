@@ -715,6 +715,7 @@ async fn save_key_accepts_new_providers() {
     for name in [
         "mistral",
         "openrouter",
+        "aimlapi",
         "cerebras",
         "minimax",
         "moonshot",
@@ -754,6 +755,7 @@ async fn available_includes_new_providers() {
     for expected in [
         "mistral",
         "openrouter",
+        "aimlapi",
         "cerebras",
         "minimax",
         "moonshot",

@@ -268,6 +268,13 @@ const featuredServers: FeaturedServer[] = [
 		url: "https://mcp.linear.app/mcp",
 		hint: "After adding, click Enable and complete OAuth",
 	},
+	{
+		name: "aimlapi",
+		desc: "AI/ML API tools and models. OAuth or Bearer key; model search is free, runs are billed",
+		transport: "streamable-http",
+		url: "https://mcp.aimlapi.com/mcp",
+		hint: "Sign in with OAuth after adding, or set Authorization=Bearer <AI/ML API key>. Model search and account checks are free; generation, chat, embeddings and tool runs are billed to your AI/ML API account",
+	},
 ];
 
 // ── Components ──────────────────────────────────────────────
@@ -335,7 +342,7 @@ function FeaturedCard({ server: f }: { server: FeaturedServer }): VNode {
 				name: f.name,
 				command: "",
 				args: [],
-				transport: "sse",
+				transport: f.transport || "sse",
 				url,
 				request_timeout_secs: tr.value,
 			}).finally(() => {

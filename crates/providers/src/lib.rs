@@ -1,5 +1,6 @@
 //! LLM provider implementations and registry.
 
+pub mod aimlapi;
 pub mod anthropic;
 pub mod async_openai_provider;
 mod client;

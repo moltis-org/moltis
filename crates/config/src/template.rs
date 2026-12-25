@@ -151,7 +151,7 @@ loopback_http = true                # Plain HTTP on loopback binds: http://local
 # show_legacy_models = true         # Show models older than 1 year in the chat model selector (they always appear in Settings)
 # All available providers (canonical list in schema/providers.rs):
 #   "anthropic", "openai", "gemini", "groq", "xai", "deepinfra",
-#   "deepseek", "fireworks", "mistral", "openrouter", "cerebras", "minimax",
+#   "deepseek", "fireworks", "mistral", "openrouter", "aimlapi", "cerebras", "minimax",
 #   "moonshot", "zai", "zai-code", "venice", "nearai", "alibaba-coding",
 #   "ollama", "lmstudio", "local-llm", "openai-codex",
 #   "github-copilot", "kimi-code"
@@ -257,6 +257,13 @@ loopback_http = true                # Plain HTTP on loopback binds: http://local
 # api_key = "..."                             # Or set OPENROUTER_API_KEY env var
 # models = ["anthropic/claude-3.5-sonnet"]    # Any model IDs on OpenRouter
 # base_url = "https://openrouter.ai/api/v1"
+
+# ── AI/ML API (multi-provider gateway) ────────────────────────
+# [providers.aimlapi]
+# enabled = true
+# api_key = "..."                             # Or set AIMLAPI_API_KEY env var
+# models = ["openai/gpt-4.1-mini"]            # Any chat model ID on AI/ML API
+# base_url = "https://api.aimlapi.com/v1"
 
 # ── Moonshot (Kimi) ─────────────────────────────────────────
 # [providers.moonshot]

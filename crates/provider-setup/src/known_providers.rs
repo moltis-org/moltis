@@ -168,6 +168,16 @@ pub fn known_providers() -> Vec<KnownProvider> {
             local_only: false,
         },
         KnownProvider {
+            name: "aimlapi",
+            display_name: "AI/ML API",
+            auth_type: AuthType::ApiKey,
+            env_key: Some("AIMLAPI_API_KEY"),
+            default_base_url: Some("https://api.aimlapi.com/v1"),
+            requires_model: false,
+            key_optional: false,
+            local_only: false,
+        },
+        KnownProvider {
             name: "cerebras",
             display_name: "Cerebras",
             auth_type: AuthType::ApiKey,
@@ -373,6 +383,7 @@ mod tests {
         // All new OpenAI-compatible providers
         assert!(names.contains(&"mistral"), "missing mistral");
         assert!(names.contains(&"openrouter"), "missing openrouter");
+        assert!(names.contains(&"aimlapi"), "missing aimlapi");
         assert!(names.contains(&"cerebras"), "missing cerebras");
         assert!(names.contains(&"minimax"), "missing minimax");
         assert!(names.contains(&"moonshot"), "missing moonshot");
@@ -440,6 +451,7 @@ mod tests {
         let expected = [
             ("mistral", "MISTRAL_API_KEY"),
             ("openrouter", "OPENROUTER_API_KEY"),
+            ("aimlapi", "AIMLAPI_API_KEY"),
             ("cerebras", "CEREBRAS_API_KEY"),
             ("minimax", "MINIMAX_API_KEY"),
             ("moonshot", "MOONSHOT_API_KEY"),
@@ -460,5 +472,22 @@ mod tests {
             assert_eq!(provider.env_key, Some(env_key), "wrong env_key for {name}");
             assert_eq!(provider.auth_type, AuthType::ApiKey);
         }
+    }
+
+    #[test]
+    fn aimlapi_is_listed_right_after_openrouter() {
+        let providers = known_providers();
+        let pos = |name: &str| {
+            providers
+                .iter()
+                .position(|p| p.name == name)
+                .unwrap_or_else(|| panic!("missing provider: {name}"))
+        };
+        assert_eq!(pos("aimlapi"), pos("openrouter") + 1);
+        let aimlapi = &providers[pos("aimlapi")];
+        assert_eq!(aimlapi.display_name, "AI/ML API");
+        assert_eq!(aimlapi.default_base_url, Some("https://api.aimlapi.com/v1"));
+        assert!(!aimlapi.requires_model);
+        assert!(!aimlapi.is_local_only());
     }
 }

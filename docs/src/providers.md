@@ -17,6 +17,7 @@ Configure providers through the web UI or directly in configuration files.
 | **Groq** | `groq` | `GROQ_API_KEY` | Streaming |
 | **xAI (Grok)** | `xai` | `XAI_API_KEY` | Streaming |
 | **OpenRouter** | `openrouter` | `OPENROUTER_API_KEY` | Streaming, tools, model discovery |
+| **AI/ML API** | `aimlapi` | `AIMLAPI_API_KEY` | Streaming, tools, vision, model discovery |
 | **Cerebras** | `cerebras` | `CEREBRAS_API_KEY` | Streaming, tools, model discovery |
 | **MiniMax** | `minimax` | `MINIMAX_API_KEY` | Streaming, tools, M3 vision |
 | **Moonshot (Kimi)** | `moonshot` | `MOONSHOT_API_KEY` | Streaming, tools, model discovery |
@@ -236,6 +237,26 @@ alias = "minimax-anthropic"
 
 The adapter appends `/v1/messages` to the configured base URL. Keep the
 `/anthropic` suffix and do not add `/v1` to the configured Anthropic base URL.
+
+### AI/ML API
+
+[AI/ML API](https://aimlapi.com) is an OpenAI-compatible gateway to models from
+OpenAI, Anthropic, Google, DeepSeek, Qwen and others under one key.
+
+1. Create a key at [aimlapi.com/app/keys](https://aimlapi.com/app/keys).
+2. Set `AIMLAPI_API_KEY` in your environment, or paste the key in the web UI.
+
+```toml
+[providers.aimlapi]
+enabled = true
+# api_key = "..."                    # Or set AIMLAPI_API_KEY
+# models = ["openai/gpt-4.1-mini"]
+# base_url = "https://api.aimlapi.com/v1"
+```
+
+Model discovery reads the public catalog at `https://api.aimlapi.com/v1/models?include=all`
+(no key is sent) and keeps only chat-completions models that support tool
+calling.
 
 ### NEAR AI Cloud
 
