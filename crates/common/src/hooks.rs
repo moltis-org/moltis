@@ -224,6 +224,8 @@ pub enum HookPayload {
         tool_name: String,
         arguments: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         channel: Option<ChannelBinding>,
     },
     AfterToolCall {
@@ -232,12 +234,16 @@ pub enum HookPayload {
         success: bool,
         result: Option<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         channel: Option<ChannelBinding>,
     },
     ToolResultPersist {
         session_key: String,
         tool_name: String,
         result: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         channel: Option<ChannelBinding>,
     },
@@ -815,6 +821,7 @@ mod tests {
             session_key: "test".into(),
             tool_name: "exec".into(),
             arguments: serde_json::json!({}),
+            tool_call_id: None,
             channel: None,
         }
     }
@@ -1157,12 +1164,18 @@ mod tests {
             session_key: "s".into(),
             tool_name: "exec".into(),
             arguments: serde_json::json!({"command": "pwd"}),
+            tool_call_id: Some("call_1".into()),
             channel: Some(binding.clone()),
         };
         let json = serde_json::to_string(&before).unwrap();
         let deser: HookPayload = serde_json::from_str(&json).unwrap();
         match deser {
-            HookPayload::BeforeToolCall { channel, .. } => {
+            HookPayload::BeforeToolCall {
+                tool_call_id,
+                channel,
+                ..
+            } => {
+                assert_eq!(tool_call_id.as_deref(), Some("call_1"));
                 assert_eq!(channel, Some(binding.clone()));
             },
             other => panic!("unexpected payload: {other:?}"),
@@ -1203,12 +1216,18 @@ mod tests {
             tool_name: "exec".into(),
             success: true,
             result: Some(serde_json::json!({"cwd": "/tmp"})),
+            tool_call_id: Some("call_1".into()),
             channel: Some(test_channel_binding()),
         };
         let json = serde_json::to_string(&after).unwrap();
         let deser: HookPayload = serde_json::from_str(&json).unwrap();
         match deser {
-            HookPayload::AfterToolCall { channel, .. } => {
+            HookPayload::AfterToolCall {
+                tool_call_id,
+                channel,
+                ..
+            } => {
+                assert_eq!(tool_call_id.as_deref(), Some("call_1"));
                 assert_eq!(channel, Some(test_channel_binding()));
             },
             other => panic!("unexpected payload: {other:?}"),
@@ -1218,12 +1237,18 @@ mod tests {
             session_key: "s".into(),
             tool_name: "exec".into(),
             result: serde_json::json!({"cwd": "/tmp"}),
+            tool_call_id: Some("call_1".into()),
             channel: Some(test_channel_binding()),
         };
         let json = serde_json::to_string(&persist).unwrap();
         let deser: HookPayload = serde_json::from_str(&json).unwrap();
         match deser {
-            HookPayload::ToolResultPersist { channel, .. } => {
+            HookPayload::ToolResultPersist {
+                tool_call_id,
+                channel,
+                ..
+            } => {
+                assert_eq!(tool_call_id.as_deref(), Some("call_1"));
                 assert_eq!(channel, Some(test_channel_binding()));
             },
             other => panic!("unexpected payload: {other:?}"),
@@ -1240,7 +1265,12 @@ mod tests {
         });
         let payload: HookPayload = serde_json::from_value(json).unwrap();
         match payload {
-            HookPayload::BeforeToolCall { channel, .. } => {
+            HookPayload::BeforeToolCall {
+                tool_call_id,
+                channel,
+                ..
+            } => {
+                assert!(tool_call_id.is_none());
                 assert!(channel.is_none());
             },
             other => panic!("unexpected payload: {other:?}"),
@@ -1271,10 +1301,74 @@ mod tests {
         });
         let payload: HookPayload = serde_json::from_value(json).unwrap();
         match payload {
-            HookPayload::AfterToolCall { channel, .. } => {
+            HookPayload::AfterToolCall {
+                tool_call_id,
+                channel,
+                ..
+            } => {
+                assert!(tool_call_id.is_none());
                 assert!(channel.is_none());
             },
             other => panic!("unexpected payload: {other:?}"),
+        }
+
+        let json = serde_json::json!({
+            "event": "ToolResultPersist",
+            "session_key": "s",
+            "tool_name": "exec",
+            "result": {"cwd": "/tmp"}
+        });
+        let payload: HookPayload = serde_json::from_value(json).unwrap();
+        match payload {
+            HookPayload::ToolResultPersist {
+                tool_call_id,
+                channel,
+                ..
+            } => {
+                assert!(tool_call_id.is_none());
+                assert!(channel.is_none());
+            },
+            other => panic!("unexpected payload: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tool_hook_payloads_serialize_tool_call_id_additively() {
+        for expected_id in [Some("call_abc"), None] {
+            let id = expected_id.map(str::to_string);
+            let payloads = [
+                HookPayload::BeforeToolCall {
+                    session_key: "s".into(),
+                    tool_name: "exec".into(),
+                    arguments: serde_json::json!({"command": "pwd"}),
+                    tool_call_id: id.clone(),
+                    channel: None,
+                },
+                HookPayload::AfterToolCall {
+                    session_key: "s".into(),
+                    tool_name: "exec".into(),
+                    success: expected_id.is_some(),
+                    result: expected_id.map(|_| serde_json::json!({"ok": true})),
+                    tool_call_id: id.clone(),
+                    channel: None,
+                },
+                HookPayload::ToolResultPersist {
+                    session_key: "s".into(),
+                    tool_name: "exec".into(),
+                    result: serde_json::json!({"result": {"ok": true}}),
+                    tool_call_id: id,
+                    channel: None,
+                },
+            ];
+            for payload in payloads {
+                let value = serde_json::to_value(&payload).unwrap();
+                assert_eq!(value.get("tool_call_id").is_some(), expected_id.is_some());
+                assert_eq!(
+                    value.get("tool_call_id").and_then(Value::as_str),
+                    expected_id
+                );
+                assert!(value.get("channel").is_none());
+            }
         }
     }
 

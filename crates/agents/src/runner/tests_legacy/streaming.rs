@@ -597,6 +597,7 @@ pub async fn run_agent_loop_streaming(
                 let session_key = session_key_for_hooks.clone();
                 let channel_for_hooks = channel_for_hooks.clone();
                 let tc_name = sanitized.to_string();
+                let tool_call_id = (!tc.id.is_empty()).then(|| tc.id.clone());
 
                 if let Some(ref ctx) = tool_context
                     && let (Some(args_obj), Some(ctx_obj)) = (args.as_object_mut(), ctx.as_object())
@@ -651,6 +652,7 @@ pub async fn run_agent_loop_streaming(
                             session_key: session_key.clone(),
                             tool_name: tc_name.clone(),
                             arguments: args.clone(),
+                            tool_call_id: tool_call_id.clone(),
                             channel: channel_for_hooks.clone(),
                         };
                         match hooks.dispatch(&payload).await {
@@ -695,6 +697,7 @@ pub async fn run_agent_loop_streaming(
                                         tool_name: tc_name.clone(),
                                         success: !has_error,
                                         result: Some(val.clone()),
+                                        tool_call_id,
                                         channel: channel_for_hooks.clone(),
                                     };
                                     if let Err(e) = hooks.dispatch(&payload).await {
@@ -716,6 +719,7 @@ pub async fn run_agent_loop_streaming(
                                         tool_name: tc_name.clone(),
                                         success: false,
                                         result: None,
+                                        tool_call_id,
                                         channel: channel_for_hooks.clone(),
                                     };
                                     if let Err(e) = hooks.dispatch(&payload).await {
@@ -808,6 +812,7 @@ pub async fn run_agent_loop_streaming(
                     session_key: session_key_for_hooks.clone(),
                     tool_name: sanitize_tool_name(&tc.name).into_owned(),
                     result: result.clone(),
+                    tool_call_id: (!tc.id.is_empty()).then(|| tc.id.clone()),
                     channel: channel_for_hooks.clone(),
                 };
                 match hooks.dispatch(&payload).await {
