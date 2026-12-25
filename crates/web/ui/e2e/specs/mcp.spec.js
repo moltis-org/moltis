@@ -73,13 +73,33 @@ test.describe("MCP page", () => {
 
 	test("aimlapi remote server is available in featured list", async ({ page }) => {
 		const pageErrors = watchPageErrors(page);
+		const addRequests = [];
+		await page.routeWebSocket("**/ws/chat", (socket) => {
+			const server = socket.connectToServer();
+			socket.onMessage((message) => {
+				const request = JSON.parse(message);
+				if (request.method === "mcp.add") {
+					addRequests.push(request.params);
+					socket.send(JSON.stringify({ type: "res", id: request.id, ok: true, payload: { name: "aimlapi" } }));
+				} else server.send(message);
+			});
+		});
 		await navigateAndWait(page, "/settings/mcp");
+		await waitForWsConnected(page);
 
 		const card = page.locator(".provider-item").filter({ has: page.getByText("aimlapi", { exact: true }) });
 		await expect(card).toBeVisible();
 		await expect(card.getByText("streamable-http remote")).toBeVisible();
 		await card.getByRole("button", { name: "Configure", exact: true }).click();
 		await expect(page.locator('input[value="https://mcp.aimlapi.com/mcp"]')).toBeVisible();
+		await card.getByRole("button", { name: "Confirm", exact: true }).click();
+		await expect(page.getByText('Added MCP tool "aimlapi"', { exact: true })).toBeVisible();
+		expect(addRequests).toHaveLength(1);
+		expect(addRequests[0]).toMatchObject({
+			name: "aimlapi",
+			transport: "streamable-http",
+			url: "https://mcp.aimlapi.com/mcp",
+		});
 		expect(pageErrors).toEqual([]);
 	});
 
