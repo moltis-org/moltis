@@ -245,6 +245,46 @@ pub async fn command_read_file<S: Sandbox + ?Sized>(
     }
 }
 
+/// Build a POSIX shell script that atomically finalizes a staged temporary
+/// file onto `file_path`.
+///
+/// - Refuses symbolic link targets (exiting with `exit_symlink` and removing
+///   `tmp_path`).
+/// - Preserves existing regular-file `0o777` mode bits (stripping special
+///   `setuid`/`setgid`/`sticky` bits) and fails closed to `0600` if `stat`
+///   cannot read a valid octal mode.
+/// - Defaults brand-new files to owner-only `0600`.
+/// - Removes `tmp_path` and exits non-zero if `chmod` or `mv` fails.
+#[cfg(any(target_os = "linux", test))]
+#[must_use]
+pub(crate) fn posix_finalize_staged_write_script(
+    file_path: &str,
+    tmp_path: &str,
+    exit_symlink: i32,
+) -> String {
+    let quoted_path = shell_single_quote(file_path);
+    let quoted_tmp = shell_single_quote(tmp_path);
+    format!(
+        "path={quoted_path}; tmp={quoted_tmp}; \
+         if [ -L \"$path\" ]; then rm -f \"$tmp\"; exit {exit_symlink}; fi; \
+         mode=\"600\"; \
+         if [ -f \"$path\" ]; then \
+           probed=$(stat -c '%a' \"$path\" 2>/dev/null || stat -f '%Lp' \"$path\" 2>/dev/null || true); \
+           case \"$probed\" in \
+             [0-7][0-7][0-7][0-7]) probed=\"${{probed#?}}\" ;; \
+           esac; \
+           case \"$probed\" in \
+             [0-7]|[0-7][0-7]|[0-7][0-7][0-7]) mode=\"$probed\" ;; \
+             *) mode=\"600\" ;; \
+           esac; \
+         fi; \
+         if ! chmod \"$mode\" \"$tmp\"; then rm -f \"$tmp\"; exit 1; fi; \
+         sync \"$tmp\" 2>/dev/null || sync; \
+         if [ -L \"$path\" ]; then rm -f \"$tmp\"; exit {exit_symlink}; fi; \
+         if ! mv -f \"$tmp\" \"$path\"; then status=$?; rm -f \"$tmp\"; exit \"$status\"; fi"
+    )
+}
+
 /// Default command-based sandbox write implementation used by the file service
 /// and by `Sandbox` trait default methods.
 pub async fn command_write_file<S: Sandbox + ?Sized>(
@@ -269,11 +309,24 @@ pub async fn command_write_file<S: Sandbox + ?Sized>(
          parent=$(dirname \"$path\"); \
          if [ ! -d \"$parent\" ]; then exit {EXIT_PARENT_MISSING}; fi; \
          if [ -L \"$path\" ]; then exit {EXIT_SYMLINK}; fi; \
+         mode=\"600\"; \
+         if [ -f \"$path\" ] && [ ! -L \"$path\" ]; then \
+           probed=$(stat -c '%a' \"$path\" 2>/dev/null || stat -f '%Lp' \"$path\" 2>/dev/null || true); \
+           case \"$probed\" in \
+             [0-7][0-7][0-7][0-7]) probed=\"${{probed#?}}\" ;; \
+           esac; \
+           case \"$probed\" in \
+             [0-7]|[0-7][0-7]|[0-7][0-7][0-7]) mode=\"$probed\" ;; \
+             *) mode=\"600\" ;; \
+           esac; \
+         fi; \
          tmp=\"$path.moltis.$$\"; \
+         if ! (umask 077 && : > \"$tmp\"); then rm -f \"$tmp\"; exit 1; fi; \
          if ! printf '%s' '{encoded}' | base64 -d > \"$tmp\"; then rm -f \"$tmp\"; exit 1; fi; \
+         if ! chmod \"$mode\" \"$tmp\"; then rm -f \"$tmp\"; exit 1; fi; \
          sync \"$tmp\" 2>/dev/null || sync; \
          if [ -L \"$path\" ]; then rm -f \"$tmp\"; exit {EXIT_SYMLINK}; fi; \
-         mv \"$tmp\" \"$path\""
+         if ! mv -f \"$tmp\" \"$path\"; then status=$?; rm -f \"$tmp\"; exit \"$status\"; fi"
     );
 
     let result = backend.exec(id, &script, &default_opts()).await?;
@@ -544,6 +597,11 @@ enum OciPathKind {
     Other,
 }
 
+enum OciWriteTarget {
+    Ready { mode: u32 },
+    Blocked(Value),
+}
+
 fn classify_container_copy_error(stderr: &str) -> Option<ContainerCopyErrorKind> {
     let lower = stderr.to_ascii_lowercase();
     if lower.contains("permission denied") {
@@ -639,7 +697,7 @@ async fn oci_probe_write_target(
     cli: &str,
     container_name: &str,
     file_path: &str,
-) -> Result<Option<Value>> {
+) -> Result<OciWriteTarget> {
     let path = Path::new(file_path);
     let parent = path.parent().ok_or_else(|| {
         Error::message(format!(
@@ -657,7 +715,8 @@ async fn oci_probe_write_target(
            if [ -L \"$path\" ]; then echo symlink; exit {EXIT_SYMLINK}; fi; \
            if [ ! -w \"$path\" ]; then exit {EXIT_PERMISSION_DENIED}; fi; \
            if [ ! -f \"$path\" ]; then echo other; exit {EXIT_NOT_REGULAR_FILE}; fi; \
-           echo existing-file; \
+           mode=$(stat -c '%a' \"$path\" 2>/dev/null || stat -f '%Lp' \"$path\" 2>/dev/null || true); \
+           if [ -n \"$mode\" ]; then printf 'existing-file\\t%s\\n' \"$mode\"; else echo existing-file; fi; \
            exit 0; \
          fi; \
          if [ ! -w \"$parent\" ]; then exit {EXIT_PERMISSION_DENIED}; fi; \
@@ -668,11 +727,31 @@ async fn oci_probe_write_target(
     match exit_code {
         0 => {
             let marker = stdout.trim();
-            match marker {
-                "existing-file" | "missing-file" => Ok(None),
-                other => Err(Error::message(format!(
-                    "unexpected OCI write probe marker for '{file_path}': {other}"
-                ))),
+            if let Some(raw_mode) = marker.strip_prefix("existing-file\t") {
+                let raw_mode = raw_mode.trim();
+                let is_octal =
+                    !raw_mode.is_empty() && raw_mode.bytes().all(|b| matches!(b, b'0'..=b'7'));
+                let mode = if is_octal {
+                    u32::from_str_radix(raw_mode, 8).ok()
+                } else {
+                    None
+                }
+                .ok_or_else(|| {
+                    Error::message(format!(
+                        "unexpected OCI write probe mode for '{file_path}': {raw_mode}"
+                    ))
+                })?;
+                Ok(OciWriteTarget::Ready { mode: mode & 0o777 })
+            } else {
+                match marker {
+                    // Fail closed when `stat` fails on an existing file so a
+                    // restricted (e.g. `0600`) file is never widened to `0644`,
+                    // and default brand-new files to owner-only `0600`.
+                    "existing-file" | "missing-file" => Ok(OciWriteTarget::Ready { mode: 0o600 }),
+                    other => Err(Error::message(format!(
+                        "unexpected OCI write probe marker for '{file_path}': {other}"
+                    ))),
+                }
             }
         },
         EXIT_PARENT_MISSING => {
@@ -686,12 +765,15 @@ async fn oci_probe_write_target(
                 )))
             }
         },
-        EXIT_SYMLINK => Ok(Some(path_denied_payload(
+        EXIT_SYMLINK => Ok(OciWriteTarget::Blocked(path_denied_payload(
             file_path,
             "OCI Write rejects symlinks",
         ))),
-        EXIT_PERMISSION_DENIED => Ok(Some(permission_denied_payload(file_path, stderr.trim()))),
-        EXIT_NOT_REGULAR_FILE => Ok(Some(not_regular_file_payload(
+        EXIT_PERMISSION_DENIED => Ok(OciWriteTarget::Blocked(permission_denied_payload(
+            file_path,
+            stderr.trim(),
+        ))),
+        EXIT_NOT_REGULAR_FILE => Ok(OciWriteTarget::Blocked(not_regular_file_payload(
             file_path,
             "OCI Write requires a regular file target",
         ))),
@@ -755,7 +837,12 @@ fn extract_single_file_from_tar(
     extract_single_file_from_tar_reader(io::Cursor::new(tar_bytes), file_path, max_bytes)
 }
 
+#[cfg(test)]
 fn build_single_file_tar(file_path: &str, content: &[u8]) -> Result<Vec<u8>> {
+    build_single_file_tar_with_mode(file_path, content, 0o600)
+}
+
+fn build_single_file_tar_with_mode(file_path: &str, content: &[u8], mode: u32) -> Result<Vec<u8>> {
     let entry_name: OsString = Path::new(file_path)
         .file_name()
         .ok_or_else(|| Error::message(format!("'{file_path}' has no file name")))?
@@ -764,7 +851,7 @@ fn build_single_file_tar(file_path: &str, content: &[u8]) -> Result<Vec<u8>> {
     let mut builder = Builder::new(Vec::new());
     let mut header = Header::new_ustar();
     header.set_entry_type(EntryType::Regular);
-    header.set_mode(0o644);
+    header.set_mode(mode & 0o777);
     header.set_size(content.len() as u64);
     header.set_cksum();
     builder
@@ -866,14 +953,17 @@ pub async fn native_host_write_file(file_path: &str, content: &[u8]) -> Result<O
     let path_for_blocking = path.clone();
     let parent_for_blocking = parent.to_path_buf();
     let outcome = tokio::task::spawn_blocking(move || -> Result<NativeHostWriteOutcome> {
-        let mut tmp = tempfile::NamedTempFile::new_in(&parent_for_blocking).map_err(|error| {
-            Error::message(format!(
-                "failed to create temp file in '{}': {error}",
-                parent_for_blocking.display()
-            ))
-        })?;
+        let existing_meta = crate::file_io::existing_file_metadata(&path_for_blocking)?;
+        let mut tmp = crate::file_io::create_atomic_temp_file(&parent_for_blocking)?;
         tmp.write_all(&bytes)
             .map_err(|error| Error::message(format!("failed to write temp file: {error}")))?;
+        if let Some(ref existing) = existing_meta {
+            crate::file_io::apply_preserved_metadata(
+                tmp.as_file(),
+                existing,
+                &path_for_blocking.display().to_string(),
+            )?;
+        }
         tmp.as_file()
             .sync_all()
             .map_err(|error| Error::message(format!("failed to fsync temp file: {error}")))?;
@@ -1157,14 +1247,15 @@ pub async fn oci_container_write_file(
     file_path: &str,
     content: &[u8],
 ) -> Result<Option<Value>> {
-    if let Some(payload) = oci_probe_write_target(cli, container_name, file_path).await? {
-        return Ok(Some(payload));
-    }
+    let mode = match oci_probe_write_target(cli, container_name, file_path).await? {
+        OciWriteTarget::Ready { mode } => mode,
+        OciWriteTarget::Blocked(payload) => return Ok(Some(payload)),
+    };
 
     let destination_dir = Path::new(file_path)
         .parent()
         .ok_or_else(|| Error::message(format!("'{file_path}' has no parent directory")))?;
-    let tar_bytes = build_single_file_tar(file_path, content)?;
+    let tar_bytes = build_single_file_tar_with_mode(file_path, content, mode)?;
 
     let mut child = tokio::process::Command::new(cli)
         .args([
@@ -1315,180 +1406,6 @@ pub(crate) mod test_helpers {
     }
 }
 
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[cfg(test)]
-mod tests {
-    use {
-        super::{test_helpers::MockSandbox, *},
-        crate::{exec::ExecResult, sandbox::types::SandboxScope},
-    };
-
-    fn test_id() -> SandboxId {
-        SandboxId {
-            scope: SandboxScope::Session,
-            key: "test".to_string(),
-        }
-    }
-
-    #[tokio::test]
-    async fn read_file_decodes_base64() {
-        let encoded = BASE64.encode(b"hello sandbox");
-        let mock = MockSandbox::new(vec![ExecResult {
-            stdout: encoded,
-            stderr: String::new(),
-            exit_code: 0,
-        }]);
-        let fs = CommandSandboxFileSystem::new(mock.clone(), test_id());
-
-        let result = fs.read_file("/data/x.txt", 1024).await.unwrap();
-        match result {
-            SandboxReadResult::Ok(bytes) => assert_eq!(bytes, b"hello sandbox"),
-            other => panic!("expected Ok, got {other:?}"),
-        }
-        assert!(mock.last_command().unwrap().contains("/data/x.txt"));
-    }
-
-    #[tokio::test]
-    async fn read_file_maps_too_large() {
-        let mock = MockSandbox::new(vec![ExecResult {
-            stdout: String::new(),
-            stderr: "12345\n".to_string(),
-            exit_code: EXIT_TOO_LARGE,
-        }]);
-        let fs = CommandSandboxFileSystem::new(mock, test_id());
-
-        let result = fs.read_file("/big", 100).await.unwrap();
-        assert!(matches!(result, SandboxReadResult::TooLarge(12345)));
-    }
-
-    #[tokio::test]
-    async fn write_file_encodes_content() {
-        let mock = MockSandbox::new(vec![ExecResult {
-            stdout: String::new(),
-            stderr: String::new(),
-            exit_code: 0,
-        }]);
-        let fs = CommandSandboxFileSystem::new(mock.clone(), test_id());
-
-        let result = fs.write_file("/data/out.txt", b"abc").await.unwrap();
-        assert!(result.is_none());
-        let cmd = mock.last_command().unwrap();
-        assert!(cmd.contains("/data/out.txt"));
-        assert!(cmd.contains(&BASE64.encode(b"abc")));
-        assert!(cmd.contains("sync \"$tmp\""));
-    }
-
-    #[tokio::test]
-    async fn list_files_reads_find_output() {
-        let mock = MockSandbox::new(vec![ExecResult {
-            stdout: "/data/a.rs\n/data/b.rs\n".to_string(),
-            stderr: String::new(),
-            exit_code: 0,
-        }]);
-        let fs = CommandSandboxFileSystem::new(mock, test_id());
-
-        let files = fs.list_files("/data").await.unwrap();
-        assert_eq!(files.files, vec!["/data/a.rs", "/data/b.rs"]);
-        assert!(!files.truncated);
-    }
-
-    #[test]
-    fn parse_listed_files_marks_outputs_over_cap_as_truncated() {
-        let result = parse_listed_files("/data/a.rs\n/data/b.rs\n/data/c.rs\n", 2);
-        assert_eq!(result.files, vec!["/data/a.rs", "/data/b.rs"]);
-        assert!(result.truncated);
-        assert_eq!(result.limit, Some(2));
-    }
-
-    #[tokio::test]
-    async fn grep_content_applies_paging() {
-        let mock = MockSandbox::new(vec![ExecResult {
-            stdout: "/data/lib.rs:3:fn alpha()\n/data/lib.rs:9:fn beta()\n".to_string(),
-            stderr: String::new(),
-            exit_code: 0,
-        }]);
-        let fs = CommandSandboxFileSystem::new(mock, test_id());
-
-        let value = fs
-            .grep(SandboxGrepOptions {
-                pattern: "fn".to_string(),
-                path: "/data".to_string(),
-                mode: SandboxGrepMode::Content,
-                case_insensitive: false,
-                include_globs: Vec::new(),
-                offset: 1,
-                head_limit: Some(1),
-                match_cap: None,
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(value["mode"], "content");
-        assert_eq!(value["truncated"], false);
-        let matches = value["matches"].as_array().unwrap();
-        assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0]["line"], 9);
-    }
-
-    #[test]
-    fn build_single_file_tar_round_trips() {
-        let tar_bytes = build_single_file_tar("/tmp/example.txt", b"hello tar").unwrap();
-        let result = extract_single_file_from_tar(&tar_bytes, "/tmp/example.txt", 1024).unwrap();
-        match result {
-            SandboxReadResult::Ok(bytes) => assert_eq!(bytes, b"hello tar"),
-            other => panic!("expected Ok, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn extract_single_file_from_tar_rejects_large_entry() {
-        let tar_bytes = build_single_file_tar("/tmp/example.txt", b"hello tar").unwrap();
-        let result = extract_single_file_from_tar(&tar_bytes, "/tmp/example.txt", 4).unwrap();
-        assert!(matches!(result, SandboxReadResult::TooLarge(9)));
-    }
-
-    #[tokio::test]
-    async fn oci_read_reports_copy_stderr_when_tar_stream_is_empty() {
-        let dir = tempfile::tempdir().unwrap();
-        let cli_path = dir.path().join("fake-oci");
-        std::fs::write(
-            &cli_path,
-            "#!/bin/sh\n\
-             if [ \"$1\" = \"exec\" ]; then printf 'file\\t5\\n'; exit 0; fi\n\
-             if [ \"$1\" = \"cp\" ]; then echo 'Error: no such file or directory' >&2; exit 1; fi\n\
-             exit 2\n",
-        )
-        .unwrap();
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mut permissions = std::fs::metadata(&cli_path).unwrap().permissions();
-            permissions.set_mode(0o755);
-            std::fs::set_permissions(&cli_path, permissions).unwrap();
-        }
-
-        let result = oci_container_read_file(
-            cli_path.to_str().unwrap(),
-            "fake-container",
-            "/tmp/example.txt",
-            1024,
-        )
-        .await
-        .unwrap();
-
-        assert!(matches!(result, SandboxReadResult::NotFound));
-    }
-
-    #[test]
-    fn oci_copy_failure_detail_is_not_empty_when_stderr_is_empty() {
-        assert_eq!(
-            container_copy_failure_detail("", Some(1)),
-            "copy command exited with code 1 and no stderr"
-        );
-        assert_eq!(
-            container_copy_failure_detail("explicit failure", Some(1)),
-            "explicit failure"
-        );
-    }
-}
+#[path = "file_system_tests.rs"]
+mod tests;

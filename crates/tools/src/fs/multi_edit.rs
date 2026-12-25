@@ -492,4 +492,44 @@ mod tests {
         let contents = tokio::fs::read_to_string(&target).await.unwrap();
         assert_eq!(contents, "FOO FOO FOO BAR");
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn multi_edit_preserves_file_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tool = MultiEditTool::new();
+
+        for (name, mode) in [
+            ("config.ini", 0o644),
+            ("script.sh", 0o755),
+            ("group.conf", 0o640),
+            ("secret.conf", 0o600),
+        ] {
+            let target = dir.path().join(name);
+            tokio::fs::write(&target, "alpha beta\n").await.unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).unwrap();
+
+            tool.execute(json!({
+                "file_path": target.to_str().unwrap(),
+                "edits": [
+                    { "old_string": "alpha", "new_string": "ALPHA" },
+                    { "old_string": "beta", "new_string": "BETA" }
+                ]
+            }))
+            .await
+            .unwrap();
+
+            assert_eq!(
+                tokio::fs::read_to_string(&target).await.unwrap(),
+                "ALPHA BETA\n"
+            );
+            let actual = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                actual, mode,
+                "MultiEditTool changed permissions on {name}: expected {mode:04o}, got {actual:04o}"
+            );
+        }
+    }
 }
