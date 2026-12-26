@@ -39,6 +39,10 @@ just local-validate-full 63"><code><span class="line"><span style="color:#6F42C1
 </ul>
 <p>In PR mode, the PR workflow verifies these contexts and surfaces them as
 checks in the PR.</p>
+<p>If GitHub rejects a status, the script carries on and publishes it again at the
+end. It fails if a status still could not be published. A commit is skipped on
+the next run only once all its statuses are on GitHub, so after such a failure
+run the script again.</p>
 <h2 id="notes">Notes</h2>
 <ul>
 <li>The script requires a clean working tree (no uncommitted or untracked
