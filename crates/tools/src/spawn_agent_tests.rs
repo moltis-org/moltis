@@ -1341,3 +1341,314 @@ async fn test_nested_delegate_only_spawn_inherits_live_mcp_tools() {
     assert!(seen.contains(&"spawn_status".to_string()));
     assert!(!seen.contains(&"spawn_agent".to_string()));
 }
+
+#[tokio::test]
+async fn test_parent_allowed_mcp_list_restricts_child_mcp_tools() {
+    let (provider, seen_tool_names) = MockProvider::with_capture("done", "mock");
+    let shared = shared_registry_with_mcp(&[
+        ("mcp__github__search", "github"),
+        ("mcp__home__status", "home"),
+    ]);
+    let spawn_tool = SpawnAgentTool::new(
+        make_empty_provider_registry(),
+        provider,
+        registry_with_tools(&["exec"]),
+    )
+    .with_shared_tool_registry(shared);
+
+    // The parent turn was only allowed the github MCP tool (for example the
+    // session had MCP disabled, a global deny removed home, etc.).
+    spawn_tool
+        .execute(serde_json::json!({
+            "task": "work",
+            "_allowed_mcp_tools": ["mcp__github__search"],
+        }))
+        .await
+        .unwrap();
+
+    let mut seen = seen_tool_names.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(seen, vec![
+        "exec".to_string(),
+        "mcp__github__search".to_string()
+    ]);
+}
+
+#[tokio::test]
+async fn test_parent_allowed_mcp_empty_blocks_all_mcp_tools_in_child() {
+    let (provider, seen_tool_names) = MockProvider::with_capture("done", "mock");
+    let shared = shared_registry_with_mcp(&[("mcp__github__search", "github")]);
+    let spawn_tool = SpawnAgentTool::new(
+        make_empty_provider_registry(),
+        provider,
+        registry_with_tools(&["exec"]),
+    )
+    .with_shared_tool_registry(shared);
+
+    // Session had `mcp_disabled = true`: the parent's filtered registry had
+    // zero MCP tools, so the child must not regain any.
+    spawn_tool
+        .execute(serde_json::json!({
+            "task": "work",
+            "_allowed_mcp_tools": [],
+        }))
+        .await
+        .unwrap();
+
+    assert_eq!(seen_tool_names.lock().unwrap().clone(), vec![
+        "exec".to_string()
+    ]);
+}
+
+#[tokio::test]
+async fn test_parent_allowed_mcp_absent_keeps_existing_live_mcp_behavior() {
+    let (provider, seen_tool_names) = MockProvider::with_capture("done", "mock");
+    let shared = shared_registry_with_mcp(&[("mcp__github__search", "github")]);
+    let spawn_tool = SpawnAgentTool::new(
+        make_empty_provider_registry(),
+        provider,
+        registry_with_tools(&["exec"]),
+    )
+    .with_shared_tool_registry(shared);
+
+    spawn_tool
+        .execute(serde_json::json!({ "task": "work" }))
+        .await
+        .unwrap();
+
+    let mut seen = seen_tool_names.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(seen, vec![
+        "exec".to_string(),
+        "mcp__github__search".to_string()
+    ]);
+}
+
+#[tokio::test]
+async fn test_parent_allowed_mcp_applies_to_static_registry_without_shared() {
+    let (provider, seen_tool_names) = MockProvider::with_capture("done", "mock");
+    let mut static_registry = registry_with_mcp_tools(&[
+        ("mcp__github__search", "github"),
+        ("mcp__home__status", "home"),
+    ]);
+    static_registry.register(Box::new(DummyNamedTool {
+        name: "exec".to_string(),
+    }));
+    let spawn_tool = SpawnAgentTool::new(
+        make_empty_provider_registry(),
+        provider,
+        Arc::new(static_registry),
+    );
+
+    spawn_tool
+        .execute(serde_json::json!({
+            "task": "work",
+            "_allowed_mcp_tools": ["mcp__home__status"],
+        }))
+        .await
+        .unwrap();
+
+    let mut seen = seen_tool_names.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(seen, vec![
+        "exec".to_string(),
+        "mcp__home__status".to_string()
+    ]);
+}
+
+#[tokio::test]
+async fn test_nested_spawn_propagates_parent_allowed_mcp_filter() {
+    let (provider, seen_tool_names) = MockProvider::with_capture("nested", "mock");
+    let shared = Arc::new(tokio::sync::RwLock::new(registry_with_mcp_tools(&[
+        ("mcp__github__search", "github"),
+        ("mcp__home__status", "home"),
+    ])));
+    let spawn_tool = SpawnAgentTool::new(
+        make_empty_provider_registry(),
+        provider,
+        registry_with_tools(&["spawn_status", "exec"]),
+    )
+    .with_shared_tool_registry(Arc::clone(&shared));
+
+    let child_tools = spawn_tool.build_sub_tools(&[], &[], true);
+    let nested_spawn = child_tools
+        .get("spawn_agent")
+        .expect("injected spawn_agent");
+    nested_spawn
+        .execute(serde_json::json!({
+            "task": "nested",
+            "delegate_only": false,
+            "_allowed_mcp_tools": ["mcp__github__search"],
+        }))
+        .await
+        .unwrap();
+
+    let seen = seen_tool_names.lock().unwrap().clone();
+    assert!(
+        seen.contains(&"mcp__github__search".to_string()),
+        "seen {seen:?}"
+    );
+    assert!(
+        !seen.contains(&"mcp__home__status".to_string()),
+        "seen {seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_nested_spawn_inherits_parent_allowed_mcp_filter() {
+    // First `complete()` call emits one `spawn_agent` call (delegate_only
+    // outer sub-agent), every later call answers with plain text while
+    // recording the tool names it was offered.
+    struct NestedSpawnProvider {
+        calls: std::sync::atomic::AtomicUsize,
+        seen: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for NestedSpawnProvider {
+        fn name(&self) -> &str {
+            "nested"
+        }
+
+        fn id(&self) -> &str {
+            "nested-model"
+        }
+
+        async fn complete(
+            &self,
+            _messages: &[ChatMessage],
+            tools: &[serde_json::Value],
+        ) -> anyhow::Result<CompletionResponse> {
+            let names: Vec<String> = tools
+                .iter()
+                .filter_map(|t| t.get("name").and_then(serde_json::Value::as_str))
+                .map(str::to_string)
+                .collect();
+            self.seen.lock().unwrap().push(names);
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                Ok(CompletionResponse {
+                    reasoning: None,
+                    text: None,
+                    tool_calls: vec![moltis_agents::model::ToolCall {
+                        id: "call_nested_1".into(),
+                        name: "spawn_agent".into(),
+                        arguments: serde_json::json!({
+                            "task": "inner",
+                            "delegate_only": false,
+                        }),
+                        argument_diagnostic: None,
+                        metadata: None,
+                    }],
+                    usage: Usage::default(),
+                })
+            } else {
+                Ok(CompletionResponse {
+                    reasoning: None,
+                    text: Some("nested done".into()),
+                    tool_calls: vec![],
+                    usage: Usage::default(),
+                })
+            }
+        }
+
+        fn stream(
+            &self,
+            _messages: Vec<ChatMessage>,
+        ) -> Pin<Box<dyn Stream<Item = StreamEvent> + Send + '_>> {
+            Box::pin(tokio_stream::empty())
+        }
+
+        fn supports_tools(&self) -> bool {
+            true
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let provider: Arc<dyn LlmProvider> = Arc::new(NestedSpawnProvider {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        seen: Arc::clone(&seen),
+    });
+    let shared = shared_registry_with_mcp(&[
+        ("mcp__github__search", "github"),
+        ("mcp__home__status", "home"),
+    ]);
+    let spawn_tool = SpawnAgentTool::new(
+        make_empty_provider_registry(),
+        provider,
+        registry_with_tools(&["spawn_status", "exec"]),
+    )
+    .with_shared_tool_registry(shared);
+
+    spawn_tool
+        .execute(serde_json::json!({
+            "task": "outer",
+            "delegate_only": true,
+            "_allowed_mcp_tools": ["mcp__github__search"],
+        }))
+        .await
+        .unwrap();
+
+    let all_seen: Vec<String> = seen.lock().unwrap().iter().flatten().cloned().collect();
+    assert!(
+        all_seen.contains(&"mcp__github__search".to_string()),
+        "nested spawn should see the parent-allowed MCP tool, saw {all_seen:?}"
+    );
+    assert!(
+        !all_seen.contains(&"mcp__home__status".to_string()),
+        "nested spawn must not regain the filtered MCP tool, saw {all_seen:?}"
+    );
+}
+
+#[test]
+fn test_narrow_allowed_mcp_applies_preset_policy_to_propagated_ceiling() {
+    let source = registry_with_mcp_tools(&[
+        ("mcp__github__search", "github"),
+        ("mcp__home__status", "home"),
+    ]);
+    let parent = HashSet::from([
+        "mcp__github__search".to_string(),
+        "mcp__home__status".to_string(),
+    ]);
+
+    // No parent list and preset All: no restriction to propagate.
+    assert_eq!(
+        narrow_allowed_mcp(None, &source, &PresetMcpPolicy::All),
+        None
+    );
+
+    // No parent list, preset Allow(github): propagate the preset-filtered set.
+    assert_eq!(
+        narrow_allowed_mcp(
+            None,
+            &source,
+            &PresetMcpPolicy::Allow(vec!["github".into()])
+        ),
+        Some(vec!["mcp__github__search".to_string()])
+    );
+
+    // Parent list, preset All: propagate the parent list intersected with live MCP.
+    assert_eq!(
+        narrow_allowed_mcp(Some(&parent), &source, &PresetMcpPolicy::All),
+        Some(vec![
+            "mcp__github__search".to_string(),
+            "mcp__home__status".to_string()
+        ])
+    );
+
+    // Parent list and preset Deny(home): deny wins.
+    assert_eq!(
+        narrow_allowed_mcp(
+            Some(&parent),
+            &source,
+            &PresetMcpPolicy::Deny(vec!["home".into()])
+        ),
+        Some(vec!["mcp__github__search".to_string()])
+    );
+
+    // Parent had no MCP tools at all: nothing can be regained even in All mode.
+    assert_eq!(
+        narrow_allowed_mcp(Some(&HashSet::new()), &source, &PresetMcpPolicy::All),
+        Some(Vec::new())
+    );
+}
