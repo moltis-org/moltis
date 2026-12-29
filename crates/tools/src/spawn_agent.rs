@@ -14,6 +14,7 @@ use {
 use crate::{
     error::Error,
     params::{bool_param, str_param, string_array_param, u64_param},
+    policy::ToolPolicy,
     spawn_agent_tasks::{SpawnTaskStore, SpawnTaskUpdate},
 };
 
@@ -23,11 +24,11 @@ use {
         model::LlmProvider,
         provider_chain::ProviderChain,
         runner::{AgentLoopLimits, RunnerEvent, run_agent_loop_with_context_and_limits},
-        tool_registry::{AgentTool, ToolRegistry},
+        tool_registry::{AgentTool, ToolRegistry, ToolSource},
     },
     moltis_config::{
         AgentRuntimeLimits,
-        schema::{AgentPreset, AgentsConfig, FailoverConfig},
+        schema::{AgentPreset, AgentsConfig, FailoverConfig, PresetMcpPolicy},
     },
     moltis_providers::ProviderRegistry,
     moltis_sessions::{metadata::SqliteSessionMetadata, store::SessionStore},
@@ -117,6 +118,10 @@ pub struct SpawnAgentTool {
     provider_registry: Arc<tokio::sync::RwLock<ProviderRegistry>>,
     default_provider: Arc<dyn LlmProvider>,
     tool_registry: Arc<ToolRegistry>,
+    /// Live shared registry the gateway keeps in sync with MCP servers. When
+    /// set, MCP-sourced tools are refreshed from it on every spawn so servers
+    /// started, added, or restarted after the tool was built reach sub-agents.
+    shared_tool_registry: Option<Arc<tokio::sync::RwLock<ToolRegistry>>>,
     agents_config: Option<Arc<tokio::sync::RwLock<AgentsConfig>>>,
     failover_config: Option<FailoverConfig>,
     on_event: Option<OnSpawnEvent>,
@@ -134,12 +139,24 @@ impl SpawnAgentTool {
             provider_registry,
             default_provider,
             tool_registry,
+            shared_tool_registry: None,
             agents_config: None,
             failover_config: None,
             on_event: None,
             session_deps: None,
             task_store: default_spawn_task_store(),
         }
+    }
+
+    /// Attach the live shared tool registry that MCP tools are synchronized
+    /// into. MCP-sourced tools are refreshed from it on every spawn, so MCP
+    /// servers started or changed after `new()` are visible to sub-agents.
+    pub fn with_shared_tool_registry(
+        mut self,
+        shared_tool_registry: Arc<tokio::sync::RwLock<ToolRegistry>>,
+    ) -> Self {
+        self.shared_tool_registry = Some(shared_tool_registry);
+        self
     }
 
     /// Set an event callback so sub-agent activity is visible to the UI.
@@ -182,28 +199,76 @@ impl SpawnAgentTool {
         }
     }
 
-    fn build_sub_tools(
+    /// Snapshot the tool source for a sub-agent: the non-MCP tools captured at
+    /// construction time, plus the MCP-sourced tools currently registered in
+    /// the live shared registry. MCP servers can start, restart, or be added at
+    /// runtime, so MCP tools are read fresh on every spawn. Only MCP tools are
+    /// picked up from the shared registry; tools registered into it after the
+    /// static snapshot for safety reasons (for example private connector tools)
+    /// stay out of sub-agents.
+    async fn live_tool_source(&self) -> ToolRegistry {
+        let Some(shared) = self.shared_tool_registry.as_ref() else {
+            return (*self.tool_registry).clone_without(&[]);
+        };
+        let guard = shared.read().await;
+        let mut source = self.tool_registry.clone_without_mcp();
+        let mcp_tools = guard.clone_allowed_entries(|_, entry_source| {
+            matches!(entry_source, ToolSource::Mcp { .. })
+        });
+        source.extend_from(&mcp_tools);
+        source
+    }
+
+    fn build_sub_tools_from(
         &self,
+        source: &ToolRegistry,
         allow_tools: &[String],
         deny_tools: &[String],
         delegate_only: bool,
+        preset_mcp: &PresetMcpPolicy,
     ) -> ToolRegistry {
+        // Allow/deny entries support glob patterns (for example the documented
+        // preset `tools.deny = ["mcp__<server>__*"]`), matching the main-chat
+        // policy layer (`ToolPolicy::is_allowed`). The sibling `delegate_only`
+        // path stays an exact-name check against `DELEGATE_TOOLS`.
+        let allow_policy = ToolPolicy {
+            allow: allow_tools.to_vec(),
+            deny: Vec::new(),
+        };
+        let deny_policy = ToolPolicy {
+            allow: Vec::new(),
+            deny: deny_tools.to_vec(),
+        };
         let mut sub_tools = if delegate_only {
             let allowed: HashSet<&str> = DELEGATE_TOOLS.iter().copied().collect();
-            self.tool_registry
-                .clone_allowed_by(|name| allowed.contains(name))
+            source.clone_allowed_by(|name| allowed.contains(name))
         } else if !allow_tools.is_empty() {
-            let allowed: HashSet<&str> = allow_tools.iter().map(String::as_str).collect();
-            self.tool_registry
-                .clone_allowed_by(|name| name != "spawn_agent" && allowed.contains(name))
+            source.clone_allowed_by(|name| name != "spawn_agent" && allow_policy.is_allowed(name))
         } else {
             // Default behavior preserves old semantics.
-            self.tool_registry.clone_without(&["spawn_agent"])
+            source.clone_without(&["spawn_agent"])
         };
 
         if !deny_tools.is_empty() {
-            let deny: HashSet<&str> = deny_tools.iter().map(String::as_str).collect();
-            sub_tools = sub_tools.clone_allowed_by(|name| !deny.contains(name));
+            sub_tools = sub_tools.clone_allowed_by(|name| deny_policy.is_allowed(name));
+        }
+
+        // Preset MCP server policy (allow_servers / deny_servers) applies to
+        // sub-agents, matching the main-chat runtime tool filters.
+        match preset_mcp {
+            PresetMcpPolicy::All => {},
+            PresetMcpPolicy::Allow(servers) => {
+                sub_tools = sub_tools.clone_allowed_entries(|_, source| match source {
+                    ToolSource::Mcp { server } => servers.iter().any(|allowed| allowed == server),
+                    _ => true,
+                });
+            },
+            PresetMcpPolicy::Deny(servers) => {
+                sub_tools = sub_tools.clone_allowed_entries(|_, source| match source {
+                    ToolSource::Mcp { server } => !servers.iter().any(|denied| denied == server),
+                    _ => true,
+                });
+            },
         }
 
         if delegate_only && sub_tools.get("spawn_agent").is_none() {
@@ -213,11 +278,28 @@ impl SpawnAgentTool {
         sub_tools
     }
 
+    #[cfg(test)]
+    fn build_sub_tools(
+        &self,
+        allow_tools: &[String],
+        deny_tools: &[String],
+        delegate_only: bool,
+    ) -> ToolRegistry {
+        self.build_sub_tools_from(
+            &self.tool_registry,
+            allow_tools,
+            deny_tools,
+            delegate_only,
+            &PresetMcpPolicy::All,
+        )
+    }
+
     fn child_spawn_tool(&self) -> Self {
         Self {
             provider_registry: Arc::clone(&self.provider_registry),
             default_provider: Arc::clone(&self.default_provider),
             tool_registry: Arc::clone(&self.tool_registry),
+            shared_tool_registry: self.shared_tool_registry.clone(),
             agents_config: self.agents_config.clone(),
             failover_config: self.failover_config.clone(),
             on_event: self.on_event.clone(),
@@ -765,8 +847,21 @@ impl AgentTool for SpawnAgentTool {
             depth,
         });
 
-        // Build filtered tool registry from policy knobs.
-        let mut sub_tools = self.build_sub_tools(&allow_tools, &deny_tools, delegate_only);
+        // Build filtered tool registry from policy knobs, refreshing MCP tools
+        // from the live shared registry so servers started after this tool was
+        // constructed are available to the sub-agent.
+        let source_tools = self.live_tool_source().await;
+        let preset_mcp = preset
+            .as_ref()
+            .map(|p| p.mcp.clone())
+            .unwrap_or(PresetMcpPolicy::All);
+        let mut sub_tools = self.build_sub_tools_from(
+            &source_tools,
+            &allow_tools,
+            &deny_tools,
+            delegate_only,
+            &preset_mcp,
+        );
 
         // Apply session access policy if the preset configures one.
         if let Some(ref p) = preset

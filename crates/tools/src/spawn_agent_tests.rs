@@ -188,6 +188,19 @@ fn registry_with_tools(names: &[&str]) -> Arc<ToolRegistry> {
     Arc::new(registry)
 }
 
+fn registry_with_mcp_tools(tools: &[(&str, &str)]) -> ToolRegistry {
+    let mut registry = ToolRegistry::new();
+    for (name, server) in tools {
+        registry.register_mcp(
+            Box::new(DummyNamedTool {
+                name: (*name).to_string(),
+            }),
+            (*server).into(),
+        );
+    }
+    registry
+}
+
 fn agents_config_with_presets(
     default_preset: Option<&str>,
     presets: &[(&str, AgentPreset)],
@@ -1057,4 +1070,274 @@ async fn test_operator_preset_empty_active_tools_remains_restricted() {
         .await
         .unwrap();
     assert!(seen_tool_names.lock().unwrap().is_empty());
+}
+
+// ── Issue #1427: MCP tools must reach sub-agents ───────────────────────
+
+fn shared_registry_with_mcp(tools: &[(&str, &str)]) -> Arc<tokio::sync::RwLock<ToolRegistry>> {
+    Arc::new(tokio::sync::RwLock::new(registry_with_mcp_tools(tools)))
+}
+
+#[tokio::test]
+async fn test_sub_agent_sees_mcp_tools_registered_after_construction() {
+    let (provider, seen_tool_names) = MockProvider::with_capture("done", "mock");
+    let shared = Arc::new(tokio::sync::RwLock::new(ToolRegistry::new()));
+    // The static snapshot given to `new` has no MCP tools yet (gateway builds
+    // it before servers finish starting).
+    let spawn_tool = SpawnAgentTool::new(
+        make_empty_provider_registry(),
+        provider,
+        registry_with_tools(&["spawn_agent", "exec"]),
+    )
+    .with_shared_tool_registry(Arc::clone(&shared));
+
+    // MCP tools arrive later into the shared registry.
+    {
+        let mut reg = shared.write().await;
+        reg.register_mcp(
+            Box::new(DummyNamedTool {
+                name: "mcp__myserver__mytool".to_string(),
+            }),
+            "myserver".into(),
+        );
+    }
+
+    spawn_tool
+        .execute(serde_json::json!({ "task": "use the MCP tool" }))
+        .await
+        .unwrap();
+
+    let mut seen = seen_tool_names.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(seen, vec![
+        "exec".to_string(),
+        "mcp__myserver__mytool".to_string(),
+    ]);
+}
+
+#[tokio::test]
+async fn test_sub_agent_does_not_inherit_non_mcp_tools_added_to_shared_registry() {
+    let (provider, seen_tool_names) = MockProvider::with_capture("done", "mock");
+    let shared = Arc::new(tokio::sync::RwLock::new(ToolRegistry::new()));
+    let spawn_tool = SpawnAgentTool::new(
+        make_empty_provider_registry(),
+        provider,
+        registry_with_tools(&["exec"]),
+    )
+    .with_shared_tool_registry(Arc::clone(&shared));
+
+    {
+        let mut reg = shared.write().await;
+        // Private connector tools are registered after spawn_agent snapshots
+        // its tools; they must stay out of sub-agents.
+        reg.register(Box::new(DummyNamedTool {
+            name: "connectors".to_string(),
+        }));
+        reg.register_mcp(
+            Box::new(DummyNamedTool {
+                name: "mcp__myserver__mytool".to_string(),
+            }),
+            "myserver".into(),
+        );
+    }
+
+    spawn_tool
+        .execute(serde_json::json!({ "task": "delegate" }))
+        .await
+        .unwrap();
+
+    let mut seen = seen_tool_names.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(seen, vec![
+        "exec".to_string(),
+        "mcp__myserver__mytool".to_string()
+    ]);
+}
+
+#[tokio::test]
+async fn test_preset_mcp_allow_servers_filters_sub_agent_mcp_tools() {
+    let (provider, seen_tool_names) = MockProvider::with_capture("done", "mock");
+    let shared = shared_registry_with_mcp(&[
+        ("mcp__github__search", "github"),
+        ("mcp__memory__store", "memory"),
+    ]);
+    let spawn_tool = SpawnAgentTool::new(
+        make_empty_provider_registry(),
+        provider,
+        registry_with_tools(&["exec"]),
+    )
+    .with_agents_config(agents_config_with_presets(None, &[(
+        "restricted",
+        AgentPreset {
+            mcp: PresetMcpPolicy::Allow(vec!["github".into()]),
+            ..Default::default()
+        },
+    )]))
+    .with_shared_tool_registry(shared);
+
+    spawn_tool
+        .execute(serde_json::json!({ "task": "search", "preset": "restricted" }))
+        .await
+        .unwrap();
+
+    let mut seen = seen_tool_names.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(seen, vec![
+        "exec".to_string(),
+        "mcp__github__search".to_string()
+    ]);
+}
+
+#[tokio::test]
+async fn test_preset_mcp_deny_servers_filters_sub_agent_mcp_tools() {
+    let (provider, seen_tool_names) = MockProvider::with_capture("done", "mock");
+    let shared = shared_registry_with_mcp(&[
+        ("mcp__github__search", "github"),
+        ("mcp__home__status", "home"),
+    ]);
+    let spawn_tool = SpawnAgentTool::new(
+        make_empty_provider_registry(),
+        provider,
+        registry_with_tools(&["exec"]),
+    )
+    .with_agents_config(agents_config_with_presets(None, &[(
+        "no-home",
+        AgentPreset {
+            mcp: PresetMcpPolicy::Deny(vec!["home".into()]),
+            ..Default::default()
+        },
+    )]))
+    .with_shared_tool_registry(shared);
+
+    spawn_tool
+        .execute(serde_json::json!({ "task": "search", "preset": "no-home" }))
+        .await
+        .unwrap();
+
+    let mut seen = seen_tool_names.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(seen, vec![
+        "exec".to_string(),
+        "mcp__github__search".to_string()
+    ]);
+}
+
+#[tokio::test]
+async fn test_explicit_allow_tools_can_select_mcp_tool() {
+    let (provider, seen_tool_names) = MockProvider::with_capture("done", "mock");
+    let shared = shared_registry_with_mcp(&[("mcp__myserver__mytool", "myserver")]);
+    let spawn_tool = SpawnAgentTool::new(
+        make_empty_provider_registry(),
+        provider,
+        registry_with_tools(&["exec"]),
+    )
+    .with_shared_tool_registry(shared);
+
+    spawn_tool
+        .execute(serde_json::json!({
+            "task": "call mcp",
+            "allow_tools": ["mcp__myserver__mytool"],
+        }))
+        .await
+        .unwrap();
+
+    assert_eq!(seen_tool_names.lock().unwrap().clone(), vec![
+        "mcp__myserver__mytool".to_string()
+    ]);
+}
+
+#[tokio::test]
+async fn test_preset_tool_deny_glob_excludes_sub_agent_mcp_tools() {
+    let (provider, seen_tool_names) = MockProvider::with_capture("done", "mock");
+    let shared = shared_registry_with_mcp(&[
+        ("mcp__github__search", "github"),
+        ("mcp__memory__store", "memory"),
+    ]);
+    let spawn_tool = SpawnAgentTool::new(
+        make_empty_provider_registry(),
+        provider,
+        registry_with_tools(&["exec"]),
+    )
+    .with_agents_config(agents_config_with_presets(None, &[(
+        "no-mcp",
+        AgentPreset {
+            tools: PresetToolPolicy {
+                deny: vec!["mcp__*".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )]))
+    .with_shared_tool_registry(shared);
+
+    spawn_tool
+        .execute(serde_json::json!({ "task": "work", "preset": "no-mcp" }))
+        .await
+        .unwrap();
+
+    assert_eq!(seen_tool_names.lock().unwrap().clone(), vec![
+        "exec".to_string()
+    ]);
+}
+
+#[tokio::test]
+async fn test_preset_mcp_allow_empty_denies_all_mcp_tools_in_sub_agent() {
+    let (provider, seen_tool_names) = MockProvider::with_capture("done", "mock");
+    let shared = shared_registry_with_mcp(&[("mcp__github__search", "github")]);
+    let spawn_tool = SpawnAgentTool::new(
+        make_empty_provider_registry(),
+        provider,
+        registry_with_tools(&["exec"]),
+    )
+    .with_agents_config(agents_config_with_presets(None, &[(
+        "locked",
+        AgentPreset {
+            mcp: PresetMcpPolicy::Allow(Vec::new()),
+            ..Default::default()
+        },
+    )]))
+    .with_shared_tool_registry(shared);
+
+    spawn_tool
+        .execute(serde_json::json!({ "task": "work", "preset": "locked" }))
+        .await
+        .unwrap();
+
+    assert_eq!(seen_tool_names.lock().unwrap().clone(), vec![
+        "exec".to_string()
+    ]);
+}
+
+#[tokio::test]
+async fn test_nested_delegate_only_spawn_inherits_live_mcp_tools() {
+    let (provider, seen_tool_names) = MockProvider::with_capture("nested", "mock");
+    let shared = Arc::new(tokio::sync::RwLock::new(registry_with_mcp_tools(&[(
+        "mcp__myserver__mytool",
+        "myserver",
+    )])));
+    let spawn_tool = SpawnAgentTool::new(
+        make_empty_provider_registry(),
+        provider,
+        registry_with_tools(&["spawn_status", "exec"]),
+    )
+    .with_shared_tool_registry(Arc::clone(&shared));
+
+    // The delegate-only child registry gets a fresh `spawn_agent` tool that
+    // must carry the shared registry so the next nesting level still sees MCP.
+    let child_tools = spawn_tool.build_sub_tools(&[], &[], true);
+    let nested_spawn = child_tools
+        .get("spawn_agent")
+        .expect("injected spawn_agent");
+    nested_spawn
+        .execute(serde_json::json!({ "task": "nested", "delegate_only": false }))
+        .await
+        .unwrap();
+
+    let seen = seen_tool_names.lock().unwrap().clone();
+    assert!(
+        seen.contains(&"mcp__myserver__mytool".to_string()),
+        "nested spawn_agent should see live MCP tools, saw {seen:?}"
+    );
+    assert!(seen.contains(&"spawn_status".to_string()));
+    assert!(!seen.contains(&"spawn_agent".to_string()));
 }

@@ -1250,28 +1250,15 @@ pub(super) async fn complete_startup(
             map_provider,
         )));
 
+        // MCP tools are synchronized into this shared registry after startup
+        // and whenever an MCP server is added, restarted, or removed. The
+        // spawn tool reads MCP-sourced tools from it on every spawn, so a
+        // sub-agent sees servers that finish starting after gateway boot.
+        let shared_tool_registry = Arc::new(tokio::sync::RwLock::new(tool_registry));
+
         if let Some(default_provider) = registry.read().await.first_with_tools() {
             let spawn_task_store =
                 Arc::new(moltis_tools::spawn_agent_tasks::SpawnTaskStore::default());
-            tool_registry.register(Box::new(
-                moltis_tools::spawn_agent_tasks::SpawnStatusTool::new(Arc::clone(
-                    &spawn_task_store,
-                )),
-            ));
-            tool_registry.register(Box::new(
-                moltis_tools::spawn_agent_tasks::SpawnResultTool::new(Arc::clone(
-                    &spawn_task_store,
-                )),
-            ));
-            tool_registry.register(Box::new(
-                moltis_tools::spawn_agent_tasks::SpawnListTool::new(Arc::clone(&spawn_task_store)),
-            ));
-            tool_registry.register(Box::new(
-                moltis_tools::spawn_agent_tasks::SpawnCancelTool::new(Arc::clone(
-                    &spawn_task_store,
-                )),
-            ));
-            let base_tools = Arc::new(tool_registry.clone_without(&[]));
             let state_for_spawn = Arc::clone(&state);
             let on_spawn_event: moltis_tools::spawn_agent::OnSpawnEvent = Arc::new(move |event| {
                 use moltis_agents::runner::RunnerEvent;
@@ -1305,6 +1292,26 @@ pub(super) async fn complete_startup(
                     broadcast(&state, "chat", payload, BroadcastOpts::default()).await;
                 });
             });
+            let mut tool_registry = shared_tool_registry.write().await;
+            tool_registry.register(Box::new(
+                moltis_tools::spawn_agent_tasks::SpawnStatusTool::new(Arc::clone(
+                    &spawn_task_store,
+                )),
+            ));
+            tool_registry.register(Box::new(
+                moltis_tools::spawn_agent_tasks::SpawnResultTool::new(Arc::clone(
+                    &spawn_task_store,
+                )),
+            ));
+            tool_registry.register(Box::new(
+                moltis_tools::spawn_agent_tasks::SpawnListTool::new(Arc::clone(&spawn_task_store)),
+            ));
+            tool_registry.register(Box::new(
+                moltis_tools::spawn_agent_tasks::SpawnCancelTool::new(Arc::clone(
+                    &spawn_task_store,
+                )),
+            ));
+            let base_tools = Arc::new(tool_registry.clone_without(&[]));
             let spawn_tool = moltis_tools::spawn_agent::SpawnAgentTool::new(
                 Arc::clone(&registry),
                 default_provider,
@@ -1313,7 +1320,8 @@ pub(super) async fn complete_startup(
             .with_on_event(on_spawn_event)
             .with_agents_config(agents_config)
             .with_failover(config.failover.clone())
-            .with_task_store(Arc::clone(&spawn_task_store));
+            .with_task_store(Arc::clone(&spawn_task_store))
+            .with_shared_tool_registry(Arc::clone(&shared_tool_registry));
             tool_registry.register(Box::new(spawn_tool));
         }
 
@@ -1321,6 +1329,7 @@ pub(super) async fn complete_startup(
         // policy cannot regain private connector data through a sub-agent.
         #[cfg(feature = "connectors")]
         {
+            let mut tool_registry = shared_tool_registry.write().await;
             tool_registry.register(Box::new(crate::connector_agent_tools::ConnectorsTool::new(
                 Arc::clone(&connector_manager),
             )));
@@ -1333,7 +1342,6 @@ pub(super) async fn complete_startup(
             ));
         }
 
-        let shared_tool_registry = Arc::new(tokio::sync::RwLock::new(tool_registry));
         let mut chat_service = LiveChatService::new(
             Arc::clone(&registry),
             Arc::clone(&model_store),
