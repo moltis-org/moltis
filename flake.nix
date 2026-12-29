@@ -138,8 +138,7 @@
           cargoLock = {
             lockFile = ./Cargo.lock;
             outputHashes = {
-              "moonkit-schedule-0.1.0" = "sha256-zH4mXfyMdREDrGIEXVAAeRYyhLKsfiy/6u91VvZAIRU=";
-              "sheprd-machine-protocol-0.1.0" = "sha256-w6yc6YSWTn932fkBB3rbvo11qh2oyMjr0oNkxHv2Tfk=";
+              "moonkit-agents-0.1.0" = "sha256-GvfoionkU+Qz3o/gejUYsDPiDvchJrTZx5/pc/R+15I=";
               "sqlx-core-0.8.6" = "sha256-iZZlJ8YGlM1YUEGitK4aZH68tmg3y+gAVysXS8B+DW8=";
               "wacore-0.6.0" = "sha256-gjb3Lt0hMF5unxT8xTYX282wxi4aik7Vx0blxYzGF4w=";
               "zvec-rust-0.6.0" = "sha256-10JztaOrXQ7yPABMf5rYB3gTelWsYtclnLBW3O29Gns=";

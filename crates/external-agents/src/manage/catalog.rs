@@ -1,10 +1,12 @@
-//! Fixed catalog of login-identity agents. Every id, program name, login
-//! command, and install recipe comes from this table: RPC params only ever
-//! select an entry, they never name a binary or command themselves.
+//! Moltis policy for the shared agent catalog. RPC parameters select a
+//! supported identity and method, never an arbitrary program or arguments.
 
 use std::{fmt, str::FromStr};
 
-use serde::{Deserialize, Serialize};
+use {
+    moonkit_agents::{Agent, Catalog, Entry, Input, Method, Programs},
+    serde::{Deserialize, Serialize},
+};
 
 use crate::{
     manage::{
@@ -21,26 +23,46 @@ pub const OAUTH_METHOD: &str = "oauth";
 /// Sign-in method id for a device-code flow.
 pub const DEVICE_AUTH_METHOD: &str = "device_auth";
 
-/// One login identity shared by one or more Moltis external agent kinds.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AgentId {
-    Codex,
-    Claude,
-    Antigravity,
-    Copilot,
-    Gemini,
-    Kimi,
-    Muse,
-    Opencode,
-    Pi,
-    Augment,
-    Kiro,
-    Openclaw,
-    Openhands,
-    MinimaxCode,
-    Stakpak,
-    FastAgent,
+// Credential and URL policies match exhaustively on this closed set. A new
+// upstream Agent must not implicitly enable a sign-in flow on the gateway.
+macro_rules! identities {
+    ($($id:ident => [$($kind:ident),+]),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        pub enum AgentId { $($id),+ }
+
+        impl AgentId {
+            pub const ALL: &'static [Self] = &[$(Self::$id),+];
+
+            fn agent(self) -> Agent {
+                match self { $(Self::$id => Agent::$id),+ }
+            }
+
+            #[must_use]
+            pub fn kinds(self) -> &'static [AgentTransportKind] {
+                match self { $(Self::$id => &[$(AgentTransportKind::$kind),+]),+ }
+            }
+        }
+    };
+}
+
+identities! {
+    Codex => [AcpCodex, Codex],
+    Claude => [AcpClaude, ClaudeCode],
+    Antigravity => [AcpAntigravity],
+    Copilot => [AcpCopilot],
+    Gemini => [AcpGemini],
+    Kimi => [AcpKimi],
+    Muse => [AcpMuse],
+    Opencode => [AcpOpencode, Opencode],
+    Pi => [AcpPi, PiAgent],
+    Augment => [AcpAugment],
+    Kiro => [AcpKiro],
+    Openclaw => [AcpOpenclaw],
+    Openhands => [AcpOpenhands],
+    MinimaxCode => [AcpMinimaxCode],
+    Stakpak => [AcpStakpak],
+    FastAgent => [AcpFastAgent],
 }
 
 /// Headless CLI login command for one agent sign-in method.
@@ -53,93 +75,27 @@ pub struct LoginSpec {
 }
 
 impl AgentId {
-    /// Catalog order: subscription-backed agents first, then API-key and
-    /// manually configured agents.
-    pub const ALL: &'static [Self] = &[
-        Self::Codex,
-        Self::Claude,
-        Self::Antigravity,
-        Self::Copilot,
-        Self::Gemini,
-        Self::Kimi,
-        Self::Muse,
-        Self::Opencode,
-        Self::Pi,
-        Self::Augment,
-        Self::Kiro,
-        Self::Openclaw,
-        Self::Openhands,
-        Self::MinimaxCode,
-        Self::Stakpak,
-        Self::FastAgent,
-    ];
+    pub(crate) fn entry(self) -> Option<Entry> {
+        Catalog::Moltis.entry(self.agent())
+    }
 
     #[must_use]
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-            Self::Copilot => "copilot",
-            Self::Gemini => "gemini",
-            Self::Kimi => "kimi",
-            Self::Antigravity => "antigravity",
-            Self::Muse => "muse",
-            Self::Opencode => "opencode",
-            Self::Pi => "pi",
-            Self::Augment => "augment",
-            Self::Kiro => "kiro",
-            Self::Openclaw => "openclaw",
-            Self::Openhands => "openhands",
-            Self::MinimaxCode => "minimax-code",
-            Self::Stakpak => "stakpak",
-            Self::FastAgent => "fast-agent",
-        }
+        self.agent().name()
     }
 
     #[must_use]
     pub fn display_name(self) -> &'static str {
-        match self {
-            Self::Claude => "Claude",
-            Self::Codex => "Codex",
-            Self::Copilot => "GitHub Copilot",
-            Self::Gemini => "Gemini",
-            Self::Kimi => "Kimi",
-            Self::Antigravity => "Antigravity",
-            Self::Muse => "Muse Code",
-            Self::Opencode => "OpenCode",
-            Self::Pi => "Pi",
-            Self::Augment => "Augment",
-            Self::Kiro => "Kiro",
-            Self::Openclaw => "OpenClaw",
-            Self::Openhands => "OpenHands",
-            Self::MinimaxCode => "MiniMax Code",
-            Self::Stakpak => "Stakpak",
-            Self::FastAgent => "fast-agent",
-        }
+        self.entry().map_or(self.as_str(), Entry::display_name)
     }
 
-    /// External agent kinds (ACP and native) that run under this identity.
+    /// Default direct ACP command. Generic ACP has no managed identity.
     #[must_use]
-    pub fn kinds(self) -> &'static [AgentTransportKind] {
-        use AgentTransportKind as K;
-        match self {
-            Self::Claude => &[K::AcpClaude, K::ClaudeCode],
-            Self::Codex => &[K::AcpCodex, K::Codex],
-            Self::Copilot => &[K::AcpCopilot],
-            Self::Gemini => &[K::AcpGemini],
-            Self::Kimi => &[K::AcpKimi],
-            Self::Antigravity => &[K::AcpAntigravity],
-            Self::Muse => &[K::AcpMuse],
-            Self::Opencode => &[K::AcpOpencode, K::Opencode],
-            Self::Pi => &[K::AcpPi, K::PiAgent],
-            Self::Augment => &[K::AcpAugment],
-            Self::Kiro => &[K::AcpKiro],
-            Self::Openclaw => &[K::AcpOpenclaw],
-            Self::Openhands => &[K::AcpOpenhands],
-            Self::MinimaxCode => &[K::AcpMinimaxCode],
-            Self::Stakpak => &[K::AcpStakpak],
-            Self::FastAgent => &[K::AcpFastAgent],
+    pub fn acp_command(kind: AgentTransportKind) -> Option<moonkit_agents::Command> {
+        if !kind.is_acp() {
+            return None;
         }
+        Self::for_kind(kind)?.entry()?.candidates().next()
     }
 
     /// The identity that owns `kind`, if any (the generic `acp` kind has none).
@@ -155,86 +111,28 @@ impl AgentId {
     /// the ACP adapter plus the CLI used for sign-in where they differ.
     #[must_use]
     pub fn programs(self) -> &'static [&'static str] {
-        match self {
-            Self::Claude => &["claude-agent-acp", "claude"],
-            Self::Codex => &["codex-acp", "codex"],
-            Self::Copilot => &["copilot"],
-            Self::Gemini => &["gemini"],
-            Self::Kimi => &["kimi"],
-            Self::Antigravity => &["agy"],
-            Self::Muse => &["muse"],
-            Self::Opencode => &["opencode"],
-            Self::Pi => &["pi-acp", "pi"],
-            Self::Augment => &["auggie"],
-            Self::Kiro => &["kiro-cli"],
-            Self::Openclaw => &["openclaw"],
-            Self::Openhands => &["openhands"],
-            Self::MinimaxCode => &["mcode"],
-            Self::Stakpak => &["stakpak"],
-            Self::FastAgent => &["fast-agent-acp"],
+        match self.entry().map(Entry::programs) {
+            Some(Programs::All(names)) => names,
+            _ => &[],
         }
     }
 
-    /// CLI probed with `--version`. Only set for agents whose CLI is known to
-    /// print a version and exit (ACP adapters may instead wait on stdin).
     #[must_use]
     pub fn version_program(self) -> Option<&'static str> {
-        match self {
-            Self::Claude => Some("claude"),
-            Self::Codex => Some("codex"),
-            Self::Copilot => Some("copilot"),
-            Self::Gemini => Some("gemini"),
-            Self::Kimi => Some("kimi"),
-            Self::Opencode => Some("opencode"),
-            Self::Pi => Some("pi"),
-            _ => None,
-        }
+        self.entry().and_then(Entry::version_program)
     }
 
-    /// Subscription this agent can sign in with from a phone, for clients
-    /// that list memberships. `None` for agents only usable with API keys or
-    /// manual host setup.
     #[must_use]
     pub fn membership(self) -> Option<&'static str> {
-        match self {
-            Self::Codex => Some("ChatGPT Plus/Pro"),
-            Self::Claude => Some("Claude Pro/Max"),
-            Self::Antigravity => Some("Google AI Pro/Ultra"),
-            Self::Copilot => Some("GitHub Copilot"),
-            Self::Kimi => Some("Kimi"),
-            Self::Muse => Some("Muse"),
-            // Gemini's Google sign-in only runs inside the interactive agent,
-            // so from a phone it is API-key only.
-            Self::Gemini
-            | Self::Opencode
-            | Self::Pi
-            | Self::Augment
-            | Self::Kiro
-            | Self::Openclaw
-            | Self::Openhands
-            | Self::MinimaxCode
-            | Self::Stakpak
-            | Self::FastAgent => None,
-        }
+        self.entry().and_then(Entry::membership)
     }
 
-    /// Whether Moltis ships a pinned install recipe for this agent on the
-    /// current platform.
     #[must_use]
     pub fn installable(self) -> bool {
-        cfg!(unix)
-            && matches!(
-                self,
-                Self::Claude
-                    | Self::Codex
-                    | Self::Copilot
-                    | Self::Gemini
-                    | Self::Kimi
-                    | Self::Opencode
-                    | Self::Pi
-            )
+        cfg!(unix) && self.entry().and_then(Entry::unix_recipe).is_some()
     }
 
+    // Moltis includes host-specific setup and API-key guidance in the phone UI.
     #[must_use]
     pub fn login_hint(self) -> &'static str {
         match self {
@@ -278,99 +176,77 @@ impl AgentId {
     /// Supported headless sign-in methods.
     #[must_use]
     pub fn auth_methods(self) -> Vec<AuthOption> {
-        let cli = |id: &str, name: &str, description: &str, kind| AuthOption {
-            id: id.to_owned(),
+        self.entry()
+            .into_iter()
+            .flat_map(Entry::methods)
+            .filter_map(|method| self.auth_option(*method))
+            .collect()
+    }
+
+    // Only offer flows that have a gateway UI and a supported input policy.
+    // In particular, Gemini's interactive prompt must never receive login codes.
+    fn auth_option(self, method: Method) -> Option<AuthOption> {
+        let id = method.id().to_owned();
+        let kind = match method {
+            Method::ApiKey(_) => {
+                let provider = match self {
+                    Self::Claude => "Anthropic",
+                    Self::Codex => "OpenAI",
+                    Self::Copilot => "GitHub",
+                    Self::Gemini => "Gemini",
+                    Self::Kimi => "Kimi",
+                    Self::Muse => "Muse",
+                    Self::Opencode | Self::Pi => "Anthropic, OpenAI or Gemini",
+                    _ => return None,
+                };
+                return Some(AuthOption {
+                    id,
+                    name: format!("Use {provider} API key"),
+                    description: Some(format!(
+                        "Saves {} privately on the gateway host.",
+                        self.api_key_label()
+                    )),
+                    kind: AuthMethodKind::ApiKey,
+                });
+            },
+            Method::Device(_) => AuthMethodKind::DeviceCode,
+            Method::OAuth(..) => AuthMethodKind::OAuth,
+            _ => return None,
+        };
+        let (name, description) = match self {
+            Self::Claude => (
+                "Sign in with Claude",
+                "Uses your Claude subscription. Open the link, then paste the code shown.",
+            ),
+            Self::Codex => (
+                "Sign in with ChatGPT",
+                "Uses your ChatGPT plan. Shows a one-time code to approve.",
+            ),
+            Self::Copilot => (
+                "Sign in with GitHub",
+                "Uses your Copilot subscription. Shows a one-time GitHub code.",
+            ),
+            Self::Kimi => ("Sign in with Kimi", "Starts Kimi device-code sign-in."),
+            Self::Antigravity => (
+                "Sign in with Google",
+                "Uses your Google AI plan. Opens Antigravity sign-in.",
+            ),
+            Self::Muse => (
+                "Sign in with Muse",
+                "Starts `muse login` on the gateway host, then paste the code shown.",
+            ),
+            Self::Opencode => (
+                "Run OpenCode login",
+                "Starts `opencode auth login` on the gateway host.",
+            ),
+            _ => return None,
+        };
+        Some(AuthOption {
+            id,
             name: name.to_owned(),
             description: Some(description.to_owned()),
             kind,
-        };
-        let api_key = |provider: &str| {
-            let env_var = self.api_key_label();
-            AuthOption {
-                id: API_KEY_METHOD.to_owned(),
-                name: format!("Use {provider} API key"),
-                description: Some(format!("Saves {env_var} privately on the gateway host.")),
-                kind: AuthMethodKind::ApiKey,
-            }
-        };
-        match self {
-            Self::Claude => vec![
-                cli(
-                    OAUTH_METHOD,
-                    "Sign in with Claude",
-                    "Uses your Claude subscription. Open the link, then paste the code shown.",
-                    AuthMethodKind::OAuth,
-                ),
-                api_key("Anthropic"),
-            ],
-            Self::Codex => vec![
-                cli(
-                    DEVICE_AUTH_METHOD,
-                    "Sign in with ChatGPT",
-                    "Uses your ChatGPT plan. Shows a one-time code to approve.",
-                    AuthMethodKind::DeviceCode,
-                ),
-                api_key("OpenAI"),
-            ],
-            Self::Copilot => vec![
-                cli(
-                    DEVICE_AUTH_METHOD,
-                    "Sign in with GitHub",
-                    "Uses your Copilot subscription. Shows a one-time GitHub code.",
-                    AuthMethodKind::DeviceCode,
-                ),
-                api_key("GitHub"),
-            ],
-            // Gemini has no headless login subcommand: its OAuth flow runs inside
-            // the interactive agent, so piping a "code" to it would hand a
-            // phone-supplied prompt to an agent that can run shell tools.
-            // Offer only the API key; Google sign-in stays a host login hint.
-            Self::Gemini => vec![api_key("Gemini")],
-            Self::Kimi => vec![
-                cli(
-                    DEVICE_AUTH_METHOD,
-                    "Sign in with Kimi",
-                    "Starts Kimi device-code sign-in.",
-                    AuthMethodKind::DeviceCode,
-                ),
-                api_key("Kimi"),
-            ],
-            // `agy acp --login` is Antigravity's dedicated sign-in mode, not
-            // the interactive agent. It expects no pasted code; submit is
-            // refused unless the CLI itself asks for one.
-            Self::Antigravity => vec![cli(
-                OAUTH_METHOD,
-                "Sign in with Google",
-                "Uses your Google AI plan. Opens Antigravity sign-in.",
-                AuthMethodKind::OAuth,
-            )],
-            Self::Muse => vec![
-                cli(
-                    OAUTH_METHOD,
-                    "Sign in with Muse",
-                    "Starts `muse login` on the gateway host, then paste the code shown.",
-                    AuthMethodKind::OAuth,
-                ),
-                api_key("Muse"),
-            ],
-            Self::Opencode => vec![
-                api_key("Anthropic, OpenAI or Gemini"),
-                cli(
-                    OAUTH_METHOD,
-                    "Run OpenCode login",
-                    "Starts `opencode auth login` on the gateway host.",
-                    AuthMethodKind::OAuth,
-                ),
-            ],
-            Self::Pi => vec![api_key("Anthropic, OpenAI or Gemini")],
-            Self::Augment
-            | Self::Kiro
-            | Self::Openclaw
-            | Self::Openhands
-            | Self::MinimaxCode
-            | Self::Stakpak
-            | Self::FastAgent => Vec::new(),
-        }
+        })
     }
 
     /// Finds `method_id` among this agent's supported methods.
@@ -425,23 +301,21 @@ impl AgentId {
     /// Headless login command for `method_id`, if the method runs a CLI.
     #[must_use]
     pub fn login_spec(self, method_id: &str) -> Option<LoginSpec> {
-        let spec = |program, args, expects_code| LoginSpec {
-            program,
-            args,
-            expects_code,
+        let method = self
+            .entry()?
+            .methods()
+            .iter()
+            .find(|m| m.id() == method_id)?;
+        let (command, expects_code) = match method {
+            Method::Device(command) => (command, false),
+            Method::OAuth(command, input) => (command, *input == Input::Code),
+            _ => return None,
         };
-        match (self, method_id) {
-            (Self::Claude, OAUTH_METHOD) => Some(spec("claude", &["auth", "login"], true)),
-            (Self::Codex, DEVICE_AUTH_METHOD) => {
-                Some(spec("codex", &["login", "--device-auth"], false))
-            },
-            (Self::Copilot, DEVICE_AUTH_METHOD) => Some(spec("copilot", &["login"], false)),
-            (Self::Kimi, DEVICE_AUTH_METHOD) => Some(spec("kimi", &["login"], false)),
-            (Self::Antigravity, OAUTH_METHOD) => Some(spec("agy", &["acp", "--login"], false)),
-            (Self::Muse, OAUTH_METHOD) => Some(spec("muse", &["login"], true)),
-            (Self::Opencode, OAUTH_METHOD) => Some(spec("opencode", &["auth", "login"], true)),
-            _ => None,
-        }
+        Some(LoginSpec {
+            program: command.program,
+            args: command.args,
+            expects_code,
+        })
     }
 }
 
@@ -468,7 +342,48 @@ impl FromStr for AgentId {
 mod tests {
     use std::collections::HashSet;
 
-    use super::*;
+    use crate::manage::catalog::{API_KEY_METHOD, AgentId, AgentTransportKind, AuthMethodKind};
+
+    #[test]
+    fn moltis_catalog_matches_local_policy_and_transport_order() {
+        let entries = moonkit_agents::Catalog::Moltis.entries();
+        assert_eq!(entries.len(), AgentId::ALL.len());
+        for (agent, entry) in AgentId::ALL.iter().zip(entries) {
+            assert_eq!(agent.entry(), Some(entry));
+            assert_eq!(
+                agent
+                    .kinds()
+                    .iter()
+                    .map(AgentTransportKind::as_str)
+                    .collect::<Vec<_>>(),
+                entry.agent().moltis_kinds()
+            );
+            assert_eq!(
+                agent
+                    .auth_methods()
+                    .iter()
+                    .map(|method| method.id.as_str())
+                    .collect::<Vec<_>>(),
+                entry
+                    .methods()
+                    .iter()
+                    .map(|method| method.id())
+                    .collect::<Vec<_>>()
+            );
+            assert!(!agent.programs().is_empty());
+            let command = AgentId::acp_command(agent.kinds()[0]).unwrap();
+            assert_eq!(command.program, agent.programs()[0]);
+        }
+        assert_eq!(
+            AgentId::acp_command(AgentTransportKind::AcpGemini)
+                .unwrap()
+                .args,
+            ["--experimental-acp"]
+        );
+        assert!(AgentId::Gemini.login_spec("oauth").is_none());
+        assert!(AgentId::acp_command(AgentTransportKind::ClaudeCode).is_none());
+        assert!(AgentId::acp_command(AgentTransportKind::Acp).is_none());
+    }
 
     #[test]
     fn ids_round_trip_through_str_and_serde() {

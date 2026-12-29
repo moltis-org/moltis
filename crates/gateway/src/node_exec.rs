@@ -29,7 +29,7 @@ use crate::{
 };
 
 use {
-    moltis_protocol::{SystemExecRequest, filter_remote_env},
+    moltis_protocol::{SystemExecReply, SystemExecRequest, filter_remote_env},
     moltis_tools::nodes::{NodeInfo, NodeInfoProvider, NodeProviderInfo},
 };
 
@@ -270,13 +270,8 @@ pub async fn exec_on_node(
     env: Option<&HashMap<String, String>>,
 ) -> anyhow::Result<NodeExecResult> {
     let (program, args) = parse_remote_command(command)?;
-    let request = SystemExecRequest {
-        program,
-        args,
-        cwd: cwd.map(str::to_string),
-        env: env.map(filter_env).unwrap_or_default(),
-        timeout_ms: timeout_secs.saturating_mul(1000),
-    };
+    let request =
+        SystemExecRequest::for_host(program, args, cwd, env, Duration::from_secs(timeout_secs));
 
     // Look up node connection.
     let conn_id = {
@@ -677,30 +672,18 @@ fn ssh_config_quote_path(path: &Path) -> String {
 }
 
 fn parse_exec_result(value: &serde_json::Value) -> anyhow::Result<NodeExecResult> {
-    // Try structured result first.
-    if let Some(stdout) = value.get("stdout").and_then(|v| v.as_str()) {
-        return Ok(NodeExecResult {
-            stdout: stdout.to_string(),
-            stderr: value
-                .get("stderr")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string(),
-            exit_code: value.get("exitCode").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-        });
+    match SystemExecReply::from_gateway_result(value) {
+        SystemExecReply::Completed {
+            stdout,
+            stderr,
+            exit_code,
+        } => Ok(NodeExecResult {
+            stdout,
+            stderr,
+            exit_code,
+        }),
+        SystemExecReply::Error { error } => anyhow::bail!("node exec error: {error}"),
     }
-
-    // Check for error.
-    if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
-        anyhow::bail!("node exec error: {error}");
-    }
-
-    // Return the raw value as stdout.
-    Ok(NodeExecResult {
-        stdout: value.to_string(),
-        stderr: String::new(),
-        exit_code: 0,
-    })
 }
 
 /// Bridge that implements [`moltis_tools::exec::NodeExecProvider`] by
@@ -1002,7 +985,34 @@ impl NodeInfoProvider for GatewayNodeInfoProvider {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::*;
+    use {
+        crate::node_exec::{
+            build_remote_shell_script, filter_env, parse_exec_result, parse_remote_command,
+            ssh_config_quote_path, ssh_destination_args, ssh_node_info, ssh_target_matches,
+        },
+        std::{collections::HashMap, path::Path},
+    };
+
+    #[test]
+    fn parse_old_node_fallbacks_and_worker_refusals() {
+        let old = serde_json::json!({"stdout":"ok","error":"ignored","exitCode":4294967295_i64});
+        let result = parse_exec_result(&old).unwrap();
+        assert_eq!(
+            (
+                result.stdout.as_str(),
+                result.stderr.as_str(),
+                result.exit_code
+            ),
+            ("ok", "", -1)
+        );
+        let raw = serde_json::json!(["legacy"]);
+        assert_eq!(parse_exec_result(&raw).unwrap().stdout, raw.to_string());
+        let refusal = moltis_protocol::SystemExecReply::Error {
+            error: "denied".into(),
+        };
+        let error = parse_exec_result(&serde_json::to_value(refusal).unwrap()).unwrap_err();
+        assert_eq!(error.to_string(), "node exec error: denied");
+    }
 
     #[test]
     fn filter_env_safe_only() {

@@ -10,6 +10,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use {
     async_trait::async_trait,
+    moonkit_daytona as daytona,
     secrecy::{ExposeSecret, Secret},
     tokio::sync::{RwLock, Semaphore},
     tracing::{debug, info, warn},
@@ -183,13 +184,24 @@ impl DaytonaSandbox {
                 && proxy_host.ends_with(".daytona.io"))
     }
 
-    /// Build an authenticated request.
-    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
-        let url = format!("{}{path}", self.daytona.api_url);
-        self.client
-            .request(method, &url)
+    fn request<T>(&self, operation: &daytona::Request<T>) -> reqwest::RequestBuilder {
+        let method = match operation.method() {
+            daytona::Method::Get => reqwest::Method::GET,
+            daytona::Method::Post => reqwest::Method::POST,
+            daytona::Method::Delete => reqwest::Method::DELETE,
+        };
+        let url = format!("{}{}", self.daytona.api_url, operation.path());
+        let request = self
+            .client
+            .request(method, url)
             .bearer_auth(self.daytona.api_key.expose_secret())
-            .header("X-Daytona-Source", "moltis")
+            .header("X-Daytona-Source", "moltis");
+        match operation.body() {
+            Some(body) => request
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body.to_vec()),
+            None => request,
+        }
     }
 
     /// Build an authenticated request to the sandbox toolbox proxy.
@@ -206,26 +218,54 @@ impl DaytonaSandbox {
             .header("X-Daytona-Source", "moltis")
     }
 
+    fn create_request(&self) -> Result<daytona::Request<daytona::Created>> {
+        daytona::Image {
+            image: self.daytona.image.as_deref(),
+            target: self.daytona.target.as_deref(),
+            language: self.daytona.language.as_deref(),
+        }
+        .request()
+        .map_err(|e| Error::message(format!("daytona: invalid create request: {e}")))
+    }
+
+    async fn finish_creation(
+        &self,
+        operation: &daytona::Request<daytona::Created>,
+        status: u16,
+        body: &[u8],
+    ) -> Result<(String, String, String)> {
+        let created = operation
+            .decode(status, body)
+            .map_err(|error| match error {
+                daytona::Error::MissingId => {
+                    Error::message("daytona: missing id in create response")
+                },
+                _ => Error::message(format!("daytona: invalid create response: {error}")),
+            })?;
+        let id = daytona::SandboxId::new(&created.id)
+            .map_err(|e| Error::message(format!("daytona: {e}")))?;
+        match Self::toolbox_base_url(
+            &self.daytona.api_url,
+            id.as_str(),
+            created.toolbox_proxy_url.as_deref(),
+        ) {
+            Ok(url) => Ok((created.id, url, created.workspace_dir)),
+            Err(proxy_error) => {
+                // Creation succeeded, but normal cleanup only sees registered sessions.
+                if let Err(error) = self.delete_sandbox(id.as_str()).await {
+                    warn!(daytona_id = id.as_str(), %error, "daytona: failed to delete sandbox after rejecting toolbox proxy");
+                }
+                Err(proxy_error)
+            },
+        }
+    }
+
     /// Create a Daytona sandbox, returning (sandbox_id, toolbox_base_url, workspace_dir).
     async fn create_sandbox(&self) -> Result<(String, String, String)> {
-        let mut body = serde_json::json!({});
-
-        if let Some(ref image) = self.daytona.image {
-            body["image"] = serde_json::Value::String(image.clone());
-        }
-        if let Some(ref target) = self.daytona.target {
-            body["target"] = serde_json::Value::String(target.clone());
-        }
-        if let Some(ref lang) = self.daytona.language {
-            body["labels"] = serde_json::json!({
-                "code-toolbox-language": lang,
-            });
-        }
-
+        let operation = self.create_request()?;
         let resp = self
-            .request(reqwest::Method::POST, "/sandbox")
+            .request(&operation)
             .timeout(Duration::from_secs(120))
-            .json(&body)
             .send()
             .await
             .map_err(|e| Error::message(format!("daytona: failed to create sandbox: {e}")))?;
@@ -238,30 +278,12 @@ impl DaytonaSandbox {
             )));
         }
 
-        let data: serde_json::Value = resp
-            .json()
+        let bytes = resp
+            .bytes()
             .await
             .map_err(|e| Error::message(format!("daytona: invalid create response: {e}")))?;
-
-        let sandbox_id = data["id"]
-            .as_str()
-            .map(String::from)
-            .ok_or_else(|| Error::message("daytona: missing id in create response"))?;
-
-        let toolbox_base_url = Self::toolbox_base_url(
-            &self.daytona.api_url,
-            &sandbox_id,
-            data["toolboxProxyUrl"].as_str(),
-        )?;
-
-        // Try to get the workspace directory from the response.
-        let workspace_dir = data["info"]["projectDir"]
-            .as_str()
-            .or_else(|| data["info"]["homeDir"].as_str())
-            .map(String::from)
-            .unwrap_or_else(|| DAYTONA_WORKSPACE.to_string());
-
-        Ok((sandbox_id, toolbox_base_url, workspace_dir))
+        self.finish_creation(&operation, status.as_u16(), &bytes)
+            .await
     }
 
     /// Run a command via the toolbox API.
@@ -402,24 +424,28 @@ impl DaytonaSandbox {
         Ok(Some(bytes.to_vec()))
     }
 
-    /// Delete a sandbox.
+    fn delete_request(sandbox_id: &str) -> Result<daytona::Request<()>> {
+        let id = daytona::SandboxId::new(sandbox_id)
+            .map_err(|e| Error::message(format!("daytona: {e}")))?;
+        Ok(id.delete(daytona::Missing::BodyNotFound))
+    }
+
     async fn delete_sandbox(&self, sandbox_id: &str) -> Result<()> {
+        let operation = Self::delete_request(sandbox_id)?;
         let resp = self
-            .request(reqwest::Method::DELETE, &format!("/sandbox/{sandbox_id}"))
+            .request(&operation)
             .send()
             .await
             .map_err(|e| Error::message(format!("daytona: delete request failed: {e}")))?;
-
-        if !resp.status().is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            if !text.contains("not found") {
-                return Err(Error::message(format!(
-                    "daytona: delete sandbox failed: {text}"
-                )));
-            }
-        }
-
-        Ok(())
+        let status = resp.status();
+        let text = if status.is_success() {
+            String::new()
+        } else {
+            resp.text().await.unwrap_or_default()
+        };
+        operation
+            .decode(status.as_u16(), text.as_bytes())
+            .map_err(|_| Error::message(format!("daytona: delete sandbox failed: {text}")))
     }
 
     /// Get the session state for a sandbox, or None.
@@ -591,7 +617,131 @@ impl Sandbox for DaytonaSandbox {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::*;
+    use crate::{
+        exec::ExecOpts,
+        sandbox::{
+            daytona::{DaytonaSandbox, DaytonaSandboxConfig},
+            types::{Sandbox, SandboxConfig, SandboxId},
+        },
+    };
+
+    #[tokio::test]
+    async fn image_wire_and_untrusted_receipts() {
+        let sandbox = DaytonaSandbox::new(SandboxConfig::default(), DaytonaSandboxConfig {
+            api_url: "http://127.0.0.1:0/api".into(),
+            image: Some("rust".into()),
+            target: Some("us".into()),
+            language: Some("python".into()),
+            ..Default::default()
+        });
+        let op = sandbox.create_request().unwrap();
+        let request = sandbox.request(&op).build().unwrap();
+        assert_eq!(request.method(), reqwest::Method::POST);
+        assert_eq!(request.url().as_str(), "http://127.0.0.1:0/api/sandbox");
+        assert_eq!(request.headers()["X-Daytona-Source"], "moltis");
+        assert_eq!(request.headers()["content-type"], "application/json");
+        let body: serde_json::Value =
+            serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"image":"rust","target":"us","labels":{"code-toolbox-language":"python"}})
+        );
+        let created = async |body: &[u8]| sandbox.finish_creation(&op, 201, body).await;
+        assert_eq!(
+            created(br#"{"id":"s-1"}"#).await.unwrap(),
+            (
+                "s-1".into(),
+                "http://127.0.0.1:0/api/toolbox/s-1/toolbox".into(),
+                "/home/daytona".into()
+            )
+        );
+        assert_eq!(
+            created(br#"{"id":"a","info":{"projectDir":false,"homeDir":"home"}}"#)
+                .await
+                .unwrap()
+                .2,
+            "home"
+        );
+        assert_eq!(
+            created(br#"{"id":"a","info":{"projectDir":"proj","homeDir":"home"}}"#)
+                .await
+                .unwrap()
+                .2,
+            "proj"
+        );
+        for invalid in ["{}", "null", "bad", r#"{"id":5}"#, r#"{"id":"../x"}"#] {
+            assert!(created(invalid.as_bytes()).await.is_err());
+        }
+        assert!(
+            sandbox
+                .finish_creation(&op, 403, br#"{"id":"a"}"#)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_proxy_deletes_only_the_new_sandbox_and_keeps_the_original_error() {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+            time::{Duration, timeout},
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut sandbox = DaytonaSandbox::new(SandboxConfig::default(), DaytonaSandboxConfig {
+            api_url: format!("http://{}/api", listener.local_addr().unwrap()),
+            ..Default::default()
+        });
+        sandbox.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let op = sandbox.create_request().unwrap();
+        for (proxy, expected, status) in [
+            ("https://evil.example", "not trusted", "204 No Content"),
+            ("malformed", "invalid toolbox proxy URL", "403 Forbidden"),
+        ] {
+            let receipt =
+                serde_json::to_vec(&serde_json::json!({"id":"new-1","toolboxProxyUrl":proxy}))
+                    .unwrap();
+            let receive_delete = async {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "DELETE /api/sandbox/new-1 HTTP/1.1\r\n");
+                while line != "\r\n" {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                }
+                let response =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                reader
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = timeout(Duration::from_secs(5), async {
+                tokio::join!(sandbox.finish_creation(&op, 201, &receipt), receive_delete)
+            })
+            .await
+            .unwrap();
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn delete_preserves_body_based_absence_policy() {
+        let op = DaytonaSandbox::delete_request("s_1").unwrap();
+        assert_eq!(op.path(), "/sandbox/s_1");
+        assert_eq!(op.method(), moonkit_daytona::Method::Delete);
+        assert!(op.body().is_none());
+        assert!(op.decode(204, b"").is_ok());
+        assert!(op.decode(409, b"sandbox not found").is_ok());
+        assert!(op.decode(404, b"Not Found").is_err());
+        assert!(op.decode(403, b"denied").is_err());
+        assert!(DaytonaSandbox::delete_request("s%2F1").is_err());
+    }
 
     #[test]
     fn test_daytona_sandbox_backend_name() {
@@ -603,13 +753,24 @@ mod tests {
         assert!(sandbox.is_isolated());
     }
 
-    #[test]
-    fn test_daytona_config_defaults() {
+    #[tokio::test]
+    async fn test_daytona_config_defaults() {
         let config = DaytonaSandboxConfig::default();
         assert_eq!(config.api_url, "https://app.daytona.io/api");
         assert!(config.target.is_none());
         assert!(config.image.is_none());
         assert!(config.language.is_none());
+        let sandbox = DaytonaSandbox::new(SandboxConfig::default(), config);
+        let op = sandbox.create_request().unwrap();
+        assert_eq!(op.body(), Some(b"{}".as_slice()));
+        assert!(
+            sandbox
+                .finish_creation(&op, 200, b"{}")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("missing id in create response")
+        );
     }
 
     #[test]

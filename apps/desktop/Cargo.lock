@@ -6635,9 +6635,11 @@ dependencies = [
 name = "moltis-protocol"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "moonkit-exec",
+ "moonkit-machine",
  "serde",
  "serde_json",
- "sheprd-machine-protocol",
  "thiserror 2.0.21",
 ]
 
@@ -6965,6 +6967,26 @@ dependencies = [
  "portable-pty",
  "sysinfo 0.40.5",
  "tracing",
+]
+
+[[package]]
+name = "moonkit-exec"
+version = "0.1.0"
+source = "git+https://github.com/moonframehq/moonkit?rev=bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797#bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "moonkit-machine"
+version = "0.1.0"
+source = "git+https://github.com/moonframehq/moonkit?rev=bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797#bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -10095,17 +10117,6 @@ version = "0.1.0"
 source = "git+https://github.com/sheprd-labs/sheprd?rev=cd41b563a26bc71f5b88707a7a8c5a4714fe7536#cd41b563a26bc71f5b88707a7a8c5a4714fe7536"
 dependencies = [
  "mlua",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "sheprd-machine-protocol"
-version = "0.1.0"
-source = "git+https://github.com/sheprd-labs/sheprd?rev=6b6d0d3984c0c979340f3f97b51b03b195c1d27e#6b6d0d3984c0c979340f3f97b51b03b195c1d27e"
-dependencies = [
- "base64 0.23.1",
- "serde",
- "serde_json",
  "thiserror 2.0.21",
 ]
 

@@ -1,8 +1,9 @@
 //! Shared virtual Mac policy for Watch and the isolated agent turn.
 //! Only expose observations here. The gateway owns the input allowlist.
 use {
+    base64::{Engine, engine::general_purpose::STANDARD},
+    moonkit_machine::{Done, Hello, Picture, Request, parse_value},
     serde_json::{Value, json},
-    sheprd_machine_protocol::{Done, Hello, Picture, Request, parse_value},
 };
 
 #[must_use]
@@ -58,7 +59,12 @@ pub fn screenshot(reply: Value, encoded_limit: usize) -> Result<Screenshot, Scre
     {
         return Err(ScreenshotError::TooLarge);
     }
-    let bytes = picture.decode_png().map_err(|_| ScreenshotError::Invalid)?;
+    let bytes = STANDARD
+        .decode(&picture.png)
+        .map_err(|_| ScreenshotError::Invalid)?;
+    picture
+        .validate_png(&bytes)
+        .map_err(|_| ScreenshotError::Invalid)?;
     Ok(Screenshot { picture, bytes })
 }
 
@@ -81,13 +87,45 @@ pub fn preview_supported(reply: Value) -> Result<bool, ScreenshotError> {
     flag.ok_or(ScreenshotError::Invalid)
 }
 
-pub fn preview(reply: Value) -> Result<sheprd_machine_protocol::FrameReply, ScreenshotError> {
+pub fn preview(reply: Value) -> Result<moonkit_machine::FrameReply, ScreenshotError> {
     parse_value(reply).map_err(|_| ScreenshotError::Unavailable)
 }
 
 #[cfg(test)]
 mod tests {
     use {crate::guest, serde_json::json};
+
+    #[test]
+    fn legacy_frames_and_refusals_stay_separate_from_node_exec() -> Result<(), serde_json::Error> {
+        use moonkit_machine::{FrameReply, Refusal, Request};
+        let legacy = json!({"ok":true,"width":800,"height":600,"hash":"previous"});
+        let frame = FrameReply {
+            width: 800,
+            height: 600,
+            hash: "previous".into(),
+            jpeg: None,
+        };
+        assert_eq!(guest::preview(legacy).ok(), Some(frame));
+        let input: Request = serde_json::from_value(guest::screenshot_request()["input"].take())?;
+        assert_eq!(input, Request::Screenshot);
+        let node = json!({"program":"pwd","timeoutMs":500});
+        assert!(serde_json::from_value::<Request>(node).is_err());
+        for refusal in [
+            Refusal::ScreenRecording,
+            Refusal::Accessibility,
+            Refusal::NotReady,
+        ] {
+            let denied = json!({"ok":false,"error":refusal,"version":1,"width":800,"height":600,"hash":"x","screen_recording":true,"accessibility":true,"scale":1});
+            assert!(!guest::acknowledged(denied.clone()));
+            assert!(!guest::ready(denied.clone()));
+            assert!(guest::preview(denied.clone()).is_err());
+            assert!(matches!(
+                guest::screenshot(denied, usize::MAX),
+                Err(guest::ScreenshotError::Unavailable)
+            ));
+        }
+        Ok(())
+    }
 
     #[test]
     fn preview_requires_explicit_support_but_no_keyboard_access()
@@ -165,6 +203,24 @@ mod tests {
         assert!(frame.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(matches!(
             guest::screenshot(image.clone(), png.len() - 1),
+            Err(guest::ScreenshotError::TooLarge)
+        ));
+        // The header still matches if a permissive decoder ignores bad padding.
+        for malformed in [
+            png.trim_end_matches('=').to_owned(),
+            format!("{png}\n"),
+            png.replace("II=", "IJ="),
+        ] {
+            let mut invalid = image.clone();
+            invalid["png"] = json!(malformed);
+            assert!(matches!(
+                guest::screenshot(invalid, usize::MAX),
+                Err(guest::ScreenshotError::Invalid)
+            ));
+        }
+        let huge = json!({"ok":true,"width":4097,"height":4096,"png":"!"});
+        assert!(matches!(
+            guest::screenshot(huge, usize::MAX),
             Err(guest::ScreenshotError::TooLarge)
         ));
         for (field, value) in [

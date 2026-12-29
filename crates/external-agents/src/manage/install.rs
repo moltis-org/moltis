@@ -15,6 +15,7 @@ use std::{
 
 use {
     moltis_common::process_tree::OwnedProcessTree,
+    moonkit_agents::{Adapter, Binary, Layout, Libc, Npm, Package, Recipe, Target},
     tokio::{io::AsyncRead, process::Command},
 };
 
@@ -39,11 +40,7 @@ const PREAMBLE: &str = r#"set -eu
 export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$HOME/.npm-global/bin:$HOME/.volta/bin:$HOME/.bun/bin:$HOME/.local/share/mise/shims:$HOME/.asdf/shims:/opt/homebrew/bin:/usr/local/bin:$PATH"
 mkdir -p "$HOME/.local/bin"
 OS="$(uname -s)"
-case "$(uname -m)" in
-  x86_64|amd64) ARCH="x64" ;;
-  aarch64|arm64) ARCH="arm64" ;;
-  *) ARCH="" ;;
-esac
+ARCH="$(uname -m)"
 sha_check() {
   if command -v sha256sum >/dev/null 2>&1; then
     printf '%s  %s\n' "$1" "$2" | sha256sum -c - >/dev/null 2>&1
@@ -70,139 +67,124 @@ fn ensure_npm() -> String {
     )
 }
 
-const CLAUDE_BODY: &str = r#"echo "MOLTIS_STEP:Installing Claude CLI…"
-if ! command -v claude >/dev/null 2>&1; then
-  CLAUDE_PLAT=""
-  CLAUDE_SHA=""
-  if [ "$OS" = "Linux" ] && [ "$ARCH" = "x64" ]; then
-    CLAUDE_PLAT="linux-x64"
-    CLAUDE_SHA="a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026"
-  elif [ "$OS" = "Linux" ] && [ "$ARCH" = "arm64" ]; then
-    CLAUDE_PLAT="linux-arm64"
-    CLAUDE_SHA="50c305fcb8912851ce774429131d94ed6f84edbe3d8d0ed7a59dade5d893acc0"
-  elif [ "$OS" = "Darwin" ] && [ "$ARCH" = "arm64" ]; then
-    CLAUDE_PLAT="darwin-arm64"
-    CLAUDE_SHA="5b8214f8f082f3187420b27b4063b9b4f4d9412cd66ea436d6d1966ad582700f"
-  elif [ "$OS" = "Darwin" ] && [ "$ARCH" = "x64" ]; then
-    CLAUDE_PLAT="darwin-x64"
-    CLAUDE_SHA="3ceb285194091d45b150561ac5d58ab5a58cddcdc6d086f883039a652c037cfa"
-  else
-    echo "No pinned Claude binary is available for ${OS}/${ARCH:-unknown}." >&2
-    exit 1
-  fi
-  TMP="$(mktemp)"
+fn npm_install(packages: &[Package]) -> String {
+    let pins = packages
+        .iter()
+        .map(|p| format!("{}@{}", p.name, p.version))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "npm {} --prefix \"$HOME/.local\" {pins}\n",
+        Npm::INSTALL_ARGS.join(" ")
+    )
+}
+
+// The shell may run on a different host. Bind each target's URL, digest and
+// extraction command together before handing the script to the runner.
+fn native_install(binary: Binary, label: &str) -> Option<String> {
+    let program = binary.program();
+    let progress = if binary == Binary::Uv {
+        "  echo \"MOLTIS_STEP:Installing uv…\"\n"
+    } else {
+        ""
+    };
+    let mut script = format!(
+        r#"if ! command -v {program} >/dev/null 2>&1; then
+{progress}  TMP="$(mktemp)"
   trap 'rm -f "$TMP"' EXIT
-  fetch_verified "https://downloads.claude.ai/claude-code-releases/2.1.332/${CLAUDE_PLAT}/claude" "$CLAUDE_SHA" "$TMP"
-  install -m 0755 "$TMP" "$HOME/.local/bin/claude"
+  case "$OS/$ARCH" in
+"#
+    );
+    for os in ["Linux", "Darwin"] {
+        for (arch, alias) in [("x86_64", "amd64"), ("arm64", "aarch64")] {
+            let target = Target::from_uname(os, arch, Libc::Glibc)?;
+            let download = binary.download(target)?;
+            let extract = match download.layout {
+                Layout::Executable => {
+                    format!(r#"install -m 0755 "$TMP" "$HOME/.local/bin/{program}""#)
+                },
+                Layout::TarMember(member) => {
+                    format!(r#"tar -xzf "$TMP" -C "$HOME/.local/bin" {member}"#)
+                },
+                Layout::ZipMember(member) => format!(
+                    r#"unzip -o -j "$TMP" {member} -d "$HOME/.local/bin" >/dev/null
+      chmod 0755 "$HOME/.local/bin/{program}""#
+                ),
+                Layout::TarBin => {
+                    r#"tar -xzf "$TMP" -C "$HOME/.local/bin" --strip-components=1"#.to_owned()
+                },
+                _ => return None,
+            };
+            script.push_str(&format!(
+                r#"    {os}/{arch}|{os}/{alias})
+      fetch_verified "{}" "{}" "$TMP"
+      {extract}
+      ;;
+"#,
+                download.url, download.sha256
+            ));
+        }
+    }
+    script.push_str(&format!(
+        r#"    *) echo "No pinned {label} binary is available for $OS/$ARCH." >&2; exit 1 ;;
+  esac
   rm -f "$TMP"
   trap - EXIT
 fi
-echo "MOLTIS_STEP:Installing Claude ACP adapter…"
-npm install --ignore-scripts -g --prefix "$HOME/.local" @agentclientprotocol/claude-agent-acp@0.115.0
-"#;
+"#
+    ));
+    Some(script)
+}
 
-const CODEX_BODY: &str = r#"echo "MOLTIS_STEP:Installing Codex…"
-npm install --ignore-scripts -g --prefix "$HOME/.local" @openai/codex@0.174.0 @agentclientprotocol/codex-acp@2.13.0
-"#;
-
-const COPILOT_BODY: &str = r#"echo "MOLTIS_STEP:Installing GitHub Copilot CLI…"
-npm install --ignore-scripts -g --prefix "$HOME/.local" @github/copilot@1.0.121
-"#;
-
-const GEMINI_BODY: &str = r#"echo "MOLTIS_STEP:Installing Gemini CLI…"
-npm install --ignore-scripts -g --prefix "$HOME/.local" @google/gemini-cli@0.72.0
-"#;
-
-const PI_BODY: &str = r#"echo "MOLTIS_STEP:Installing Pi…"
-npm install --ignore-scripts -g --prefix "$HOME/.local" @mariozechner/pi-coding-agent@0.73.1 pi-acp@0.0.35
-"#;
-
-const OPENCODE_BODY: &str = r#"echo "MOLTIS_STEP:Installing OpenCode…"
-if ! command -v opencode >/dev/null 2>&1; then
-  TMP="$(mktemp)"
-  trap 'rm -f "$TMP"' EXIT
-  if [ "$OS" = "Linux" ] && [ "$ARCH" = "x64" ]; then
-    fetch_verified "https://github.com/anomalyco/opencode/releases/download/v2.4.5/opencode-linux-x64.tar.gz" "51a439e5522d4dd05c2ac8e97cf3cfddeffdc3d4116f644acb901741d940fdff" "$TMP"
-    tar -xzf "$TMP" -C "$HOME/.local/bin" opencode
-  elif [ "$OS" = "Linux" ] && [ "$ARCH" = "arm64" ]; then
-    fetch_verified "https://github.com/anomalyco/opencode/releases/download/v2.4.5/opencode-linux-arm64.tar.gz" "d9728b00903624972871c9c19d5c66a1851f8499d532c93666acf5a465454a5e" "$TMP"
-    tar -xzf "$TMP" -C "$HOME/.local/bin" opencode
-  elif [ "$OS" = "Darwin" ] && [ "$ARCH" = "arm64" ]; then
-    fetch_verified "https://github.com/anomalyco/opencode/releases/download/v2.4.5/opencode-darwin-arm64.zip" "97077ee772f5ec5f6a5ab9c8365b1022c3fe83368f4aec83d38eb544dfb3400e" "$TMP"
-    unzip -o -j "$TMP" opencode -d "$HOME/.local/bin" >/dev/null
-    chmod 0755 "$HOME/.local/bin/opencode"
-  elif [ "$OS" = "Darwin" ] && [ "$ARCH" = "x64" ]; then
-    fetch_verified "https://github.com/anomalyco/opencode/releases/download/v2.4.5/opencode-darwin-x64.zip" "22dd67fc7d02acae1e9d0a3241fc39212aad43357bfee97bd2344f8da2bf1c86" "$TMP"
-    unzip -o -j "$TMP" opencode -d "$HOME/.local/bin" >/dev/null
-    chmod 0755 "$HOME/.local/bin/opencode"
-  else
-    echo "No pinned OpenCode binary is available for ${OS}/${ARCH:-unknown}." >&2
-    exit 1
-  fi
-  rm -f "$TMP"
-  trap - EXIT
-fi
-"#;
-
-const KIMI_BODY: &str = r#"echo "MOLTIS_STEP:Installing Kimi CLI…"
-if ! command -v uv >/dev/null 2>&1; then
-  UV_TRIPLE=""
-  UV_SHA=""
-  if [ "$OS" = "Linux" ] && [ "$ARCH" = "x64" ]; then
-    UV_TRIPLE="x86_64-unknown-linux-gnu"
-    UV_SHA="f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9"
-  elif [ "$OS" = "Linux" ] && [ "$ARCH" = "arm64" ]; then
-    UV_TRIPLE="aarch64-unknown-linux-gnu"
-    UV_SHA="0fde2c32458c8679c6abfd391a99a3c313527d777859ac2331aa9882bff0aa9e"
-  elif [ "$OS" = "Darwin" ] && [ "$ARCH" = "arm64" ]; then
-    UV_TRIPLE="aarch64-apple-darwin"
-    UV_SHA="9e859ab62a9ad9a37ad8f33bb6982fd1529f1d6cd166355b77eb30fec703a5e5"
-  elif [ "$OS" = "Darwin" ] && [ "$ARCH" = "x64" ]; then
-    UV_TRIPLE="x86_64-apple-darwin"
-    UV_SHA="3d03adbdd9f943190a6cc21042396d084f5389a2f2fdeea947616ed8f39d90f5"
-  else
-    echo "No pinned uv binary is available for ${OS}/${ARCH:-unknown}." >&2
-    exit 1
-  fi
-  echo "MOLTIS_STEP:Installing uv…"
-  TMP="$(mktemp)"
-  trap 'rm -f "$TMP"' EXIT
-  fetch_verified "https://github.com/astral-sh/uv/releases/download/0.13.13/uv-${UV_TRIPLE}.tar.gz" "$UV_SHA" "$TMP"
-  tar -xzf "$TMP" -C "$HOME/.local/bin" --strip-components=1
-  rm -f "$TMP"
-  trap - EXIT
-fi
-uv tool install --python 3.12 'kimi-cli==1.52.0'
-"#;
-
-/// Self-contained POSIX shell script that installs `agent`, or `None` when
-/// the agent has no pinned recipe.
+/// Self-contained POSIX shell script using only Moltis recipes.
 #[must_use]
 pub fn unix_install_script(agent: AgentId) -> Option<String> {
-    let (needs_npm, body) = match agent {
-        AgentId::Claude => (true, CLAUDE_BODY),
-        AgentId::Codex => (true, CODEX_BODY),
-        AgentId::Copilot => (true, COPILOT_BODY),
-        AgentId::Gemini => (true, GEMINI_BODY),
-        AgentId::Pi => (true, PI_BODY),
-        AgentId::Opencode => (false, OPENCODE_BODY),
-        AgentId::Kimi => (false, KIMI_BODY),
-        AgentId::Antigravity
-        | AgentId::Muse
-        | AgentId::Augment
-        | AgentId::Kiro
-        | AgentId::Openclaw
-        | AgentId::Openhands
-        | AgentId::MinimaxCode
-        | AgentId::Stakpak
-        | AgentId::FastAgent => return None,
-    };
-    let npm_check = if needs_npm {
-        ensure_npm()
-    } else {
-        String::new()
-    };
-    Some(format!("{PREAMBLE}{npm_check}{body}"))
+    let recipe = agent.entry()?.unix_recipe()?;
+    let mut script = PREAMBLE.to_owned();
+    let step = |name: &str| format!("echo \"{STEP_PREFIX}Installing {name}…\"\n");
+    match recipe {
+        Recipe::Npm {
+            npm: Npm::Local,
+            packages,
+        } => {
+            script.push_str(&ensure_npm());
+            script.push_str(&step(match agent {
+                AgentId::Copilot => "GitHub Copilot CLI",
+                AgentId::Gemini => "Gemini CLI",
+                _ => agent.display_name(),
+            }));
+            script.push_str(&npm_install(packages));
+        },
+        Recipe::Native { binary, adapter } => {
+            if adapter.is_some() {
+                script.push_str(&ensure_npm());
+            }
+            script.push_str(&step(if binary == Binary::Claude {
+                "Claude CLI"
+            } else {
+                agent.display_name()
+            }));
+            script.push_str(&native_install(binary, agent.display_name())?);
+            match adapter {
+                Some(Adapter::Required(package)) => {
+                    script.push_str(&step(&format!("{} ACP adapter", agent.display_name())));
+                    script.push_str(&npm_install(&[package]));
+                },
+                None => {},
+                _ => return None,
+            }
+        },
+        Recipe::UvTool { python, package } => {
+            script.push_str(&step(agent.display_name()));
+            script.push_str(&native_install(Binary::Uv, "uv")?);
+            script.push_str(&format!(
+                "uv tool install --python {python} '{}=={}'\n",
+                package.name, package.version
+            ));
+        },
+        _ => return None,
+    }
+    Some(script)
 }
 
 /// Installs `agent` on this host, reporting step labels through `on_step`.
@@ -326,9 +308,60 @@ where
 #[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use std::time::Instant;
+    use {
+        crate::manage::{
+            AgentId, ManageError,
+            install::{
+                NPM_MISSING_MESSAGE, PREAMBLE, install_agent, run_bounded, unix_install_script,
+            },
+        },
+        std::{
+            process::Stdio,
+            sync::{Arc, Mutex},
+            time::{Duration, Instant},
+        },
+        tokio::process::Command,
+    };
 
-    use super::*;
+    #[test]
+    fn moltis_scripts_preserve_releases_and_parse_as_posix_shell() {
+        for (agent, pins, downloads) in [
+            (AgentId::Claude, "claude-code-releases/2.1.332/", 4),
+            (
+                AgentId::Codex,
+                "@openai/codex@0.174.0 @agentclientprotocol/codex-acp@2.13.0",
+                0,
+            ),
+            (AgentId::Gemini, "@google/gemini-cli@0.72.0", 0),
+            (AgentId::Copilot, "@github/copilot@1.0.121", 0),
+            (
+                AgentId::Pi,
+                "@mariozechner/pi-coding-agent@0.73.1 pi-acp@0.0.35",
+                0,
+            ),
+            (AgentId::Opencode, "v2.4.5/opencode-", 4),
+            (AgentId::Kimi, "uv/releases/download/0.13.13/", 4),
+        ] {
+            let script = unix_install_script(agent).unwrap();
+            assert!(script.contains(pins));
+            assert_eq!(script.matches("fetch_verified \"").count(), downloads);
+            assert!(
+                std::process::Command::new("/bin/sh")
+                    .args(["-n", "-c", &script])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let claude = unix_install_script(AgentId::Claude).unwrap();
+        assert!(claude.ends_with("@agentclientprotocol/claude-agent-acp@0.115.0\n"));
+        assert!(
+            unix_install_script(AgentId::Kimi)
+                .unwrap()
+                .ends_with("uv tool install --python 3.12 'kimi-cli==1.52.0'\n")
+        );
+        assert!(unix_install_script(AgentId::Antigravity).is_none());
+    }
 
     fn sh(script: &str) -> Command {
         let mut cmd = Command::new("/bin/sh");
@@ -372,11 +405,37 @@ mod tests {
                 .filter(|l| l.trim_start().starts_with("fetch_verified \""))
             {
                 let sha = line.split('"').nth(3).unwrap_or_default();
-                let pinned = (sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
-                    || (sha.starts_with('$') && sha.ends_with("_SHA"));
+                let pinned = sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit());
                 assert!(pinned, "{agent}: unverified download {line}");
             }
         }
+    }
+
+    #[test]
+    fn checksum_gate_refuses_changed_bytes_before_installation() {
+        use sha2::{Digest, Sha256};
+        let home = tempfile::tempdir().unwrap();
+        let artifact = home.path().join("artifact");
+        let digest = format!("{:x}", Sha256::digest(b"original"));
+        let check = || {
+            std::process::Command::new("/bin/sh")
+                .env("HOME", home.path())
+                .current_dir(home.path())
+                .args([
+                    "-c",
+                    &format!("{PREAMBLE}sha_check {digest} artifact\nprintf verified"),
+                ])
+                .output()
+                .unwrap()
+        };
+        std::fs::write(&artifact, b"original").unwrap();
+        let accepted = check();
+        assert!(accepted.status.success());
+        assert_eq!(accepted.stdout, b"verified");
+        std::fs::write(&artifact, b"changed").unwrap();
+        let refused = check();
+        assert!(!refused.status.success());
+        assert!(refused.stdout.is_empty());
     }
 
     #[test]

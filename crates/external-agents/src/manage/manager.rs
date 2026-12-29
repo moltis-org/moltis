@@ -566,10 +566,11 @@ struct Probe {
 }
 
 fn probe(host: &AgentHost, agent: AgentId) -> Probe {
-    let installed = agent
-        .programs()
-        .iter()
-        .all(|program| resolve_program_in(program, &host.search_path).is_some());
+    let programs = agent.programs();
+    let installed = !programs.is_empty()
+        && programs
+            .iter()
+            .all(|program| resolve_program_in(program, &host.search_path).is_some());
     let authenticated =
         credentials::is_authenticated_in(agent, host.home.as_deref(), &host.data_dir, |name| {
             host.env_var(name)
