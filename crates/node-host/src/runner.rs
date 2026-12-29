@@ -22,8 +22,8 @@ use {
     moltis_common::process_tree::OwnedProcessTree,
     moltis_protocol::{
         ClientInfo, ConnectAuth, ConnectParamsV4, GatewayFrame, PROTOCOL_VERSION, ProtocolRange,
-        RequestFrame, ResponseFrame, SYSTEM_EXEC_COMMAND, SystemExecRequest,
-        is_safe_remote_env_key, roles,
+        RequestFrame, ResponseFrame, SYSTEM_EXEC_COMMAND, SystemExecReply, SystemExecRequest,
+        roles,
     },
 };
 
@@ -526,30 +526,16 @@ impl NodeHost {
     async fn handle_system_exec(&self, args: &serde_json::Value) -> Result<serde_json::Value> {
         let request: SystemExecRequest = serde_json::from_value(args.clone())
             .map_err(|error| Error::Command(format!("invalid system.exec.v1 request: {error}")))?;
-        if let Some(argument) = request.args.iter().find(|argument| argument.contains('\0')) {
-            return Err(Error::Command(format!(
-                "process argument contains NUL: {argument:?}"
-            )));
-        }
-        if request.cwd.as_deref().is_some_and(|cwd| cwd.contains('\0'))
-            || request.env.values().any(|value| value.contains('\0'))
-        {
-            return Err(Error::Command(
-                "working directory and environment values must not contain NUL".into(),
-            ));
-        }
+        request
+            .validate_strings()
+            .map_err(|error| Error::Command(error.to_string()))?;
         let program = self.resolve_allowed_program(&request.program)?;
         let cwd = self.resolve_cwd(request.cwd.as_deref()).await?;
-        let configured_timeout_ms =
-            u64::try_from(self.config.exec_timeout.as_millis()).unwrap_or(u64::MAX);
-        let timeout_ms = request.timeout_ms.min(configured_timeout_ms).max(1);
-        let timeout = Duration::from_millis(timeout_ms);
-
-        if let Some(key) = request.env.keys().find(|key| !is_safe_remote_env_key(key)) {
-            return Err(Error::Command(format!(
-                "environment variable '{key}' is not allowed for node execution"
-            )));
-        }
+        request
+            .validate_env_keys()
+            .map_err(|error| Error::Command(error.to_string()))?;
+        let timeout = request.effective_timeout(self.config.exec_timeout);
+        let timeout_ms = timeout.as_millis();
 
         info!(program = %program.display(), timeout_ms, "system.exec.v1");
 
@@ -582,11 +568,11 @@ impl NodeHost {
             Ok(Ok((status, stdout, stderr))) => {
                 let exit_code = status.code().unwrap_or(-1);
 
-                Ok(serde_json::json!({
-                    "stdout": stdout,
-                    "stderr": stderr,
-                    "exitCode": exit_code,
-                }))
+                Ok(serde_json::to_value(SystemExecReply::Completed {
+                    stdout,
+                    stderr,
+                    exit_code,
+                })?)
             },
             Ok(Err(e)) => Err(Error::Command(format!("failed to execute command: {e}"))),
             Err(_) => {
@@ -599,12 +585,6 @@ impl NodeHost {
     }
 
     fn resolve_allowed_program(&self, requested: &str) -> Result<PathBuf> {
-        if requested.is_empty() || requested.contains('\0') {
-            return Err(Error::Command(
-                "program must not be empty or contain NUL".into(),
-            ));
-        }
-
         let path = which::which(requested).map_err(|error| {
             Error::Command(format!("cannot resolve program '{requested}': {error}"))
         })?;
@@ -789,7 +769,7 @@ impl NodeHost {
             "method": "node.invoke.result",
             "params": {
                 "invokeId": invoke_id,
-                "result": { "error": error },
+                "result": SystemExecReply::Error { error: error.to_owned() },
             }
         });
 
@@ -805,7 +785,27 @@ impl NodeHost {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::*;
+    use {
+        crate::runner::{MAX_OUTPUT_BYTES, NodeConfig, NodeHost, read_output_limited},
+        moltis_protocol::{SYSTEM_EXEC_COMMAND, SystemExecRequest},
+        std::time::Duration,
+    };
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn system_exec_caps_timeout_for_legacy_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let sleep = which::which("sleep").unwrap();
+        let host = NodeHost::new(NodeConfig {
+            working_dir: Some(temp.path().to_string_lossy().into_owned()),
+            allowed_programs: vec![sleep.to_string_lossy().into_owned()],
+            exec_timeout: Duration::from_millis(25),
+            ..Default::default()
+        });
+        let args = serde_json::json!({"program":sleep,"args":["5"],"timeoutMs":60000});
+        let error = host.handle_system_exec(&args).await.unwrap_err();
+        assert_eq!(error.to_string(), "command timed out after 25ms");
+    }
 
     #[test]
     fn default_config_has_structured_exec_cap() {
@@ -884,6 +884,38 @@ mod tests {
         assert_eq!(result["exitCode"], 0);
         assert!(!temp.path().join("sentinel").exists());
         assert!(!temp.path().join("output").exists());
+    }
+
+    #[tokio::test]
+    async fn system_exec_preserves_refusal_precedence() {
+        let host = NodeHost::new(NodeConfig {
+            allowed_programs: Vec::new(),
+            ..Default::default()
+        });
+        let mut args = serde_json::json!({"program":"printf","args":["x\u{0}y"],"env":{"PATH":"bad"},"timeoutMs":1});
+        for (field, value, expected) in [
+            ("cwd", serde_json::json!("\u{0}"), "argument contains NUL"),
+            (
+                "args",
+                serde_json::json!([]),
+                "working directory and environment",
+            ),
+            ("cwd", serde_json::Value::Null, "not allowed by this node"),
+            (
+                "program",
+                serde_json::json!(""),
+                "program must not be empty",
+            ),
+            (
+                "command",
+                serde_json::json!("echo"),
+                "invalid system.exec.v1 request",
+            ),
+        ] {
+            args[field] = value;
+            let error = host.handle_system_exec(&args).await.unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
     }
 
     #[tokio::test]

@@ -131,10 +131,11 @@ The v1 agent only accepts the hypervisor peer on virtio port 7470. It has no TCP
 
 The Swift supervisor owns the VM, virtio connections and session lease. Moltis
 Desktop and the gateway share the `moltis-protocol` guest feature. It uses
-`sheprd-machine-protocol` for v1 observations, replies and PNG checks. A Mac
+`moonkit-machine` for v1 observations, replies and PNG checks. A Mac
 must report positive display dimensions and scale, version 1, and both native
 permissions for a guest turn. The dimensions in a screenshot reply must match
-its PNG header. Watch and the model retain separate payload limits.
+its PNG header. Moltis decodes strict standard Base64 after checking the encoded
+size and pixel count. Watch and the model retain separate payload limits.
 
 The gateway accepts only its existing input operations. Sheprd's command
 execution and streaming requests are outside the virtual Mac tool's allowlist.

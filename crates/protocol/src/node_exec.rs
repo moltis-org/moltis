@@ -1,58 +1,64 @@
-use std::collections::HashMap;
-
-use serde::{Deserialize, Serialize};
-
-pub const SYSTEM_EXEC_COMMAND: &str = "system.exec.v1";
-
-/// Versioned request for executing a process on a paired node.
-///
-/// Arguments remain separate across the wire so the node never needs to invoke
-/// a shell or reconstruct a command string.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SystemExecRequest {
-    pub program: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<String>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub env: HashMap<String, String>,
-    pub timeout_ms: u64,
-}
-
-pub const SAFE_ENV_ALLOWLIST: &[&str] = &["TERM", "LANG", "COLORTERM", "NO_COLOR", "FORCE_COLOR"];
-pub const SAFE_ENV_PREFIX_ALLOWLIST: &[&str] = &["LC_"];
-
-#[must_use]
-pub fn is_safe_remote_env_key(key: &str) -> bool {
-    is_valid_env_key(key)
-        && (SAFE_ENV_ALLOWLIST.contains(&key)
-            || SAFE_ENV_PREFIX_ALLOWLIST
-                .iter()
-                .any(|prefix| key.starts_with(prefix)))
-}
-
-#[must_use]
-pub fn filter_remote_env(env: &HashMap<String, String>) -> HashMap<String, String> {
-    env.iter()
-        .filter(|(key, _)| is_safe_remote_env_key(key))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
-}
-
-#[must_use]
-pub fn is_valid_env_key(key: &str) -> bool {
-    let mut chars = key.chars();
-    matches!(chars.next(), Some(ch) if ch.is_ascii_alphabetic() || ch == '_')
-        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-}
+pub use moonkit_exec::{
+    SAFE_ENV_ALLOWLIST, SAFE_ENV_PREFIX_ALLOWLIST, SYSTEM_EXEC_COMMAND, SystemExecReply,
+    SystemExecRequest, filter_remote_env, is_safe_remote_env_key, is_valid_env_key,
+};
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::*;
+    use {
+        crate::{SystemExecReply, SystemExecRequest, filter_remote_env},
+        serde_json::json,
+        std::{collections::HashMap, time::Duration},
+    };
+
+    #[test]
+    fn host_and_worker_match_v1_wire() {
+        let env = HashMap::from([
+            ("PATH".into(), "unsafe".into()),
+            ("LC_ALL".into(), "C".into()),
+        ]);
+        let request = SystemExecRequest::for_host(
+            "printf".into(),
+            vec!["".into()],
+            Some("sub"),
+            Some(&env),
+            Duration::from_secs(3),
+        );
+        let wire = json!({"program":"printf","args":[""],"cwd":"sub","env":{"LC_ALL":"C"},"timeoutMs":3000});
+        assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<SystemExecRequest>(wire).unwrap(),
+            request
+        );
+        assert_eq!(
+            request.effective_timeout(Duration::ZERO),
+            Duration::from_millis(1)
+        );
+        for value in [
+            json!({"stdout":"","stderr":"bad","exitCode":-1}),
+            json!({"error":"denied"}),
+        ] {
+            let reply: SystemExecReply = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&reply).unwrap(), value);
+            assert_eq!(SystemExecReply::from_gateway_result(&value), reply);
+        }
+        let mixed = json!({"stdout":"old","error":"ignored"});
+        assert!(serde_json::from_value::<SystemExecReply>(mixed.clone()).is_err());
+        assert_eq!(
+            SystemExecReply::from_gateway_result(&mixed),
+            SystemExecReply::Completed {
+                stdout: "old".into(),
+                stderr: String::new(),
+                exit_code: 0
+            }
+        );
+        assert!(
+            serde_json::from_value::<SystemExecRequest>(json!({"argv":["pwd"],"timeoutMs":50}))
+                .is_err()
+        );
+    }
 
     #[test]
     fn request_preserves_argument_boundaries() {

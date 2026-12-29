@@ -20,7 +20,7 @@ use {
     moltis_external_agents::{
         AcpPermissionHandler, AgentTransportKind, ContextSnapshot, ExternalAgentEvent,
         ExternalAgentRegistry, ExternalAgentSession, ExternalAgentSpec,
-        manage::{AgentHost, AgentManager},
+        manage::{AgentHost, AgentId, AgentManager},
         runtimes::{acp::AcpTransport, claude_code::ClaudeCodeTransport, codex::CodexTransport},
         types::ContextTurn,
     },
@@ -86,53 +86,17 @@ impl GatewayExternalAgentService {
         registry.register(Box::new(CodexTransport::new()));
         let acp_permission_handler: Arc<dyn AcpPermissionHandler> =
             Arc::new(GatewayAcpPermissionHandler::new(approval_manager));
-        for (kind, binary, default_args) in [
-            (AgentTransportKind::Acp, "acp", Vec::new()),
-            (AgentTransportKind::AcpCopilot, "copilot", vec![
-                "--acp".to_string(),
-            ]),
-            (AgentTransportKind::AcpCodex, "codex-acp", Vec::new()),
-            (
-                AgentTransportKind::AcpClaude,
-                "claude-agent-acp",
-                Vec::new(),
-            ),
-            (AgentTransportKind::AcpPi, "pi-acp", Vec::new()),
-            (AgentTransportKind::AcpOpencode, "opencode", vec![
-                "acp".to_string(),
-            ]),
-            (AgentTransportKind::AcpGemini, "gemini", vec![
-                "--experimental-acp".to_string(),
-            ]),
-            (AgentTransportKind::AcpAugment, "auggie", vec![
-                "--acp".to_string(),
-            ]),
-            (AgentTransportKind::AcpKiro, "kiro-cli", vec![
-                "acp".to_string(),
-            ]),
-            (AgentTransportKind::AcpOpenclaw, "openclaw", vec![
-                "acp".to_string(),
-            ]),
-            (AgentTransportKind::AcpOpenhands, "openhands", vec![
-                "acp".to_string(),
-            ]),
-            (AgentTransportKind::AcpKimi, "kimi", vec!["acp".to_string()]),
-            (AgentTransportKind::AcpMinimaxCode, "mcode", vec![
-                "acp".to_string(),
-            ]),
-            (AgentTransportKind::AcpStakpak, "stakpak", vec![
-                "acp".to_string(),
-            ]),
-            (
-                AgentTransportKind::AcpFastAgent,
-                "fast-agent-acp",
-                Vec::new(),
-            ),
-            (AgentTransportKind::AcpAntigravity, "agy", vec![
-                "acp".to_string(),
-            ]),
-            (AgentTransportKind::AcpMuse, "muse", vec!["acp".to_string()]),
-        ] {
+        for &kind in AgentTransportKind::ALL {
+            let (binary, default_args) = if kind == AgentTransportKind::Acp {
+                ("acp", Vec::new())
+            } else if let Some(command) = AgentId::acp_command(kind) {
+                (
+                    command.program,
+                    command.args.iter().map(|arg| (*arg).to_owned()).collect(),
+                )
+            } else {
+                continue;
+            };
             registry.register(Box::new(
                 AcpTransport::for_kind(kind, kind.display_name(), binary.to_string())
                     .with_default_args(default_args)

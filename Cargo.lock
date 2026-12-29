@@ -7881,6 +7881,7 @@ dependencies = [
  "moltis-config",
  "moltis-metrics",
  "moltis-sessions",
+ "moonkit-agents",
  "secrecy 0.8.0",
  "serde",
  "serde_json",
@@ -8550,10 +8551,12 @@ dependencies = [
 name = "moltis-protocol"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "moltis-metrics",
+ "moonkit-exec",
+ "moonkit-machine",
  "serde",
  "serde_json",
- "sheprd-machine-protocol",
  "thiserror 2.0.18",
 ]
 
@@ -8956,6 +8959,7 @@ dependencies = [
  "moltis-service-traits",
  "moltis-sessions",
  "moltis-skills",
+ "moonkit-daytona",
  "pdf-extract",
  "regex",
  "reqwest 0.13.2",
@@ -9165,15 +9169,63 @@ dependencies = [
 ]
 
 [[package]]
+name = "moonkit-agents"
+version = "0.1.0"
+source = "git+https://github.com/moonframehq/moonkit?rev=bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797#bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797"
+dependencies = [
+ "serde",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "moonkit-daytona"
+version = "0.1.0"
+source = "git+https://github.com/moonframehq/moonkit?rev=bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797#bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "moonkit-exec"
+version = "0.1.0"
+source = "git+https://github.com/moonframehq/moonkit?rev=bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797#bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "moonkit-machine"
+version = "0.1.0"
+source = "git+https://github.com/moonframehq/moonkit?rev=bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797#bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "moonkit-schedule"
 version = "0.1.0"
-source = "git+https://github.com/moonframehq/moonkit?rev=695743f35380fc69428b86acf486eb2b17a0484f#695743f35380fc69428b86acf486eb2b17a0484f"
+source = "git+https://github.com/moonframehq/moonkit?rev=bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797#bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797"
 dependencies = [
  "chrono",
  "chrono-tz",
  "cron",
+ "moonkit-time",
  "serde",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "moonkit-time"
+version = "0.1.0"
+source = "git+https://github.com/moonframehq/moonkit?rev=bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797#bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -12408,17 +12460,6 @@ name = "shell-words"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc6fe69c597f9c37bfeeeeeb33da3530379845f10be461a66d16d03eca2ded77"
-
-[[package]]
-name = "sheprd-machine-protocol"
-version = "0.1.0"
-source = "git+https://github.com/sheprd-labs/sheprd?rev=6b6d0d3984c0c979340f3f97b51b03b195c1d27e#6b6d0d3984c0c979340f3f97b51b03b195c1d27e"
-dependencies = [
- "base64 0.23.1",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
-]
 
 [[package]]
 name = "shlex"
