@@ -59,6 +59,15 @@ headers = { Authorization = "Bearer ${API_KEY}" }
 
 Remote URLs and headers support `$NAME` and `${NAME}` placeholders. For live remote servers, placeholder values resolve from Moltis-managed env overrides, either `[env]` in config or **Settings** → **Environment Variables**.
 
+For keyless public `streamable-http` endpoints that do not require an API key, omit `Authorization` and set a descriptive `User-Agent` header instead:
+
+```toml
+[mcp.servers.health_vietnam]
+transport = "streamable-http"
+url = "https://healthvietnam.com/mcp"
+headers = { User-Agent = "moltis-mcp-client/1.0" }
+```
+
 ## Popular MCP Servers
 
 ### Official Servers
@@ -74,7 +83,7 @@ Remote URLs and headers support `$NAME` and `${NAME}` placeholders. For live rem
 
 ### Community Servers
 
-Explore more at [mcp.so](https://mcp.so) and [GitHub MCP Servers](https://github.com/modelcontextprotocol/servers).
+Explore more at [mcp.so](https://mcp.so) and [GitHub MCP Servers](https://github.com/modelcontextprotocol/servers), or try keyless remote servers such as [Health Vietnam](https://github.com/healthvietnam/healthvietnam.com) (12 read-only clinical calculator, health quiz, Vietnam medical facility directory, and bilingual medical search tools via `https://healthvietnam.com/mcp`; educational reference only, Zero-PHI).
 
 ## Configuration Options
 
