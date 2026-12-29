@@ -892,7 +892,12 @@ mod tests {
             allowed_programs: Vec::new(),
             ..Default::default()
         });
-        let mut args = serde_json::json!({"program":"printf","args":["x\u{0}y"],"env":{"PATH":"bad"},"timeoutMs":1});
+        let mut args = serde_json::json!({
+            "program": std::env::current_exe().unwrap(),
+            "args": ["x\0y"],
+            "env": {"PATH": "bad"},
+            "timeoutMs": 1,
+        });
         for (field, value, expected) in [
             ("cwd", serde_json::json!("\u{0}"), "argument contains NUL"),
             (

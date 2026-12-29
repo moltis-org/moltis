@@ -228,7 +228,7 @@ impl DaytonaSandbox {
         .map_err(|e| Error::message(format!("daytona: invalid create request: {e}")))
     }
 
-    fn created(
+    async fn finish_creation(
         &self,
         operation: &daytona::Request<daytona::Created>,
         status: u16,
@@ -244,12 +244,20 @@ impl DaytonaSandbox {
             })?;
         let id = daytona::SandboxId::new(&created.id)
             .map_err(|e| Error::message(format!("daytona: {e}")))?;
-        let url = Self::toolbox_base_url(
+        match Self::toolbox_base_url(
             &self.daytona.api_url,
             id.as_str(),
             created.toolbox_proxy_url.as_deref(),
-        )?;
-        Ok((created.id, url, created.workspace_dir))
+        ) {
+            Ok(url) => Ok((created.id, url, created.workspace_dir)),
+            Err(proxy_error) => {
+                // Creation succeeded, but normal cleanup only sees registered sessions.
+                if let Err(error) = self.delete_sandbox(id.as_str()).await {
+                    warn!(daytona_id = id.as_str(), %error, "daytona: failed to delete sandbox after rejecting toolbox proxy");
+                }
+                Err(proxy_error)
+            },
+        }
     }
 
     /// Create a Daytona sandbox, returning (sandbox_id, toolbox_base_url, workspace_dir).
@@ -274,7 +282,8 @@ impl DaytonaSandbox {
             .bytes()
             .await
             .map_err(|e| Error::message(format!("daytona: invalid create response: {e}")))?;
-        self.created(&operation, status.as_u16(), &bytes)
+        self.finish_creation(&operation, status.as_u16(), &bytes)
+            .await
     }
 
     /// Run a command via the toolbox API.
@@ -616,9 +625,10 @@ mod tests {
         },
     };
 
-    #[test]
-    fn image_wire_and_untrusted_receipts() {
+    #[tokio::test]
+    async fn image_wire_and_untrusted_receipts() {
         let sandbox = DaytonaSandbox::new(SandboxConfig::default(), DaytonaSandboxConfig {
+            api_url: "http://127.0.0.1:0/api".into(),
             image: Some("rust".into()),
             target: Some("us".into()),
             language: Some("python".into()),
@@ -627,7 +637,7 @@ mod tests {
         let op = sandbox.create_request().unwrap();
         let request = sandbox.request(&op).build().unwrap();
         assert_eq!(request.method(), reqwest::Method::POST);
-        assert_eq!(request.url().as_str(), "https://app.daytona.io/api/sandbox");
+        assert_eq!(request.url().as_str(), "http://127.0.0.1:0/api/sandbox");
         assert_eq!(request.headers()["X-Daytona-Source"], "moltis");
         assert_eq!(request.headers()["content-type"], "application/json");
         let body: serde_json::Value =
@@ -636,38 +646,88 @@ mod tests {
             body,
             serde_json::json!({"image":"rust","target":"us","labels":{"code-toolbox-language":"python"}})
         );
-        let created = |body: &[u8]| sandbox.created(&op, 201, body);
+        let created = async |body: &[u8]| sandbox.finish_creation(&op, 201, body).await;
         assert_eq!(
-            created(br#"{"id":"s-1"}"#).unwrap(),
+            created(br#"{"id":"s-1"}"#).await.unwrap(),
             (
                 "s-1".into(),
-                "https://app.daytona.io/api/toolbox/s-1/toolbox".into(),
+                "http://127.0.0.1:0/api/toolbox/s-1/toolbox".into(),
                 "/home/daytona".into()
             )
         );
         assert_eq!(
             created(br#"{"id":"a","info":{"projectDir":false,"homeDir":"home"}}"#)
+                .await
                 .unwrap()
                 .2,
             "home"
         );
         assert_eq!(
             created(br#"{"id":"a","info":{"projectDir":"proj","homeDir":"home"}}"#)
+                .await
                 .unwrap()
                 .2,
             "proj"
         );
-        for invalid in [
-            "{}",
-            "null",
-            "bad",
-            r#"{"id":5}"#,
-            r#"{"id":"../x"}"#,
-            r#"{"id":"a","toolboxProxyUrl":"https://evil.example"}"#,
-        ] {
-            assert!(created(invalid.as_bytes()).is_err());
+        for invalid in ["{}", "null", "bad", r#"{"id":5}"#, r#"{"id":"../x"}"#] {
+            assert!(created(invalid.as_bytes()).await.is_err());
         }
-        assert!(sandbox.created(&op, 403, br#"{"id":"a"}"#).is_err());
+        assert!(
+            sandbox
+                .finish_creation(&op, 403, br#"{"id":"a"}"#)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_proxy_deletes_only_the_new_sandbox_and_keeps_the_original_error() {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+            time::{Duration, timeout},
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut sandbox = DaytonaSandbox::new(SandboxConfig::default(), DaytonaSandboxConfig {
+            api_url: format!("http://{}/api", listener.local_addr().unwrap()),
+            ..Default::default()
+        });
+        sandbox.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let op = sandbox.create_request().unwrap();
+        for (proxy, expected, status) in [
+            ("https://evil.example", "not trusted", "204 No Content"),
+            ("malformed", "invalid toolbox proxy URL", "403 Forbidden"),
+        ] {
+            let receipt =
+                serde_json::to_vec(&serde_json::json!({"id":"new-1","toolboxProxyUrl":proxy}))
+                    .unwrap();
+            let receive_delete = async {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "DELETE /api/sandbox/new-1 HTTP/1.1\r\n");
+                while line != "\r\n" {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                }
+                let response =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                reader
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = timeout(Duration::from_secs(5), async {
+                tokio::join!(sandbox.finish_creation(&op, 201, &receipt), receive_delete)
+            })
+            .await
+            .unwrap();
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     #[test]
@@ -693,8 +753,8 @@ mod tests {
         assert!(sandbox.is_isolated());
     }
 
-    #[test]
-    fn test_daytona_config_defaults() {
+    #[tokio::test]
+    async fn test_daytona_config_defaults() {
         let config = DaytonaSandboxConfig::default();
         assert_eq!(config.api_url, "https://app.daytona.io/api");
         assert!(config.target.is_none());
@@ -705,7 +765,8 @@ mod tests {
         assert_eq!(op.body(), Some(b"{}".as_slice()));
         assert!(
             sandbox
-                .created(&op, 200, b"{}")
+                .finish_creation(&op, 200, b"{}")
+                .await
                 .unwrap_err()
                 .to_string()
                 .contains("missing id in create response")
