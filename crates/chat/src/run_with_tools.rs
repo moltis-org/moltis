@@ -186,7 +186,7 @@ pub(crate) async fn run_with_tools(
             let prefetch_start = Instant::now();
 
             let limit = persona.config.memory.prefetch_limit.clamp(1, 10);
-            match manager.search(query, limit).await {
+            match manager.recall(query, limit).await {
                 Ok(results) if !results.is_empty() => {
                     let recalled = format_recalled_context(&results);
                     let mut combined = persona

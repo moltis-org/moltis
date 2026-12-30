@@ -31,6 +31,8 @@ The default backend uses SQLite for storage with FTS5 for keyword search and opt
 - **Fallback chain**: Automatically switches between embedding providers if one fails
 - **Batch embedding**: Reduces OpenAI API costs by 50% for large sync operations
 - **Embedding cache**: Avoids re-embedding unchanged content
+- **Forgiving keyword search**: Finds chunks holding every word of a query, or any of them when none hold all. Punctuation separates words (`37.759` finds a note with `37.759`), and a word also matches longer ones that start with it
+- **Relevant recall**: With no embeddings, memories prefetched into a turn must share at least two telling words with your message (or its only one), so common words such as "the" bring nothing in
 
 ### QMD Backend
 

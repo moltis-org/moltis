@@ -289,11 +289,12 @@ rustix              = { features = ["fs"], version = "1.1" }
 secrecy             = { features = ["serde"], version = "0.8" }
 serenity            = { default-features = false, features = ["cache", "client", "gateway", "model", "native_tls_backend"], version = "0.12" }
 
-# Shared wire formats, agent catalog and scheduling.
+# Shared wire formats, agent catalog, memory search and scheduling.
 moonkit-agents   = { git = "https://github.com/moonframehq/moonkit", rev = "bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797" }
 moonkit-daytona  = { git = "https://github.com/moonframehq/moonkit", rev = "bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797" }
 moonkit-exec     = { git = "https://github.com/moonframehq/moonkit", rev = "bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797" }
 moonkit-machine  = { git = "https://github.com/moonframehq/moonkit", rev = "bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797" }
+moonkit-memory   = { git = "https://github.com/moonframehq/moonkit", rev = "bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797" }
 moonkit-schedule = { git = "https://github.com/moonframehq/moonkit", rev = "bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797" }
 
 sha1           = "0.10"

@@ -126,10 +126,11 @@ pub async fn fill_missing_text(
     Ok(())
 }
 
-/// Merge results using Reciprocal Rank Fusion (RRF).
+/// Merge results using Reciprocal Rank Fusion (RRF). Deduplicates by `chunk_id`.
 ///
 /// RRF is rank-based and score-magnitude-agnostic, avoiding sensitivity to
 /// differing score scales between vector cosine similarity and FTS ranks.
+/// Equal scores keep the order they were first seen in, vector results first.
 ///
 /// Formula per result: `score = Σ weight / (rrf_k + rank + 1)`
 pub fn merge_rrf(
@@ -139,35 +140,18 @@ pub fn merge_rrf(
     keyword_weight: f32,
     rrf_k: u32,
 ) -> Vec<SearchResult> {
-    let rrf_k = rrf_k as f32;
-    let mut scores: HashMap<String, (f32, SearchResult)> = HashMap::new();
-
-    for (rank, r) in vector.iter().enumerate() {
-        let rrf_score = vector_weight / (rrf_k + rank as f32 + 1.0);
-        let entry = scores.entry(r.chunk_id.clone()).or_insert((0.0, r.clone()));
-        entry.0 += rrf_score;
+    let mut by_id: HashMap<&str, &SearchResult> = HashMap::new();
+    for r in vector.iter().chain(keyword) {
+        by_id.entry(r.chunk_id.as_str()).or_insert(r);
     }
 
-    for (rank, r) in keyword.iter().enumerate() {
-        let rrf_score = keyword_weight / (rrf_k + rank as f32 + 1.0);
-        let entry = scores.entry(r.chunk_id.clone()).or_insert((0.0, r.clone()));
-        entry.0 += rrf_score;
-    }
+    let rankings = [(vector_weight, vector), (keyword_weight, keyword)]
+        .map(|(weight, results)| (weight, results.iter().map(|r| r.chunk_id.as_str())));
 
-    let mut results: Vec<SearchResult> = scores
-        .into_values()
-        .map(|(score, mut r)| {
-            r.score = score;
-            r
-        })
-        .collect();
-
-    results.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    results
+    moonkit_memory::fuse(rankings, rrf_k)
+        .into_iter()
+        .filter_map(|(id, score)| by_id.get(id).map(|&r| SearchResult { score, ..r.clone() }))
+        .collect()
 }
 
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -435,6 +419,17 @@ mod tests {
                 "results should be sorted descending by score"
             );
         }
+    }
+
+    #[test]
+    fn test_merge_rrf_ties_keep_first_seen_order() {
+        let vec_results = vec![make_search_result("v1", 0.9), make_search_result("v2", 0.5)];
+        let kw_results = vec![make_search_result("k1", 0.8), make_search_result("k2", 0.7)];
+
+        let merged = merge_rrf(&vec_results, &kw_results, 0.5, 0.5, 60);
+
+        let ids: Vec<&str> = merged.iter().map(|r| r.chunk_id.as_str()).collect();
+        assert_eq!(ids, ["v1", "k1", "v2", "k2"]);
     }
 
     #[test]
