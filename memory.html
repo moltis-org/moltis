@@ -91,6 +91,8 @@ state, long-term memory files, and sandbox persistence, start with
 <li><strong>Fallback chain</strong>: Automatically switches between embedding providers if one fails</li>
 <li><strong>Batch embedding</strong>: Reduces OpenAI API costs by 50% for large sync operations</li>
 <li><strong>Embedding cache</strong>: Avoids re-embedding unchanged content</li>
+<li><strong>Forgiving keyword search</strong>: Finds chunks holding every word of a query, or any of them when none hold all. Punctuation separates words (<code>37.759</code> finds a note with <code>37.759</code>), and a word also matches longer ones that start with it</li>
+<li><strong>Relevant recall</strong>: With no embeddings, memories prefetched into a turn must share at least two telling words with your message (or its only one), so common words such as “the” bring nothing in</li>
 </ul>
 <h3 id="qmd-backend">QMD Backend</h3>
 <p>QMD is an optional external sidecar that provides enhanced search capabilities:</p>
