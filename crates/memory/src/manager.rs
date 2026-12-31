@@ -3,6 +3,7 @@ use std::{path::Path, sync::Arc};
 
 use {
     async_trait::async_trait,
+    moonkit_memory::Keywords,
     sha2::{Digest, Sha256},
     tracing::{debug, info, warn},
     walkdir::WalkDir,
@@ -453,6 +454,30 @@ impl MemoryManager {
         Ok(results)
     }
 
+    /// Find memories that bear on a whole message, for prefetching.
+    ///
+    /// Without embeddings, a message such as "what is the weather?" would find
+    /// every chunk that holds "the". So this searches for its telling words
+    /// alone, and keeps the chunks that hold at least two of them, or the only
+    /// one there is.
+    #[tracing::instrument(skip(self, message), fields(message_len = message.len(), limit))]
+    pub async fn recall(&self, message: &str, limit: usize) -> Result<Vec<SearchResult>> {
+        if self.has_embeddings() {
+            return self.search(message, limit).await;
+        }
+        let Some(keywords) = Keywords::new(message) else {
+            return Ok(Vec::new());
+        };
+
+        let query = keywords.iter().collect::<Vec<_>>().join(" ");
+        let mut results = self
+            .search(&query, limit.saturating_mul(RECALL_FETCH_MULTIPLIER))
+            .await?;
+        results.retain(|r| keywords.bear([r.text.as_str()]));
+        results.truncate(limit);
+        Ok(results)
+    }
+
     /// Get a specific chunk by ID.
     pub async fn get_chunk(&self, id: &str) -> Result<Option<ChunkRow>> {
         self.store.get_chunk_by_id(id).await
@@ -556,6 +581,9 @@ pub struct SyncReport {
     pub cache_hits: usize,
     pub cache_misses: usize,
 }
+
+/// How many results `recall` reads for each it may return, as it drops some.
+const RECALL_FETCH_MULTIPLIER: usize = 8;
 
 /// Maximum number of embedding cache rows before LRU eviction kicks in.
 const CACHE_MAX_ROWS: usize = 50_000;
@@ -865,6 +893,66 @@ mod tests {
     }
 
     /// Keyword-only mode: sync and search without any embedding provider.
+    #[tokio::test]
+    async fn test_recall_without_embeddings_needs_telling_words() {
+        let tmp = TempDir::new().unwrap();
+        let mem_dir = tmp.path().join("memory");
+        std::fs::create_dir_all(&mem_dir).unwrap();
+        std::fs::write(
+            mem_dir.join("tests.md"),
+            "Snapshot tests need a short TMPDIR on the build machine.",
+        )
+        .unwrap();
+        std::fs::write(mem_dir.join("lunch.md"), "Lunch is at noon in the kitchen.").unwrap();
+
+        let pool = sqlx::SqlitePool::connect(":memory:").await.unwrap();
+        run_migrations(&pool).await.unwrap();
+        let config = MemoryConfig {
+            db_path: ":memory:".into(),
+            memory_dirs: vec![mem_dir],
+            ..Default::default()
+        };
+        let manager = MemoryManager::keyword_only(config, Box::new(SqliteMemoryStore::new(pool)));
+        manager.sync().await.unwrap();
+
+        // Search answers with whatever shares a word, even a common one.
+        let message = "What is the weather in Paris?";
+        assert!(!manager.search(message, 3).await.unwrap().is_empty());
+        assert!(manager.recall(message, 3).await.unwrap().is_empty());
+
+        // Two telling words are enough, although most are not in the note.
+        let found = manager
+            .recall("Why are the snapshot tests failing again?", 3)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].path.ends_with("tests.md"));
+
+        // A message without any finds nothing, and the limit holds.
+        assert!(manager.recall("and the it of", 3).await.unwrap().is_empty());
+        assert!(
+            manager
+                .recall("snapshot tests", 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_recall_with_embeddings_is_a_search() {
+        let (manager, tmp) = setup().await;
+        std::fs::write(tmp.path().join("memory/a.md"), "Notes about cooking rice.").unwrap();
+        manager.sync().await.unwrap();
+
+        // The message has no word of the note, only its meaning to the embedder.
+        let message = "homecooking tips?";
+        let found = manager.recall(message, 3).await.unwrap();
+        let searched = manager.search(message, 3).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].chunk_id, searched[0].chunk_id);
+    }
+
     #[tokio::test]
     async fn test_keyword_only_mode() {
         let tmp = TempDir::new().unwrap();

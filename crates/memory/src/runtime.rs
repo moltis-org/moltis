@@ -32,6 +32,13 @@ pub trait MemoryRuntime: MemoryWriter + Send + Sync {
 
     async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>>;
 
+    /// Find memories that bear on a whole message, to show to the model
+    /// without being asked. Unlike [`search`](Self::search), a backend that
+    /// matches words alone should leave out what only shares a common one.
+    async fn recall(&self, message: &str, limit: usize) -> Result<Vec<SearchResult>> {
+        self.search(message, limit).await
+    }
+
     async fn get_chunk(&self, id: &str) -> Result<Option<ChunkRow>>;
 
     async fn status(&self) -> Result<MemoryStatus>;
@@ -73,6 +80,10 @@ impl MemoryRuntime for MemoryManager {
 
     async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>> {
         MemoryManager::search(self, query, limit).await
+    }
+
+    async fn recall(&self, message: &str, limit: usize) -> Result<Vec<SearchResult>> {
+        MemoryManager::recall(self, message, limit).await
     }
 
     async fn get_chunk(&self, id: &str) -> Result<Option<ChunkRow>> {

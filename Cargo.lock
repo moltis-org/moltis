@@ -8238,6 +8238,7 @@ dependencies = [
  "moltis-metrics",
  "moltis-splitter",
  "moltis-tools",
+ "moonkit-memory",
  "notify-debouncer-full",
  "reqwest 0.13.2",
  "secrecy 0.8.0",
@@ -9205,6 +9206,15 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "moonkit-memory"
+version = "0.1.0"
+source = "git+https://github.com/moonframehq/moonkit?rev=bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797#bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797"
+dependencies = [
+ "thiserror 2.0.18",
+ "unicode-normalization",
 ]
 
 [[package]]

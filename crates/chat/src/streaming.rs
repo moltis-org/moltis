@@ -159,7 +159,7 @@ pub(crate) async fn run_streaming(
             && let Some(manager) = state.memory_manager()
         {
             let limit = persona.config.memory.prefetch_limit.clamp(1, 10);
-            match manager.search(query, limit).await {
+            match manager.recall(query, limit).await {
                 Ok(results) if !results.is_empty() => {
                     let recalled = crate::run_with_tools::format_recalled_context(&results);
                     let mut combined = persona

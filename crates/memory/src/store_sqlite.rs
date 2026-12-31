@@ -1,41 +1,11 @@
 /// SQLite implementation of the `MemoryStore` trait.
-use {async_trait::async_trait, sqlx::SqlitePool};
+use {async_trait::async_trait, moonkit_memory::Query, sqlx::SqlitePool};
 
 use crate::{
     schema::{ChunkRow, FileRow},
     search::{self, SearchResult},
     store::{CacheEntry, MemoryStore, MergeStrategy},
 };
-
-/// Sanitize a user query for FTS5 `MATCH`.
-///
-/// FTS5 has its own query grammar where characters like `.` (column filter),
-/// `*` (prefix), `"` (phrase), `+`, `-`, `(`, `)`, `NEAR`, `OR`, `AND`, `NOT`
-/// have special meaning.  Passing unsanitized user input (e.g. coordinates
-/// like "37.759") causes `fts5: syntax error near "."`.
-///
-/// Strategy: split on whitespace, strip all non-alphanumeric characters from
-/// each token, wrap every token in double quotes (so FTS5 treats it as a
-/// literal), then join with spaces (implicit AND).
-fn sanitize_fts5_query(query: &str) -> String {
-    query
-        .split_whitespace()
-        .filter_map(|token| {
-            // Keep only alphanumeric + underscore characters within each token
-            let cleaned: String = token
-                .chars()
-                .filter(|c| c.is_alphanumeric() || *c == '_')
-                .collect();
-            if cleaned.is_empty() {
-                None
-            } else {
-                // Wrap in double quotes so FTS5 treats it as a literal term
-                Some(format!("\"{cleaned}\""))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
 
 /// Run vector (cosine similarity) search via SQLite, returning top-K results.
 async fn vector_search_sqlite(
@@ -101,28 +71,37 @@ async fn vector_search_sqlite(
 }
 
 /// Run keyword (FTS5) search via SQLite, returning top-K results.
+///
+/// Looks for chunks that hold every word of `query`, and only when there are
+/// none, for chunks that hold any of them. [`Query`] quotes each word, so FTS5
+/// syntax in user input is never interpreted.
 async fn keyword_search_sqlite(
     pool: &SqlitePool,
     query: &str,
     limit: usize,
 ) -> crate::error::Result<Vec<SearchResult>> {
-    let sanitized = sanitize_fts5_query(query);
-    if sanitized.is_empty() {
+    let Some(query) = Query::new(query) else {
         return Ok(Vec::new());
-    }
+    };
 
-    let rows: Vec<(String, String, String, i64, i64, f64)> = sqlx::query_as(
-        "SELECT c.id, c.path, c.source, c.start_line, c.end_line, rank
-         FROM chunks_fts f
-         JOIN chunks c ON c.rowid = f.rowid
-         WHERE chunks_fts MATCH ?
-         ORDER BY rank
-         LIMIT ?",
-    )
-    .bind(&sanitized)
-    .bind(limit as i64)
-    .fetch_all(pool)
-    .await?;
+    let mut rows: Vec<(String, String, String, i64, i64, f64)> = Vec::new();
+    for expression in query.tries() {
+        rows = sqlx::query_as(
+            "SELECT c.id, c.path, c.source, c.start_line, c.end_line, rank
+             FROM chunks_fts f
+             JOIN chunks c ON c.rowid = f.rowid
+             WHERE chunks_fts MATCH ?
+             ORDER BY rank
+             LIMIT ?",
+        )
+        .bind(expression)
+        .bind(limit as i64)
+        .fetch_all(pool)
+        .await?;
+        if !rows.is_empty() {
+            break;
+        }
+    }
 
     // FTS5 rank is negative (lower = better). Normalize to 0..1 range.
     let min_rank = rows.iter().map(|r| r.5).fold(f64::INFINITY, f64::min);
@@ -735,40 +714,8 @@ mod tests {
         assert_eq!(results[0].chunk_id, "c1");
     }
 
-    #[test]
-    fn test_sanitize_fts5_query_basic() {
-        assert_eq!(sanitize_fts5_query("hello world"), "\"hello\" \"world\"");
-    }
-
-    #[test]
-    fn test_sanitize_fts5_query_dots() {
-        // Coordinates like "37.759" should not cause FTS5 syntax errors
-        assert_eq!(sanitize_fts5_query("37.759"), "\"37759\"");
-        assert_eq!(
-            sanitize_fts5_query("location 37.759,-122.433"),
-            "\"location\" \"37759122433\""
-        );
-    }
-
-    #[test]
-    fn test_sanitize_fts5_query_special_chars() {
-        assert_eq!(sanitize_fts5_query("hello + world"), "\"hello\" \"world\"");
-        assert_eq!(
-            sanitize_fts5_query("NOT this OR that"),
-            "\"NOT\" \"this\" \"OR\" \"that\""
-        );
-        assert_eq!(sanitize_fts5_query("(test)"), "\"test\"");
-    }
-
-    #[test]
-    fn test_sanitize_fts5_query_empty() {
-        assert_eq!(sanitize_fts5_query(""), "");
-        assert_eq!(sanitize_fts5_query("..."), "");
-        assert_eq!(sanitize_fts5_query("  "), "");
-    }
-
-    #[tokio::test]
-    async fn test_keyword_search_with_special_chars() {
+    /// A store with one chunk per text, with ids `c0`, `c1`, and so on.
+    async fn setup_with_texts(texts: &[&str]) -> SqliteMemoryStore {
         let store = setup().await;
         let file = FileRow {
             path: "t.md".into(),
@@ -778,42 +725,97 @@ mod tests {
             size: 0,
         };
         store.upsert_file(&file).await.unwrap();
+        let chunks: Vec<ChunkRow> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| ChunkRow {
+                id: format!("c{i}"),
+                path: "t.md".into(),
+                source: "s".into(),
+                start_line: i as i64 + 1,
+                end_line: i as i64 + 1,
+                hash: format!("h{i}"),
+                model: "m".into(),
+                text: (*text).into(),
+                embedding: None,
+                updated_at: "now".into(),
+            })
+            .collect();
+        store.upsert_chunks(&chunks).await.unwrap();
+        store
+    }
 
-        let c1 = ChunkRow {
-            id: "c1".into(),
-            path: "t.md".into(),
-            source: "s".into(),
-            start_line: 1,
-            end_line: 5,
-            hash: "h1".into(),
-            model: "m".into(),
-            text: "San Francisco Mission District".into(),
-            embedding: None,
-            updated_at: "now".into(),
-        };
-        store.upsert_chunks(&[c1]).await.unwrap();
-
-        // Query with dots (like coordinates) should not error
-        let results = store
-            .hybrid_search(
-                &[],
-                "37.759 location",
-                0.0,
-                1.0,
-                MergeStrategy::Weighted,
-                10,
-            )
+    /// The ids a keyword-only search finds, sorted.
+    async fn keyword_ids(store: &SqliteMemoryStore, query: &str) -> Vec<String> {
+        let mut ids: Vec<String> = store
+            .hybrid_search(&[], query, 0.0, 1.0, MergeStrategy::Weighted, 10)
             .await
-            .unwrap();
-        // May or may not find results, but must not panic/error
-        assert!(results.len() <= 10);
+            .unwrap()
+            .into_iter()
+            .map(|r| r.chunk_id)
+            .collect();
+        ids.sort();
+        ids
+    }
 
-        // Query with only punctuation should return empty, not error
-        let results = store
-            .hybrid_search(&[], "...", 0.0, 1.0, MergeStrategy::Weighted, 10)
-            .await
-            .unwrap();
-        assert!(results.is_empty());
+    #[tokio::test]
+    async fn test_keyword_search_finds_words_with_punctuation() {
+        let store = setup_with_texts(&[
+            "Home is at 37.759,-122.433",
+            "Run cargo-nextest from src/main.rs",
+            "San Francisco Mission District",
+        ])
+        .await;
+
+        assert_eq!(keyword_ids(&store, "37.759").await, ["c0"]);
+        assert_eq!(keyword_ids(&store, "37.759,-122.433").await, ["c0"]);
+        assert_eq!(keyword_ids(&store, "cargo-nextest").await, ["c1"]);
+        assert_eq!(keyword_ids(&store, "src/main.rs").await, ["c1"]);
+    }
+
+    #[tokio::test]
+    async fn test_keyword_search_falls_back_to_any_word() {
+        let store = setup_with_texts(&[
+            "The user prefers a dark theme",
+            "The editor theme is light",
+            "Lunch is at noon",
+        ])
+        .await;
+
+        // One chunk holds every word, so the other theme is not returned.
+        assert_eq!(keyword_ids(&store, "dark theme").await, ["c0"]);
+        // None holds every word, so any of them will do.
+        assert_eq!(keyword_ids(&store, "which theme").await, ["c0", "c1"]);
+        assert!(keyword_ids(&store, "quantum physics").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_keyword_search_matches_word_starts() {
+        let store = setup_with_texts(&["Snapshot fixtures", "A lone hotshot"]).await;
+        assert_eq!(keyword_ids(&store, "snap").await, ["c0"]);
+        assert!(keyword_ids(&store, "shot").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_keyword_search_treats_fts5_syntax_as_text() {
+        let store = setup_with_texts(&["San Francisco Mission District"]).await;
+
+        for query in [
+            "\"unbalanced",
+            "NEAR(a b)",
+            "NOT this OR that",
+            "text:x",
+            "^y",
+            "*",
+        ] {
+            assert!(keyword_ids(&store, query).await.is_empty(), "{query}");
+        }
+        assert_eq!(keyword_ids(&store, "(mission) + \"").await, ["c0"]);
+
+        // Without a word there is nothing to search for.
+        for query in ["", "  ", "..."] {
+            assert!(keyword_ids(&store, query).await.is_empty(), "{query:?}");
+        }
     }
 
     #[test]
