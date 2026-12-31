@@ -33,7 +33,7 @@ const TOOL_MODEL: &str = "MiniMax-M3";
 
 /// Known MiniMax models we catalog. Keep in sync with `MINIMAX_MODELS` in
 /// `crates/providers/src/model_catalogs.rs`.
-const KNOWN_MODELS: &[&str] = &[TEST_MODEL, TOOL_MODEL];
+const KNOWN_MODELS: &[&str] = &[TEST_MODEL, TOOL_MODEL, "MiniMax-M4"];
 
 fn api_key() -> Secret<String> {
     let key = std::env::var("MINIMAX_API_KEY")

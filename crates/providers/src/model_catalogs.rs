@@ -38,6 +38,7 @@ pub(crate) const CEREBRAS_MODELS: &[(&str, &str)] =
 pub(crate) const MINIMAX_MODELS: &[(&str, &str)] = &[
     ("MiniMax-M3.1-Flash", "MiniMax M3.1 Flash"),
     ("MiniMax-M3", "MiniMax M3"),
+    ("MiniMax-M4", "MiniMax M4"),
 ];
 
 /// Known Z.AI (Zhipu) models.
@@ -224,9 +225,10 @@ pub(crate) const OPENAI_COMPAT_PROVIDERS: &[OpenAiCompatDef] = &[
         capabilities: OpenAiProviderCapabilities {
             supports_user_name: false,
             system_message_rewrite: SystemMessageRewriteStrategy::InlineIntoFirstUser,
-            // Flash can omit thinking on simple tool calls. Replay reasoning
+            // Flash and M4 can omit thinking on simple tool calls. Replay reasoning
             // when present, without synthesizing it from visible text.
-            optional_reasoning_content_model_prefixes: &["minimax-m3.1-flash"],
+            optional_reasoning_content_model_prefixes: &["minimax-m3.1-flash", "minimax-m4"],
+            reasoning_effort_policy: ReasoningEffortPolicy::MiniMax,
             ..OpenAiProviderCapabilities::DEFAULT
         },
         ..OpenAiCompatDef::DEFAULT
@@ -438,6 +440,7 @@ mod tests {
         assert_eq!(MINIMAX_MODELS, &[
             ("MiniMax-M3.1-Flash", "MiniMax M3.1 Flash"),
             ("MiniMax-M3", "MiniMax M3"),
+            ("MiniMax-M4", "MiniMax M4"),
         ]);
     }
 

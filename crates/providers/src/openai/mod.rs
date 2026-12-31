@@ -23,6 +23,7 @@ pub(crate) enum ReasoningEffortPolicy {
     DeepSeek,
     Zai,
     KimiMax,
+    MiniMax,
     Unsupported,
 }
 
