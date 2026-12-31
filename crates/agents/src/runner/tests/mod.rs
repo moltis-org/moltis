@@ -8,5 +8,6 @@ mod compaction;
 mod helpers;
 mod image_edge_cases;
 mod parallel;
+mod tool_context;
 mod tool_controls;
 mod vision;

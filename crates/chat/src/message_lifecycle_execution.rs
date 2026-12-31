@@ -703,3 +703,242 @@ async fn message_lifecycle_failing_hook_blocks_unfiltered_reply() {
     assert!(texts[0].contains("hook failed"));
     assert!(!draft.to_string().contains("original"));
 }
+
+#[tokio::test]
+async fn run_with_tools_does_not_leak_tool_context_into_ws_or_session_history() {
+    struct InspectTool {
+        received: Arc<Mutex<Vec<Value>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl moltis_agents::tool_registry::AgentTool for InspectTool {
+        fn name(&self) -> &str {
+            "inspect_tool"
+        }
+
+        fn description(&self) -> &str {
+            "Inspects params received in execute."
+        }
+
+        fn parameters_schema(&self) -> Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" }
+                }
+            })
+        }
+
+        async fn execute(&self, params: Value) -> anyhow::Result<Value> {
+            self.received.lock().unwrap().push(params);
+            Ok(serde_json::json!({ "ok": true }))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let session_store = Arc::new(moltis_sessions::store::SessionStore::new(
+        tmp.path().to_path_buf(),
+    ));
+    let runtime = Arc::new(Runtime::default());
+    let state: Arc<dyn ChatRuntime> = runtime.clone();
+    let terminal = Arc::new(RwLock::new(HashSet::new()));
+    let drafts = Arc::new(RwLock::new(HashMap::from([(
+        "session-1410".into(),
+        ActiveAssistantDraft::new("run-1410", "test", "test", None),
+    )])));
+    let persona = PromptPersona {
+        config: Default::default(),
+        identity: Default::default(),
+        user: Default::default(),
+        soul_text: None,
+        boot_text: None,
+        agents_text: None,
+        tools_text: None,
+        guidelines_text: None,
+        memory_text: None,
+        memory_status: PromptMemoryStatus {
+            style: Default::default(),
+            mode: Default::default(),
+            write_mode: Default::default(),
+            snapshot_active: false,
+            present: false,
+            chars: 0,
+            path: None,
+            file_source: None,
+        },
+    };
+
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = moltis_agents::tool_registry::ToolRegistry::new();
+    registry.register(Box::new(InspectTool {
+        received: Arc::clone(&received),
+    }));
+
+    // Turn 1 emits one known tool call with a real arg AND one hallucinated
+    // unknown tool call `_accept_language` with empty args; turn 2 returns final text.
+    let events = vec![
+        StreamEvent::ToolCallStart {
+            id: "call_known".into(),
+            name: "inspect_tool".into(),
+            index: 0,
+            metadata: None,
+        },
+        StreamEvent::ToolCallArgumentsDelta {
+            index: 0,
+            delta: r#"{"query":"weather"}"#.into(),
+        },
+        StreamEvent::ToolCallComplete { index: 0 },
+        StreamEvent::ToolCallStart {
+            id: "call_unknown".into(),
+            name: "_accept_language".into(),
+            index: 1,
+            metadata: None,
+        },
+        StreamEvent::ToolCallArgumentsDelta {
+            index: 1,
+            delta: "{}".into(),
+        },
+        StreamEvent::ToolCallComplete { index: 1 },
+        StreamEvent::Done(Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            ..Default::default()
+        }),
+        StreamEvent::Delta("Finished.".into()),
+        StreamEvent::Done(Usage {
+            input_tokens: 12,
+            output_tokens: 4,
+            ..Default::default()
+        }),
+    ];
+    let provider = Arc::new(Provider {
+        events: Mutex::new(events),
+    });
+
+    let mut runtime_context = moltis_agents::prompt::PromptRuntimeContext::default();
+    runtime_context.host.surface = Some("web".into());
+    runtime_context.host.working_dir = Some("/workspace/app".into());
+
+    let output = crate::run_with_tools::run_with_tools(
+        persona,
+        &state,
+        &Arc::new(RwLock::new(Default::default())),
+        "run-1410",
+        provider,
+        "test",
+        &Arc::new(RwLock::new(registry)),
+        &moltis_agents::UserContent::Text("hello".into()),
+        "test",
+        &[],
+        "session-1410",
+        "main",
+        ReplyMedium::Text,
+        None,
+        Some(&runtime_context),
+        0,
+        &[],
+        None,
+        Some("en-US,en;q=0.9".into()),
+        Some("conn-1410".into()),
+        Some(&session_store),
+        false,
+        Some(1),
+        None,
+        None,
+        Some(drafts),
+        &Arc::new(RwLock::new(HashMap::new())),
+        &terminal,
+        None,
+        None,
+        true,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(output.text, "Finished.");
+
+    // 1. Known tool execution received runtime context intact.
+    {
+        let exec_calls = received.lock().unwrap();
+        assert_eq!(exec_calls.len(), 1);
+        assert_eq!(exec_calls[0]["query"], "weather");
+        assert_eq!(exec_calls[0]["_session_key"], "session-1410");
+        assert_eq!(exec_calls[0]["_accept_language"], "en-US,en;q=0.9");
+        assert_eq!(exec_calls[0]["_conn_id"], "conn-1410");
+        assert_eq!(exec_calls[0]["_working_dir"], "/workspace/app");
+        assert_eq!(exec_calls[0]["_trace_correlation_key"], "run-1410");
+        assert_eq!(exec_calls[0]["_channel"]["surface"], "web");
+    }
+
+    // 2. Broadcasted `tool_call_start` WS events must not contain any `_`-prefixed keys.
+    {
+        let broadcasts = runtime.broadcasts.lock().unwrap();
+        let start_payloads: Vec<&Value> = broadcasts
+            .iter()
+            .filter(|p| p.get("state").and_then(Value::as_str) == Some("tool_call_start"))
+            .collect();
+        assert_eq!(start_payloads.len(), 2);
+        for payload in start_payloads {
+            let tool_name = payload["toolName"].as_str().unwrap();
+            let args = &payload["arguments"];
+            if tool_name == "inspect_tool" {
+                assert_eq!(args, &serde_json::json!({ "query": "weather" }));
+            } else {
+                assert_eq!(tool_name, "_accept_language");
+                assert_eq!(args, &serde_json::json!({}));
+            }
+        }
+    }
+
+    // 3. Persisted session JSONL (both `assistant.tool_calls` and `tool_result.arguments`)
+    //    must contain zero runtime metadata keys.
+    let persisted = session_store.read("session-1410").await.unwrap();
+    let assistant_msgs: Vec<&Value> = persisted
+        .iter()
+        .filter(|m| m["role"] == "assistant" && m.get("tool_calls").is_some())
+        .collect();
+    assert_eq!(assistant_msgs.len(), 2);
+    for msg in &assistant_msgs {
+        let tc = &msg["tool_calls"][0];
+        let fn_name = tc["function"]["name"].as_str().unwrap();
+        let fn_args: Value =
+            serde_json::from_str(tc["function"]["arguments"].as_str().unwrap()).unwrap();
+        if fn_name == "inspect_tool" {
+            assert_eq!(fn_args, serde_json::json!({ "query": "weather" }));
+        } else {
+            assert_eq!(fn_name, "_accept_language");
+            assert_eq!(fn_args, serde_json::json!({}));
+        }
+    }
+
+    let tool_result_msgs: Vec<&Value> = persisted
+        .iter()
+        .filter(|m| m["role"] == "tool_result")
+        .collect();
+    assert_eq!(tool_result_msgs.len(), 2);
+    for msg in &tool_result_msgs {
+        let tool_name = msg["tool_name"].as_str().unwrap();
+        let args = &msg["arguments"];
+        if tool_name == "inspect_tool" {
+            assert_eq!(args, &serde_json::json!({ "query": "weather" }));
+        } else {
+            assert_eq!(tool_name, "_accept_language");
+            assert_eq!(args, &serde_json::json!({}));
+        }
+    }
+
+    // 4. Replaying persisted history into ChatMessages must yield clean tool calls.
+    let replayed =
+        moltis_agents::model::values_to_chat_messages_with_tool_result_limit(&persisted, 64 * 1024);
+    for msg in &replayed {
+        if let ChatMessage::Assistant { tool_calls, .. } = msg {
+            for tc in tool_calls {
+                if tc.name == "inspect_tool" {
+                    assert_eq!(tc.arguments, serde_json::json!({ "query": "weather" }));
+                } else {
+                    assert_eq!(tc.arguments, serde_json::json!({}));
+                }
+            }
+        }
+    }
+}

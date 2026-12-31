@@ -12,7 +12,7 @@ use moltis_common::hooks::{HookAction, HookPayload, HookRegistry};
 use crate::{
     model::{
         AgentToolControls, ChatMessage, LlmProvider, ProviderAttemptEvent, ToolCall, ToolChoice,
-        UserContent,
+        UserContent, strip_internal_tool_context_keys,
     },
     response_sanitizer::recover_tool_calls_from_content,
     tool_arg_validator::{coerce_scalar_args, validate_tool_args},
@@ -31,7 +31,7 @@ use super::{
     dispatch_before_agent_start_hook, empty_tool_name_retry_prompt,
     explicit_shell_command_from_user_content, find_empty_tool_name_call, finish_agent_run,
     has_named_tool_call, instrumentation, is_substantive_answer_text, log_tool_argument_diagnostic,
-    record_answer_text, resolve_tool_lookup,
+    merge_tool_context_for_execution, record_answer_text, resolve_tool_lookup,
     retry::{
         RATE_LIMIT_MAX_RETRIES, is_context_window_error, next_retry_delay_ms,
         resolve_agent_max_iterations,
@@ -618,6 +618,13 @@ pub async fn run_agent_loop_with_context_and_limits(
             .await);
         }
 
+        // Strip any model-supplied top-level `_`-prefixed keys before recording
+        // the assistant turn or dispatching tools so internal runtime metadata
+        // never enters conversation history, UI events, or hook payloads.
+        for tc in &mut response.tool_calls {
+            strip_internal_tool_context_keys(&mut tc.arguments);
+        }
+
         // Append assistant message with tool calls.
         // Save any answer text for fallback — when the final iteration returns
         // empty, this becomes the result. Don't emit as ThinkingText because
@@ -663,16 +670,10 @@ pub async fn run_agent_loop_with_context_and_limits(
                 let tc_name = resolved_name.to_string();
                 let _tc_id = tc.id.clone();
 
-                if let Some(ref ctx) = tool_context
-                    && let (Some(args_obj), Some(ctx_obj)) = (args.as_object_mut(), ctx.as_object())
-                {
-                    for (k, v) in ctx_obj {
-                        args_obj.insert(k.clone(), v.clone());
-                    }
-                }
                 log_tool_argument_diagnostic(&tc_name, tc.argument_diagnostic.as_ref());
 
-                // Pre-dispatch validation against the tool's schema.
+                // Pre-dispatch validation against the tool's schema (on clean
+                // model arguments, before injecting runtime `tool_context`).
                 let validation_error: Option<String> = if tool_hidden {
                     let reason = if matches!(tool_controls.tool_choice, Some(ToolChoice::None)) {
                         format!(
@@ -722,6 +723,10 @@ pub async fn run_agent_loop_with_context_and_limits(
                     info!(tool = %tc_name, id = %tc.id, args = %args, "executing tool");
                 }
 
+                let exec_tool_context = (validation_error.is_none() && tool.is_some())
+                    .then(|| tool_context.clone())
+                    .flatten();
+
                 async move {
                     let mut tool_step = tool_turn_recorder.as_ref().as_ref().map(|recorder| {
                         recorder.step(
@@ -764,7 +769,8 @@ pub async fn run_agent_loop_with_context_and_limits(
                                     tool_step,
                                 );
                             },
-                            Ok(HookAction::ModifyPayload(v)) => {
+                            Ok(HookAction::ModifyPayload(mut v)) => {
+                                strip_internal_tool_context_keys(&mut v);
                                 args = v;
                                 if let Some(ref tool) = tool {
                                     let schema = tool.parameters_schema();
@@ -798,7 +804,9 @@ pub async fn run_agent_loop_with_context_and_limits(
                     }
 
                     if let Some(tool) = tool {
-                        match tool.execute(args).await {
+                        let exec_args =
+                            merge_tool_context_for_execution(&args, exec_tool_context.as_ref());
+                        match tool.execute(exec_args).await {
                             Ok(val) => {
                                 let error = tool_result_failure(&val);
                                 let success = error.is_none();

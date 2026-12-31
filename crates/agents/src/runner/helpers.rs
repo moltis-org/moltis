@@ -9,7 +9,7 @@ use moltis_common::hooks::{ChannelBinding, HookAction, HookPayload, HookRegistry
 use crate::{
     model::{
         ChatMessage, ContentPart, ToolCall, ToolCallArgumentDiagnostic, ToolCallArgumentSource,
-        Usage, UserContent, provider_values_to_chat_messages,
+        Usage, UserContent, provider_values_to_chat_messages, strip_internal_tool_context_keys,
     },
     multimodal::ImageBudget,
     response_sanitizer::clean_response,
@@ -519,10 +519,9 @@ pub(crate) fn has_named_tool_call(tool_calls: &[ToolCall]) -> bool {
 }
 
 pub(crate) fn empty_tool_name_retry_prompt(tool_call: &ToolCall) -> String {
-    format!(
-        "{EMPTY_TOOL_NAME_RETRY_PROMPT}\nExact arguments JSON:\n{}",
-        tool_call.arguments
-    )
+    let mut sanitized_args = tool_call.arguments.clone();
+    strip_internal_tool_context_keys(&mut sanitized_args);
+    format!("{EMPTY_TOOL_NAME_RETRY_PROMPT}\nExact arguments JSON:\n{sanitized_args}")
 }
 
 pub(crate) fn record_answer_text(last_answer_text: &mut String, text: &Option<String>) {
@@ -820,6 +819,32 @@ pub(crate) fn channel_binding_from_tool_context(
             None
         },
     }
+}
+
+/// Merge runtime-injected internal (`_`-prefixed) context keys into tool
+/// execution arguments, returning a separate value for `AgentTool::execute`.
+///
+/// Any caller- or hook-supplied top-level `_`-prefixed keys are stripped first
+/// so runtime context remains authoritative even for optional keys omitted from
+/// `tool_context`. Runner-only control keys such as `active_tools` and
+/// `tool_choice` are excluded so they cannot overwrite tool-owned parameters
+/// (e.g. on `spawn_agent`) or leak to strict MCP servers.
+pub(crate) fn merge_tool_context_for_execution(
+    args: &serde_json::Value,
+    tool_context: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let mut exec_args = args.clone();
+    strip_internal_tool_context_keys(&mut exec_args);
+    if let Some(ctx) = tool_context
+        && let (Some(args_obj), Some(ctx_obj)) = (exec_args.as_object_mut(), ctx.as_object())
+    {
+        for (k, v) in ctx_obj {
+            if k.starts_with('_') {
+                args_obj.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    exec_args
 }
 
 /// Consume the detector's post-batch action (if any) and apply it to the
