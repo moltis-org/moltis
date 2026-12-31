@@ -75,6 +75,10 @@ const KEY_SOURCE_BY_PROVIDER: Record<string, KeySource> = {
 		url: "https://cloud.near.ai",
 		label: "NEAR AI Cloud",
 	},
+	aimlapi: {
+		url: "https://aimlapi.com/app/keys",
+		label: "AI/ML API Dashboard",
+	},
 };
 
 export function providerApiKeyHelp(provider: ProviderInfo | null): ApiKeyHelp | null {
