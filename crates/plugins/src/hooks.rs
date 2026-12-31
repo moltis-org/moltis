@@ -130,6 +130,7 @@ mod tests {
             session_key: "test-session".into(),
             tool_name: "exec".into(),
             arguments: serde_json::json!({"command": "ls"}),
+            tool_call_id: Some("call_1".into()),
             channel: None,
         }
     }
@@ -236,6 +237,12 @@ mod tests {
         let json = serde_json::to_string(&payload).unwrap();
         let parsed: HookPayload = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.event(), HookEvent::BeforeToolCall);
+        match parsed {
+            HookPayload::BeforeToolCall { tool_call_id, .. } => {
+                assert_eq!(tool_call_id.as_deref(), Some("call_1"));
+            },
+            other => panic!("unexpected payload: {other:?}"),
+        }
     }
 
     #[test]
