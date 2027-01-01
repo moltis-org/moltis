@@ -56,6 +56,7 @@ export default {
 		languageFrench: "Fran\u00e7ais",
 		languageChinese: "簡體中文",
 		languageChineseTW: "正體中文",
+		languageSwedish: "Svenska",
 		applyLanguage: "套用語言",
 		languageUpdated: "語言已更新。",
 		failedToSave: "儲存失敗",

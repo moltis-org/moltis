@@ -292,4 +292,48 @@ test.describe("i18n", () => {
 
 		expect(pageErrors).toEqual([]);
 	});
+
+	test("sv locale loads Swedish strings", async ({ page }) => {
+		const pageErrors = await navigateAndWait(page, "/chats/main");
+
+		const translated = await page.evaluate(async () => {
+			const appScript = document.querySelector('script[type="module"][src*="js/app.js"]');
+			const appUrl = new URL(appScript.src, window.location.origin);
+			const prefix = appUrl.href.slice(0, appUrl.href.length - "js/app.js".length);
+			const i18n = await import(`${prefix}js/i18n.js`);
+			await i18n.setLocale("sv");
+			return {
+				save: i18n.t("common:actions.save"),
+				cancel: i18n.t("common:actions.cancel"),
+				locale: i18n.locale.value,
+			};
+		});
+
+		expect(translated.save).toBe("Spara");
+		expect(translated.cancel).toBe("Avbryt");
+		expect(translated.locale).toBe("sv");
+
+		expect(pageErrors).toEqual([]);
+	});
+
+	test("sv-SE normalizes to sv", async ({ page }) => {
+		const pageErrors = await navigateAndWait(page, "/chats/main");
+
+		const result = await page.evaluate(async () => {
+			const appScript = document.querySelector('script[type="module"][src*="js/app.js"]');
+			const appUrl = new URL(appScript.src, window.location.origin);
+			const prefix = appUrl.href.slice(0, appUrl.href.length - "js/app.js".length);
+			const i18n = await import(`${prefix}js/i18n.js`);
+			await i18n.setLocale("sv-SE");
+			return {
+				locale: i18n.locale.value,
+				translation: i18n.t("common:actions.save"),
+			};
+		});
+
+		expect(result.locale).toBe("sv");
+		expect(result.translation).toBe("Spara");
+
+		expect(pageErrors).toEqual([]);
+	});
 });
