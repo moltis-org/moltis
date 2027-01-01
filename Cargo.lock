@@ -7399,6 +7399,8 @@ dependencies = [
  "moltis-observability",
  "moltis-sessions",
  "moltis-skills",
+ "moonkit-harness",
+ "moonkit-llm",
  "reqwest 0.13.2",
  "secrecy 0.8.0",
  "serde",
@@ -7698,6 +7700,7 @@ dependencies = [
  "ipnet",
  "moltis-metrics",
  "moltis-protocol",
+ "moonkit-llm",
  "secrecy 0.8.0",
  "serde",
  "serde_json",
@@ -7901,6 +7904,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "bytes",
  "cap-fs-ext 4.0.2",
@@ -8573,6 +8577,8 @@ dependencies = [
  "moltis-providers",
  "moltis-service-traits",
  "moltis-vault",
+ "moonkit-llm",
+ "moonkit-provider-setup",
  "reqwest 0.13.2",
  "secrecy 0.8.0",
  "serde",
@@ -8608,6 +8614,9 @@ dependencies = [
  "moltis-config",
  "moltis-metrics",
  "moltis-oauth",
+ "moltis-observability",
+ "moonkit-harness",
+ "moonkit-providers",
  "reqwest 0.13.2",
  "schemars 1.2.1",
  "secrecy 0.8.0",
@@ -9199,6 +9208,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "moonkit-harness"
+version = "0.1.0"
+source = "git+https://github.com/moonframehq/moonkit?rev=4a2eb6f4ee575b8bdfcf700cf0b5e8ed94275864#4a2eb6f4ee575b8bdfcf700cf0b5e8ed94275864"
+dependencies = [
+ "async-trait",
+ "futures",
+ "moonkit-llm",
+ "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "moonkit-llm"
+version = "0.1.0"
+source = "git+https://github.com/moonframehq/moonkit?rev=4a2eb6f4ee575b8bdfcf700cf0b5e8ed94275864#4a2eb6f4ee575b8bdfcf700cf0b5e8ed94275864"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "futures-util",
+ "secrecy 0.8.0",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "moonkit-machine"
 version = "0.1.0"
 source = "git+https://github.com/moonframehq/moonkit?rev=bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797#bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797"
@@ -9215,6 +9250,42 @@ source = "git+https://github.com/moonframehq/moonkit?rev=bde6c8c3ebf4ad9f2880b7a
 dependencies = [
  "thiserror 2.0.18",
  "unicode-normalization",
+]
+
+[[package]]
+name = "moonkit-provider-setup"
+version = "0.1.0"
+source = "git+https://github.com/moonframehq/moonkit?rev=4a2eb6f4ee575b8bdfcf700cf0b5e8ed94275864#4a2eb6f4ee575b8bdfcf700cf0b5e8ed94275864"
+dependencies = [
+ "base64 0.22.1",
+ "moonkit-llm",
+ "moonkit-providers",
+ "secrecy 0.8.0",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "url",
+]
+
+[[package]]
+name = "moonkit-providers"
+version = "0.1.0"
+source = "git+https://github.com/moonframehq/moonkit?rev=4a2eb6f4ee575b8bdfcf700cf0b5e8ed94275864#4a2eb6f4ee575b8bdfcf700cf0b5e8ed94275864"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "futures-util",
+ "json_schema_ast",
+ "moonkit-llm",
+ "reqwest 0.13.2",
+ "schemars 1.2.1",
+ "secrecy 0.8.0",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
 ]
 
 [[package]]

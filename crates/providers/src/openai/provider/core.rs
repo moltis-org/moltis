@@ -40,6 +40,7 @@ impl OpenAiProvider {
         let model_capabilities = ModelCapabilities::infer(&model);
         let capabilities = default_capabilities_for_provider(&provider_name);
         Self {
+            history_scope: Default::default(),
             api_key,
             model,
             base_url,
@@ -122,6 +123,7 @@ impl OpenAiProvider {
     /// `with_reasoning_effort` stay in sync when new fields are added.
     fn fork(&self) -> Self {
         Self {
+            history_scope: self.history_scope,
             api_key: self.api_key.clone(),
             model: self.model.clone(),
             base_url: self.base_url.clone(),
@@ -365,6 +367,10 @@ fn default_capabilities_for_provider(provider_name: &str) -> OpenAiProviderCapab
 
 #[async_trait]
 impl LlmProvider for OpenAiProvider {
+    fn history_scope(&self) -> Option<moltis_agents::model::HistoryScope> {
+        Some(self.history_scope)
+    }
+
     fn name(&self) -> &str {
         &self.provider_name
     }
@@ -390,6 +396,14 @@ impl LlmProvider for OpenAiProvider {
 
     fn id(&self) -> &str {
         &self.model
+    }
+
+    fn supports_moonkit_streaming(&self) -> bool {
+        true
+    }
+
+    fn supports_moonkit_completion(&self) -> bool {
+        matches!(self.wire_api_for_request(false), WireApi::ChatCompletions)
     }
 
     fn supports_tools(&self) -> bool {

@@ -3,19 +3,21 @@
 /// Re-export from config so downstream crates can use agent model-level types together.
 pub use moltis_config::schema::{AgentToolControls, ReasoningEffort, ToolChoice};
 
-mod types;
-pub use types::{
-    CompletionResponse, InputTokenAccounting, MAX_CAPTURED_PROVIDER_RAW_EVENTS, ModelMetadata,
-    TOOL_CALL_METADATA_KEYS, ToolCall, ToolCallArgumentDiagnostic, ToolCallArgumentSource, Usage,
+pub use moonkit_llm::{
+    ChatMessage, CompletionResponse, ContentPart, DecodedToolCallArguments, InputTokenAccounting,
+    MAX_CAPTURED_PROVIDER_RAW_EVENTS, ModelMetadata, TOOL_CALL_METADATA_KEYS, ToolCall,
+    ToolCallArgumentDiagnostic, ToolCallArgumentSource, Usage, UserContent,
+    decode_tool_call_arguments, decode_tool_call_arguments_from_str,
+    decode_tool_call_arguments_with_diagnostic, extract_tool_call_metadata,
     push_capped_provider_raw_event,
 };
 
-mod chat;
-pub use chat::{ChatMessage, ContentPart, UserContent};
+mod history;
+pub use history::HistoryScope;
 
 mod convert;
 pub use convert::{
-    extract_tool_call_metadata, provider_values_to_chat_messages, values_to_chat_messages,
+    destination_history, provider_values_to_chat_messages, values_to_chat_messages,
     values_to_chat_messages_with_tool_result_limit,
 };
 
@@ -36,101 +38,6 @@ fn document_absolute_path_from_media_ref(media_ref: &str) -> String {
         .join(media_ref)
         .to_string_lossy()
         .to_string()
-}
-
-/// Decode tool-call arguments from provider or persisted JSON.
-///
-/// OpenAI-style APIs typically encode `arguments` as a JSON string, while some
-/// compatible backends return native JSON directly. Preserve the native shape
-/// when it is already structured and only parse when the payload is a string.
-#[must_use]
-pub fn decode_tool_call_arguments(arguments: Option<&serde_json::Value>) -> serde_json::Value {
-    decode_tool_call_arguments_with_diagnostic(arguments).arguments
-}
-
-#[derive(Debug, Clone)]
-pub struct DecodedToolCallArguments {
-    pub arguments: serde_json::Value,
-    pub diagnostic: Option<ToolCallArgumentDiagnostic>,
-}
-
-/// Decode tool-call arguments while preserving raw-provider diagnostics.
-///
-/// Invalid strings still decode to `{}` so the existing runner validation can
-/// reject the call against the tool schema, but callers can now distinguish
-/// empty, malformed, repaired, and genuinely object-shaped arguments.
-#[must_use]
-pub fn decode_tool_call_arguments_with_diagnostic(
-    arguments: Option<&serde_json::Value>,
-) -> DecodedToolCallArguments {
-    match arguments {
-        Some(serde_json::Value::String(raw)) => decode_tool_call_arguments_from_str(raw),
-        Some(serde_json::Value::Null) | None => DecodedToolCallArguments {
-            arguments: serde_json::Value::Object(Default::default()),
-            diagnostic: Some(ToolCallArgumentDiagnostic {
-                source: ToolCallArgumentSource::NullOrMissing,
-                raw_len: None,
-                raw_preview: None,
-                parse_error: None,
-            }),
-        },
-        Some(value) => DecodedToolCallArguments {
-            arguments: value.clone(),
-            diagnostic: None,
-        },
-    }
-}
-
-/// Decode an OpenAI-style function-call argument string.
-#[must_use]
-pub fn decode_tool_call_arguments_from_str(raw: &str) -> DecodedToolCallArguments {
-    if raw.trim().is_empty() {
-        return DecodedToolCallArguments {
-            arguments: serde_json::Value::Object(Default::default()),
-            diagnostic: Some(ToolCallArgumentDiagnostic {
-                source: ToolCallArgumentSource::EmptyString,
-                raw_len: Some(raw.len()),
-                raw_preview: Some(raw_argument_preview(raw)),
-                parse_error: None,
-            }),
-        };
-    }
-
-    match serde_json::from_str(raw) {
-        Ok(arguments) => DecodedToolCallArguments {
-            arguments,
-            diagnostic: None,
-        },
-        Err(error) => match crate::json_repair::repair_json(raw) {
-            Some(arguments) => DecodedToolCallArguments {
-                arguments,
-                diagnostic: Some(ToolCallArgumentDiagnostic {
-                    source: ToolCallArgumentSource::RepairedString,
-                    raw_len: Some(raw.len()),
-                    raw_preview: Some(raw_argument_preview(raw)),
-                    parse_error: Some(error.to_string()),
-                }),
-            },
-            None => DecodedToolCallArguments {
-                arguments: serde_json::Value::Object(Default::default()),
-                diagnostic: Some(ToolCallArgumentDiagnostic {
-                    source: ToolCallArgumentSource::MalformedString,
-                    raw_len: Some(raw.len()),
-                    raw_preview: Some(raw_argument_preview(raw)),
-                    parse_error: Some(error.to_string()),
-                }),
-            },
-        },
-    }
-}
-
-fn raw_argument_preview(raw: &str) -> String {
-    const MAX_PREVIEW_CHARS: usize = 160;
-    let mut preview: String = raw.chars().take(MAX_PREVIEW_CHARS).collect();
-    if raw.chars().count() > MAX_PREVIEW_CHARS {
-        preview.push_str("...");
-    }
-    preview
 }
 
 #[allow(clippy::unwrap_used, clippy::expect_used)]

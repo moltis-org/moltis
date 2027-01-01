@@ -3,27 +3,11 @@ use std::{pin::Pin, sync::Arc, time::Duration};
 use {async_trait::async_trait, futures::StreamExt, tokio_stream::Stream};
 
 use super::{
-    AgentToolControls, ReasoningEffort, ToolChoice,
-    chat::ChatMessage,
-    types::{CompletionResponse, ModelMetadata, Usage},
+    AgentToolControls, ChatMessage, CompletionResponse, ModelMetadata, ReasoningEffort, ToolChoice,
+    Usage,
 };
 
-/// Concrete provider and model selected for one completion attempt.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProviderIdentity {
-    pub provider: String,
-    pub model: String,
-}
-
-impl ProviderIdentity {
-    #[must_use]
-    pub fn new(provider: impl Into<String>, model: impl Into<String>) -> Self {
-        Self {
-            provider: provider.into(),
-            model: model.into(),
-        }
-    }
-}
+pub use moonkit_llm::ProviderIdentity;
 
 /// Lifecycle events for attempts made by a provider wrapper.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +108,39 @@ pub trait LlmProvider: Send + Sync {
             });
         }
         result
+    }
+
+    /// An explicit, ordered set of permitted clients for this turn.
+    fn provider_chain(&self) -> Option<&crate::provider_chain::ProviderChain> {
+        None
+    }
+
+    /// Only immutable clients that can prove a stable account and endpoint
+    /// should opt in to replaying private fields from persisted history.
+    fn history_scope(&self) -> Option<super::HistoryScope> {
+        None
+    }
+
+    /// Scope of the client that actually emitted the current event.
+    fn active_history_scope(&self) -> Option<super::HistoryScope> {
+        self.history_scope()
+    }
+
+    /// Concrete provider and model for the current request, including fallback.
+    fn active_destination(&self) -> (&str, &str) {
+        (self.name(), self.id())
+    }
+
+    /// Opt in only single-destination clients with complete streaming events.
+    /// Wrappers that can independently choose a fallback must stay on the
+    /// Moltis loop until each destination is authorized by the shared host.
+    fn supports_moonkit_streaming(&self) -> bool {
+        false
+    }
+
+    /// Supports the shared runner's explicit, nonstreaming completion path.
+    fn supports_moonkit_completion(&self) -> bool {
+        false
     }
 
     /// Whether this provider supports tool/function calling.

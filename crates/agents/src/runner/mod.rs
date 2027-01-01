@@ -1,10 +1,19 @@
 //! Agent runner: LLM call loop with tool execution, retry, and streaming support.
+//!
+//! The optional `moonkit-runner` feature selects the shared loop for
+//! compatible streams and callback-free plain Chat Completions. Sampled
+//! turns with executable tools retain Moltis tool and retriever spans.
+//! Unsupported turns keep the original implementation. The choice is final
+//! before the first request, including when a tool or the provider fails.
 
 mod helpers;
 pub mod instrumentation;
+#[cfg(feature = "moonkit-runner")]
+mod moonkit;
 mod non_streaming;
 pub mod retry;
 mod streaming;
+mod tool_history;
 mod tool_messages;
 pub mod tool_result;
 
@@ -26,7 +35,11 @@ pub use {
         run_agent, run_agent_loop, run_agent_loop_with_context,
         run_agent_loop_with_context_and_limits,
     },
-    streaming::{run_agent_loop_streaming, run_agent_loop_streaming_with_limits},
+    streaming::{
+        run_agent_loop_streaming, run_agent_loop_streaming_for_session,
+        run_agent_loop_streaming_with_limits,
+    },
+    tool_history::ToolHistory,
     tool_result::{ExtractedImage, sanitize_tool_result, tool_result_to_content},
 };
 

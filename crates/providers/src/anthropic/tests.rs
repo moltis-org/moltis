@@ -129,6 +129,7 @@ fn with_retry_after_marker_appends_retry_hint() {
 #[test]
 fn apply_thinking_injects_budget_for_high_effort() {
     let provider = AnthropicProvider {
+        history_scope: Default::default(),
         context_window_global: std::collections::HashMap::new(),
         context_window_provider: std::collections::HashMap::new(),
         api_key: secrecy::Secret::new("test".into()),
@@ -162,6 +163,7 @@ fn apply_thinking_skipped_when_no_effort() {
 #[test]
 fn apply_thinking_low_effort_budget() {
     let provider = AnthropicProvider {
+        history_scope: Default::default(),
         context_window_global: std::collections::HashMap::new(),
         context_window_provider: std::collections::HashMap::new(),
         api_key: secrecy::Secret::new("test".into()),
@@ -531,6 +533,7 @@ fn caching_disabled_returns_plain_string_system() {
 #[test]
 fn cache_retention_none_skips_cache_control() {
     let provider = AnthropicProvider {
+        history_scope: Default::default(),
         context_window_global: std::collections::HashMap::new(),
         context_window_provider: std::collections::HashMap::new(),
         api_key: secrecy::Secret::new("test".into()),

@@ -6,30 +6,7 @@ use std::{
 
 use {serde_json::Value, tracing::warn};
 
-use moltis_providers::model_id::raw_model_id;
-
-// ── Model normalization helpers ────────────────────────────────────────────
-
-pub(crate) fn normalize_model_list(models: impl IntoIterator<Item = String>) -> Vec<String> {
-    let mut out = Vec::new();
-    for model in models {
-        let trimmed = model.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        // Persist raw IDs so provider-local preferences don't collide with
-        // another provider's namespace (e.g. "openai::gpt-5.2").
-        let normalized = raw_model_id(trimmed).trim().to_string();
-        if normalized.is_empty() {
-            continue;
-        }
-        if out.iter().any(|existing: &String| existing == &normalized) {
-            continue;
-        }
-        out.push(normalized);
-    }
-    out
-}
+pub(crate) use moonkit_provider_setup::normalize_model_list;
 
 pub(crate) fn parse_models_param(params: &Value) -> Vec<String> {
     let from_array = params

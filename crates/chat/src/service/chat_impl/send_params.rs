@@ -133,7 +133,10 @@ fn parse_message_content(params: &Value) -> Result<(String, MessageContent), Ser
 }
 
 pub(super) fn turn_result(output: &AssistantTurnOutput) -> Value {
+    let final_frame = output.final_broadcast.as_ref();
     serde_json::json!({
+        "model": final_frame.and_then(|v| v.get("model")),
+        "provider": final_frame.and_then(|v| v.get("provider")),
         "text": output.text,
         "inputTokens": output.input_tokens,
         "outputTokens": output.output_tokens,

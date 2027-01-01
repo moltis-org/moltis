@@ -297,6 +297,12 @@ moonkit-machine  = { git = "https://github.com/moonframehq/moonkit", rev = "bde6
 moonkit-memory   = { git = "https://github.com/moonframehq/moonkit", rev = "bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797" }
 moonkit-schedule = { git = "https://github.com/moonframehq/moonkit", rev = "bde6c8c3ebf4ad9f2880b7a8a4a128adba8a0797" }
 
+# Shared model contracts and the opt-in Moltis harness.
+moonkit-harness        = { git = "https://github.com/moonframehq/moonkit", rev = "4a2eb6f4ee575b8bdfcf700cf0b5e8ed94275864" }
+moonkit-llm            = { git = "https://github.com/moonframehq/moonkit", rev = "4a2eb6f4ee575b8bdfcf700cf0b5e8ed94275864" }
+moonkit-provider-setup = { git = "https://github.com/moonframehq/moonkit", rev = "4a2eb6f4ee575b8bdfcf700cf0b5e8ed94275864" }
+moonkit-providers      = { git = "https://github.com/moonframehq/moonkit", rev = "4a2eb6f4ee575b8bdfcf700cf0b5e8ed94275864" }
+
 sha1           = "0.10"
 sha2           = "0.10"
 slack-morphism = { features = ["axum", "hyper"], version = "2.28" }

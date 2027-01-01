@@ -3,7 +3,10 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -19,13 +22,14 @@ use {
 use {
     moltis_agents::{
         AgentRunError, UserContent,
-        model::{AgentToolControls, values_to_chat_messages_with_tool_result_limit},
+        model::AgentToolControls,
         prompt::{
             PromptRuntimeContext, build_system_prompt_minimal_runtime_details,
             build_system_prompt_with_session_runtime_details,
         },
+        provider_chain::destination_history,
         runner::{
-            AgentLoopLimits, AgentRunResult, RunnerEvent, run_agent_loop_streaming_with_limits,
+            AgentLoopLimits, AgentRunResult, RunnerEvent, run_agent_loop_streaming_for_session,
         },
         tool_registry::ToolRegistry,
     },
@@ -77,7 +81,7 @@ pub(crate) async fn run_with_tools(
     model_store: &Arc<RwLock<DisabledModelsStore>>,
     run_id: &str,
     provider: Arc<dyn moltis_agents::model::LlmProvider>,
-    model_id: &str,
+    _model_id: &str,
     tool_registry: &Arc<RwLock<ToolRegistry>>,
     user_content: &UserContent,
     provider_name: &str,
@@ -87,7 +91,7 @@ pub(crate) async fn run_with_tools(
     desired_reply_medium: ReplyMedium,
     project_context: Option<&str>,
     runtime_context: Option<&PromptRuntimeContext>,
-    user_message_index: usize,
+    mut user_message_index: usize,
     skills: &[moltis_skills::types::SkillMetadata],
     hook_registry: Option<Arc<moltis_common::hooks::HookRegistry>>,
     accept_language: Option<String>,
@@ -325,7 +329,7 @@ pub(crate) async fn run_with_tools(
     let session_store_for_events = session_store.map(Arc::clone);
     let provider_name_for_events = provider_name.to_string();
     let active_partial_for_events = active_partial_assistant.as_ref().map(Arc::clone);
-    let (on_event, mut event_rx) = ordered_runner_event_callback();
+    let (on_event, mut event_rx, tool_history) = ordered_runner_event_callback(provider.clone());
     let buffer_text = crate::message_lifecycle::buffers_text(hook_registry.as_deref());
     let channel_stream_dispatcher = if buffer_text {
         None
@@ -341,6 +345,11 @@ pub(crate) async fn run_with_tools(
         .list_names()
         .into_iter()
         .collect();
+    // A rejected tool call emits an event without appending a history
+    // pair. Count writes in the forwarder instead of inferring them from
+    // the number of proposed tools (or rescanning the entire JSONL).
+    let tool_rows = Arc::new(AtomicUsize::new(0));
+    let written = Arc::clone(&tool_rows);
     let event_forwarder_task = tokio::spawn(async move {
         // Track tool call arguments from ToolCallStart so they can be persisted in ToolCallEnd.
         let mut tool_args_map: HashMap<String, Value> = HashMap::new();
@@ -349,7 +358,7 @@ pub(crate) async fn run_with_tools(
         // Track reasoning text that should be persisted with the first tool call after thinking.
         let mut tool_reasoning_map: HashMap<String, String> = HashMap::new();
         let mut latest_reasoning = String::new();
-        while let Some(event) = event_rx.recv().await {
+        while let Some((event, destination, scope)) = event_rx.recv().await {
             let state = Arc::clone(&state_for_events);
             let run_id = run_id_for_events.clone();
             let sk = session_key_for_events.clone();
@@ -746,7 +755,7 @@ pub(crate) async fn run_with_tools(
                         };
                         let tracked_reasoning = tool_reasoning_map.remove(&id);
                         let tracked_metadata = tool_metadata_map.remove(&id);
-                        let assistant_tool_call_msg = build_tool_call_assistant_message(
+                        let mut assistant_tool_call_msg = build_tool_call_assistant_message(
                             id.clone(),
                             name.clone(),
                             tracked_args.clone(),
@@ -754,6 +763,16 @@ pub(crate) async fn run_with_tools(
                             seq,
                             Some(run_id.as_str()),
                         );
+                        if let (
+                            Some(id),
+                            PersistedMessage::Assistant {
+                                model, provider, ..
+                            },
+                        ) = (destination, &mut assistant_tool_call_msg)
+                        {
+                            *model = Some(id.model);
+                            *provider = Some(id.provider);
+                        }
                         let tool_result_msg = PersistedMessage::ToolResult {
                             tool_call_id: id,
                             tool_name: name,
@@ -765,15 +784,17 @@ pub(crate) async fn run_with_tools(
                             created_at: Some(now_ms()),
                             run_id: Some(run_id.clone()),
                         };
-                        persist_tool_history_pair(
+                        let added = persist_tool_history_pair(
                             store,
                             &sk,
                             assistant_tool_call_msg,
                             tool_result_msg,
+                            scope,
                             "failed to persist assistant tool call",
                             "failed to persist tool result",
                         )
                         .await;
+                        written.fetch_add(added, Ordering::Relaxed);
                     }
 
                     payload
@@ -789,6 +810,9 @@ pub(crate) async fn run_with_tools(
                     if let Some(ref map) = active_partial_for_events
                         && let Some(draft) = map.write().await.get_mut(&sk)
                     {
+                        if let Some(id) = &destination {
+                            draft.set_destination(&id.provider, &id.model);
+                        }
                         draft.set_reasoning(&text);
                     }
                     serde_json::json!({
@@ -806,6 +830,9 @@ pub(crate) async fn run_with_tools(
                     if let Some(ref map) = active_partial_for_events
                         && let Some(draft) = map.write().await.get_mut(&sk)
                     {
+                        if let Some(id) = &destination {
+                            draft.set_destination(&id.provider, &id.model);
+                        }
                         draft.append_text(&text);
                     }
                     serde_json::json!({
@@ -964,22 +991,15 @@ pub(crate) async fn run_with_tools(
         .await
         .insert(run_id.to_string(), event_forwarder);
 
-    // Convert persisted JSON history to typed ChatMessages for the LLM provider.
-    let chat_history = values_to_chat_messages_with_tool_result_limit(
+    let chat_history = destination_history(
+        provider.as_ref(),
         history_raw,
         persona.config.tools.max_tool_result_bytes,
     );
 
-    let hist = if chat_history.is_empty() {
-        None
-    } else {
-        Some(chat_history)
-    };
+    let hist = (!chat_history.is_empty()).then_some(chat_history);
 
-    // Fold datetime into the user message content so the message array before
-    // it stays positionally stable, preserving KV cache prefix matching for
-    // local LLMs (llama.cpp, Ollama, LM Studio) and prompt-cache hits for
-    // cloud providers.
+    // Put the date on the new message to preserve the cached prompt prefix.
     let effective_user_content = moltis_agents::prompt::prepend_datetime_to_user_content(
         user_content,
         prompt_runtime_context,
@@ -1012,7 +1032,7 @@ pub(crate) async fn run_with_tools(
     let steer_inbox = steer_task.as_ref().map(|(inbox, _)| inbox.clone());
 
     let provider_ref = provider.clone();
-    let first_agent_future = run_agent_loop_streaming_with_limits(
+    let first_agent_future = run_agent_loop_streaming_for_session(
         provider,
         &filtered_registry,
         &system_prompt,
@@ -1026,6 +1046,7 @@ pub(crate) async fn run_with_tools(
         AgentLoopLimits {
             max_iterations: Some(runtime_limits.max_iterations),
         },
+        Some(tool_history.clone()),
     );
     let first_result =
         await_with_agent_timeout(runtime_limits.timeout_secs, run_started, first_agent_future)
@@ -1064,6 +1085,7 @@ pub(crate) async fn run_with_tools(
             match compact_session(
                 store,
                 session_key,
+                run_id,
                 &persona.config.chat.compaction,
                 Some(&*provider_ref),
                 persona.config.tools.max_tool_result_bytes,
@@ -1103,26 +1125,21 @@ pub(crate) async fn run_with_tools(
                     }
                     broadcast(state, "chat", payload, BroadcastOpts::default()).await;
 
-                    // Notify any channel (Telegram, Discord, Matrix,
-                    // WhatsApp, etc.) that has pending reply targets on
-                    // this session so channel users see the same mode +
-                    // token info as the web UI.
+                    // Give pending channel replies the same compaction details as the web UI.
                     notify_channels_of_compaction(state, session_key, &outcome, show_hint).await;
 
-                    // Reload compacted history and retry.
-                    let compacted_history_raw = store.read(session_key).await.unwrap_or_default();
-                    let compacted_chat = values_to_chat_messages_with_tool_result_limit(
-                        &compacted_history_raw,
+                    // The stored tail includes the user input that the loop
+                    // appends below. Only pass the compacted prior turns.
+                    user_message_index = outcome.history.len();
+                    let compacted_chat = destination_history(
+                        provider_ref.as_ref(),
+                        &outcome.history,
                         persona.config.tools.max_tool_result_bytes,
                     );
-                    let retry_hist = if compacted_chat.is_empty() {
-                        None
-                    } else {
-                        Some(compacted_chat)
-                    };
+                    let retry_hist = (!compacted_chat.is_empty()).then_some(compacted_chat);
 
                     // effective_user_content already carries datetime context.
-                    let retry_agent_future = run_agent_loop_streaming_with_limits(
+                    let retry_agent_future = run_agent_loop_streaming_for_session(
                         provider_ref.clone(),
                         &filtered_registry,
                         &system_prompt,
@@ -1136,6 +1153,7 @@ pub(crate) async fn run_with_tools(
                         AgentLoopLimits {
                             max_iterations: Some(runtime_limits.max_iterations),
                         },
+                        Some(tool_history),
                     );
                     await_with_agent_timeout(
                         runtime_limits.timeout_secs,
@@ -1177,6 +1195,7 @@ pub(crate) async fn run_with_tools(
         let trimmed = reasoning_text.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     };
+    let (provider_name, model_id) = provider_ref.active_destination();
     match result {
         Ok(result) => {
             clear_unsupported_model(state, model_store, model_id).await;
@@ -1245,7 +1264,12 @@ pub(crate) async fn run_with_tools(
             )
             .await?;
             let is_silent = display_text.trim().is_empty();
-            let assistant_message_index = user_message_index + 1 + (tool_calls_made * 2);
+            let tool_message_count = if session_store.is_some() {
+                tool_rows.load(Ordering::Relaxed)
+            } else {
+                tool_calls_made * 2
+            };
+            let assistant_message_index = user_message_index + 1 + tool_message_count;
 
             // Generate & persist TTS audio for voice-medium web UI replies.
             let mut audio_warning: Option<String> = None;
@@ -1287,7 +1311,7 @@ pub(crate) async fn run_with_tools(
                 run_id,
                 session_key,
                 display_text.clone(),
-                provider_ref.id().to_string(),
+                model_id.to_string(),
                 provider_name.to_string(),
                 UsageSnapshot::new(usage.clone(), Some(request_usage.clone())),
                 run_started.elapsed().as_millis() as u64,

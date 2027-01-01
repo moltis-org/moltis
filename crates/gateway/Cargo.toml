@@ -215,6 +215,7 @@ metrics = [
   "moltis-observability/metrics",
   "moltis-signal?/metrics",
 ]
+moonkit-runner = ["moltis-agents/moonkit-runner"]
 msteams = ["dep:moltis-msteams"]
 netbird = ["dep:moltis-netbird"]
 nostr = ["dep:moltis-nostr"]
@@ -259,6 +260,7 @@ whatsapp = ["dep:moltis-whatsapp", "moltis-whatsapp/metrics"]
 zvec = ["dep:moltis-memory-zvec"]
 
 [dev-dependencies]
+axum        = { workspace = true }
 serial_test = { workspace = true }
 tokio       = { features = ["test-util"], workspace = true }
 

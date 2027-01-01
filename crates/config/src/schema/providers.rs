@@ -53,36 +53,9 @@ pub const KNOWN_PROVIDER_NAMES: &[&str] = &[
     "opencode-zen",
 ];
 
-/// OAuth provider configuration (e.g. openai-codex).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OAuthProviderConfig {
-    pub client_id: String,
-    pub auth_url: String,
-    pub token_url: String,
-    pub redirect_uri: String,
-    #[serde(default)]
-    pub scopes: Vec<String>,
-    #[serde(default)]
-    pub callback_port: u16,
-}
-
-/// Override configuration for a specific model.
-///
-/// Used in both `[models.<id>]` (global) and `[providers.<name>.model_overrides.<id>]`
-/// (provider-scoped) sections of `moltis.toml`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ModelOverride {
-    /// Override the context window size (in tokens) for this model.
-    ///
-    /// When set, this value takes precedence over the built-in heuristic.
-    /// Must be between 1 and 10,000,000 (inclusive).
-    ///
-    /// Provider-scoped overrides (`[providers.<name>.model_overrides.<id>]`)
-    /// take precedence over global overrides (`[models.<id>]`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_window: Option<u32>,
-}
+pub use moonkit_llm::{
+    CacheRetention, ModelOverride, OAuthProviderConfig, ProviderStreamTransport, ToolMode, WireApi,
+};
 
 /// LLM provider configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -111,71 +84,12 @@ pub struct ProvidersConfig {
     pub local_models: Vec<String>,
 }
 
-/// How tool calling is handled for a provider.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ToolMode {
-    /// Detect automatically: native tool API if supported, else text-based fallback.
-    #[default]
-    Auto,
-    /// Force native tool calling API (provider must support it).
-    Native,
-    /// Force text-based tool calling (prompt injection + parse).
-    Text,
-    /// Disable all tool support for this provider.
-    Off,
-}
-
 const fn is_default_tool_mode(v: &ToolMode) -> bool {
     matches!(v, ToolMode::Auto)
 }
 
 const fn is_default_cache_retention(v: &CacheRetention) -> bool {
     matches!(v, CacheRetention::Short)
-}
-
-/// Wire format for provider HTTP API.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum WireApi {
-    /// Standard OpenAI Chat Completions format (`/chat/completions`).
-    #[default]
-    ChatCompletions,
-    /// OpenAI Responses API format (`/responses`).
-    Responses,
-}
-
-/// Prompt cache retention policy for providers that support client-controlled
-/// caching (Anthropic direct, Anthropic via OpenRouter/Bedrock).
-///
-/// - `none`: disable prompt caching (no `cache_control` breakpoints sent).
-/// - `short` (default for Anthropic): 5-minute ephemeral cache.
-/// - `long`: same as `short` today (Anthropic only supports ephemeral), but
-///   signals intent for longer retention when providers add TTL tiers.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CacheRetention {
-    /// No prompt caching — skip `cache_control` breakpoints entirely.
-    None,
-    /// Short-lived ephemeral cache (5 min TTL on Anthropic). Default for Anthropic.
-    #[default]
-    Short,
-    /// Long-lived cache. Currently equivalent to `short` (ephemeral), but
-    /// reserved for future provider support of extended TTL tiers.
-    Long,
-}
-
-/// Streaming transport for provider response streams.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ProviderStreamTransport {
-    /// Use HTTP + SSE streaming (current default).
-    #[default]
-    Sse,
-    /// Use WebSocket mode when supported by the provider API.
-    Websocket,
-    /// Try WebSocket first, then fall back to SSE on transport/setup failure.
-    Auto,
 }
 
 /// Configuration for a single LLM provider.

@@ -1,7 +1,7 @@
 //! Provider failover chain with per-provider circuit breakers.
 //!
 //! `ProviderChain` wraps a primary `LlmProvider` with a list of fallbacks.
-//! When the primary fails with a retryable error (rate limit, auth, server error),
+//! When the primary fails with a confirmed rejection (rate limit, auth),
 //! it automatically tries the next provider in the chain, skipping any that have
 //! their circuit breaker tripped.
 
@@ -9,7 +9,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -28,6 +28,11 @@ use crate::model::{
     ProviderIdentity, StreamEvent, TrackedStreamEvent,
 };
 
+pub(crate) mod routing;
+pub use routing::ProviderCircuits;
+
+pub use crate::model::destination_history;
+
 /// How a provider error should be handled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderErrorKind {
@@ -35,7 +40,7 @@ pub enum ProviderErrorKind {
     RateLimit,
     /// 401/403 — rotate (bad key or permissions).
     AuthError,
-    /// 5xx — rotate to next provider.
+    /// 5xx — delivery is ambiguous.
     ServerError,
     /// Billing/usage limit exhausted — rotate.
     BillingExhausted,
@@ -43,7 +48,7 @@ pub enum ProviderErrorKind {
     ContextWindow,
     /// 400, bad format — don't rotate, it'll fail everywhere.
     InvalidRequest,
-    /// Unrecognised error — attempt failover.
+    /// Unrecognised error — delivery is ambiguous.
     Unknown,
 }
 
@@ -53,11 +58,7 @@ impl ProviderErrorKind {
     pub fn should_failover(self) -> bool {
         matches!(
             self,
-            Self::RateLimit
-                | Self::AuthError
-                | Self::ServerError
-                | Self::BillingExhausted
-                | Self::Unknown
+            Self::RateLimit | Self::AuthError | Self::BillingExhausted
         )
     }
 }
@@ -82,7 +83,14 @@ const CONTEXT_WINDOW_PATTERNS: &[&str] = &[
 /// Classify an error into a `ProviderErrorKind` based on the error message.
 #[must_use]
 pub fn classify_error(err: &anyhow::Error) -> ProviderErrorKind {
-    let msg = err.to_string().to_lowercase();
+    let raw = err.to_string();
+    let status = routing::rejection(&raw);
+    if status != ProviderErrorKind::Unknown {
+        return status;
+    }
+    // Best-effort diagnostic classification only. The routing path requires
+    // an actual status envelope before contacting another destination.
+    let msg = raw.to_lowercase();
 
     // Context window — must check first since "request too large" overlaps.
     if CONTEXT_WINDOW_PATTERNS.iter().any(|p| msg.contains(p)) {
@@ -147,6 +155,9 @@ pub fn classify_error(err: &anyhow::Error) -> ProviderErrorKind {
 struct ProviderState {
     consecutive_failures: AtomicUsize,
     last_failure: Mutex<Option<Instant>>,
+    retry_at: Mutex<Option<Instant>>,
+    #[cfg(feature = "moonkit-runner")]
+    scope: String,
 }
 
 impl ProviderState {
@@ -154,6 +165,9 @@ impl ProviderState {
         Self {
             consecutive_failures: AtomicUsize::new(0),
             last_failure: Mutex::new(None),
+            retry_at: Mutex::new(None),
+            #[cfg(feature = "moonkit-runner")]
+            scope: uuid::Uuid::new_v4().to_string(),
         }
     }
 
@@ -188,7 +202,7 @@ impl ProviderState {
 /// A provider entry in the failover chain.
 struct ChainEntry {
     provider: Arc<dyn LlmProvider>,
-    state: ProviderState,
+    state: Arc<ProviderState>,
 }
 
 /// Failover chain that tries providers in order, with circuit breakers.
@@ -196,22 +210,72 @@ struct ChainEntry {
 /// Implements `LlmProvider` itself so callers don't need to know about failover.
 pub struct ProviderChain {
     chain: Vec<ChainEntry>,
-    last_succeeded_index: AtomicUsize,
+    selected: Arc<AtomicUsize>,
+    last_succeeded_index: Arc<AtomicUsize>,
+    // The original message list can still contain a fallback's private tool
+    // data several iterations after the primary starts answering again.
+    mixed_history: Arc<AtomicBool>,
+    #[cfg(feature = "moonkit-runner")]
+    pub(crate) shared: moonkit_harness::CircuitBreakers,
+}
+
+/// Per-destination feedback from the shared loop. Legacy, sampled and
+/// stream-only requests must also honor a cooldown started by Moonkit.
+#[cfg(feature = "moonkit-runner")]
+pub(crate) struct Selection {
+    active: Arc<AtomicUsize>,
+    success: Arc<AtomicUsize>,
+    mixed_history: Arc<AtomicBool>,
+    state: Arc<ProviderState>,
+    index: usize,
+}
+
+#[cfg(feature = "moonkit-runner")]
+impl Selection {
+    pub(crate) fn scope(&self) -> String {
+        self.state.scope.clone()
+    }
+
+    pub(crate) fn start(&self) -> Option<Duration> {
+        self.active.store(self.index, Ordering::Relaxed);
+        self.state.remaining()
+    }
+
+    pub(crate) fn done(&self) {
+        if self.index != 0 {
+            self.mixed_history.store(true, Ordering::Relaxed);
+        }
+        self.success.store(self.index, Ordering::Relaxed);
+        self.state.record_success();
+    }
+
+    pub(crate) fn failed(&self, message: &str) {
+        let kind = routing::rejection(message);
+        if kind.should_failover() {
+            self.state.failed_request(kind, message);
+        }
+    }
 }
 
 impl ProviderChain {
     /// Build a chain from a list of providers (primary first, then fallbacks).
     pub fn new(providers: Vec<Arc<dyn LlmProvider>>) -> Self {
-        let chain = providers
-            .into_iter()
-            .map(|provider| ChainEntry {
-                provider,
-                state: ProviderState::new(),
-            })
-            .collect();
-        Self {
-            chain,
-            last_succeeded_index: AtomicUsize::new(0),
+        ProviderCircuits::default().chain(providers)
+    }
+
+    #[cfg(feature = "moonkit-runner")]
+    pub(crate) fn destinations(&self) -> impl Iterator<Item = &Arc<dyn LlmProvider>> {
+        self.chain.iter().map(|entry| &entry.provider)
+    }
+
+    #[cfg(feature = "moonkit-runner")]
+    pub(crate) fn selection(&self, index: usize) -> Selection {
+        Selection {
+            active: self.selected.clone(),
+            success: self.last_succeeded_index.clone(),
+            mixed_history: self.mixed_history.clone(),
+            state: self.chain[index].state.clone(),
+            index,
         }
     }
 
@@ -232,6 +296,13 @@ impl ProviderChain {
             .id()
     }
 
+    fn record_destination(&self, index: usize) {
+        if index != 0 {
+            self.mixed_history.store(true, Ordering::Relaxed);
+        }
+        self.last_succeeded_index.store(index, Ordering::SeqCst);
+    }
+
     fn primary(&self) -> &ChainEntry {
         &self.chain[0]
     }
@@ -247,19 +318,26 @@ impl ProviderChain {
             let force_primary = self.chain.iter().all(|entry| entry.state.is_tripped());
 
             for (index, entry) in self.chain.iter().enumerate() {
-                if entry.state.is_tripped() && !(force_primary && index == 0) {
+                if entry.state.remaining().is_some()
+                || (entry.state.is_tripped() && !(force_primary && index == 0))
+                || (index != 0 && !routing::compatible(entry.provider.as_ref(), &messages, !tools.is_empty())) {
                     continue;
                 }
 
+                self.selected.store(index, Ordering::Relaxed);
                 let identity = ProviderIdentity::new(entry.provider.name(), entry.provider.id());
                 yield TrackedStreamEvent::Attempt(ProviderAttemptEvent::Started(
                     identity.clone(),
                 ));
 
+                let mut request = messages.clone();
+                let mut controls = options.clone();
+                if index != 0 || self.mixed_history.load(Ordering::Relaxed) {
+                    controls.session_key = None;
+                    routing::portable(&mut request);
+                }
                 let mut stream = entry.provider.stream_with_tools_and_options(
-                    messages.clone(),
-                    tools.clone(),
-                    options.clone(),
+                    request, tools.clone(), controls,
                 );
                 let mut emitted_output = false;
                 let mut retry_next = false;
@@ -267,9 +345,8 @@ impl ProviderChain {
                 while let Some(event) = stream.next().await {
                     match event {
                         StreamEvent::Error(error) => {
-                            let anyhow_error = anyhow::anyhow!(error.clone());
-                            let kind = classify_error(&anyhow_error);
-                            entry.state.record_failure();
+                            let kind = routing::rejection(&error);
+                            entry.state.failed_request(kind, &error);
                             yield TrackedStreamEvent::Attempt(ProviderAttemptEvent::Failed {
                                 identity: identity.clone(),
                                 error: error.clone(),
@@ -278,11 +355,10 @@ impl ProviderChain {
                             if kind.should_failover() && !emitted_output {
                                 warn!(
                                     provider = entry.provider.id(),
-                                    error = %error,
                                     kind = ?kind,
                                     "provider stream failed, trying next in chain"
                                 );
-                                errors.push(format!("{}: {error}", entry.provider.id()));
+                                errors.push(format!("{}: {kind:?}", entry.provider.id()));
                                 retry_next = true;
                                 break;
                             }
@@ -292,12 +368,9 @@ impl ProviderChain {
                         },
                         StreamEvent::Done(usage) => {
                             entry.state.record_success();
-                            self.last_succeeded_index.store(index, Ordering::SeqCst);
+                            self.record_destination(index);
                             yield TrackedStreamEvent::Event(StreamEvent::Done(usage));
                             return;
-                        },
-                        StreamEvent::ProviderRaw(raw) => {
-                            yield TrackedStreamEvent::Event(StreamEvent::ProviderRaw(raw));
                         },
                         event => {
                             emitted_output = true;
@@ -316,11 +389,8 @@ impl ProviderChain {
                     identity: identity.clone(),
                     error: error.clone(),
                 });
-                if emitted_output {
-                    yield TrackedStreamEvent::Event(StreamEvent::Error(error));
-                    return;
-                }
-                errors.push(format!("{}: {error}", entry.provider.id()));
+                yield TrackedStreamEvent::Event(StreamEvent::Error(error));
+                return;
             }
 
             yield TrackedStreamEvent::Event(StreamEvent::Error(format!(
@@ -333,6 +403,33 @@ impl ProviderChain {
 
 #[async_trait]
 impl LlmProvider for ProviderChain {
+    fn provider_chain(&self) -> Option<&ProviderChain> {
+        Some(self)
+    }
+
+    fn history_scope(&self) -> Option<crate::model::HistoryScope> {
+        self.primary().provider.history_scope()
+    }
+
+    fn active_history_scope(&self) -> Option<crate::model::HistoryScope> {
+        self.chain[self.selected.load(Ordering::Relaxed)]
+            .provider
+            .history_scope()
+    }
+
+    fn active_destination(&self) -> (&str, &str) {
+        let provider = &self.chain[self.selected.load(Ordering::Relaxed)].provider;
+        (provider.name(), provider.id())
+    }
+
+    fn supports_vision(&self) -> bool {
+        self.primary().provider.supports_vision()
+    }
+
+    fn tool_mode(&self) -> Option<moltis_config::ToolMode> {
+        self.primary().provider.tool_mode()
+    }
+
     fn name(&self) -> &str {
         self.primary().provider.name()
     }
@@ -382,21 +479,34 @@ impl LlmProvider for ProviderChain {
         let start = Instant::now();
 
         for (index, entry) in self.chain.iter().enumerate() {
-            if entry.state.is_tripped() && !(force_primary && index == 0) {
+            if entry.state.remaining().is_some()
+                || (entry.state.is_tripped() && !(force_primary && index == 0))
+                || (index != 0
+                    && !routing::compatible(entry.provider.as_ref(), messages, !tools.is_empty()))
+            {
                 continue;
             }
+            self.selected.store(index, Ordering::Relaxed);
+            let mut request = std::borrow::Cow::Borrowed(messages);
+            let mut controls = options.clone();
+            if index != 0 || self.mixed_history.load(Ordering::Relaxed) {
+                controls.session_key = None;
+                routing::portable(request.to_mut());
+            }
 
+            #[cfg(feature = "metrics")]
             let provider_name = entry.provider.name().to_string();
+            #[cfg(feature = "metrics")]
             let model_id = entry.provider.id().to_string();
 
             match entry
                 .provider
-                .complete_with_options_tracked(messages, tools, options, on_attempt)
+                .complete_with_options_tracked(&request, tools, &controls, on_attempt)
                 .await
             {
                 Ok(resp) => {
                     entry.state.record_success();
-                    self.last_succeeded_index.store(index, Ordering::SeqCst);
+                    self.record_destination(index);
 
                     // Record metrics on successful completion
                     #[cfg(feature = "metrics")]
@@ -449,8 +559,9 @@ impl LlmProvider for ProviderChain {
                     return Ok(resp);
                 },
                 Err(e) => {
-                    let kind = classify_error(&e);
-                    entry.state.record_failure();
+                    let msg = e.to_string();
+                    let kind = routing::rejection(&msg);
+                    entry.state.failed_request(kind, &msg);
 
                     // Record error metrics
                     #[cfg(feature = "metrics")]
@@ -471,11 +582,10 @@ impl LlmProvider for ProviderChain {
 
                     warn!(
                         provider = entry.provider.id(),
-                        error = %e,
                         kind = ?kind,
                         "provider failed, trying next in chain"
                     );
-                    errors.push(format!("{}: {e}", entry.provider.id()));
+                    errors.push(format!("{}: {kind:?}", entry.provider.id()));
                 },
             }
         }
@@ -665,7 +775,7 @@ mod tests {
         let chain = ProviderChain::new(vec![
             Arc::new(FailingProvider {
                 id: "primary",
-                error_msg: "429 rate limit exceeded",
+                error_msg: "HTTP 429: rate limit exceeded",
             }),
             Arc::new(SuccessProvider { id: "fallback" }),
         ]);
@@ -681,7 +791,7 @@ mod tests {
         let chain = ProviderChain::new(vec![
             Arc::new(FailingProvider {
                 id: "primary",
-                error_msg: "429 rate limit exceeded",
+                error_msg: "HTTP 429: rate limit exceeded",
             }),
             Arc::new(SuccessProvider { id: "fallback" }),
         ]);
@@ -702,26 +812,25 @@ mod tests {
             ProviderAttemptEvent::Started(ProviderIdentity::new("failing", "primary")),
             ProviderAttemptEvent::Failed {
                 identity: ProviderIdentity::new("failing", "primary"),
-                error: "429 rate limit exceeded".into(),
+                error: "HTTP 429: rate limit exceeded".into(),
             },
             ProviderAttemptEvent::Started(ProviderIdentity::new("success", "fallback")),
         ]);
     }
 
     #[tokio::test]
-    async fn failover_on_server_error() {
+    async fn no_failover_on_server_error() {
         let chain = ProviderChain::new(vec![
             Arc::new(FailingProvider {
                 id: "primary",
-                error_msg: "500 internal server error",
+                error_msg: "HTTP 500: rate limit",
             }),
             Arc::new(SuccessProvider { id: "fallback" }),
         ]);
 
-        let resp = chain.complete(&[], &[]).await.unwrap();
-        assert_eq!(resp.text.as_deref(), Some("ok"));
-        assert_eq!(chain.id(), "primary");
-        assert_eq!(chain.last_used_model(), "fallback");
+        let error = chain.complete(&[], &[]).await.unwrap_err();
+        assert_eq!(error.to_string(), "HTTP 500: rate limit");
+        assert_eq!(chain.last_used_model(), "primary");
     }
 
     #[tokio::test]
@@ -729,7 +838,7 @@ mod tests {
         let chain = ProviderChain::new(vec![
             Arc::new(FailingProvider {
                 id: "primary",
-                error_msg: "401 unauthorized: invalid api key",
+                error_msg: "HTTP 401: unauthorized: invalid api key",
             }),
             Arc::new(SuccessProvider { id: "fallback" }),
         ]);
@@ -773,11 +882,11 @@ mod tests {
         let chain = ProviderChain::new(vec![
             Arc::new(FailingProvider {
                 id: "a",
-                error_msg: "429 rate limit",
+                error_msg: "HTTP 429: rate limit",
             }),
             Arc::new(FailingProvider {
                 id: "b",
-                error_msg: "503 service unavailable",
+                error_msg: "HTTP 429: rejected",
             }),
         ]);
 
@@ -846,7 +955,7 @@ mod tests {
         let chain = ProviderChain::new(vec![
             Arc::new(FailingProvider {
                 id: "primary",
-                error_msg: "503 service unavailable",
+                error_msg: "HTTP 429: rejected",
             }),
             Arc::new(SuccessProvider { id: "fallback" }),
         ]);
@@ -865,7 +974,7 @@ mod tests {
             &events[1],
             TrackedStreamEvent::Attempt(ProviderAttemptEvent::Failed { identity, error })
                 if identity == &ProviderIdentity::new("failing", "primary")
-                    && error == "503 service unavailable"
+                    && error == "HTTP 429: rejected"
         ));
         assert!(matches!(
             &events[2],
@@ -893,7 +1002,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_stream_fails_over_instead_of_reporting_success() {
+    async fn empty_stream_is_terminal() {
         let chain = ProviderChain::new(vec![
             Arc::new(EmptyStreamProvider),
             Arc::new(SuccessProvider { id: "fallback" }),
@@ -904,6 +1013,7 @@ mod tests {
             .collect::<Vec<_>>()
             .await;
 
+        assert_eq!(events.len(), 3);
         assert!(events.iter().any(|event| matches!(
             event,
             TrackedStreamEvent::Attempt(ProviderAttemptEvent::Failed { identity, error })
@@ -912,7 +1022,7 @@ mod tests {
         )));
         assert!(matches!(
             events.last(),
-            Some(TrackedStreamEvent::Event(StreamEvent::Done(_)))
+            Some(TrackedStreamEvent::Event(StreamEvent::Error(_)))
         ));
     }
 
@@ -1011,9 +1121,9 @@ mod tests {
     fn should_failover_mapping() {
         assert!(ProviderErrorKind::RateLimit.should_failover());
         assert!(ProviderErrorKind::AuthError.should_failover());
-        assert!(ProviderErrorKind::ServerError.should_failover());
+        assert!(!ProviderErrorKind::ServerError.should_failover());
         assert!(ProviderErrorKind::BillingExhausted.should_failover());
-        assert!(ProviderErrorKind::Unknown.should_failover());
+        assert!(!ProviderErrorKind::Unknown.should_failover());
         assert!(!ProviderErrorKind::ContextWindow.should_failover());
         assert!(!ProviderErrorKind::InvalidRequest.should_failover());
     }

@@ -891,6 +891,7 @@ impl AgentTool for ExecTool {
                 let mut sandbox_result = backend.exec(&id, command, &opts).await?;
                 for retry_idx in 1..=MAX_SANDBOX_RECOVERY_RETRIES {
                     if sandbox_result.exit_code == 0
+                        || !supports_container_recovery(backend.backend_name())
                         || !is_container_not_running_exec_error(&sandbox_result.stderr)
                     {
                         break;
@@ -930,6 +931,7 @@ impl AgentTool for ExecTool {
             let mut sandbox_result = self.sandbox.exec(id, command, &opts).await?;
             for retry_idx in 1..=MAX_SANDBOX_RECOVERY_RETRIES {
                 if sandbox_result.exit_code == 0
+                    || !supports_container_recovery(self.sandbox.backend_name())
                     || !is_container_not_running_exec_error(&sandbox_result.stderr)
                 {
                     break;
@@ -1068,6 +1070,12 @@ fn redaction_needles(value: &str) -> Vec<String> {
     }
 
     needles
+}
+
+// For host execution stderr belongs to the command itself. A nonzero
+// exit can follow committed effects and cannot authorize running it again.
+fn supports_container_recovery(backend: &str) -> bool {
+    matches!(backend, "docker" | "podman" | "apple-container")
 }
 
 fn is_container_not_running_exec_error(stderr: &str) -> bool {

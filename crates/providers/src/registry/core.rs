@@ -50,6 +50,10 @@ struct RegistryModelProvider {
 
 #[async_trait::async_trait]
 impl LlmProvider for RegistryModelProvider {
+    fn history_scope(&self) -> Option<moltis_agents::model::HistoryScope> {
+        self.inner.history_scope()
+    }
+
     fn name(&self) -> &str {
         self.inner.name()
     }
@@ -77,12 +81,24 @@ impl LlmProvider for RegistryModelProvider {
             .await
     }
 
+    fn supports_moonkit_streaming(&self) -> bool {
+        self.inner.supports_moonkit_streaming()
+    }
+
+    fn supports_moonkit_completion(&self) -> bool {
+        self.inner.supports_moonkit_completion()
+    }
+
     fn supports_tools(&self) -> bool {
         self.inner.supports_tools()
     }
 
     fn tool_mode(&self) -> Option<moltis_config::ToolMode> {
         self.inner.tool_mode()
+    }
+
+    fn probe_timeout(&self) -> std::time::Duration {
+        self.inner.probe_timeout()
     }
 
     fn context_window(&self) -> u32 {

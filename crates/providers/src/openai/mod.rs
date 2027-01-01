@@ -109,6 +109,7 @@ pub(crate) enum SystemMessageRewriteStrategy {
 }
 
 pub struct OpenAiProvider {
+    history_scope: moltis_agents::model::HistoryScope,
     api_key: secrecy::Secret<String>,
     model: String,
     base_url: String,

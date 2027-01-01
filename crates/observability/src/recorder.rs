@@ -332,6 +332,19 @@ impl StepGuard {
         }
     }
 
+    /// Keep a persisted JSON reply in its wire format, with key redaction
+    /// applied before serialization. A truncated fragment cannot safely be
+    /// inspected for sensitive fields, so omit it entirely.
+    pub fn set_json_output(&mut self, text: &str) {
+        if !self.capture_output_allowed() {
+            return;
+        }
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+            let safe = self.settings.redaction.redact(&value);
+            self.set_output(serde_json::Value::String(safe.to_string()));
+        }
+    }
+
     /// Name the model this step used.
     pub fn set_model(&mut self, model: impl Into<String>) {
         if let Some(record) = self.record.as_mut() {

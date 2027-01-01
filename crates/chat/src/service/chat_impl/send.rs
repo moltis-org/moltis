@@ -531,9 +531,7 @@ impl LiveChatService {
                         } else {
                             let mut chain = vec![primary];
                             chain.extend(fallbacks);
-                            Ok(Arc::new(moltis_agents::provider_chain::ProviderChain::new(
-                                chain,
-                            )))
+                            Ok(Arc::new(self.circuits.chain(chain)))
                         }
                     }
                 },
@@ -1281,6 +1279,7 @@ impl LiveChatService {
                 agent_fut.await
             };
 
+            let (answered_by, answered_model) = provider_for_extraction.active_destination();
             let completion_result = match assistant_text.as_ref() {
                 Some(output) => Ok(turn_result(output)),
                 None => Err(state
@@ -1297,13 +1296,18 @@ impl LiveChatService {
                 let final_payload = assistant_output.final_broadcast.take();
                 let sent_content = assistant_output.text.clone();
                 let assistant_msg = (!ephemeral).then(|| {
-                    build_persisted_assistant_message(
+                    let mut row = build_persisted_assistant_message(
                         assistant_output,
-                        Some(model_id.clone()),
-                        Some(provider_name.clone()),
+                        Some(answered_model.to_owned()),
+                        Some(answered_by.to_owned()),
                         client_seq,
                         Some(run_id_clone.clone()),
                     )
+                    .to_value();
+                    if let Some(scope) = provider_for_extraction.active_history_scope() {
+                        scope.stamp(&mut row);
+                    }
+                    row
                 });
                 commit_successful_turn(
                     &terminal_runs,
@@ -1311,7 +1315,7 @@ impl LiveChatService {
                     async {
                         if let Some(assistant_msg) = assistant_msg
                             && let Err(e) = session_store
-                                .append(&session_key_clone, &assistant_msg.to_value())
+                                .append(&session_key_clone, &assistant_msg)
                                 .await
                         {
                             warn!("failed to persist assistant message: {e}");

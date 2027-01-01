@@ -1,8 +1,5 @@
 //! Model ID manipulation: namespacing, reasoning suffix parsing, raw ID extraction.
 
-/// Separator between provider namespace and model ID.
-pub(crate) const MODEL_ID_NAMESPACE_SEP: &str = "::";
-
 /// Separator between a model ID and its reasoning effort suffix.
 pub(crate) const REASONING_SUFFIX_SEP: char = '@';
 
@@ -30,13 +27,7 @@ pub(crate) const REASONING_SUFFIXES: &[(&str, moltis_agents::model::ReasoningEff
     ("reasoning-max", moltis_agents::model::ReasoningEffort::Max),
 ];
 
-#[must_use]
-pub fn namespaced_model_id(provider: &str, model_id: &str) -> String {
-    if model_id.contains(MODEL_ID_NAMESPACE_SEP) {
-        return model_id.to_string();
-    }
-    format!("{provider}{MODEL_ID_NAMESPACE_SEP}{model_id}")
-}
+pub use moonkit_providers::{namespaced_model_id, raw_model_id};
 
 /// Split a model ID into (base_id, optional reasoning effort).
 ///
@@ -55,19 +46,6 @@ pub fn split_reasoning_suffix(
         }
     }
     (model_id, None)
-}
-
-#[must_use]
-pub fn raw_model_id(model_id: &str) -> &str {
-    // Fast path: skip reasoning suffix parsing when no `@` is present.
-    let base = if model_id.contains(REASONING_SUFFIX_SEP) {
-        split_reasoning_suffix(model_id).0
-    } else {
-        model_id
-    };
-    base.rsplit_once(MODEL_ID_NAMESPACE_SEP)
-        .map(|(_, raw)| raw)
-        .unwrap_or(base)
 }
 
 #[must_use]

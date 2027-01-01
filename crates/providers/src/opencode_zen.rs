@@ -145,6 +145,10 @@ impl ZenProvider {
 
 #[async_trait]
 impl LlmProvider for ZenProvider {
+    fn history_scope(&self) -> Option<moltis_agents::model::HistoryScope> {
+        self.inner.history_scope()
+    }
+
     fn name(&self) -> &str {
         "opencode-zen"
     }

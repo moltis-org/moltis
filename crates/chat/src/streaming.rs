@@ -16,11 +16,9 @@ use {
 use {
     moltis_agents::{
         ChatMessage, UserContent,
-        model::{
-            StreamEvent, push_capped_provider_raw_event,
-            values_to_chat_messages_with_tool_result_limit,
-        },
+        model::{StreamEvent, push_capped_provider_raw_event},
         prompt::{PromptRuntimeContext, build_system_prompt_minimal_runtime_details},
+        provider_chain::destination_history,
     },
     moltis_sessions::store::SessionStore,
 };
@@ -122,9 +120,9 @@ pub(crate) async fn run_streaming(
     model_store: &Arc<RwLock<DisabledModelsStore>>,
     run_id: &str,
     provider: Arc<dyn moltis_agents::model::LlmProvider>,
-    model_id: &str,
+    _model_id: &str,
     user_content: &UserContent,
-    provider_name: &str,
+    _provider_name: &str,
     history_raw: &[Value],
     session_key: &str,
     _agent_id: &str,
@@ -235,7 +233,8 @@ pub(crate) async fn run_streaming(
     let mut messages: Vec<ChatMessage> = Vec::new();
     messages.push(ChatMessage::system(system_prompt));
     // Convert persisted JSON history to typed ChatMessages for the LLM provider.
-    messages.extend(values_to_chat_messages_with_tool_result_limit(
+    messages.extend(destination_history(
+        provider.as_ref(),
         history_raw,
         persona.config.tools.max_tool_result_bytes,
     ));
@@ -268,7 +267,10 @@ pub(crate) async fn run_streaming(
         let mut accumulated_reasoning = String::new();
         let mut raw_llm_responses: Vec<Value> = Vec::new();
 
+        let mut started = false;
         while let Some(event) = stream.next().await {
+            let (provider_name, model_id) = provider.active_destination();
+            started |= !matches!(event, StreamEvent::Error(_));
             match event {
                 StreamEvent::Delta(delta) => {
                     accumulated.push_str(&delta);
@@ -278,6 +280,7 @@ pub(crate) async fn run_streaming(
                     if let Some(ref map) = active_partial_assistant
                         && let Some(draft) = map.write().await.get_mut(session_key)
                     {
+                        draft.set_destination(provider_name, model_id);
                         draft.append_text(&delta);
                     }
                     if let Some(dispatcher) = channel_stream_dispatcher.as_mut() {
@@ -304,6 +307,7 @@ pub(crate) async fn run_streaming(
                     if let Some(ref map) = active_partial_assistant
                         && let Some(draft) = map.write().await.get_mut(session_key)
                     {
+                        draft.set_destination(provider_name, model_id);
                         draft.set_reasoning(&accumulated_reasoning);
                     }
                     broadcast(
@@ -478,7 +482,7 @@ pub(crate) async fn run_streaming(
                         run_id,
                         session_key,
                         accumulated.clone(),
-                        provider.id().to_string(),
+                        model_id.to_string(),
                         provider_name.to_string(),
                         UsageSnapshot::new(usage.clone(), Some(usage.clone())),
                         run_started.elapsed().as_millis() as u64,
@@ -546,10 +550,10 @@ pub(crate) async fn run_streaming(
                 },
                 StreamEvent::Error(msg) => {
                     let error_obj = parse_chat_error(&msg, Some(provider_name));
-                    let has_no_streamed_content = accumulated.trim().is_empty()
-                        && accumulated_reasoning.trim().is_empty()
-                        && raw_llm_responses.is_empty();
-                    if has_no_streamed_content
+                    // A proxy failure or a lost response is not a rejection.
+                    // Never replay a chain after it exhausts its destinations.
+                    if !started
+                        && msg.starts_with("HTTP 429:")
                         && let Some(delay_ms) = next_stream_retry_delay_ms(
                             &msg,
                             &error_obj,
