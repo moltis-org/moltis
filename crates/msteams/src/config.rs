@@ -9,16 +9,7 @@ use {
     std::collections::HashMap,
 };
 
-/// Streaming mode for outbound messages.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StreamMode {
-    /// Edit a posted message in-place as tokens arrive.
-    #[default]
-    EditInPlace,
-    /// Accumulate all tokens and send once complete.
-    Off,
-}
+pub use moltis_channels::config_view::StreamMode;
 
 /// Reply threading style for group conversations.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

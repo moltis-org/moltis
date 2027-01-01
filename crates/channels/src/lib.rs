@@ -33,7 +33,7 @@ pub use {
         ChannelWebhookVerifier, TimestampGuard, VerifiedChannelWebhook,
     },
     chat_access::{ChannelChatAccessDenial, check_channel_chat_access},
-    config_view::ChannelConfigView,
+    config_view::{ChannelConfigView, StreamMode},
     error::{Error, Result},
     feedback::{FeedbackOutcome, FeedbackService},
     media_download::{InboundMediaDownloader, InboundMediaSource},

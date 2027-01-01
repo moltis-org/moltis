@@ -87,6 +87,7 @@ offered = ["telegram", "discord"]
 | `model_provider` | no | — | Provider for the overridden model |
 | `agent_id` | no | — | Default agent ID for this Discord bot |
 | `reply_to_message` | no | `false` | Send bot responses as Discord replies to the user's message |
+| `stream_mode` | no | `"edit_in_place"` | How replies are delivered: `"edit_in_place"` (live updates) or `"off"` (send once complete) |
 | `ack_reaction` | no | — | Emoji reaction added while processing (e.g. `"👀"`); omit to disable |
 | `activity` | no | — | Bot activity status text (e.g. `"with AI"`) |
 | `activity_type` | no | `"custom"` | Activity type: `"playing"`, `"listening"`, `"watching"`, `"competing"`, or `"custom"` |
@@ -320,6 +321,12 @@ Streaming uses **edit-in-place** — an initial message is sent after 30 charact
 and then updated every 500ms as tokens arrive. If the final text exceeds 2,000
 characters, the first message is edited to the limit and overflow is sent as
 follow-up messages.
+
+In edit-in-place mode, text the model writes alongside tool calls is streamed
+into the same message as the final answer. Set `stream_mode = "off"` to send
+only the final response once the turn completes; the typing indicator stays
+visible while the agent works. In the web UI, set it through the channel's
+**Advanced Config JSON**: `{"stream_mode": "off"}`.
 
 ### Reply-to-Message
 

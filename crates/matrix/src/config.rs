@@ -10,6 +10,8 @@ use {
     serde::{Deserialize, Serialize, ser::SerializeStruct},
 };
 
+pub use moltis_channels::config_view::StreamMode;
+
 /// Per-room model/provider override.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChannelOverride {
@@ -26,17 +28,6 @@ pub struct UserOverride {
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_provider: Option<String>,
-}
-
-/// How streaming responses are delivered.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum StreamMode {
-    /// Edit a placeholder message in place as tokens arrive.
-    #[default]
-    EditInPlace,
-    /// Disable streaming and send only the final response.
-    Off,
 }
 
 /// How Moltis handles room invites.
