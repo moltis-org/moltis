@@ -13,6 +13,20 @@ provider through to the web UI.</p>
 better user experience than waiting for the complete response. Streaming works
 even when tools are enabled, allowing users to see text as it arrives while
 tool calls are accumulated and executed.</p>
+<h2 id="lumen">Lumen</h2>
+<p>Lumen is the shared agent harness implemented in Moonkit’s <code>moonkit-harness</code>
+crate. Moltis uses its own agent loop by default. To opt into Lumen when
+building Moltis from source, run the following command from the repository root.</p>
+<pre class="astro-code astro-code-themes min-light github-dark" style="background-color:#ffffff;--shiki-dark-bg:#24292e;color:#24292eff;--shiki-dark:#e1e4e8; overflow-x: auto;" tabindex="0" data-language="sh" data-code="cargo build --locked -p moltis --features moltis-gateway/moonkit-runner"><code><span class="line"><span style="color:#6F42C1;--shiki-dark:#B392F0">cargo</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> build</span><span style="color:#2B5581;--shiki-dark:#79B8FF"> --locked</span><span style="color:#2B5581;--shiki-dark:#79B8FF"> -p</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> moltis</span><span style="color:#2B5581;--shiki-dark:#79B8FF"> --features</span><span style="color:#2B5581;--shiki-dark:#9ECBFF"> moltis-gateway/moonkit-runner</span></span></code></pre>
+<p>Moltis selects the loop before the first model request. Lumen handles
+eligible OpenAI-compatible streams, including native tool calls. Moltis
+keeps its authenticated provider clients, tool permissions, approval prompts,
+hooks and session recording. Sampled traces identify Lumen with the existing
+<code>runner=moonkit</code> field.</p>
+<p>Lazy tool discovery, text-based tool calls and turns with the Virtual Mac
+tool available stay on the default loop. For nonstreaming requests, Lumen
+supports eligible Chat Completions without an event callback or executable
+tools. A failed turn never switches loops to repeat the request.</p>
 <h2 id="components">Components</h2>
 <h3 id="1-streamevent-enum-cratesagentssrcmodelrs">1. StreamEvent Enum (<code>crates/agents/src/model.rs</code>)</h3>
 <p>The <code>StreamEvent</code> enum defines all events that can occur during a streaming
