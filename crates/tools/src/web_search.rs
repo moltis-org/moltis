@@ -489,13 +489,18 @@ impl WebSearchTool {
             ]
         });
 
-        let resp = client
+        let mut req = client
             .post(format!("{base_url}/chat/completions"))
             .timeout(self.timeout)
-            .header("Authorization", format!("Bearer {api_key}"))
-            .json(&body)
-            .send()
-            .await?;
+            .header("Authorization", format!("Bearer {api_key}"));
+        if reqwest::Url::parse(base_url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("api.perplexity.ai")))
+            .unwrap_or(false)
+        {
+            req = req.header("X-Pplx-Integration", "moltis");
+        }
+        let resp = req.json(&body).send().await?;
 
         if !resp.status().is_success() {
             let status = resp.status();
