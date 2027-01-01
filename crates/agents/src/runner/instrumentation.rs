@@ -13,8 +13,8 @@ use {
 
 use crate::{
     model::{
-        AgentToolControls, ChatMessage, ContentPart, LlmProvider, ProviderIdentity, Usage,
-        UserContent,
+        AgentToolControls, ChatMessage, ContentPart, LlmProvider, ProviderIdentity, ToolCall,
+        Usage, UserContent,
     },
     runner::{AgentRunError, AgentRunResult, tool_result::persisted_tool_result_failure},
 };
@@ -208,8 +208,51 @@ pub fn begin_generation_step(
     })
 }
 
+/// Generation output omits opaque identifiers, raw frames and private
+/// reasoning. Tool arguments/results have their own capture switch.
+pub(super) fn generation_output(
+    step: &mut moltis_observability::StepGuard,
+    text: Option<&str>,
+    calls: &[ToolCall],
+    finish_reason: Option<String>,
+) {
+    step.set_output(serde_json::json!({
+        "text": text,
+        "tool_calls": calls.iter().map(|call| serde_json::json!({"name":call.name})).collect::<Vec<_>>(),
+    }));
+    if !calls.is_empty() {
+        step.set_metadata("tool_calls", serde_json::json!(calls.len()));
+    }
+    if let Some(reason) = finish_reason {
+        step.set_metadata("finish_reason", serde_json::Value::String(reason));
+    }
+}
+
+/// Never include a transport diagnostic or response body in a trace. These
+/// may contain credentials in a URL or a verbatim echo of the request.
+pub(super) fn request_failure(error: &str) -> String {
+    super::retry::http_status(error).map_or_else(
+        || "provider request failed".into(),
+        |status| format!("provider request failed (HTTP {status})"),
+    )
+}
+
 /// Serialize a provider message without copying inline image payloads into telemetry.
 fn message_to_telemetry_value(message: &ChatMessage) -> serde_json::Value {
+    match message {
+        ChatMessage::Assistant {
+            content,
+            tool_calls,
+            ..
+        } => {
+            return serde_json::json!({
+                "role":"assistant", "content":content,
+                "tool_calls":tool_calls.iter().map(|call| serde_json::json!({"name":call.name})).collect::<Vec<_>>(),
+            });
+        },
+        ChatMessage::Tool { .. } => return serde_json::json!({"role":"tool","content":"[omitted]"}),
+        _ => {},
+    }
     let ChatMessage::User {
         content: UserContent::Multimodal(parts),
         name,
@@ -246,6 +289,26 @@ pub fn finish_reason(raw: &serde_json::Value) -> Option<String> {
         .or_else(|| raw.get("stop_reason"))
         .or_else(|| raw.pointer("/response/status"))
         .and_then(serde_json::Value::as_str)
+        .filter(|reason| {
+            matches!(
+                *reason,
+                "stop"
+                    | "length"
+                    | "tool_calls"
+                    | "function_call"
+                    | "content_filter"
+                    | "end_turn"
+                    | "max_tokens"
+                    | "stop_sequence"
+                    | "tool_use"
+                    | "pause_turn"
+                    | "refusal"
+                    | "completed"
+                    | "incomplete"
+                    | "cancelled"
+                    | "failed"
+            )
+        })
         .map(str::to_string)
 }
 
@@ -278,11 +341,30 @@ pub fn finish_turn(
             recorder.set_metadata("tool_calls", serde_json::json!(run.tool_calls_made));
             recorder.finish();
         },
-        Err(error) => recorder.finish_with_error(error.to_string()),
+        Err(AgentRunError::ContextWindowExceeded(_)) => {
+            recorder.finish_with_error("context window exceeded")
+        },
+        Err(AgentRunError::Other(_)) => recorder.finish_with_error("agent run failed"),
     }
 }
 
-/// Close a tool observation with the exact content persisted for the model.
+/// Only capture arguments at dispatch, after edits and validation. Host
+/// routing fields are for the local tool and never belong in telemetry.
+pub(super) fn tool_input(
+    step: &mut moltis_observability::StepGuard,
+    args: &serde_json::Value,
+    context: Option<&serde_json::Value>,
+) {
+    let mut input = args.clone();
+    if let Some(fields) = input.as_object_mut() {
+        fields
+            .retain(|key, _| !key.starts_with('_') && context.is_none_or(|c| c.get(key).is_none()));
+    }
+    step.set_input(input);
+}
+
+/// Close with the sanitized, post-persistence-hook envelope. Status messages
+/// bypass the tool I/O switch, so they must never contain raw errors.
 pub fn finish_tool_step(
     step: Option<moltis_observability::StepGuard>,
     persisted_output: &str,
@@ -293,12 +375,16 @@ pub fn finish_tool_step(
     let Some(mut step) = step else {
         return;
     };
-    step.set_output(serde_json::Value::String(persisted_output.to_string()));
-    let failure = error
-        .map(str::to_string)
-        .or_else(|| persisted_tool_result_failure(persisted_result));
-    if !success || failure.is_some() {
-        step.fail(failure.unwrap_or_else(|| "tool execution failed".to_string()));
+    step.set_json_output(persisted_output);
+    if !success
+        || error.is_some()
+        || persisted_tool_result_failure(persisted_result).is_some()
+        || persisted_result
+            .pointer("/result/exit_code")
+            .and_then(serde_json::Value::as_i64)
+            .is_some_and(|code| code != 0)
+    {
+        step.fail("tool execution failed");
     }
     step.finish();
 }
@@ -510,6 +596,32 @@ mod tests {
     }
 
     #[test]
+    fn generation_payload_excludes_private_history_and_untrusted_status() {
+        let values = [
+            serde_json::json!({"role":"assistant","content":"visible","reasoning":"private-thought",
+            "tool_calls":[{"id":"private-id","thought_signature":"private-signature",
+            "function":{"name":"read","arguments":{"path":"private-argument"}}}]}),
+            serde_json::json!({"role":"tool_result","tool_call_id":"private-id","result":"private-result"}),
+        ];
+        let messages = crate::model::values_to_chat_messages(&values);
+        let rows = messages
+            .iter()
+            .map(message_to_telemetry_value)
+            .collect::<Vec<_>>();
+        assert_eq!(rows[0]["content"], "visible");
+        assert_eq!(rows[0]["tool_calls"][0]["name"], "read");
+        assert!(!serde_json::json!(rows).to_string().contains("private-"));
+        assert_eq!(
+            finish_reason(&serde_json::json!({"stop_reason":"private-response"})),
+            None
+        );
+        assert_eq!(
+            request_failure("HTTP 502: private-body"),
+            "provider request failed (HTTP 502)"
+        );
+    }
+
+    #[test]
     fn text_input_is_carried_verbatim() {
         let json = user_content_to_json(&UserContent::Text("hello".into()));
         assert_eq!(json, serde_json::Value::String("hello".into()));
@@ -588,7 +700,9 @@ mod tests {
         let failed = test_recorder(Arc::clone(&sink));
         finish_turn(
             Some(&failed),
-            &Err(AgentRunError::Other(anyhow::anyhow!("provider failed"))),
+            &Err(AgentRunError::Other(anyhow::anyhow!(
+                "private provider response"
+            ))),
         );
 
         let traces = sink
@@ -606,8 +720,58 @@ mod tests {
                 && trace.metadata.get("iterations") == Some(&serde_json::json!(2))
         }));
         assert!(traces.iter().any(|trace| {
-            trace.metadata.get("error") == Some(&serde_json::json!("provider failed"))
+            trace.metadata.get("error") == Some(&serde_json::json!("agent run failed"))
         }));
+    }
+
+    #[test]
+    fn tool_context_truncation_and_error_status_cannot_bypass_redaction() {
+        for capture_tool_io in [false, true] {
+            let sink = Arc::new(CollectingSink::default());
+            let recorder = TurnRecorder::begin_with_sink(
+                sink.clone(),
+                "agent-run",
+                TraceScope::default(),
+                RecorderSettings {
+                    capture_tool_io,
+                    ..RecorderSettings::default()
+                },
+            )
+            .expect("sampled recorder");
+            let mut step = recorder.step(ObservationKind::Retriever, "search");
+            let context = serde_json::json!({"routing":"private-context"});
+            let args = serde_json::json!({
+                "routing":"private-context", "_local":"private-local",
+                "query":"public", "authorization":"private-credential"
+            });
+            tool_input(&mut step, &args, Some(&context));
+            let persisted = serde_json::json!({"result":{"secret":"private-data"}});
+            finish_tool_step(
+                Some(step),
+                r#"{"result":{"secret":"private"#,
+                false,
+                Some("private-error"),
+                &persisted,
+            );
+            let events = sink
+                .events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(Event::ObservationEnd(tool)) = events.first() else {
+                panic!("missing retriever")
+            };
+            assert_eq!(tool.kind, ObservationKind::Retriever);
+            assert_eq!(
+                tool.input,
+                capture_tool_io
+                    .then(|| serde_json::json!({"query":"public","authorization":"[REDACTED]"}))
+            );
+            assert!(tool.output.is_none());
+            assert_eq!(
+                tool.status_message.as_deref(),
+                Some("tool execution failed")
+            );
+        }
     }
 
     #[test]
@@ -632,11 +796,14 @@ mod tests {
             _ => None,
         });
         let tool = tool.expect("completed tool observation");
-        assert_eq!(tool.output, Some(serde_json::Value::String(output)));
+        assert_eq!(
+            tool.output,
+            Some(serde_json::json!(output.replace("[removed]", "[REDACTED]")))
+        );
         assert_eq!(tool.level, moltis_observability::Level::Error);
         assert_eq!(
             tool.status_message.as_deref(),
-            Some("tool returned success: false")
+            Some("tool execution failed")
         );
     }
 }

@@ -124,6 +124,7 @@ Verify releases with `gh attestation verify <artifact> -R moltis-org/moltis` or 
 
 - **Reasoning Defaults** - Configurable default thinking effort for model-less and new main sessions, with explicit per-session Off or level overrides
 - **AI Gateway** — Multi-provider LLM support (OpenAI Codex, GitHub Copilot, Local), streaming responses, agent loop with sub-agent delegation, session modes, parallel tool execution
+- **[Lumen](docs/src/streaming.md#lumen)** — Build Moltis with `moltis-gateway/moonkit-runner` to use the shared agent harness implemented in Moonkit. Unsupported turns keep the default Moltis agent loop.
 - **Communication** — Web UI with command-palette agent prompts and Markdown copy/export, Telegram, Signal, Microsoft Teams, Discord, Slack with native live tool cards, Nostr DMs + NIP-29 group chat (incl. Block's Buzz channels), API access, voice I/O (8 TTS + 7 STT providers), mobile PWA with push notifications
 - **[Native iOS app](docs/src/mobile-pwa.md#native-ios-app)** - Switch between saved gateways, resume conversations, attach files, approve commands, receive local notifications and preview pairing invitations, sign in with ChatGPT or Copilot memberships, and install and sign in ACP coding agents.
 - **[Beta builds](docs/src/installation.md#beta-builds)** — Signed desktop and CLI downloads from successful main builds, including the notarized universal Moltis DMG for macOS.

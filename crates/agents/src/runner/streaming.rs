@@ -12,13 +12,13 @@ use moltis_metrics::{counter, histogram, labels, llm as llm_metrics};
 
 use futures::StreamExt;
 
-use moltis_common::hooks::{HookAction, HookPayload, HookRegistry};
+use moltis_common::hooks::{HookAction, HookEvent, HookPayload, HookRegistry};
 
 use crate::{
     model::{
-        AgentToolControls, ChatMessage, LlmProvider, ProviderAttemptEvent, ProviderIdentity,
-        StreamEvent, ToolCall, ToolChoice, TrackedStreamEvent, Usage, UserContent,
-        decode_tool_call_arguments_from_str, push_capped_provider_raw_event,
+        AgentToolControls, ChatMessage, LlmProvider, ProviderAttemptEvent, StreamEvent, ToolCall,
+        ToolChoice, TrackedStreamEvent, Usage, UserContent, decode_tool_call_arguments_from_str,
+        push_capped_provider_raw_event,
     },
     response_sanitizer::{clean_response, recover_tool_calls_from_content},
     tool_arg_validator::{coerce_scalar_args, validate_tool_args},
@@ -42,7 +42,7 @@ use super::{
         RATE_LIMIT_MAX_RETRIES, is_context_window_error, next_retry_delay_ms,
         resolve_agent_max_iterations,
     },
-    sanitize_tool_name, streaming_tool_call_message_content,
+    sanitize_tool_name, streaming_tool_call_message,
     tool_messages::ToolMessages,
     tool_result::tool_result_failure,
 };
@@ -97,6 +97,41 @@ pub async fn run_agent_loop_streaming_with_limits(
     steer_inbox: Option<super::SteerInbox>,
     limits: AgentLoopLimits,
 ) -> Result<AgentRunResult, AgentRunError> {
+    run_agent_loop_streaming_for_session(
+        provider,
+        tools,
+        system_prompt,
+        user_content,
+        on_event,
+        history,
+        tool_context,
+        hook_registry,
+        sender_name,
+        steer_inbox,
+        limits,
+        None,
+    )
+    .await
+}
+
+/// As `run_agent_loop_streaming_with_limits`, with a private per-turn
+/// channel for the gateway to persist tool signatures outside public events.
+pub async fn run_agent_loop_streaming_for_session(
+    provider: Arc<dyn LlmProvider>,
+    tools: &ToolRegistry,
+    system_prompt: &str,
+    user_content: &UserContent,
+    on_event: Option<&OnEvent>,
+    history: Option<Vec<ChatMessage>>,
+    tool_context: Option<serde_json::Value>,
+    hook_registry: Option<Arc<HookRegistry>>,
+    sender_name: Option<String>,
+    steer_inbox: Option<super::SteerInbox>,
+    limits: AgentLoopLimits,
+    tool_history: Option<super::ToolHistory>,
+) -> Result<AgentRunResult, AgentRunError> {
+    #[cfg(not(feature = "moonkit-runner"))]
+    let _ = tool_history;
     let native_tools = provider.supports_tools();
     let config = moltis_config::discover_and_load();
     let max_tool_result_bytes = config.tools.max_tool_result_bytes;
@@ -169,6 +204,10 @@ pub async fn run_agent_loop_streaming_with_limits(
         instrumentation::release(&config.instrumentation),
     ));
 
+    // The gateway may compact and replay the entire turn on a clean initial
+    // overflow. Keep the guard outside the loop so it also covers errors from
+    // local budgeting, hook rewrites and tool-result attachment via `?`.
+    let mut completed_request = false;
     let result: std::result::Result<AgentRunResult, AgentRunError> = async {
     dispatch_before_agent_start_hook(
         hook_registry.as_ref(),
@@ -176,6 +215,18 @@ pub async fn run_agent_loop_streaming_with_limits(
         provider.id(),
     )
     .await?;
+
+    // Select once, before opening a stream. A shared-runner failure must
+    // never restart the turn or repeat an already executed tool.
+    #[cfg(feature = "moonkit-runner")]
+    if super::moonkit::eligible(provider.as_ref(), tools, &messages, &config.tools, tool_context.as_ref())
+    {
+        return super::moonkit::run(
+            provider, tools, messages, tool_context.as_ref(), hook_registry.as_ref(),
+            &session_key_for_hooks, channel_for_hooks, on_event, steer_inbox, &config.tools, max_iterations, tool_history,
+            moonkit_harness::Delivery::Stream, turn_recorder.clone(),
+        ).await;
+    }
 
     let mut batch = ToolMessages::new(provider.supports_vision(), max_tool_result_bytes);
     let mut iterations = 0;
@@ -319,7 +370,8 @@ pub async fn run_agent_loop_streaming_with_limits(
         #[cfg(feature = "metrics")]
         let iter_start = std::time::Instant::now();
         let mut generation_step = None;
-        let mut selected_identity: Option<ProviderIdentity> = None;
+        #[cfg(feature = "metrics")]
+        let mut selected_identity = None;
 
         let mut stream = provider.stream_with_tools_and_options_tracked(
             messages.clone(),
@@ -342,12 +394,45 @@ pub async fn run_agent_loop_streaming_with_limits(
             std::collections::HashMap::new();
         let mut request_usage = Usage::default();
         let mut stream_error: Option<String> = None;
+        let mut received_done = false;
+        let mut stream_progress = false;
         let mut finish_reason: Option<String> = None;
         let mut reasoning_tokens: u32 = 0;
 
         while let Some(event) = stream.next().await {
+            if let TrackedStreamEvent::Event(item) = &event
+                && !matches!(item, StreamEvent::Error(_))
+            {
+                // Even a raw frame or an empty delta means the response started.
+                stream_progress = true;
+            }
             match event {
                 TrackedStreamEvent::Attempt(ProviderAttemptEvent::Started(identity)) => {
+                    // ProviderChain yields Started before opening the client.
+                    // Give destination-specific policy a veto at that boundary.
+                    if provider.provider_chain().is_some()
+                        && (identity.provider != provider.name() || identity.model != provider.id())
+                        && let Some(hooks) = hook_registry.as_ref()
+                        && hooks.has_handlers(HookEvent::BeforeLLMCall)
+                    {
+                        let mut portable = messages.clone();
+                        crate::provider_chain::routing::portable(&mut portable);
+                        let action = hooks.dispatch(&HookPayload::BeforeLLMCall {
+                            session_key: session_key_for_hooks.clone(),
+                            provider: identity.provider.clone(),
+                            model: identity.model.clone(),
+                            messages: serde_json::Value::Array(portable.iter().map(ChatMessage::to_openai_value).collect()),
+                            tool_count: schemas_for_api.len(),
+                            iteration: iterations,
+                        }).await.map_err(|error| AgentRunError::Other(error.into()))?;
+                        match action {
+                            HookAction::Continue => {},
+                            HookAction::Block(reason) => return Err(AgentRunError::Other(anyhow::anyhow!("fallback blocked by BeforeLLMCall hook: {reason}"))),
+                            // The stream already owns a request copy. Applying a
+                            // modification only to our local copy would bypass policy.
+                            HookAction::ModifyPayload(_) => return Err(AgentRunError::Other(anyhow::anyhow!("legacy fallback cannot apply a hook replacement"))),
+                        }
+                    }
                     if let Some(recorder) = turn_recorder.as_ref().as_ref() {
                         recorder.set_metadata(
                             "provider",
@@ -367,11 +452,14 @@ pub async fn run_agent_loop_streaming_with_limits(
                         schemas_for_api.len(),
                         &messages,
                     );
-                    selected_identity = Some(identity);
+                    #[cfg(feature = "metrics")]
+                    {
+                        selected_identity = Some(identity);
+                    }
                 },
                 TrackedStreamEvent::Attempt(ProviderAttemptEvent::Failed { error, .. }) => {
                     if let Some(mut step) = generation_step.take() {
-                        step.fail(error);
+                        step.fail(instrumentation::request_failure(&error));
                         let mut usage = instrumentation::to_token_usage(&request_usage);
                         usage.reasoning = reasoning_tokens;
                         step.set_usage(usage);
@@ -447,6 +535,7 @@ pub async fn run_agent_loop_streaming_with_limits(
                     debug!(index, "tool call arguments complete");
                 },
                 TrackedStreamEvent::Event(StreamEvent::Done(usage)) => {
+                    received_done = true;
                     request_usage = usage.clone();
                     debug!(
                         input_tokens = request_usage.input_tokens,
@@ -465,42 +554,7 @@ pub async fn run_agent_loop_streaming_with_limits(
                             .as_ref()
                             .map_or_else(|| provider.id().to_string(), |id| id.model.clone());
                         let duration = iter_start.elapsed().as_secs_f64();
-                        counter!(
-                            llm_metrics::COMPLETIONS_TOTAL,
-                            labels::PROVIDER => provider_name.clone(),
-                            labels::MODEL => model_id.clone()
-                        )
-                        .increment(1);
-                        counter!(
-                            llm_metrics::INPUT_TOKENS_TOTAL,
-                            labels::PROVIDER => provider_name.clone(),
-                            labels::MODEL => model_id.clone()
-                        )
-                        .increment(u64::from(usage.input_tokens));
-                        counter!(
-                            llm_metrics::OUTPUT_TOKENS_TOTAL,
-                            labels::PROVIDER => provider_name.clone(),
-                            labels::MODEL => model_id.clone()
-                        )
-                        .increment(u64::from(usage.output_tokens));
-                        counter!(
-                            llm_metrics::CACHE_READ_TOKENS_TOTAL,
-                            labels::PROVIDER => provider_name.clone(),
-                            labels::MODEL => model_id.clone()
-                        )
-                        .increment(u64::from(usage.cache_read_tokens));
-                        counter!(
-                            llm_metrics::CACHE_WRITE_TOKENS_TOTAL,
-                            labels::PROVIDER => provider_name.clone(),
-                            labels::MODEL => model_id.clone()
-                        )
-                        .increment(u64::from(usage.cache_write_tokens));
-                        histogram!(
-                            llm_metrics::COMPLETION_DURATION_SECONDS,
-                            labels::PROVIDER => provider_name,
-                            labels::MODEL => model_id
-                        )
-                        .record(duration);
+                        record_completion(provider_name, model_id, &usage, duration);
                     }
                 },
                 TrackedStreamEvent::Event(StreamEvent::Error(msg)) => {
@@ -514,20 +568,33 @@ pub async fn run_agent_loop_streaming_with_limits(
             cb(RunnerEvent::ThinkingDone);
         }
 
-        // Handle stream errors — retry on transient failures/rate limits.
+        if !received_done && stream_error.is_none() {
+            stream_error = Some("provider stream ended without a terminal event".into());
+        }
+        // Only retry an individual request while it has produced no output.
         if let Some(err) = stream_error {
             // Close the generation as failed before any early return, so a
             // failed call is visible in the backend rather than silently
             // ending as a span with no error on it.
             if let Some(mut step) = generation_step.take() {
-                step.fail(err.clone());
+                step.fail(instrumentation::request_failure(&err));
                 let mut usage = instrumentation::to_token_usage(&request_usage);
                 usage.reasoning = reasoning_tokens;
                 step.set_usage(usage);
                 step.finish();
             }
-            if is_context_window_error(&err) {
+            let status = super::retry::http_status(&err);
+            let strict = provider.supports_moonkit_streaming() || provider.provider_chain().is_some();
+            if stream_progress || matches!(status, Some(408 | 500..=599))
+                || (strict && status.is_none())
+            {
+                return Err(AgentRunError::Other(anyhow::anyhow!("response interrupted: {err}")));
+            }
+            if (!strict || matches!(status, Some(400 | 413 | 422))) && is_context_window_error(&err) {
                 return Err(AgentRunError::ContextWindowExceeded(err));
+            }
+            if strict && status != Some(429) {
+                return Err(AgentRunError::Other(anyhow::anyhow!(err)));
             }
             if let Some(delay_ms) = next_retry_delay_ms(
                 &err,
@@ -556,24 +623,12 @@ pub async fn run_agent_loop_streaming_with_limits(
             return Err(AgentRunError::Other(anyhow::anyhow!(err)));
         }
 
+        completed_request = true;
         if let Some(mut step) = generation_step.take() {
             let mut usage = instrumentation::to_token_usage(&request_usage);
             usage.reasoning = reasoning_tokens;
             step.set_usage(usage);
-            step.set_output(serde_json::json!({
-                "text": accumulated_text,
-                "reasoning": accumulated_reasoning,
-                "tool_calls": tool_calls.iter().map(|call| serde_json::json!({
-                    "id": call.id,
-                    "name": call.name,
-                })).collect::<Vec<_>>(),
-            }));
-            if !tool_calls.is_empty() {
-                step.set_metadata("tool_calls", serde_json::json!(tool_calls.len()));
-            }
-            if let Some(reason) = finish_reason {
-                step.set_metadata("finish_reason", serde_json::Value::String(reason));
-            }
+            instrumentation::generation_output(&mut step, Some(&accumulated_text), &tool_calls, finish_reason);
             step.finish();
         }
 
@@ -683,12 +738,12 @@ pub async fn run_agent_loop_streaming_with_limits(
             } else if empty_tool_name_retry_count == 0 {
                 empty_tool_name_retry_count += 1;
                 info!(tool_call_id = %tc.id, "detected structured tool call with empty name in stream, requesting retry");
-                let retry_text = streaming_tool_call_message_content(
+                messages.push(streaming_tool_call_message(
                     &mut last_answer_text,
-                    &accumulated_text,
-                    &accumulated_reasoning,
-                );
-                messages.push(ChatMessage::assistant(retry_text.unwrap_or_default()));
+                    accumulated_text,
+                    accumulated_reasoning,
+                    Vec::new(),
+                ));
                 messages.push(ChatMessage::user(empty_tool_name_retry_prompt(tc)));
                 continue;
             }
@@ -698,11 +753,12 @@ pub async fn run_agent_loop_streaming_with_limits(
             );
         }
 
+        let (destination, model) = provider.active_destination();
         dispatch_after_llm_call_hook(
             hook_registry.as_ref(),
             &session_key_for_hooks,
-            provider.name(),
-            provider.id(),
+            destination,
+            model,
             (!accumulated_text.is_empty()).then(|| accumulated_text.clone()),
             &tool_calls,
             &request_usage,
@@ -772,34 +828,16 @@ pub async fn run_agent_loop_streaming_with_limits(
             .await);
         }
 
-        // Append assistant message with tool calls.
-        //
-        // When the model emits explicit reasoning (extended thinking), use
-        // that as the planning text and emit it as ThinkingText for the UI.
-        // When there is only regular text alongside tool calls (no separate
-        // reasoning), preserve it on the message for history but do NOT emit
-        // it as ThinkingText — it was already streamed as TextDelta and is
-        // likely the actual answer (e.g. a search result table produced
-        // before a `browser close` cleanup call).
-        let (text_for_msg, is_actual_reasoning) = if !accumulated_reasoning.is_empty() {
-            (Some(accumulated_reasoning), true)
-        } else if !accumulated_text.is_empty() {
-            last_answer_text.clone_from(&accumulated_text);
-            (Some(accumulated_text), false)
-        } else {
-            (None, false)
-        };
-        if let Some(ref text) = text_for_msg
+        // ThinkingText snapshots were already sent for each reasoning delta.
+        if !accumulated_text.is_empty()
             && let Some(cb) = on_event
         {
-            if is_actual_reasoning {
-                cb(RunnerEvent::ThinkingText(text.clone()));
-            } else {
-                cb(RunnerEvent::ProgressText(text.clone()));
-            }
+            cb(RunnerEvent::ProgressText(accumulated_text.clone()));
         }
-        messages.push(ChatMessage::assistant_with_tools(
-            text_for_msg,
+        messages.push(streaming_tool_call_message(
+            &mut last_answer_text,
+            accumulated_text,
+            accumulated_reasoning,
             tool_calls.clone(),
         ));
 
@@ -817,6 +855,7 @@ pub async fn run_agent_loop_streaming_with_limits(
             .iter()
             .map(|tc| {
                 let tool_turn_recorder = Arc::clone(&turn_recorder);
+                let context = tool_context.as_ref();
                 let sanitized = sanitize_tool_name(&tc.name);
                 if *sanitized != tc.name {
                     debug!(original = %tc.name, sanitized = %sanitized, "sanitized mangled tool name");
@@ -900,9 +939,6 @@ pub async fn run_agent_loop_streaming_with_limits(
                         )
                     });
                     if let Some(err_msg) = validation_error {
-                        if let Some(step) = tool_step.as_mut() {
-                            step.set_input(args);
-                        }
                         return (
                             false,
                             serde_json::json!({ "error": err_msg.clone() }),
@@ -910,9 +946,6 @@ pub async fn run_agent_loop_streaming_with_limits(
                             true,
                             tool_step,
                         );
-                    }
-                    if let Some(step) = tool_step.as_mut() {
-                        step.set_input(args.clone());
                     }
                     // Run BeforeToolCall hook.
                     if let Some(ref hooks) = hook_registry {
@@ -964,7 +997,7 @@ pub async fn run_agent_loop_streaming_with_limits(
                     }
 
                     if let Some(step) = tool_step.as_mut() {
-                        step.set_input(args.clone());
+                        instrumentation::tool_input(step, &args, context);
                     }
 
                     if let Some(tool) = tool {
@@ -1121,7 +1154,7 @@ pub async fn run_agent_loop_streaming_with_limits(
             let tool_result_str = batch.push(tc, tools.get_source(&tc.name), success, &mut result);
             instrumentation::finish_tool_step(
                 tool_step.take(),
-                &tool_result_str,
+                if rejected { "" } else { &tool_result_str },
                 success,
                 error.as_deref(),
                 &result,
@@ -1161,6 +1194,59 @@ pub async fn run_agent_loop_streaming_with_limits(
     }
     .await;
 
+    let result = match result {
+        Err(AgentRunError::ContextWindowExceeded(reason)) if completed_request => {
+            Err(AgentRunError::Other(anyhow::anyhow!(
+                "context window exceeded after a completed request: {reason}"
+            )))
+        },
+        other => other,
+    };
     instrumentation::finish_turn(turn_recorder.as_ref().as_ref(), &result);
     result
+}
+
+#[cfg(feature = "metrics")]
+pub(super) fn record_completion(
+    provider_name: String,
+    model_id: String,
+    usage: &Usage,
+    duration: f64,
+) {
+    counter!(
+        llm_metrics::COMPLETIONS_TOTAL,
+        labels::PROVIDER => provider_name.clone(),
+        labels::MODEL => model_id.clone()
+    )
+    .increment(1);
+    counter!(
+        llm_metrics::INPUT_TOKENS_TOTAL,
+        labels::PROVIDER => provider_name.clone(),
+        labels::MODEL => model_id.clone()
+    )
+    .increment(u64::from(usage.input_tokens));
+    counter!(
+        llm_metrics::OUTPUT_TOKENS_TOTAL,
+        labels::PROVIDER => provider_name.clone(),
+        labels::MODEL => model_id.clone()
+    )
+    .increment(u64::from(usage.output_tokens));
+    counter!(
+        llm_metrics::CACHE_READ_TOKENS_TOTAL,
+        labels::PROVIDER => provider_name.clone(),
+        labels::MODEL => model_id.clone()
+    )
+    .increment(u64::from(usage.cache_read_tokens));
+    counter!(
+        llm_metrics::CACHE_WRITE_TOKENS_TOTAL,
+        labels::PROVIDER => provider_name.clone(),
+        labels::MODEL => model_id.clone()
+    )
+    .increment(u64::from(usage.cache_write_tokens));
+    histogram!(
+        llm_metrics::COMPLETION_DURATION_SECONDS,
+        labels::PROVIDER => provider_name,
+        labels::MODEL => model_id
+    )
+    .record(duration);
 }

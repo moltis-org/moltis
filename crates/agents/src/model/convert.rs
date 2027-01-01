@@ -1,40 +1,10 @@
 use crate::{multimodal::parse_data_uri, runner::sanitize_tool_result};
 
 use super::{
-    chat::{ChatMessage, ContentPart, UserContent},
-    decode_tool_call_arguments_with_diagnostic,
-    types::{TOOL_CALL_METADATA_KEYS, ToolCall},
+    ChatMessage, ContentPart, ToolCall, UserContent, decode_tool_call_arguments_with_diagnostic,
+    extract_tool_call_metadata,
+    history::{Replay, portable_ids},
 };
-
-/// Extract allowlisted metadata keys from a tool-call JSON object.
-///
-/// Returns `None` when no metadata keys are present, keeping the common path
-/// allocation-free.
-#[must_use]
-pub fn extract_tool_call_metadata(
-    tc: &serde_json::Value,
-) -> Option<serde_json::Map<String, serde_json::Value>> {
-    let obj = tc.as_object()?;
-    let nested = obj.get("metadata").and_then(serde_json::Value::as_object);
-    let gemini = obj
-        .get("extra_content")
-        .and_then(|extra| extra.get("google"))
-        .and_then(serde_json::Value::as_object);
-    let meta: serde_json::Map<_, _> = TOOL_CALL_METADATA_KEYS
-        .iter()
-        .filter_map(|&k| {
-            obj.get(k)
-                .or_else(|| nested.and_then(|metadata| metadata.get(k)))
-                .or_else(|| gemini.and_then(|metadata| metadata.get(k)))
-                .map(|v| (k.to_string(), v.clone()))
-        })
-        .collect();
-    if meta.is_empty() {
-        None
-    } else {
-        Some(meta)
-    }
-}
 
 fn document_absolute_path_from_media_ref(media_ref: &str) -> String {
     use std::path::Path;
@@ -49,23 +19,37 @@ fn document_absolute_path_from_media_ref(media_ref: &str) -> String {
         .to_string()
 }
 
-/// Convert persisted JSON messages (from session store) to typed `ChatMessage`s.
+/// Lossless local session conversion. Use `destination_history` for model requests.
 ///
 /// Skips messages that don't have a valid `role` field, logging a warning.
 /// Metadata fields (`created_at`, `model`, `provider`, `inputTokens`,
 /// `outputTokens`, `channel`) are silently dropped — they only exist in
 /// the persisted JSON, not in `ChatMessage`.
 pub fn values_to_chat_messages(values: &[serde_json::Value]) -> Vec<ChatMessage> {
-    values_to_chat_messages_inner(values, true, None)
+    values_to_chat_messages_inner(values, true, None, Replay::Local)
 }
 
 /// Convert persisted JSON messages (from session store) to typed `ChatMessage`s,
-/// sanitizing tool results before they are sent back to an LLM provider.
+/// bounding tool results and omitting private data for an unknown destination.
 pub fn values_to_chat_messages_with_tool_result_limit(
     values: &[serde_json::Value],
     max_tool_result_bytes: usize,
 ) -> Vec<ChatMessage> {
-    values_to_chat_messages_inner(values, true, Some(max_tool_result_bytes))
+    values_to_chat_messages_inner(values, true, Some(max_tool_result_bytes), Replay::Portable)
+}
+
+/// Replay private fields only for rows originating on the selected client.
+pub fn destination_history(
+    provider: &dyn super::LlmProvider,
+    values: &[serde_json::Value],
+    max_tool_result_bytes: usize,
+) -> Vec<ChatMessage> {
+    values_to_chat_messages_inner(
+        values,
+        true,
+        Some(max_tool_result_bytes),
+        Replay::Destination(provider),
+    )
 }
 
 /// Convert provider-format JSON messages to typed `ChatMessage`s without
@@ -74,7 +58,7 @@ pub fn values_to_chat_messages_with_tool_result_limit(
 /// Hook-modified LLM payloads are already provider-bound, so preserve their
 /// tool messages exactly instead of applying session-store orphan filtering.
 pub fn provider_values_to_chat_messages(values: &[serde_json::Value]) -> Vec<ChatMessage> {
-    values_to_chat_messages_inner(values, false, None)
+    values_to_chat_messages_inner(values, false, None, Replay::Local)
 }
 
 fn maybe_limit_tool_result_content(
@@ -90,14 +74,15 @@ fn values_to_chat_messages_inner(
     values: &[serde_json::Value],
     filter_orphan_tool_results: bool,
     max_tool_result_bytes: Option<usize>,
+    replay: Replay<'_>,
 ) -> Vec<ChatMessage> {
     let mut messages = Vec::with_capacity(values.len());
     // Track tool_call IDs emitted by assistant messages so we only include
     // tool/tool_result messages that have a matching assistant tool_call.
     // Orphan tool results (e.g. from explicit /sh commands) would cause
     // provider API errors.
-    let mut pending_tool_call_ids: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
+    let mut pending = std::collections::HashMap::new();
+    let mut portable_id = portable_ids(values);
     for (i, val) in values.iter().enumerate() {
         let Some(role) = val["role"].as_str() else {
             tracing::warn!(index = i, "skipping message with missing/invalid role");
@@ -208,8 +193,9 @@ fn values_to_chat_messages_inner(
                 }
             },
             "assistant" => {
+                let private = replay.allows_private(val);
                 let content = val["content"].as_str().map(|s| s.to_string());
-                let reasoning = val["reasoning"].as_str().and_then(|s| {
+                let reasoning = val["reasoning"].as_str().filter(|_| private).and_then(|s| {
                     let trimmed = s.trim();
                     (!trimmed.is_empty()).then(|| trimmed.to_string())
                 });
@@ -218,26 +204,30 @@ fn values_to_chat_messages_inner(
                     .map(|tcs| {
                         tcs.iter()
                             .filter_map(|tc| {
-                                let id = tc["id"].as_str()?.to_string();
+                                let original = tc["id"].as_str()?;
                                 let name = tc["function"]["name"].as_str()?.to_string();
                                 let decoded = decode_tool_call_arguments_with_diagnostic(
                                     tc["function"].get("arguments"),
                                 );
-                                let metadata = extract_tool_call_metadata(tc);
+                                let id = if private {
+                                    original.to_owned()
+                                } else {
+                                    portable_id()
+                                };
+                                pending.insert(original, (id.clone(), private));
+                                let metadata =
+                                    private.then(|| extract_tool_call_metadata(tc)).flatten();
                                 Some(ToolCall {
                                     id,
                                     name,
                                     arguments: decoded.arguments,
-                                    argument_diagnostic: decoded.diagnostic,
+                                    argument_diagnostic: decoded.diagnostic.filter(|_| private),
                                     metadata,
                                 })
                             })
                             .collect()
                     })
                     .unwrap_or_default();
-                for tc in &tool_calls {
-                    pending_tool_call_ids.insert(tc.id.clone());
-                }
                 messages.push(ChatMessage::Assistant {
                     content,
                     tool_calls,
@@ -245,12 +235,13 @@ fn values_to_chat_messages_inner(
                 });
             },
             "tool" => {
-                let tool_call_id = val["tool_call_id"].as_str().unwrap_or("").to_string();
-                let has_matching_assistant = pending_tool_call_ids.remove(&tool_call_id);
-                if filter_orphan_tool_results && !has_matching_assistant {
+                let tool_call_id = val["tool_call_id"].as_str().unwrap_or("");
+                let call = pending.remove(tool_call_id);
+                if filter_orphan_tool_results && call.is_none() {
                     tracing::debug!(tool_call_id, "skipping orphan tool message");
                     continue;
                 }
+                let tool_call_id = call.map_or_else(|| tool_call_id.to_owned(), |(id, _)| id);
                 let content = if let Some(s) = val["content"].as_str() {
                     s.to_string()
                 } else {
@@ -262,16 +253,21 @@ fn values_to_chat_messages_inner(
             // tool_result entries are persisted tool execution output; convert
             // them to standard tool messages so the LLM sees its own results.
             "tool_result" => {
-                let tool_call_id = val["tool_call_id"].as_str().unwrap_or("").to_string();
-                let has_matching_assistant = pending_tool_call_ids.remove(&tool_call_id);
-                if filter_orphan_tool_results && !has_matching_assistant {
+                let tool_call_id = val["tool_call_id"].as_str().unwrap_or("");
+                let call = pending.remove(tool_call_id);
+                if filter_orphan_tool_results && call.is_none() {
                     tracing::debug!(tool_call_id, "skipping orphan tool_result message");
                     continue;
                 }
-                if let Some(reasoning) = val["reasoning"].as_str().and_then(|s| {
-                    let trimmed = s.trim();
-                    (!trimmed.is_empty()).then(|| trimmed.to_string())
-                }) {
+                let (tool_call_id, private) =
+                    call.unwrap_or_else(|| (tool_call_id.to_owned(), true));
+                if private
+                    && replay.allows_private(val)
+                    && let Some(reasoning) = val["reasoning"].as_str().and_then(|s| {
+                        let trimmed = s.trim();
+                        (!trimmed.is_empty()).then(|| trimmed.to_string())
+                    })
+                {
                     attach_reasoning_to_assistant_tool_call(
                         &mut messages,
                         &tool_call_id,

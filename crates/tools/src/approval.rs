@@ -504,6 +504,16 @@ impl ApprovalManager {
         }
     }
 
+    // Aborting the agent or timing out drops the receiver. Retire those
+    // entries on the next access, including before broadcasting a new request.
+    async fn live_pending(
+        &self,
+    ) -> tokio::sync::RwLockWriteGuard<'_, std::collections::HashMap<String, PendingApproval>> {
+        let mut pending = self.pending.write().await;
+        pending.retain(|_, request| !request.tx.is_closed());
+        pending
+    }
+
     /// Register a pending approval request. Returns an ID and a receiver for the decision.
     pub async fn create_request(
         &self,
@@ -512,8 +522,7 @@ impl ApprovalManager {
     ) -> (String, oneshot::Receiver<ApprovalDecision>) {
         let id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
-        self.pending
-            .write()
+        self.live_pending()
             .await
             .insert(id.clone(), PendingApproval {
                 command: command.to_string(),
@@ -526,14 +535,18 @@ impl ApprovalManager {
 
     /// Resolve a pending approval request.
     pub async fn resolve(&self, id: &str, decision: ApprovalDecision, command: Option<&str>) {
-        if let Some(pending) = self.pending.write().await.remove(id) {
+        let request = self.pending.write().await.remove(id);
+        if let Some(pending) = request {
             if decision == ApprovalDecision::Approved && command.is_some() {
-                self.approved_commands
-                    .write()
-                    .await
-                    .insert(pending.command.clone());
+                // Acquire before sending so the next command cannot race the
+                // remembered decision. A cancelled waiter grants nothing.
+                let mut remembered = self.approved_commands.write().await;
+                if pending.tx.send(decision).is_ok() {
+                    remembered.insert(pending.command);
+                }
+            } else {
+                let _ = pending.tx.send(decision);
             }
-            let _ = pending.tx.send(decision);
             debug!(id, "approval resolved");
         } else {
             warn!(id, "approval resolve: no pending request");
@@ -542,7 +555,7 @@ impl ApprovalManager {
 
     /// Return the IDs of all pending approval requests.
     pub async fn pending_ids(&self) -> Vec<String> {
-        let mut ids: Vec<_> = self.pending.read().await.keys().cloned().collect();
+        let mut ids: Vec<_> = self.live_pending().await.keys().cloned().collect();
         ids.sort();
         ids
     }
@@ -550,8 +563,7 @@ impl ApprovalManager {
     /// Return summaries of all pending approval requests.
     pub async fn pending_requests(&self) -> Vec<PendingApprovalView> {
         let mut requests: Vec<_> = self
-            .pending
-            .read()
+            .live_pending()
             .await
             .iter()
             .map(|(id, pending)| PendingApprovalView {
@@ -1023,9 +1035,9 @@ EOF\n";
     #[tokio::test]
     async fn test_pending_requests_for_session_filters_other_sessions() {
         let mgr = ApprovalManager::default();
-        let _ = mgr.create_request("echo one", Some("session:a")).await;
-        let _ = mgr.create_request("echo two", Some("session:b")).await;
-        let _ = mgr.create_request("echo three", Some("session:a")).await;
+        let _one = mgr.create_request("echo one", Some("session:a")).await;
+        let _two = mgr.create_request("echo two", Some("session:b")).await;
+        let _three = mgr.create_request("echo three", Some("session:a")).await;
 
         let pending = mgr.pending_requests_for_session("session:a").await;
         assert_eq!(pending.len(), 2);
@@ -1034,6 +1046,25 @@ EOF\n";
                 .iter()
                 .all(|request| request.session_key.as_deref() == Some("session:a"))
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_approval_cannot_authorize_another_execution() {
+        let manager = ApprovalManager::default();
+        let command = "original-command --flag";
+        let (id, rx) = manager.create_request(command, None).await;
+        drop(rx);
+        manager
+            .resolve(&id, ApprovalDecision::Approved, Some(command))
+            .await;
+        assert_eq!(
+            manager.check_command(command).await.unwrap(),
+            ApprovalAction::NeedsApproval
+        );
+        let (_, rx) = manager.create_request(command, None).await;
+        drop(rx);
+        assert!(manager.pending_requests().await.is_empty());
+        assert!(manager.pending_ids().await.is_empty());
     }
 
     #[tokio::test]

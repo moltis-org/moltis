@@ -190,6 +190,21 @@ pub async fn run_agent_loop_with_context_and_limits(
     )
     .await?;
 
+    // Completion callbacks, unlike streaming callbacks, intentionally emit
+    // no FinalText. Keep their legacy contract and all executable tool turns.
+    #[cfg(feature = "moonkit-runner")]
+    if on_event.is_none()
+        && super::moonkit::plain(tools, tool_context.as_ref())
+        && super::moonkit::completion_supported(provider.as_ref())
+        && super::moonkit::eligible(provider.as_ref(), tools, &messages, &config.tools, tool_context.as_ref())
+    {
+        return super::moonkit::run(
+            provider, tools, messages, tool_context.as_ref(), hook_registry.as_ref(),
+            &session_key_for_hooks, channel_for_hooks, None, None, &config.tools, max_iterations,
+            None, moonkit_harness::Delivery::Complete, turn_recorder.clone(),
+        ).await;
+    }
+
     let mut batch = ToolMessages::new(provider.supports_vision(), max_tool_result_bytes);
     let mut iterations = 0;
     let mut total_tool_calls = 0;
@@ -346,7 +361,7 @@ pub async fn run_agent_loop_with_context_and_limits(
                 },
                 ProviderAttemptEvent::Failed { error, .. } => {
                     if let Some(mut step) = generation_step.take() {
-                        step.fail(error);
+                        step.fail(instrumentation::request_failure(&error));
                         step.finish();
                     }
                 },
@@ -368,11 +383,16 @@ pub async fn run_agent_loop_with_context_and_limits(
                 // Close as failed before any early return, so a failed call is
                 // not rendered as a successful span by the drop guard.
                 if let Some(mut step) = generation_step.take() {
-                    step.fail(msg.clone());
+                    step.fail(instrumentation::request_failure(&msg));
                     step.finish();
                 }
-                if is_context_window_error(&msg) {
+                let strict = provider.supports_moonkit_streaming() || provider.provider_chain().is_some();
+                let status = super::retry::http_status(&msg);
+                if iterations == 1 && (!strict || matches!(status, Some(400 | 413 | 422))) && is_context_window_error(&msg) {
                     return Err(AgentRunError::ContextWindowExceeded(msg));
+                }
+                if (strict && status != Some(429)) || matches!(status, Some(408 | 500..=599)) {
+                    return Err(AgentRunError::Other(e));
                 }
                 if let Some(delay_ms) = next_retry_delay_ms(
                     &msg,
@@ -407,16 +427,7 @@ pub async fn run_agent_loop_with_context_and_limits(
 
         if let Some(mut step) = generation_step.take() {
             step.set_usage(instrumentation::to_token_usage(&response.usage));
-            step.set_output(serde_json::json!({
-                "text": response.text,
-                "tool_calls": response.tool_calls.iter().map(|call| serde_json::json!({
-                    "id": call.id,
-                    "name": call.name,
-                })).collect::<Vec<_>>(),
-            }));
-            if !response.tool_calls.is_empty() {
-                step.set_metadata("tool_calls", serde_json::json!(response.tool_calls.len()));
-            }
+            instrumentation::generation_output(&mut step, response.text.as_deref(), &response.tool_calls, None);
             step.finish();
         }
 
@@ -642,6 +653,7 @@ pub async fn run_agent_loop_with_context_and_limits(
             .iter()
             .map(|tc| {
                 let tool_turn_recorder = Arc::clone(&turn_recorder);
+                let context = tool_context.as_ref();
                 let sanitized = sanitize_tool_name(&tc.name);
                 if *sanitized != tc.name {
                     debug!(original = %tc.name, sanitized = %sanitized, "sanitized mangled tool name");
@@ -730,9 +742,6 @@ pub async fn run_agent_loop_with_context_and_limits(
                         )
                     });
                     if let Some(err_msg) = validation_error {
-                        if let Some(step) = tool_step.as_mut() {
-                            step.set_input(args);
-                        }
                         return (
                             false,
                             serde_json::json!({ "error": err_msg.clone() }),
@@ -740,9 +749,6 @@ pub async fn run_agent_loop_with_context_and_limits(
                             true,
                             tool_step,
                         );
-                    }
-                    if let Some(step) = tool_step.as_mut() {
-                        step.set_input(args.clone());
                     }
                     // Run BeforeToolCall hook.
                     if let Some(ref hooks) = hook_registry {
@@ -794,7 +800,7 @@ pub async fn run_agent_loop_with_context_and_limits(
                     }
 
                     if let Some(step) = tool_step.as_mut() {
-                        step.set_input(args.clone());
+                        instrumentation::tool_input(step, &args, context);
                     }
 
                     if let Some(tool) = tool {
@@ -961,7 +967,7 @@ pub async fn run_agent_loop_with_context_and_limits(
             let tool_result_str = batch.push(tc, tools.get_source(&tc.name), success, &mut result);
             instrumentation::finish_tool_step(
                 tool_step.take(),
-                &tool_result_str,
+                if rejected { "" } else { &tool_result_str },
                 success,
                 error.as_deref(),
                 &result,

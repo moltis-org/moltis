@@ -1,10 +1,20 @@
 //! Agent runner: LLM call loop with tool execution, retry, and streaming support.
+//!
+//! The optional `moonkit-runner` feature selects Lumen, the shared agent
+//! harness implemented in Moonkit, for compatible streams and callback-free
+//! plain Chat Completions. Sampled tool turns retain Moltis tool and
+//! retriever spans.
+//! Unsupported turns keep the original implementation. The choice is final
+//! before the first request, including when a tool or the provider fails.
 
 mod helpers;
 pub mod instrumentation;
+#[cfg(feature = "moonkit-runner")]
+mod moonkit;
 mod non_streaming;
 pub mod retry;
 mod streaming;
+mod tool_history;
 mod tool_messages;
 pub mod tool_result;
 
@@ -26,7 +36,11 @@ pub use {
         run_agent, run_agent_loop, run_agent_loop_with_context,
         run_agent_loop_with_context_and_limits,
     },
-    streaming::{run_agent_loop_streaming, run_agent_loop_streaming_with_limits},
+    streaming::{
+        run_agent_loop_streaming, run_agent_loop_streaming_for_session,
+        run_agent_loop_streaming_with_limits,
+    },
+    tool_history::ToolHistory,
     tool_result::{ExtractedImage, sanitize_tool_result, tool_result_to_content},
 };
 
@@ -46,7 +60,7 @@ pub(crate) use helpers::{
     enforce_tool_result_context_budget, explicit_shell_command_from_user_content,
     find_empty_tool_name_call, finish_agent_run, has_named_tool_call, is_substantive_answer_text,
     log_tool_argument_diagnostic, record_answer_text, resolve_tool_lookup, sanitize_tool_name,
-    streaming_tool_call_message_content,
+    streaming_tool_call_message,
 };
 
 // Items only consumed by test submodules (`tests`, `tests_legacy`).

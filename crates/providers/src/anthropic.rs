@@ -15,6 +15,7 @@ use moltis_agents::model::{
 };
 
 pub struct AnthropicProvider {
+    history_scope: moltis_agents::model::HistoryScope,
     api_key: secrecy::Secret<String>,
     model: String,
     base_url: String,
@@ -37,6 +38,7 @@ const ANTHROPIC_MODELS_ENDPOINT_PATH: &str = "/v1/models";
 impl AnthropicProvider {
     pub fn new(api_key: secrecy::Secret<String>, model: String, base_url: String) -> Self {
         Self {
+            history_scope: Default::default(),
             api_key,
             model,
             base_url,
@@ -57,6 +59,7 @@ impl AnthropicProvider {
         alias: Option<String>,
     ) -> Self {
         Self {
+            history_scope: Default::default(),
             api_key,
             model,
             base_url,
@@ -683,6 +686,10 @@ fn inject_cache_control_on_last_user_message(messages: &mut [serde_json::Value])
 
 #[async_trait]
 impl LlmProvider for AnthropicProvider {
+    fn history_scope(&self) -> Option<moltis_agents::model::HistoryScope> {
+        Some(self.history_scope)
+    }
+
     fn name(&self) -> &str {
         self.alias.as_deref().unwrap_or("anthropic")
     }
@@ -696,6 +703,7 @@ impl LlmProvider for AnthropicProvider {
         effort: moltis_agents::model::ReasoningEffort,
     ) -> Option<std::sync::Arc<dyn LlmProvider>> {
         Some(std::sync::Arc::new(Self {
+            history_scope: self.history_scope,
             api_key: self.api_key.clone(),
             model: self.model.clone(),
             base_url: self.base_url.clone(),
@@ -1077,7 +1085,7 @@ impl LlmProvider for AnthropicProvider {
                                         let msg = evt["error"]["message"]
                                             .as_str()
                                             .unwrap_or("unknown error");
-                                        yield StreamEvent::Error(msg.to_string());
+                                        yield StreamEvent::Error(format!("Anthropic stream error: {msg}"));
                                         return;
                                     }
                                     _ => {}

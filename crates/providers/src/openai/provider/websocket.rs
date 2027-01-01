@@ -260,36 +260,27 @@ impl OpenAiProvider {
                         clean_completion = true;
                         break;
                     }
-                    "error" | "response.failed" => {
+                    "error" | "response.failed" | "response.incomplete" => {
                         let msg = evt["error"]["message"]
                             .as_str()
                             .or_else(|| evt["response"]["error"]["message"].as_str())
                             .or_else(|| evt["message"].as_str())
                             .unwrap_or("unknown error");
-                        yield StreamEvent::Error(msg.to_string());
+                        yield StreamEvent::Error(format!("Responses stream error: {msg}"));
                         return;
                     }
                     _ => {}
                 }
             }
 
-            // Emit any remaining tool-call completions (fallback for broken streams).
             if !clean_completion {
-                let mut pending: Vec<usize> = tool_calls.keys().copied().collect();
-                pending.sort_unstable();
-                for index in pending {
-                    if completed_tool_calls.insert(index) {
-                        yield StreamEvent::ToolCallComplete { index };
-                    }
-                }
+                yield StreamEvent::Error("WebSocket closed before response.completed".into());
+                return;
             }
 
-            // Return healthy connections to the pool; drop on error / close.
-            if clean_completion {
-                ws_pool::shared_ws_pool()
-                    .return_conn(pool_key, ws_stream, created_at)
-                    .await;
-            }
+            ws_pool::shared_ws_pool()
+                .return_conn(pool_key, ws_stream, created_at)
+                .await;
 
             yield StreamEvent::Done(Usage {
                 input_tokens,

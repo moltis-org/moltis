@@ -293,8 +293,8 @@ mod tests {
     async fn test_live_service_request_filters_by_session() {
         let mgr = Arc::new(ApprovalManager::default());
         let svc = LiveExecApprovalService::new(Arc::clone(&mgr));
-        let _ = mgr.create_request("echo one", Some("session:a")).await;
-        let _ = mgr.create_request("echo two", Some("session:b")).await;
+        let _one = mgr.create_request("echo one", Some("session:a")).await;
+        let _two = mgr.create_request("echo two", Some("session:b")).await;
 
         let result = svc
             .request(serde_json::json!({ "sessionKey": "session:a" }))

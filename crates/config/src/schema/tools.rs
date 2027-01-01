@@ -1081,11 +1081,4 @@ impl Default for SandboxConfig {
     }
 }
 
-/// Tool policy configuration (allow/deny lists).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ToolPolicyConfig {
-    pub allow: Vec<String>,
-    pub deny: Vec<String>,
-    pub profile: Option<String>,
-}
+pub use moonkit_llm::ToolPolicyConfig;

@@ -16,6 +16,76 @@ use moltis_agents::model::{AgentToolControls, ChatMessage, StreamEvent};
 
 use super::OpenAiProvider;
 
+// A network read may split a UTF-8 scalar. Both protocols keep partial lines as
+// bytes and decode once at the newline (or on EOF for a final unterminated line).
+fn parse_data_line(buf: &mut Vec<u8>, parse: impl FnOnce(&str) -> SseLineResult) -> SseLineResult {
+    let line = String::from_utf8_lossy(buf);
+    let result = line
+        .trim()
+        .strip_prefix("data:")
+        .map_or(SseLineResult::Skip, |data| {
+            parse(data.strip_prefix(' ').unwrap_or(data))
+        });
+    buf.clear();
+    result
+}
+
+// An HTTP body can end cleanly while the model response is still in flight.
+// Only finalize pending tool calls after a protocol-level completion signal.
+fn sse_events<S: Send>(
+    response: reqwest::Response,
+    mut state: S,
+    parse: fn(&str, &mut S) -> SseLineResult,
+    finalize: fn(&mut S) -> Vec<StreamEvent>,
+    complete_at_eof: fn(&S) -> bool,
+) -> impl Stream<Item = StreamEvent> + Send {
+    async_stream::stream! {
+        let mut chunks = response.bytes_stream();
+        let mut buf = Vec::new();
+        'body: loop {
+            let chunk = match chunks.next().await {
+                Some(Ok(chunk)) => Some(chunk),
+                Some(Err(error)) => {
+                    yield StreamEvent::Error(format_transport_error(error));
+                    return;
+                }
+                None => None,
+            };
+            // Flush a final data line even if there was no trailing newline.
+            let bytes = chunk.as_deref().unwrap_or(b"\n");
+            for part in bytes.split_inclusive(|byte| *byte == b'\n') {
+                buf.extend_from_slice(part);
+                if !part.ends_with(b"\n") {
+                    continue;
+                }
+                match parse_data_line(&mut buf, |data| parse(data, &mut state)) {
+                    SseLineResult::Done => break 'body,
+                    SseLineResult::Events(events) => {
+                        for event in events {
+                            let failed = matches!(event, StreamEvent::Error(_));
+                            yield event;
+                            if failed {
+                                return;
+                            }
+                        }
+                    }
+                    SseLineResult::Skip => {}
+                }
+            }
+            if chunk.is_none() {
+                if !complete_at_eof(&state) {
+                    yield StreamEvent::Error("SSE stream ended before completion".into());
+                    return;
+                }
+                break;
+            }
+        }
+        for event in finalize(&mut state) {
+            yield event;
+        }
+    }
+}
+
 impl OpenAiProvider {
     /// Stream using the OpenAI Responses API format (`/responses`) over SSE.
     #[allow(clippy::collapsible_if)]
@@ -70,76 +140,11 @@ impl OpenAiProvider {
                 }
             };
 
-            let mut byte_stream = resp.bytes_stream();
-            let mut buf = String::new();
-            let mut state = ResponsesStreamState::default();
-            let mut stream_done = false;
-
-            while let Some(chunk) = byte_stream.next().await {
-                let chunk = match chunk {
-                    Ok(c) => c,
-                    Err(e) => {
-                        yield StreamEvent::Error(format_transport_error(e));
-                        return;
-                    }
-                };
-                buf.push_str(&String::from_utf8_lossy(&chunk));
-
-                while let Some(pos) = buf.find('\n') {
-                    let line = buf[..pos].trim().to_string();
-                    buf = buf[pos + 1..].to_string();
-
-                    if line.is_empty() {
-                        continue;
-                    }
-
-                    let Some(data) = line
-                        .strip_prefix("data: ")
-                        .or_else(|| line.strip_prefix("data:"))
-                    else {
-                        // Handle bare event types (e.g. "event: response.completed")
-                        continue;
-                    };
-
-                    match process_responses_sse_line(data, &mut state) {
-                        SseLineResult::Done => {
-                            stream_done = true;
-                            break;
-                        }
-                        SseLineResult::Events(events) => {
-                            for event in events {
-                                yield event;
-                            }
-                        }
-                        SseLineResult::Skip => {}
-                    }
-                }
-                if stream_done {
-                    break;
-                }
-            }
-
-            // Process any residual buffered line on EOF.
-            if !stream_done {
-                let line = buf.trim().to_string();
-                if !line.is_empty()
-                    && let Some(data) = line
-                        .strip_prefix("data: ")
-                        .or_else(|| line.strip_prefix("data:"))
-                {
-                    match process_responses_sse_line(data, &mut state) {
-                        SseLineResult::Done | SseLineResult::Skip => {}
-                        SseLineResult::Events(events) => {
-                            for event in events {
-                                yield event;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Finalize: emit pending ToolCallComplete events + Done with usage.
-            for event in finalize_responses_stream(&mut state) {
+            let mut stream = std::pin::pin!(sse_events(
+                resp, ResponsesStreamState::default(), process_responses_sse_line,
+                finalize_responses_stream, |_| false,
+            ));
+            while let Some(event) = stream.next().await {
                 yield event;
             }
         })
@@ -203,79 +208,11 @@ impl OpenAiProvider {
                 }
             };
 
-            let mut byte_stream = resp.bytes_stream();
-            let mut buf = String::new();
-            let mut state = StreamingToolState::default();
-
-            while let Some(chunk) = byte_stream.next().await {
-                let chunk = match chunk {
-                    Ok(c) => c,
-                    Err(e) => {
-                        yield StreamEvent::Error(format_transport_error(e));
-                        return;
-                    }
-                };
-                buf.push_str(&String::from_utf8_lossy(&chunk));
-
-                while let Some(pos) = buf.find('\n') {
-                    let line = buf[..pos].trim().to_string();
-                    buf = buf[pos + 1..].to_string();
-
-                    if line.is_empty() {
-                        continue;
-                    }
-
-                    let Some(data) = line
-                        .strip_prefix("data: ")
-                        .or_else(|| line.strip_prefix("data:"))
-                    else {
-                        continue;
-                    };
-
-                    match process_openai_sse_line(data, &mut state) {
-                        SseLineResult::Done => {
-                            for event in finalize_stream(&mut state) {
-                                yield event;
-                            }
-                            return;
-                        }
-                        SseLineResult::Events(events) => {
-                            for event in events {
-                                yield event;
-                            }
-                        }
-                        SseLineResult::Skip => {}
-                    }
-                }
-            }
-
-            // Some OpenAI-compatible providers may close the stream without
-            // an explicit [DONE] frame or trailing newline. Process any
-            // residual buffered line and always finalize on EOF so usage
-            // metadata still propagates.
-            let line = buf.trim().to_string();
-            if !line.is_empty()
-                && let Some(data) = line
-                    .strip_prefix("data: ")
-                    .or_else(|| line.strip_prefix("data:"))
-            {
-                match process_openai_sse_line(data, &mut state) {
-                    SseLineResult::Done => {
-                        for event in finalize_stream(&mut state) {
-                            yield event;
-                        }
-                        return;
-                    }
-                    SseLineResult::Events(events) => {
-                        for event in events {
-                            yield event;
-                        }
-                    }
-                    SseLineResult::Skip => {}
-                }
-            }
-
-            for event in finalize_stream(&mut state) {
+            let mut stream = std::pin::pin!(sse_events(
+                resp, StreamingToolState::default(), process_openai_sse_line,
+                finalize_stream, |state| state.has_finish_reason,
+            ));
+            while let Some(event) = stream.next().await {
                 yield event;
             }
         })

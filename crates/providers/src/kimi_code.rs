@@ -42,6 +42,7 @@ enum AuthMode {
 }
 
 pub struct KimiCodeProvider {
+    history_scope: Option<moltis_agents::model::HistoryScope>,
     model: String,
     client: &'static reqwest::Client,
     base_url: String,
@@ -56,6 +57,8 @@ impl KimiCodeProvider {
             model,
             client: crate::shared_http_client(),
             base_url: KIMI_API_BASE.into(),
+            // The token store may switch accounts between requests.
+            history_scope: None,
             auth_mode: AuthMode::OAuthTokenStore {
                 token_store: TokenStore::new(),
             },
@@ -69,6 +72,7 @@ impl KimiCodeProvider {
             model,
             client: crate::shared_http_client(),
             base_url,
+            history_scope: Some(Default::default()),
             auth_mode: AuthMode::ApiKey { api_key },
             reasoning_effort: None,
         }
@@ -201,6 +205,10 @@ pub const KIMI_CODE_MODELS: &[(&str, &str)] = &[
 
 #[async_trait]
 impl LlmProvider for KimiCodeProvider {
+    fn history_scope(&self) -> Option<moltis_agents::model::HistoryScope> {
+        self.history_scope
+    }
+
     fn name(&self) -> &str {
         PROVIDER_NAME
     }
@@ -470,6 +478,7 @@ impl LlmProvider for KimiCodeProvider {
             model: self.model.clone(),
             client: self.client,
             base_url: self.base_url.clone(),
+            history_scope: self.history_scope,
             auth_mode: match &self.auth_mode {
                 AuthMode::OAuthTokenStore { .. } => AuthMode::OAuthTokenStore {
                     token_store: TokenStore::new(),

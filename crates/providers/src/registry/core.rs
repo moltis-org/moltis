@@ -46,10 +46,19 @@ use crate::{
 struct RegistryModelProvider {
     model_id: String,
     inner: Arc<dyn LlmProvider>,
+    circuit_owner: Option<Arc<dyn LlmProvider>>,
 }
 
 #[async_trait::async_trait]
 impl LlmProvider for RegistryModelProvider {
+    fn circuit_owner(&self) -> Option<&Arc<dyn LlmProvider>> {
+        self.circuit_owner.as_ref()
+    }
+
+    fn history_scope(&self) -> Option<moltis_agents::model::HistoryScope> {
+        self.inner.history_scope()
+    }
+
     fn name(&self) -> &str {
         self.inner.name()
     }
@@ -77,12 +86,24 @@ impl LlmProvider for RegistryModelProvider {
             .await
     }
 
+    fn supports_moonkit_streaming(&self) -> bool {
+        self.inner.supports_moonkit_streaming()
+    }
+
+    fn supports_moonkit_completion(&self) -> bool {
+        self.inner.supports_moonkit_completion()
+    }
+
     fn supports_tools(&self) -> bool {
         self.inner.supports_tools()
     }
 
     fn tool_mode(&self) -> Option<moltis_config::ToolMode> {
         self.inner.tool_mode()
+    }
+
+    fn probe_timeout(&self) -> std::time::Duration {
+        self.inner.probe_timeout()
     }
 
     fn context_window(&self) -> u32 {
@@ -134,6 +155,7 @@ impl LlmProvider for RegistryModelProvider {
                 effort.as_str()
             ),
             inner: new_inner,
+            circuit_owner: Some(self.circuit_owner.clone().unwrap_or(self)),
         }))
     }
 }
@@ -887,6 +909,7 @@ impl ProviderRegistry {
         let wrapped: Arc<dyn LlmProvider> = Arc::new(RegistryModelProvider {
             model_id: registry_model_id.clone(),
             inner: provider,
+            circuit_owner: None,
         });
         self.providers.insert(registry_model_id, wrapped);
         self.models.push(info);

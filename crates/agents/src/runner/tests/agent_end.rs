@@ -37,6 +37,8 @@ impl HookHandler for EndHook {
 }
 
 struct ScriptedProvider {
+    id: &'static str,
+    requests: Mutex<Vec<Vec<ChatMessage>>>,
     responses: Mutex<VecDeque<anyhow::Result<CompletionResponse>>>,
     streaming: bool,
 }
@@ -48,7 +50,7 @@ impl LlmProvider for ScriptedProvider {
     }
 
     fn id(&self) -> &str {
-        "agent-end-test-model"
+        self.id
     }
 
     fn supports_tools(&self) -> bool {
@@ -73,14 +75,18 @@ impl LlmProvider for ScriptedProvider {
 
     fn stream_with_tools(
         &self,
-        _messages: Vec<ChatMessage>,
+        messages: Vec<ChatMessage>,
         _tools: Vec<serde_json::Value>,
     ) -> Pin<Box<dyn Stream<Item = StreamEvent> + Send + '_>> {
         assert!(self.streaming);
+        self.requests.lock().unwrap().push(messages);
         let response = self.responses.lock().unwrap().pop_front().unwrap();
         let mut events = Vec::new();
         match response {
             Ok(response) => {
+                if let Some(reasoning) = response.reasoning {
+                    events.push(StreamEvent::ReasoningDelta(reasoning));
+                }
                 if let Some(text) = response.text {
                     events.push(StreamEvent::Delta(text));
                 }
@@ -140,6 +146,8 @@ async fn check_agent_end(streaming: bool, with_tools: bool, fail: bool) {
         })
     });
     let provider = Arc::new(ScriptedProvider {
+        id: "agent-end-test-model",
+        requests: Mutex::default(),
         responses: Mutex::new(responses),
         streaming,
     });
@@ -252,6 +260,8 @@ async fn agent_end_empty_zero_token_response_does_not_dispatch() {
             usage: Usage::default(),
         }));
         let provider = Arc::new(ScriptedProvider {
+            id: "agent-end-test-model",
+            requests: Mutex::default(),
             responses: Mutex::new(responses),
             streaming,
         });
@@ -302,5 +312,76 @@ async fn agent_end_empty_zero_token_response_does_not_dispatch() {
             payloads.lock().unwrap().is_empty(),
             "empty zero-token response must not fire AgentEnd (streaming={streaming})"
         );
+    }
+}
+
+#[tokio::test]
+async fn streaming_failover_keeps_reasoning_private_during_tool_turns() {
+    use crate::provider_chain::ProviderChain;
+
+    for name in ["echo_tool", ""] {
+        let mut tools = ToolRegistry::new();
+        tools.register(Box::new(EchoTool));
+        let primary = Arc::new(ScriptedProvider {
+            id: "primary",
+            streaming: true,
+            requests: Mutex::default(),
+            responses: Mutex::new(VecDeque::from([
+                Ok(CompletionResponse {
+                    text: Some("visible".into()),
+                    reasoning: Some("private".into()),
+                    tool_calls: vec![ToolCall {
+                        id: "original".into(),
+                        name: name.into(),
+                        arguments: serde_json::json!({"text":"hello"}),
+                        argument_diagnostic: None,
+                        metadata: None,
+                    }],
+                    usage: Usage::default(),
+                }),
+                Err(anyhow::anyhow!("HTTP 429: busy")),
+            ])),
+        });
+        let fallback = Arc::new(ScriptedProvider {
+            id: "fallback",
+            streaming: true,
+            requests: Mutex::default(),
+            responses: Mutex::new(VecDeque::from([Ok(CompletionResponse {
+                text: Some(GH_628_LONG_ANSWER.into()),
+                reasoning: None,
+                tool_calls: vec![],
+                usage: Usage::default(),
+            })])),
+        });
+        let chain = ProviderChain::new(vec![primary.clone(), fallback.clone()]);
+        run_agent_loop_streaming(
+            Arc::new(chain),
+            &tools,
+            "Test",
+            &UserContent::text("go"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        for (provider, expected) in [(primary, Some("private")), (fallback, None)] {
+            let requests = provider.requests.lock().unwrap();
+            let request = requests.last().unwrap();
+            assert!(request.iter().any(|message| matches!(
+                message,
+                ChatMessage::Assistant { content, reasoning, tool_calls }
+                    if content.as_deref() == Some("visible")
+                        && reasoning.as_deref() == expected
+                        && tool_calls.is_empty() == name.is_empty()
+            )));
+            if expected.is_none() {
+                assert!(!format!("{request:?}").contains("private"));
+            }
+        }
     }
 }

@@ -178,6 +178,14 @@ impl ActiveAssistantDraft {
         }
     }
 
+    pub(crate) fn set_destination(&mut self, provider: &str, model: &str) {
+        if self.provider != provider || self.model != model {
+            self.provider = provider.to_owned();
+            self.model = model.to_owned();
+            self.reasoning.clear();
+        }
+    }
+
     pub(crate) fn append_text(&mut self, delta: &str) {
         if !delta.is_empty() {
             self.content.push_str(delta);
@@ -304,32 +312,37 @@ pub(crate) fn build_persisted_assistant_message(
     }
 }
 
+/// Return the number of messages actually appended, including a lone
+/// assistant message if writing its tool result fails.
 pub(crate) async fn persist_tool_history_pair(
     session_store: &Arc<SessionStore>,
     session_key: &str,
     assistant_tool_call_msg: PersistedMessage,
     tool_result_msg: PersistedMessage,
+    scope: Option<moltis_agents::model::HistoryScope>,
     assistant_warn_context: &str,
     tool_result_warn_context: &str,
-) {
-    if let Err(e) = session_store
-        .append(session_key, &assistant_tool_call_msg.to_value())
-        .await
-    {
+) -> usize {
+    let mut assistant = assistant_tool_call_msg.to_value();
+    let mut result = tool_result_msg.to_value();
+    if let Some(scope) = scope {
+        scope.stamp(&mut assistant);
+        scope.stamp(&mut result);
+    }
+    if let Err(e) = session_store.append(session_key, &assistant).await {
         warn!("{assistant_warn_context}: {e}");
         warn!(
             session = %session_key,
             "skipping tool result persistence to avoid orphaned tool history"
         );
-        return;
+        return 0;
     }
 
-    if let Err(e) = session_store
-        .append(session_key, &tool_result_msg.to_value())
-        .await
-    {
+    if let Err(e) = session_store.append(session_key, &result).await {
         warn!("{tool_result_warn_context}: {e}");
+        return 1;
     }
+    2
 }
 
 pub struct LiveChatService {
@@ -367,6 +380,7 @@ pub struct LiveChatService {
     pub(in crate::service) active_reply_medium: Arc<RwLock<HashMap<String, ReplyMedium>>>,
     /// Startup configuration snapshot for chat hot-path decisions.
     pub(in crate::service) config: moltis_config::MoltisConfig,
+    pub(in crate::service) circuits: moltis_agents::provider_chain::ProviderCircuits,
     /// Failover configuration for automatic model/provider failover.
     pub(in crate::service) failover_config: moltis_config::schema::FailoverConfig,
 }
@@ -435,6 +449,7 @@ impl LiveChatService {
             active_partial_assistant: Arc::new(RwLock::new(HashMap::new())),
             active_reply_medium: Arc::new(RwLock::new(HashMap::new())),
             config: moltis_config::discover_and_load(),
+            circuits: Default::default(),
             failover_config: moltis_config::schema::FailoverConfig::default(),
         }
     }

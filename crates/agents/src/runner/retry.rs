@@ -25,6 +25,25 @@ pub(crate) fn is_context_window_error(msg: &str) -> bool {
     CONTEXT_WINDOW_PATTERNS.iter().any(|p| lower.contains(p))
 }
 
+/// Only recognize status envelopes emitted by Moltis completion clients
+/// and streams. A diagnostic inside an accepted response can quote one.
+pub(crate) fn http_status(msg: &str) -> Option<u16> {
+    let status = [
+        "HTTP ",
+        "OpenAI API error HTTP ",
+        "Responses API error HTTP ",
+        "Anthropic API error HTTP ",
+        "GitHub Copilot API error HTTP ",
+        "GitHub Copilot Responses API error HTTP ",
+        "Kimi Code API error HTTP ",
+        "openai-codex API error HTTP ",
+    ]
+    .into_iter()
+    .find_map(|prefix| msg.strip_prefix(prefix))?;
+    let code = status.split_once(':')?.0.split_whitespace().next()?;
+    (code.len() == 3).then(|| code.parse().ok()).flatten()
+}
+
 /// Error patterns that indicate a transient server error worth retrying.
 const RETRYABLE_SERVER_PATTERNS: &[&str] = &[
     "http 500",
@@ -130,6 +149,14 @@ fn parse_retry_delay_ms_from_fragment(
 /// - `retry after 30s`
 /// - `retry in 45 seconds`
 pub(crate) fn extract_retry_after_ms(msg: &str, max_ms: u64) -> Option<u64> {
+    // The transport appends the actual header after the diagnostic body.
+    if let Some((_, marker)) = msg
+        .strip_suffix(')')
+        .and_then(|s| s.rsplit_once(" (retry_after_ms="))
+        && let Ok(ms) = marker.parse::<u64>()
+    {
+        return Some(ms.clamp(1, max_ms));
+    }
     let lower = msg.to_ascii_lowercase();
     for (needle, default_ms) in [
         ("retry_after_ms=", true),
@@ -171,7 +198,10 @@ pub(crate) fn next_retry_delay_ms(
         let current_backoff = *rate_limit_backoff_ms;
         *rate_limit_backoff_ms = Some(next_rate_limit_retry_ms(current_backoff));
 
-        let hinted_ms = extract_retry_after_ms(msg, RATE_LIMIT_MAX_RETRY_MS);
+        let hinted_ms = extract_retry_after_ms(msg, u64::MAX);
+        if hinted_ms.is_some_and(|ms| ms > RATE_LIMIT_MAX_RETRY_MS) {
+            return None;
+        }
         let delay_ms = hinted_ms
             .or(*rate_limit_backoff_ms)
             .unwrap_or(RATE_LIMIT_INITIAL_RETRY_MS);

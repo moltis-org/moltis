@@ -50,8 +50,8 @@ pub(crate) use discovered_model::{
 pub(crate) use http::{retry_after_ms_from_headers, with_retry_after_marker};
 #[allow(unused_imports)]
 pub(crate) use model_id::{
-    MODEL_ID_NAMESPACE_SEP, REASONING_SUFFIX_SEP, REASONING_SUFFIXES, namespaced_model_id,
-    raw_model_id, split_reasoning_suffix,
+    REASONING_SUFFIX_SEP, REASONING_SUFFIXES, namespaced_model_id, raw_model_id,
+    split_reasoning_suffix,
 };
 #[allow(unused_imports)]
 pub(crate) use ollama::normalize_ollama_api_base_url;

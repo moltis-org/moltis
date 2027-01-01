@@ -718,7 +718,7 @@ impl LlmProvider for OpenAiCodexProvider {
                                     .as_str()
                                     .or_else(|| evt["message"].as_str())
                                     .unwrap_or("unknown error");
-                                yield StreamEvent::Error(msg.to_string());
+                                yield StreamEvent::Error(format!("openai-codex stream error: {msg}"));
                                 return;
                             }
                             _ => {}

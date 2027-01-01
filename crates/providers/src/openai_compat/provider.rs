@@ -682,6 +682,8 @@ fn longest_reasoning_open_tag_suffix(text: &str) -> usize {
 /// State for tracking streaming tool calls.
 #[derive(Default)]
 pub struct StreamingToolState {
+    /// Some servers close after a finish reason instead of sending [DONE].
+    pub(crate) has_finish_reason: bool,
     /// Map from index -> (id, name, arguments_buffer)
     pub tool_calls: HashMap<usize, (String, String, String)>,
     pub input_tokens: u32,
@@ -878,6 +880,15 @@ pub fn process_openai_sse_line(data: &str, state: &mut StreamingToolState) -> Ss
         return SseLineResult::Skip;
     };
 
+    // A provider can reject a request after sending HTTP 200. Do not
+    // finalize pending tool calls or partial text as a successful response.
+    if !evt["error"].is_null() {
+        return SseLineResult::Events(vec![
+            StreamEvent::ProviderRaw(evt),
+            StreamEvent::Error("provider reported a streaming error".into()),
+        ]);
+    }
+
     let mut events = vec![StreamEvent::ProviderRaw(evt.clone())];
 
     if let Some(usage) = parse_openai_compat_usage_from_payload(&evt) {
@@ -946,7 +957,10 @@ pub fn process_openai_sse_line(data: &str, state: &mut StreamingToolState) -> Ss
     // Normal reasons (null, "stop", "tool_calls", "length") are not errors.
     if let Some(reason) = evt["choices"][0]["finish_reason"].as_str() {
         match reason {
-            "stop" | "tool_calls" | "length" | "function_call" => {},
+            "length" if !state.tool_calls.is_empty() => {
+                events.push(StreamEvent::Error("provider truncated a tool call".into()));
+            },
+            "stop" | "tool_calls" | "length" | "function_call" => state.has_finish_reason = true,
             error_reason => {
                 events.push(StreamEvent::Error(format!(
                     "Provider stream ended with finish_reason: {error_reason}"
@@ -1192,13 +1206,16 @@ pub fn process_responses_sse_line(data: &str, state: &mut ResponsesStreamState) 
             }
             SseLineResult::Done
         },
-        "error" | "response.failed" => {
+        "error" | "response.failed" | "response.incomplete" => {
             let msg = evt["error"]["message"]
                 .as_str()
                 .or_else(|| evt["response"]["error"]["message"].as_str())
                 .or_else(|| evt["message"].as_str())
                 .unwrap_or("unknown error");
-            SseLineResult::Events(vec![raw, StreamEvent::Error(msg.to_string())])
+            SseLineResult::Events(vec![
+                raw,
+                StreamEvent::Error(format!("Responses stream error: {msg}")),
+            ])
         },
         _ => SseLineResult::Events(vec![raw]),
     }

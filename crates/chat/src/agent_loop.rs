@@ -17,7 +17,11 @@ use {
 };
 
 use {
-    moltis_agents::{runner::RunnerEvent, tool_registry::ToolRegistry},
+    moltis_agents::{
+        model::{HistoryScope, LlmProvider, ProviderIdentity},
+        runner::{RunnerEvent, ToolHistory},
+        tool_registry::ToolRegistry,
+    },
     moltis_providers::model_id::split_reasoning_suffix,
     moltis_sessions::{PersistedMessage, store::SessionStore},
 };
@@ -121,17 +125,48 @@ pub(crate) async fn clear_unsupported_model(
     }
 }
 
-pub(crate) fn ordered_runner_event_callback() -> (
+pub(crate) fn ordered_runner_event_callback(
+    provider: Arc<dyn LlmProvider>,
+) -> (
     Box<dyn Fn(RunnerEvent) + Send + Sync>,
-    mpsc::UnboundedReceiver<RunnerEvent>,
+    mpsc::UnboundedReceiver<(RunnerEvent, Option<ProviderIdentity>, Option<HistoryScope>)>,
+    ToolHistory,
 ) {
-    let (tx, rx) = mpsc::unbounded_channel::<RunnerEvent>();
-    let callback: Box<dyn Fn(RunnerEvent) + Send + Sync> = Box::new(move |event| {
-        if tx.send(event).is_err() {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let history = ToolHistory::default();
+    let private = history.clone();
+    let callback: Box<dyn Fn(RunnerEvent) + Send + Sync> = Box::new(move |mut event| {
+        // This copy goes only to the session writer. The UI reconstructs
+        // tool events from public fields instead of serializing this event.
+        if let RunnerEvent::ToolCallStart {
+            id, name, metadata, ..
+        } = &mut event
+            && metadata.is_none()
+            && let Some(scope) = provider.active_history_scope()
+        {
+            *metadata = private.take(scope, id, name);
+        }
+
+        // Capture before queueing. A delayed consumer may already be on
+        // the next tool iteration, possibly on another destination.
+        let destination = (matches!(event, RunnerEvent::ToolCallEnd { .. })
+            || (provider.provider_chain().is_some()
+                && matches!(
+                    event,
+                    RunnerEvent::ThinkingText(_) | RunnerEvent::TextDelta(_)
+                )))
+        .then(|| {
+            let (name, model) = provider.active_destination();
+            ProviderIdentity::new(name, model)
+        });
+        let scope = destination
+            .as_ref()
+            .and_then(|_| provider.active_history_scope());
+        if tx.send((event, destination, scope)).is_err() {
             debug!("runner event dropped because event processor is closed");
         }
     });
-    (callback, rx)
+    (callback, rx, history)
 }
 
 const CHANNEL_STREAM_BUFFER_SIZE: usize = 64;
@@ -581,6 +616,7 @@ pub(crate) async fn run_explicit_shell_command(
                     session_key,
                     assistant_tool_call_msg,
                     tool_result_msg,
+                    None,
                     "failed to persist direct /sh assistant tool call",
                     "failed to persist direct /sh tool result",
                 )
@@ -637,6 +673,7 @@ pub(crate) async fn run_explicit_shell_command(
                     session_key,
                     assistant_tool_call_msg,
                     tool_result_msg,
+                    None,
                     "failed to persist direct /sh assistant tool call",
                     "failed to persist direct /sh tool error",
                 )
@@ -728,7 +765,7 @@ pub(crate) async fn run_explicit_shell_command(
 /// - `Native` — provider handles tool schemas via API (OpenAI function calling, etc.)
 /// - `Text` — tools are described in the prompt; the runner parses tool calls from text
 /// - `Off` — no tools at all
-pub(crate) fn effective_tool_mode(provider: &dyn moltis_agents::model::LlmProvider) -> ToolMode {
+pub(crate) fn effective_tool_mode(provider: &dyn LlmProvider) -> ToolMode {
     match provider.tool_mode() {
         Some(ToolMode::Native) => ToolMode::Native,
         Some(ToolMode::Text) => ToolMode::Text,
@@ -746,15 +783,24 @@ pub(crate) fn effective_tool_mode(provider: &dyn moltis_agents::model::LlmProvid
 pub(crate) async fn compact_session(
     store: &Arc<SessionStore>,
     session_key: &str,
+    run_id: &str,
     config: &moltis_config::CompactionConfig,
-    provider: Option<&dyn moltis_agents::model::LlmProvider>,
+    provider: Option<&dyn LlmProvider>,
     max_tool_result_bytes: usize,
 ) -> error::Result<compaction_run::CompactionOutcome> {
-    let history = store
+    let mut history = store
         .read(session_key)
         .await
         .map_err(|source| error::Error::external("failed to read session history", source))?;
 
+    // send_impl has already persisted the current user input. Compact
+    // only completed turns. Keep the original message (including its run ID,
+    // attachments and sequence) in storage, out of the retry's history.
+    let current = history
+        .iter()
+        .position(|message| message["role"] == "user" && message["run_id"] == run_id)
+        .unwrap_or(history.len());
+    let pending = history.split_off(current);
     let mut outcome =
         compaction_run::run_compaction(&history, config, provider, max_tool_result_bytes)
             .await
@@ -763,8 +809,10 @@ pub(crate) async fn compact_session(
     // Enforce summary budget discipline on the compacted history.
     outcome.history = compress_summary_in_history(outcome.history);
 
+    let mut persisted = outcome.history.clone();
+    persisted.extend(pending);
     store
-        .replace_history(session_key, outcome.history.clone())
+        .replace_history(session_key, persisted)
         .await
         .map_err(|source| error::Error::external("failed to replace compacted history", source))?;
 
