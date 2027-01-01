@@ -819,6 +819,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn completion_failover_requires_a_known_rejection_envelope() {
+        for (error_msg, fallback) in [
+            ("Anthropic API error HTTP 429 Too Many Requests: busy", true),
+            ("GitHub Copilot API error HTTP 401: unauthorized", true),
+            ("GitHub Copilot Responses API error HTTP 402: quota", true),
+            ("Kimi Code API error HTTP 429: busy", true),
+            ("openai-codex API error HTTP 429: busy", true),
+            ("diagnostic: Anthropic API error HTTP 429: busy", false),
+            ("Unknown API error HTTP 429: busy", false),
+            ("GitHub Copilot API error HTTP 503: HTTP 429: busy", false),
+        ] {
+            let chain = ProviderChain::new(vec![
+                Arc::new(FailingProvider {
+                    id: "primary",
+                    error_msg,
+                }),
+                Arc::new(SuccessProvider { id: "fallback" }),
+            ]);
+            assert_eq!(
+                chain.complete(&[], &[]).await.is_ok(),
+                fallback,
+                "{error_msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn no_failover_on_server_error() {
         let chain = ProviderChain::new(vec![
             Arc::new(FailingProvider {

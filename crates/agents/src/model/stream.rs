@@ -115,6 +115,12 @@ pub trait LlmProvider: Send + Sync {
         None
     }
 
+    /// Reasoning variants share their original registry client's cooldown.
+    /// A new registration starts a fresh circuit even for the same model ID.
+    fn circuit_owner(&self) -> Option<&Arc<dyn LlmProvider>> {
+        None
+    }
+
     /// Only immutable clients that can prove a stable account and endpoint
     /// should opt in to replaying private fields from persisted history.
     fn history_scope(&self) -> Option<super::HistoryScope> {

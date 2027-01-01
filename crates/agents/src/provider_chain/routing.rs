@@ -42,9 +42,10 @@ impl ProviderCircuits {
             }
             // A Weak reference keeps the allocation unique until removal.
             // Never expose an address to logs, wire messages or the runner.
-            let key = Arc::as_ptr(&provider).cast::<()>().addr();
+            let owner = provider.circuit_owner().unwrap_or(&provider);
+            let key = Arc::as_ptr(owner).cast::<()>().addr();
             let client = clients.entry(key).or_insert_with(|| Client {
-                provider: Arc::downgrade(&provider),
+                provider: Arc::downgrade(owner),
                 state: Arc::new(ProviderState::new()),
             });
             chain.push(super::ChainEntry {

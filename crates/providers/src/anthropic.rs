@@ -1085,7 +1085,7 @@ impl LlmProvider for AnthropicProvider {
                                         let msg = evt["error"]["message"]
                                             .as_str()
                                             .unwrap_or("unknown error");
-                                        yield StreamEvent::Error(msg.to_string());
+                                        yield StreamEvent::Error(format!("Anthropic stream error: {msg}"));
                                         return;
                                     }
                                     _ => {}

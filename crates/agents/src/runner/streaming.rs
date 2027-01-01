@@ -42,7 +42,7 @@ use super::{
         RATE_LIMIT_MAX_RETRIES, is_context_window_error, next_retry_delay_ms,
         resolve_agent_max_iterations,
     },
-    sanitize_tool_name, streaming_tool_call_message_content,
+    sanitize_tool_name, streaming_tool_call_message,
     tool_messages::ToolMessages,
     tool_result::tool_result_failure,
 };
@@ -738,12 +738,12 @@ pub async fn run_agent_loop_streaming_for_session(
             } else if empty_tool_name_retry_count == 0 {
                 empty_tool_name_retry_count += 1;
                 info!(tool_call_id = %tc.id, "detected structured tool call with empty name in stream, requesting retry");
-                let retry_text = streaming_tool_call_message_content(
+                messages.push(streaming_tool_call_message(
                     &mut last_answer_text,
-                    &accumulated_text,
-                    &accumulated_reasoning,
-                );
-                messages.push(ChatMessage::assistant(retry_text.unwrap_or_default()));
+                    accumulated_text,
+                    accumulated_reasoning,
+                    Vec::new(),
+                ));
                 messages.push(ChatMessage::user(empty_tool_name_retry_prompt(tc)));
                 continue;
             }
@@ -828,34 +828,16 @@ pub async fn run_agent_loop_streaming_for_session(
             .await);
         }
 
-        // Append assistant message with tool calls.
-        //
-        // When the model emits explicit reasoning (extended thinking), use
-        // that as the planning text and emit it as ThinkingText for the UI.
-        // When there is only regular text alongside tool calls (no separate
-        // reasoning), preserve it on the message for history but do NOT emit
-        // it as ThinkingText — it was already streamed as TextDelta and is
-        // likely the actual answer (e.g. a search result table produced
-        // before a `browser close` cleanup call).
-        let (text_for_msg, is_actual_reasoning) = if !accumulated_reasoning.is_empty() {
-            (Some(accumulated_reasoning), true)
-        } else if !accumulated_text.is_empty() {
-            last_answer_text.clone_from(&accumulated_text);
-            (Some(accumulated_text), false)
-        } else {
-            (None, false)
-        };
-        if let Some(ref text) = text_for_msg
+        // ThinkingText snapshots were already sent for each reasoning delta.
+        if !accumulated_text.is_empty()
             && let Some(cb) = on_event
         {
-            if is_actual_reasoning {
-                cb(RunnerEvent::ThinkingText(text.clone()));
-            } else {
-                cb(RunnerEvent::ProgressText(text.clone()));
-            }
+            cb(RunnerEvent::ProgressText(accumulated_text.clone()));
         }
-        messages.push(ChatMessage::assistant_with_tools(
-            text_for_msg,
+        messages.push(streaming_tool_call_message(
+            &mut last_answer_text,
+            accumulated_text,
+            accumulated_reasoning,
             tool_calls.clone(),
         ));
 

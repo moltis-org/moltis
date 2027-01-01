@@ -25,13 +25,21 @@ pub(crate) fn is_context_window_error(msg: &str) -> bool {
     CONTEXT_WINDOW_PATTERNS.iter().any(|p| lower.contains(p))
 }
 
-/// Moltis OpenAI streams prefix HTTP rejections with the status. Never
-/// look for a status in a diagnostic from inside an accepted response.
+/// Only recognize status envelopes emitted by Moltis completion clients
+/// and streams. A diagnostic inside an accepted response can quote one.
 pub(crate) fn http_status(msg: &str) -> Option<u16> {
-    let status = msg
-        .strip_prefix("HTTP ")
-        .or_else(|| msg.strip_prefix("OpenAI API error HTTP "))
-        .or_else(|| msg.strip_prefix("Responses API error HTTP "))?;
+    let status = [
+        "HTTP ",
+        "OpenAI API error HTTP ",
+        "Responses API error HTTP ",
+        "Anthropic API error HTTP ",
+        "GitHub Copilot API error HTTP ",
+        "GitHub Copilot Responses API error HTTP ",
+        "Kimi Code API error HTTP ",
+        "openai-codex API error HTTP ",
+    ]
+    .into_iter()
+    .find_map(|prefix| msg.strip_prefix(prefix))?;
     let code = status.split_once(':')?.0.split_whitespace().next()?;
     (code.len() == 3).then(|| code.parse().ok()).flatten()
 }

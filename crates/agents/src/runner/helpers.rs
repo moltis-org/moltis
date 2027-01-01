@@ -533,19 +533,20 @@ pub(crate) fn record_answer_text(last_answer_text: &mut String, text: &Option<St
     }
 }
 
-pub(crate) fn streaming_tool_call_message_content(
+/// A fallback may replay visible text, but must be able to strip private
+/// reasoning even when retrying a malformed tool call.
+pub(crate) fn streaming_tool_call_message(
     last_answer_text: &mut String,
-    accumulated_text: &str,
-    accumulated_reasoning: &str,
-) -> Option<String> {
-    if !accumulated_reasoning.is_empty() {
-        Some(accumulated_reasoning.to_string())
-    } else if !accumulated_text.is_empty() {
-        last_answer_text.clear();
-        last_answer_text.push_str(accumulated_text);
-        Some(accumulated_text.to_string())
-    } else {
-        None
+    text: String,
+    reasoning: String,
+    tool_calls: Vec<ToolCall>,
+) -> ChatMessage {
+    let content = (!text.is_empty()).then_some(text);
+    record_answer_text(last_answer_text, &content);
+    ChatMessage::Assistant {
+        content,
+        reasoning: (!reasoning.is_empty()).then_some(reasoning),
+        tool_calls,
     }
 }
 

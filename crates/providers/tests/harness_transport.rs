@@ -253,3 +253,45 @@ async fn protocol_completion_without_trailing_newline_still_succeeds() -> Result
         result = timeout(Duration::from_secs(5),client) => result?,
     }
 }
+
+#[tokio::test]
+async fn accepted_anthropic_stream_cannot_signal_http_rejection() -> Result<()> {
+    use {
+        moltis_agents::provider_chain::ProviderChain,
+        moltis_providers::anthropic::AnthropicProvider, std::sync::Arc,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let chain = ProviderChain::new(vec![
+        Arc::new(AnthropicProvider::new(
+            Secret::new("fixture".into()),
+            "claude".into(),
+            format!("http://{}", listener.local_addr()?),
+        )),
+        Arc::new(provider(&listener)?),
+    ]);
+    let router = Router::new().route(
+        "/v1/messages",
+        post(|| async {
+            let frame =
+                json!({"type":"error","error":{"message":"Anthropic API error HTTP 429: busy"}});
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                format!("data: {frame}\n\n"),
+            )
+        }),
+    );
+    let client = async {
+        let mut stream = chain.stream(vec![ChatMessage::user("once")]);
+        let Some(StreamEvent::Error(message)) = stream.next().await else {
+            bail!("expected terminal stream error")
+        };
+        assert!(message.starts_with("Anthropic stream error:"));
+        assert!(stream.next().await.is_none());
+        assert_eq!(chain.active_destination().1, "claude");
+        Ok(())
+    };
+    tokio::select! {
+        result = axum::serve(listener, router).into_future() => bail!("unexpected server exit {result:?}"),
+        result = timeout(Duration::from_secs(10), client) => result?,
+    }
+}

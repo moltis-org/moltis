@@ -3,7 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use {
-    anyhow::{Result, bail},
+    anyhow::{Context, Result, bail},
     axum::{
         Json, Router,
         extract::Path,
@@ -20,7 +20,7 @@ use {
     moltis_observability::{
         Event, Level, ObservationKind, ObservationSink, clear_global_sink, set_global_sink,
     },
-    moltis_providers::openai::OpenAiProvider,
+    moltis_providers::{ModelCapabilities, ModelInfo, ProviderRegistry, openai::OpenAiProvider},
     serde_json::{Value, json},
     tokio::{net::TcpListener, sync::mpsc, time::timeout},
 };
@@ -132,6 +132,43 @@ async fn concrete_destinations_keep_attempts_and_cooldowns_separate() -> Result<
         fresh.complete(&prompt, &[]).await?;
         assert_eq!(requests.try_recv()?, "busy");
         assert_eq!(requests.try_recv()?, "available");
+        // Each suffix lookup constructs a new variant. Even after the first
+        // chain drops, Retry-After belongs to the registration across efforts.
+        let mut registry = ProviderRegistry::empty();
+        let info = ModelInfo {
+            id: "same".into(),
+            provider: "openai".into(),
+            display_name: "same".into(),
+            created_at: None,
+            recommended: false,
+            capabilities: ModelCapabilities::infer("same"),
+        };
+        registry.register(info.clone(), provider("busy", "openai"));
+        for effort in ["high", "high", "low"] {
+            let primary = registry
+                .get(&format!("openai::same@reasoning-{effort}"))
+                .context("registered variant")?;
+            assert!(primary.reasoning_effort().is_some());
+            circuits
+                .chain(vec![primary, backup.clone()])
+                .complete(&prompt, &[])
+                .await?;
+        }
+        assert_eq!(requests.try_recv()?, "busy");
+        for _ in 0..3 {
+            assert_eq!(requests.try_recv()?, "available");
+        }
+        assert!(requests.try_recv().is_err());
+        assert!(registry.unregister("openai::same"));
+        registry.register(info, provider("edited", "openai"));
+        let replacement = registry
+            .get("openai::same@reasoning-high")
+            .context("new client")?;
+        circuits
+            .chain(vec![replacement, backup.clone()])
+            .complete(&prompt, &[])
+            .await?;
+        assert_eq!(requests.try_recv()?, "edited");
         let returning = circuits.chain(vec![provider("returning", "first"), backup.clone()]);
         returning.complete(&prompt, &[]).await?;
         assert_eq!(requests.try_recv()?, "returning");
