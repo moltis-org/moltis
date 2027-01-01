@@ -219,8 +219,8 @@ pub struct ProviderChain {
     pub(crate) shared: moonkit_harness::CircuitBreakers,
 }
 
-/// Per-destination feedback from the shared loop. Legacy, sampled and
-/// stream-only requests must also honor a cooldown started by Moonkit.
+/// Per-destination feedback from Lumen. The default Moltis loop and
+/// stream-only requests must honor the same cooldowns.
 #[cfg(feature = "moonkit-runner")]
 pub(crate) struct Selection {
     active: Arc<AtomicUsize>,

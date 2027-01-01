@@ -15,6 +15,7 @@ fn frame(value: Value) -> Message {
 async fn serve(
     listener: TcpListener,
     with_tools: bool,
+    backend: Backend,
     mut events: mpsc::UnboundedReceiver<RunnerEvent>,
 ) -> Result<()> {
     let mut socket = accept_async(listener.accept().await?.0).await?;
@@ -22,8 +23,22 @@ async fn serve(
         let request = socket.next().await.context("missing response.create")??;
         let request: Value = serde_json::from_str(request.to_text()?)?;
         assert_eq!(request["type"], "response.create");
-        let body = &request["response"];
-        assert_eq!(body["stream"], true);
+        // Lumen in Moltis keeps the Moltis client. Running Lumen directly
+        // with Moonkit's transport uses a flat Responses WebSocket frame.
+        let body = match backend {
+            Backend::Moltis => {
+                assert_eq!(request["response"]["stream"], true);
+                &request["response"]
+            },
+            Backend::Moonkit => {
+                for key in ["response", "stream", "background"] {
+                    assert!(request.get(key).is_none(), "unexpected field {key}");
+                }
+                &request
+            },
+        };
+        assert_eq!(body["store"], false);
+        assert!(body["input"].is_array());
         assert_eq!(body["model"], MODEL);
         if with_tools {
             assert_eq!(body["tools"][0]["name"], "double");
@@ -141,7 +156,7 @@ pub(super) async fn exercise(with_tools: bool, backend: Backend) -> Result<Repor
                 },
             }
         };
-        let (report, ()) = tokio::try_join!(client, serve(listener, with_tools, events))?;
+        let (report, ()) = tokio::try_join!(client, serve(listener, with_tools, backend, events))?;
         let prefix = if with_tools {
             AFTER_TOOL
         } else {

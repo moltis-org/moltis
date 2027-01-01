@@ -1,8 +1,9 @@
 //! Agent runner: LLM call loop with tool execution, retry, and streaming support.
 //!
-//! The optional `moonkit-runner` feature selects the shared loop for
-//! compatible streams and callback-free plain Chat Completions. Sampled
-//! turns with executable tools retain Moltis tool and retriever spans.
+//! The optional `moonkit-runner` feature selects Lumen, the shared agent
+//! harness implemented in Moonkit, for compatible streams and callback-free
+//! plain Chat Completions. Sampled tool turns retain Moltis tool and
+//! retriever spans.
 //! Unsupported turns keep the original implementation. The choice is final
 //! before the first request, including when a tool or the provider fails.
 

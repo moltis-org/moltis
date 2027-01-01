@@ -10,6 +10,27 @@ better user experience than waiting for the complete response. Streaming works
 even when tools are enabled, allowing users to see text as it arrives while
 tool calls are accumulated and executed.
 
+## Lumen
+
+Lumen is the shared agent harness implemented in Moonkit's `moonkit-harness`
+crate. Moltis uses its own agent loop by default. To opt into Lumen when
+building Moltis from source, run the following command from the repository root.
+
+```sh
+cargo build --locked -p moltis --features moltis-gateway/moonkit-runner
+```
+
+Moltis selects the loop before the first model request. Lumen handles
+eligible OpenAI-compatible streams, including native tool calls. Moltis
+keeps its authenticated provider clients, tool permissions, approval prompts,
+hooks and session recording. Sampled traces identify Lumen with the existing
+`runner=moonkit` field.
+
+Lazy tool discovery, text-based tool calls and turns with the Virtual Mac
+tool available stay on the default loop. For nonstreaming requests, Lumen
+supports eligible Chat Completions without an event callback or executable
+tools. A failed turn never switches loops to repeat the request.
+
 ## Components
 
 ### 1. StreamEvent Enum (`crates/agents/src/model.rs`)

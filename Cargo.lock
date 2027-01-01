@@ -9210,7 +9210,7 @@ dependencies = [
 [[package]]
 name = "moonkit-harness"
 version = "0.1.0"
-source = "git+https://github.com/moonframehq/moonkit?rev=4a2eb6f4ee575b8bdfcf700cf0b5e8ed94275864#4a2eb6f4ee575b8bdfcf700cf0b5e8ed94275864"
+source = "git+https://github.com/moonframehq/moonkit?rev=b7705d5480a6738939e63494b5bb6f7bb53daf81#b7705d5480a6738939e63494b5bb6f7bb53daf81"
 dependencies = [
  "async-trait",
  "futures",
@@ -9222,7 +9222,7 @@ dependencies = [
 [[package]]
 name = "moonkit-llm"
 version = "0.1.0"
-source = "git+https://github.com/moonframehq/moonkit?rev=4a2eb6f4ee575b8bdfcf700cf0b5e8ed94275864#4a2eb6f4ee575b8bdfcf700cf0b5e8ed94275864"
+source = "git+https://github.com/moonframehq/moonkit?rev=b7705d5480a6738939e63494b5bb6f7bb53daf81#b7705d5480a6738939e63494b5bb6f7bb53daf81"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -9255,9 +9255,9 @@ dependencies = [
 [[package]]
 name = "moonkit-provider-setup"
 version = "0.1.0"
-source = "git+https://github.com/moonframehq/moonkit?rev=4a2eb6f4ee575b8bdfcf700cf0b5e8ed94275864#4a2eb6f4ee575b8bdfcf700cf0b5e8ed94275864"
+source = "git+https://github.com/moonframehq/moonkit?rev=b7705d5480a6738939e63494b5bb6f7bb53daf81#b7705d5480a6738939e63494b5bb6f7bb53daf81"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "moonkit-llm",
  "moonkit-providers",
  "secrecy 0.8.0",
@@ -9270,7 +9270,7 @@ dependencies = [
 [[package]]
 name = "moonkit-providers"
 version = "0.1.0"
-source = "git+https://github.com/moonframehq/moonkit?rev=4a2eb6f4ee575b8bdfcf700cf0b5e8ed94275864#4a2eb6f4ee575b8bdfcf700cf0b5e8ed94275864"
+source = "git+https://github.com/moonframehq/moonkit?rev=b7705d5480a6738939e63494b5bb6f7bb53daf81#b7705d5480a6738939e63494b5bb6f7bb53daf81"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -9282,7 +9282,7 @@ dependencies = [
  "secrecy 0.8.0",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.0",
  "thiserror 2.0.18",
  "tokio",
  "tokio-tungstenite 0.26.2",

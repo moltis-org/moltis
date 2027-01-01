@@ -1,5 +1,6 @@
-//! Opt-in streaming and completion loop. Selection happens after Moltis's common history,
-//! instrumentation and BeforeAgentStart setup, before the first model request.
+//! Moltis adapter for Lumen, Moonkit's shared agent harness. Moltis selects
+//! the loop after history, instrumentation and BeforeAgentStart setup, before
+//! the first model request.
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -122,7 +123,7 @@ struct MoltisHost<'a> {
     recording: Option<Arc<observation::Recording>>,
     inbox: Option<super::SteerInbox>,
     steering: Mutex<Option<String>>,
-    // Moonkit edits a request copy. Preserve Moltis hook edits on later
+    // Lumen edits a request copy. Preserve Moltis hook edits on later
     // requests and retries without putting host-only context in history.
     replacement: Mutex<Option<(ProviderIdentity, usize, Vec<ChatMessage>)>>,
 }
@@ -212,7 +213,7 @@ impl shared::Host for MoltisHost<'_> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some((owner, len, prefix)) = replacement.as_ref() {
                 // Never splice a private request prefix back into the portable
-                // history Moonkit prepared for another destination.
+                // history Lumen prepared for another destination.
                 if owner != id {
                     return Err(shared::Error::Blocked(
                         "edited history cannot cross destinations".into(),

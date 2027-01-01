@@ -131,14 +131,14 @@ pub trait LlmProvider: Send + Sync {
         (self.name(), self.id())
     }
 
-    /// Opt in only single-destination clients with complete streaming events.
-    /// Wrappers that can independently choose a fallback must stay on the
-    /// Moltis loop until each destination is authorized by the shared host.
+    /// Opt into Lumen only for single-destination clients with complete
+    /// streaming events. Wrappers that choose a fallback independently must
+    /// stay on the Moltis loop until the host authorizes each destination.
     fn supports_moonkit_streaming(&self) -> bool {
         false
     }
 
-    /// Supports the shared runner's explicit, nonstreaming completion path.
+    /// Supports Lumen's explicit, nonstreaming completion path.
     fn supports_moonkit_completion(&self) -> bool {
         false
     }
