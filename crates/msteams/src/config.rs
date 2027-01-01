@@ -69,6 +69,15 @@ pub struct ChannelOverride {
     pub model_provider: Option<String>,
 }
 
+/// Legacy multi-tenant Bot Framework OAuth and JWT tenant.
+///
+/// Single-tenant Azure bots must configure `tenant_id` (or `oauth_tenant`) to
+/// their Azure AD directory tenant ID instead of using this default.
+pub const DEFAULT_TENANT: &str = "botframework.com";
+
+/// Default OAuth scope for Bot Framework connector API tokens.
+pub const DEFAULT_OAUTH_SCOPE: &str = "https://api.botframework.com/.default";
+
 /// Configuration for a single Microsoft Teams bot account.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -80,11 +89,16 @@ pub struct MsTeamsAccountConfig {
     #[serde(serialize_with = "secret_serde::serialize_secret")]
     pub app_password: Secret<String>,
 
-    /// Azure AD tenant ID for JWT validation. Set to a specific tenant for
-    /// single-tenant bots. Defaults to `"botframework.com"`.
+    /// Azure AD tenant ID for single-tenant bots (used for both JWT validation
+    /// and, unless `oauth_tenant` is explicitly overridden, Bot Framework OAuth
+    /// token acquisition). Defaults to `"botframework.com"`.
     pub tenant_id: String,
 
     /// OAuth tenant segment for Bot Framework token issuance.
+    ///
+    /// When omitted, empty, or left at `"botframework.com"`, token acquisition
+    /// automatically uses `tenant_id` if a single-tenant Azure AD tenant ID is
+    /// configured.
     pub oauth_tenant: String,
 
     /// OAuth scope for Bot Framework connector API.
@@ -344,9 +358,9 @@ impl Default for MsTeamsAccountConfig {
         Self {
             app_id: String::new(),
             app_password: Secret::new(String::new()),
-            tenant_id: "botframework.com".into(),
-            oauth_tenant: "botframework.com".into(),
-            oauth_scope: "https://api.botframework.com/.default".into(),
+            tenant_id: DEFAULT_TENANT.into(),
+            oauth_tenant: DEFAULT_TENANT.into(),
+            oauth_scope: DEFAULT_OAUTH_SCOPE.into(),
             dm_policy: DmPolicy::Allowlist,
             group_policy: GroupPolicy::Open,
             mention_mode: MentionMode::Mention,
@@ -373,6 +387,73 @@ impl Default for MsTeamsAccountConfig {
             teams: HashMap::new(),
             graph_tenant_id: None,
             history_limit: 50,
+        }
+    }
+}
+
+impl MsTeamsAccountConfig {
+    /// Resolve the effective OAuth tenant segment for Bot Framework token
+    /// acquisition (`https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token`).
+    ///
+    /// Resolution order:
+    /// 1. Explicit non-default `oauth_tenant` (trimmed, non-empty, not `"botframework.com"`).
+    /// 2. Explicit non-default `tenant_id` (trimmed, non-empty, not `"botframework.com"`).
+    /// 3. Legacy multi-tenant fallback `"botframework.com"`.
+    pub fn effective_oauth_tenant(&self) -> &str {
+        let oauth = self.oauth_tenant.trim();
+        if !oauth.is_empty() && !oauth.eq_ignore_ascii_case(DEFAULT_TENANT) {
+            return oauth;
+        }
+        let tenant = self.tenant_id.trim();
+        if !tenant.is_empty() && !tenant.eq_ignore_ascii_case(DEFAULT_TENANT) {
+            return tenant;
+        }
+        DEFAULT_TENANT
+    }
+
+    /// Resolve the effective Azure AD tenant ID for inbound Entra JWT
+    /// validation.
+    ///
+    /// Returns `None` for legacy multi-tenant (`"botframework.com"`) or generic
+    /// multi-tenant authority segments (`"common"`, `"organizations"`,
+    /// `"consumers"`).
+    pub fn effective_jwt_tenant(&self) -> Option<&str> {
+        let tenant = self.tenant_id.trim();
+        if !tenant.is_empty() && !tenant.eq_ignore_ascii_case(DEFAULT_TENANT) {
+            return Some(tenant);
+        }
+        let oauth = self.oauth_tenant.trim();
+        if !oauth.is_empty()
+            && !oauth.eq_ignore_ascii_case(DEFAULT_TENANT)
+            && !oauth.eq_ignore_ascii_case("common")
+            && !oauth.eq_ignore_ascii_case("organizations")
+            && !oauth.eq_ignore_ascii_case("consumers")
+        {
+            return Some(oauth);
+        }
+        None
+    }
+
+    /// Resolve the effective tenant for Microsoft Graph API token acquisition.
+    ///
+    /// Prefers explicit `graph_tenant_id` when non-empty, otherwise falls back
+    /// to [`Self::effective_oauth_tenant`].
+    pub fn effective_graph_tenant(&self) -> &str {
+        if let Some(graph_tenant) = self.graph_tenant_id.as_deref().map(str::trim)
+            && !graph_tenant.is_empty()
+        {
+            return graph_tenant;
+        }
+        self.effective_oauth_tenant()
+    }
+
+    /// Resolve the effective Bot Framework OAuth scope.
+    pub fn effective_oauth_scope(&self) -> &str {
+        let scope = self.oauth_scope.trim();
+        if scope.is_empty() {
+            DEFAULT_OAUTH_SCOPE
+        } else {
+            scope
         }
     }
 }
@@ -619,5 +700,136 @@ mod tests {
         let ch = team.channels.get("general").unwrap();
         assert_eq!(ch.model.as_deref(), Some("gpt-4o"));
         assert_eq!(ch.mention_mode, Some(MentionMode::Always));
+    }
+
+    #[test]
+    fn effective_oauth_tenant_defaults_to_botframework() {
+        let cfg = MsTeamsAccountConfig::default();
+        assert_eq!(cfg.effective_oauth_tenant(), DEFAULT_TENANT);
+        assert_eq!(cfg.effective_jwt_tenant(), None);
+        assert_eq!(cfg.effective_graph_tenant(), DEFAULT_TENANT);
+        assert_eq!(cfg.effective_oauth_scope(), DEFAULT_OAUTH_SCOPE);
+    }
+
+    #[test]
+    fn effective_oauth_tenant_falls_back_to_single_tenant_id() {
+        let cfg = MsTeamsAccountConfig {
+            tenant_id: "11111111-2222-3333-4444-555555555555".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.effective_oauth_tenant(),
+            "11111111-2222-3333-4444-555555555555"
+        );
+        assert_eq!(
+            cfg.effective_jwt_tenant(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+        assert_eq!(
+            cfg.effective_graph_tenant(),
+            "11111111-2222-3333-4444-555555555555"
+        );
+    }
+
+    #[test]
+    fn effective_oauth_tenant_prefers_explicit_oauth_tenant() {
+        let cfg = MsTeamsAccountConfig {
+            tenant_id: "11111111-2222-3333-4444-555555555555".into(),
+            oauth_tenant: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.effective_oauth_tenant(),
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        );
+        assert_eq!(
+            cfg.effective_jwt_tenant(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+        assert_eq!(
+            cfg.effective_graph_tenant(),
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        );
+    }
+
+    #[test]
+    fn effective_jwt_tenant_uses_oauth_tenant_when_tenant_id_default() {
+        let single = MsTeamsAccountConfig {
+            oauth_tenant: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            single.effective_jwt_tenant(),
+            Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        );
+
+        // Generic multi-tenant OAuth authority segments should not become a
+        // concrete Entra JWT tenant ID.
+        for generic in ["common", "organizations", "consumers"] {
+            let cfg = MsTeamsAccountConfig {
+                oauth_tenant: generic.into(),
+                ..Default::default()
+            };
+            assert_eq!(cfg.effective_oauth_tenant(), generic);
+            assert_eq!(cfg.effective_jwt_tenant(), None);
+        }
+    }
+
+    #[test]
+    fn effective_tenants_handle_empty_and_whitespace_values() {
+        let cfg = MsTeamsAccountConfig {
+            tenant_id: "  11111111-2222-3333-4444-555555555555  ".into(),
+            oauth_tenant: "   ".into(),
+            oauth_scope: "   ".into(),
+            graph_tenant_id: Some("  ".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.effective_oauth_tenant(),
+            "11111111-2222-3333-4444-555555555555"
+        );
+        assert_eq!(
+            cfg.effective_jwt_tenant(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+        assert_eq!(
+            cfg.effective_graph_tenant(),
+            "11111111-2222-3333-4444-555555555555"
+        );
+        assert_eq!(cfg.effective_oauth_scope(), DEFAULT_OAUTH_SCOPE);
+
+        let all_empty = MsTeamsAccountConfig {
+            tenant_id: String::new(),
+            oauth_tenant: String::new(),
+            ..Default::default()
+        };
+        assert_eq!(all_empty.effective_oauth_tenant(), DEFAULT_TENANT);
+        assert_eq!(all_empty.effective_jwt_tenant(), None);
+    }
+
+    #[test]
+    fn effective_graph_tenant_prefers_explicit_graph_tenant_id() {
+        let cfg = MsTeamsAccountConfig {
+            tenant_id: "tenant-1".into(),
+            oauth_tenant: "oauth-2".into(),
+            graph_tenant_id: Some("  graph-3  ".into()),
+            ..Default::default()
+        };
+        assert_eq!(cfg.effective_graph_tenant(), "graph-3");
+    }
+
+    #[test]
+    fn serde_single_tenant_config_resolves_oauth_tenant() {
+        let json = serde_json::json!({
+            "app_id": "bot-app-id",
+            "app_password": "bot-secret",
+            "tenant_id": "11111111-2222-3333-4444-555555555555",
+        });
+        let cfg: MsTeamsAccountConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(cfg.tenant_id, "11111111-2222-3333-4444-555555555555");
+        assert_eq!(
+            cfg.effective_oauth_tenant(),
+            "11111111-2222-3333-4444-555555555555"
+        );
     }
 }

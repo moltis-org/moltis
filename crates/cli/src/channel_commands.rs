@@ -50,13 +50,14 @@ pub struct TeamsBootstrapArgs {
     /// Optional webhook shared secret. If omitted, a random value is generated.
     #[arg(long)]
     webhook_secret: Option<String>,
-    /// Azure AD tenant ID for JWT validation (e.g. your directory tenant GUID).
-    /// Leave as default for multi-tenant bots.
+    /// Azure AD tenant ID for single-tenant bots (e.g. your directory tenant GUID).
+    /// Leave as default for legacy multi-tenant bots.
     #[arg(long, default_value = DEFAULT_OAUTH_TENANT)]
     tenant_id: String,
     /// OAuth tenant segment used for token issuance.
-    #[arg(long, default_value = DEFAULT_OAUTH_TENANT)]
-    oauth_tenant: String,
+    /// Defaults to `--tenant-id` when omitted.
+    #[arg(long)]
+    oauth_tenant: Option<String>,
     /// OAuth scope used for Bot Framework connector calls.
     #[arg(long, default_value = DEFAULT_OAUTH_SCOPE)]
     oauth_scope: String,
@@ -156,12 +157,14 @@ fn run_teams_bootstrap(args: TeamsBootstrapArgs) -> Result<()> {
         return Ok(());
     }
 
+    let oauth_tenant =
+        resolve_bootstrap_oauth_tenant(&args.tenant_id, args.oauth_tenant.as_deref());
     let endpoint = build_webhook_endpoint(&base_url, &account_id, &webhook_secret)?;
     let config_value = build_channel_config(
         &app_id,
         &app_password,
         &args.tenant_id,
-        &args.oauth_tenant,
+        &oauth_tenant,
         &args.oauth_scope,
         &webhook_secret,
         existing.as_ref(),
@@ -172,7 +175,7 @@ fn run_teams_bootstrap(args: TeamsBootstrapArgs) -> Result<()> {
     println!("  account_id:      {account_id}");
     println!("  app_id:          {app_id}");
     println!("  tenant_id:       {}", args.tenant_id);
-    println!("  oauth_tenant:    {}", args.oauth_tenant);
+    println!("  oauth_tenant:    {oauth_tenant}");
     println!("  oauth_scope:     {}", args.oauth_scope);
     println!("  webhook_endpoint:");
     println!("    {endpoint}");
@@ -265,6 +268,19 @@ fn prompt_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
             _ => println!("Please answer with 'y' or 'n'."),
         }
     }
+}
+
+fn resolve_bootstrap_oauth_tenant(tenant_id: &str, oauth_tenant: Option<&str>) -> String {
+    if let Some(explicit) = oauth_tenant.map(str::trim)
+        && !explicit.is_empty()
+    {
+        return explicit.to_string();
+    }
+    let tenant = tenant_id.trim();
+    if !tenant.is_empty() {
+        return tenant.to_string();
+    }
+    DEFAULT_OAUTH_TENANT.to_string()
 }
 
 fn build_channel_config(
@@ -511,5 +527,36 @@ mod tests {
         let secret = generate_webhook_secret();
         assert_eq!(secret.len(), 48);
         assert!(secret.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn bootstrap_oauth_tenant_inherits_single_tenant_id() {
+        assert_eq!(
+            resolve_bootstrap_oauth_tenant("11111111-2222-3333-4444-555555555555", None),
+            "11111111-2222-3333-4444-555555555555"
+        );
+        assert_eq!(
+            resolve_bootstrap_oauth_tenant("11111111-2222-3333-4444-555555555555", Some("   ")),
+            "11111111-2222-3333-4444-555555555555"
+        );
+    }
+
+    #[test]
+    fn bootstrap_oauth_tenant_respects_explicit_override_and_default() {
+        assert_eq!(
+            resolve_bootstrap_oauth_tenant(
+                "11111111-2222-3333-4444-555555555555",
+                Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+            ),
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        );
+        assert_eq!(
+            resolve_bootstrap_oauth_tenant(DEFAULT_OAUTH_TENANT, None),
+            DEFAULT_OAUTH_TENANT
+        );
+        assert_eq!(
+            resolve_bootstrap_oauth_tenant("", None),
+            DEFAULT_OAUTH_TENANT
+        );
     }
 }

@@ -61,6 +61,7 @@ approaches; the **Teams Developer Portal** route is quickest for most users.
 5. Click **Create** and wait for deployment
 6. Go to the new bot resource, then **Configuration**:
    - Copy the **Microsoft App ID** (`app_id`)
+   - Copy the **App Tenant ID** (`tenant_id`) — required for single-tenant bots
    - Click **Manage Password** to go to **Certificates & secrets**
    - Click **+ New client secret**, copy the value (`app_password`)
 7. Still in **Configuration**, set the **Messaging endpoint** to your Moltis webhook URL
@@ -120,7 +121,9 @@ app_password = "your-client-secret-here"
 |-------|----------|---------|-------------|
 | `app_id` | **yes** | — | Azure App ID (Bot ID) from the bot registration |
 | `app_password` | **yes** | — | Azure client secret for the bot |
-| `tenant_id` | no | `"botframework.com"` | Azure AD tenant for JWT validation. Set to your tenant ID for single-tenant bots |
+| `tenant_id` | no | `"botframework.com"` | Azure AD tenant ID for single-tenant bots (used for both Bot Framework OAuth token acquisition and Entra JWT validation). Required for single-tenant Azure bots |
+| `oauth_tenant` | no | `tenant_id` or `"botframework.com"` | Optional explicit OAuth tenant segment for `https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token`. When omitted or left at `"botframework.com"`, automatically uses `tenant_id` |
+| `oauth_scope` | no | `"https://api.botframework.com/.default"` | OAuth scope requested for Bot Framework connector calls |
 | `webhook_secret` | no | — | Shared secret appended as `?secret=...` to the webhook URL |
 | `dm_policy` | no | `"allowlist"` | Who can DM the bot: `"open"`, `"allowlist"`, or `"disabled"` |
 | `group_policy` | no | `"open"` | Who can talk to the bot in group chats / channels: `"open"`, `"allowlist"`, or `"disabled"` |
@@ -355,6 +358,7 @@ moltis channels teams bootstrap \
   --account-id my-bot \
   --app-id 12345678-abcd-efgh-ijkl-000000000000 \
   --app-password your-client-secret \
+  --tenant-id your-azure-tenant-id \
   --base-url https://bot.example.com
 ```
 
@@ -408,8 +412,9 @@ The crate implements the same trait set as other channel crates:
 
 ### "Teams token acquisition failed"
 
+- If the error includes `AADSTS700016` ("was not found in the directory 'Bot Framework'"), your bot is a **single-tenant** Azure bot: set `tenant_id` (or `oauth_tenant`) to your Azure AD directory tenant ID so Moltis requests tokens from `https://login.microsoftonline.com/<tenant_id>/oauth2/v2.0/token` instead of the legacy `botframework.com` tenant
 - The `app_password` may have expired — rotate the client secret in the Azure Portal
-- Check that `oauth_tenant` and `oauth_scope` are correct (defaults should work for most setups)
+- Check that `oauth_tenant` and `oauth_scope` are correct
 - Network issues: Moltis must be able to reach `login.microsoftonline.com`
 
 ### Webhook returns 401 / 403
