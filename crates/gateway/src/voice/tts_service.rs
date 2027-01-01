@@ -136,9 +136,8 @@ impl LiveTtsService {
         }
     }
 
-    /// List all providers with their configuration status.
-    fn list_providers() -> Vec<(TtsProviderId, bool)> {
-        let config = Self::load_config();
+    /// List all providers with their configuration status for a loaded config.
+    fn list_providers_for(config: &TtsConfig) -> Vec<(TtsProviderId, bool)> {
         vec![
             (
                 TtsProviderId::ElevenLabs,
@@ -146,24 +145,51 @@ impl LiveTtsService {
             ),
             (
                 TtsProviderId::OpenAi,
-                config.openai.api_key.is_some() || config.openai.base_url.is_some(),
+                OpenAiTts::with_defaults(
+                    config.openai.api_key.clone(),
+                    config.openai.base_url.clone(),
+                    config.openai.voice.clone(),
+                    config.openai.model.clone(),
+                )
+                .is_configured(),
             ),
             (TtsProviderId::Google, config.google.api_key.is_some()),
-            (TtsProviderId::Piper, config.piper.model_path.is_some()),
-            (TtsProviderId::Coqui, true), // Always available if server running
+            (
+                TtsProviderId::Piper,
+                PiperTts::new(&config.piper).is_configured(),
+            ),
+            (
+                TtsProviderId::Coqui,
+                CoquiTts::new(&config.coqui).is_configured(),
+            ),
         ]
     }
 
-    /// Resolve the active provider: explicit config value, or first configured.
-    fn resolve_provider(config_provider: Option<TtsProviderId>) -> Option<TtsProviderId> {
+    /// List all providers with their configuration status.
+    fn list_providers() -> Vec<(TtsProviderId, bool)> {
+        let config = Self::load_config();
+        Self::list_providers_for(&config)
+    }
+
+    /// Resolve the active provider using a precomputed provider status list.
+    fn resolve_provider_with(
+        config_provider: Option<TtsProviderId>,
+        providers: &[(TtsProviderId, bool)],
+    ) -> Option<TtsProviderId> {
         if let Some(id) = config_provider {
             return Some(id);
         }
         // Auto-select: first configured provider
-        Self::list_providers()
-            .into_iter()
+        providers
+            .iter()
             .find(|(_, configured)| *configured)
-            .map(|(id, _)| id)
+            .map(|(id, _)| *id)
+    }
+
+    /// Resolve the active provider: explicit config value, or first configured.
+    fn resolve_provider(config_provider: Option<TtsProviderId>) -> Option<TtsProviderId> {
+        let providers = Self::list_providers();
+        Self::resolve_provider_with(config_provider, &providers)
     }
 
     /// Parse provider from JSON params, falling back to config/auto-select.
@@ -184,12 +210,17 @@ impl LiveTtsService {
 impl TtsService for LiveTtsService {
     async fn status(&self) -> ServiceResult {
         let config = Self::load_config();
-        let providers = Self::list_providers();
+        let providers = Self::list_providers_for(&config);
         let any_configured = providers.iter().any(|(_, configured)| *configured);
-        let resolved = Self::resolve_provider(config.provider);
+        let resolved = Self::resolve_provider_with(config.provider, &providers);
+        let resolved_configured = resolved.is_some_and(|id| {
+            providers
+                .iter()
+                .any(|(provider_id, configured)| *provider_id == id && *configured)
+        });
 
         Ok(json!({
-            "enabled": config.enabled && any_configured,
+            "enabled": config.enabled && resolved_configured,
             "provider": resolved.map(|p| p.to_string()).unwrap_or_default(),
             "auto": format!("{:?}", config.auto).to_lowercase(),
             "maxTextLength": config.max_text_length,
@@ -536,16 +567,41 @@ mod tests {
 
     #[test]
     fn test_live_tts_resolve_provider_handles_explicit_and_auto_selection() {
+        let default_providers = LiveTtsService::list_providers_for(&TtsConfig::default());
+        assert!(
+            default_providers.iter().all(|(_, configured)| !configured),
+            "default config should not report any provider (including coqui) as configured"
+        );
         assert_eq!(
-            LiveTtsService::resolve_provider(Some(TtsProviderId::OpenAi)),
+            LiveTtsService::resolve_provider_with(Some(TtsProviderId::OpenAi), &default_providers),
             Some(TtsProviderId::OpenAi)
         );
-        // None means auto-select — returns first configured.
-        assert!(LiveTtsService::resolve_provider(None).is_some());
+        // None means auto-select — returns None when no provider is configured.
+        assert_eq!(
+            LiveTtsService::resolve_provider_with(None, &default_providers),
+            None
+        );
+
+        let mut coqui_config = TtsConfig::default();
+        coqui_config.coqui.model = Some("tts_models/en/ljspeech/tacotron2-DDC".into());
+        let coqui_providers = LiveTtsService::list_providers_for(&coqui_config);
+        assert_eq!(
+            LiveTtsService::resolve_provider_with(None, &coqui_providers),
+            Some(TtsProviderId::Coqui)
+        );
+
+        let mut custom_endpoint_config = TtsConfig::default();
+        custom_endpoint_config.coqui.endpoint = "http://127.0.0.1:5009".into();
+        let custom_endpoint_providers = LiveTtsService::list_providers_for(&custom_endpoint_config);
+        assert_eq!(
+            LiveTtsService::resolve_provider_with(None, &custom_endpoint_providers),
+            Some(TtsProviderId::Coqui)
+        );
     }
 
     #[tokio::test]
     async fn test_live_tts_service_status() {
+        let _guard = VoiceConfigTestGuard::with_config("");
         let service = LiveTtsService::new(TtsConfig::default());
         let status = service.status().await.unwrap();
 
@@ -553,9 +609,57 @@ mod tests {
         assert!(status.get("enabled").is_some());
         assert!(status.get("configured").is_some());
         assert!(status.get("provider").is_some());
-        // Coqui is always considered "configured" (local service)
-        // so configured will be true even with no API keys
+
+        if std::env::var("OPENAI_API_KEY").is_err() {
+            // Unconfigured Coqui must not make TTS appear configured/enabled.
+            assert_eq!(status["configured"], false);
+            assert_eq!(status["enabled"], false);
+            assert_eq!(status["provider"], "");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_live_tts_service_status_and_convert_with_coqui_unconfigured() {
+        let _guard = VoiceConfigTestGuard::with_config("");
+        if std::env::var("OPENAI_API_KEY").is_ok() {
+            return;
+        }
+
+        let service = LiveTtsService::new(TtsConfig::default());
+        let providers = service.providers().await.unwrap();
+        let coqui = providers
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "coqui")
+            .unwrap();
+        assert_eq!(coqui["configured"], false);
+
+        let err = service
+            .convert(json!({ "text": "hello" }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "no TTS provider configured");
+    }
+
+    #[tokio::test]
+    async fn test_live_tts_service_status_with_configured_coqui() {
+        let _guard = VoiceConfigTestGuard::with_config(
+            r#"
+[voice.tts]
+provider = "coqui"
+
+[voice.tts.coqui]
+model = "tts_models/en/ljspeech/tacotron2-DDC"
+"#,
+        );
+        let service = LiveTtsService::new(TtsConfig::default());
+        let status = service.status().await.unwrap();
+
         assert_eq!(status["configured"], true);
+        assert_eq!(status["enabled"], true);
+        assert_eq!(status["provider"], "coqui");
     }
 
     #[tokio::test]
