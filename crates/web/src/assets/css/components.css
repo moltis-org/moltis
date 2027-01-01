@@ -1171,6 +1171,10 @@
   -webkit-mask-image: url("../icons/masks/mask-05009af6db088ea4.svg");
   mask-image: url("../icons/masks/mask-05009af6db088ea4.svg");
 }
+.settings-nav-item[data-section="timeline"]::before {
+  -webkit-mask-image: url("../icons/masks/timeline.svg");
+  mask-image: url("../icons/masks/timeline.svg");
+}
 .settings-nav-item[data-section="crons"]::before {
   -webkit-mask-image: url("../icons/masks/mask-47feaf85cf1fb335.svg");
   mask-image: url("../icons/masks/mask-47feaf85cf1fb335.svg");

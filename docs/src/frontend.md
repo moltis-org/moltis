@@ -128,6 +128,33 @@ Reusable components in `components/forms/`:
 - **Navigation**: `TabBar`
 - **State**: `useSaveState()` hook, `SaveButton`, `StatusMessage`
 
+## Session Timeline Preferences
+
+`/settings/timeline` controls how chat activity is displayed in the session
+timeline. Preferences are stored per browser in `localStorage` under
+`moltis-timeline` (no server-side configuration).
+
+- **Timeline detail** slider: five presets from *Minimal* (grouped and
+  collapsed tool activity) to *Full detail* (ungrouped, expanded items).
+  Presets do not hide content; they only change grouping and default collapse.
+- **Advanced** toggles per category — Shell (`exec`), Edits (`Edit`, `Write`,
+  `MultiEdit`, …), Thinking (reasoning disclosures), Subagents (`spawn_agent`),
+  Notices (system messages), Other tools, and Commentary (assistant text):
+  - visibility eye — hide or show the category;
+  - **Group** — wrap consecutive top-level items of the category in one
+    collapsible group (`<details class="timeline-group">`); unavailable for
+    Thinking, whose disclosures are nested inside their parent message/card;
+  - **Collapse** — start items collapsed (tool cards show only the prompt row,
+    notices/messages show a summary line, reasoning disclosures start closed).
+    When grouped, the group itself starts collapsed instead.
+- Changing any advanced toggle marks the settings as *Custom* until the slider
+  is moved again.
+
+Rendering lives in `crates/web/ui/src/timeline.ts` (DOM layout + click and
+keyboard handling) and `timeline-settings.ts` (preferences + presets), with the
+settings UI in `pages/sections/TimelineSection.tsx`. Chat items receive
+`data-timeline-category` attributes when appended.
+
 ## Asset Serving
 
 The Rust `moltis-web` crate serves assets with three-tier resolution:

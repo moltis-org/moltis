@@ -14,6 +14,7 @@ import { t } from "./i18n";
 import { bumpSessionCount, seedSessionPreviewFromUserText, setSessionReplying } from "./sessions";
 import * as S from "./state";
 import { sessionStore } from "./stores/session-store";
+import { appendChatElement } from "./timeline";
 
 // ── Shared state ─────────────────────────────────────────────
 let micBtn: HTMLButtonElement | null = null;
@@ -467,7 +468,7 @@ async function transcribeAudio(): Promise<void> {
 
 	if (S.chatMsgBox) {
 		transcribingEl = createTranscribingIndicator(t("chat:voiceTranscribingMessage"), false);
-		(S.chatMsgBox as HTMLElement).appendChild(transcribingEl);
+		appendChatElement(transcribingEl);
 		smartScrollToBottom();
 	}
 

@@ -51,6 +51,7 @@ import { PhoneSection } from "./sections/PhoneSection";
 import { RemoteAccessSection } from "./sections/RemoteAccessSection";
 import { SecuritySection } from "./sections/SecuritySection";
 import { SshSection } from "./sections/SshSection";
+import { TimelineSection } from "./sections/TimelineSection";
 import { ToolsSection } from "./sections/ToolsSection";
 import { VaultSection } from "./sections/VaultSection";
 import { VoiceSection } from "./sections/VoiceSection";
@@ -101,6 +102,11 @@ const sections: SectionItem[] = [
 		id: "notifications",
 		label: "Notifications",
 		icon: <span className="icon icon-bell" />,
+	},
+	{
+		id: "timeline",
+		label: "Timeline",
+		icon: <span className="icon icon-timeline" />,
 	},
 	{
 		id: "crons",
@@ -423,6 +429,7 @@ function SettingsPage(): VNode {
 					) : null}
 					{section === "phone" ? <PhoneSection /> : null}
 					{section === "notifications" ? <NotificationsSection /> : null}
+					{section === "timeline" ? <TimelineSection /> : null}
 					{section === "import" ? <ImportSection /> : null}
 					{section === "instrumentation" ? <InstrumentationSection /> : null}
 					{section === "graphql" ? <GraphqlSection /> : null}

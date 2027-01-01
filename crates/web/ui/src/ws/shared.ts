@@ -5,6 +5,7 @@ import { renderMarkdown } from "../helpers";
 import { setSessionActiveRunId } from "../sessions";
 import * as S from "../state";
 import { sessionStore } from "../stores/session-store";
+import { appendChatElement, refreshTimelineItemToggle } from "../timeline";
 
 // ── Chat empty-state management ───────────────────────────────
 
@@ -46,7 +47,7 @@ export function updateSessionHistoryIndex(sessionKey: string, messageIndex: numb
 export function moveFirstQueuedToChat(): void {
 	const tray = document.getElementById("queuedMessages");
 	if (!tray) return;
-	const firstQueued = tray.querySelector(".msg.user.queued");
+	const firstQueued = tray.querySelector<HTMLElement>(".msg.user.queued");
 	if (!firstQueued) return;
 	console.debug("[queued] moving queued message from tray to chat", {
 		remaining: tray.querySelectorAll(".msg").length - 1,
@@ -55,7 +56,7 @@ export function moveFirstQueuedToChat(): void {
 	const badge = firstQueued.querySelector(".queued-badge");
 	if (badge) badge.remove();
 	clearChatEmptyState();
-	S.chatMsgBox?.appendChild(firstQueued);
+	appendChatElement(firstQueued);
 	if (!tray.querySelector(".msg")) tray.classList.add("hidden");
 }
 
@@ -69,6 +70,7 @@ export function setSafeMarkdownHtml(el: HTMLElement, text: string): void {
 	const rendered = renderMarkdown(text);
 	el.textContent = "";
 	appendSanitizedHtml(el, rendered);
+	refreshTimelineItemToggle(el);
 }
 
 export function hasNonWhitespaceContent(text: string | null | undefined): boolean {

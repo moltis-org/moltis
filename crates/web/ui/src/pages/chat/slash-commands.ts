@@ -4,6 +4,7 @@ import { chatAddMsg, updateCommandInputUI } from "../../chat-ui";
 import { renderMarkdown, sendRpc } from "../../helpers";
 import { clearActiveSession, fetchSessions, switchSession } from "../../sessions";
 import * as S from "../../state";
+import { removeLastChatItem } from "../../timeline";
 import { type ContextData, renderContextCard } from "./context-card";
 
 // ── Types ────────────────────────────────────────────────────
@@ -312,7 +313,7 @@ function handleModeCommand(cmdArgs: string): void {
 	const args = cmdArgs.trim();
 	chatAddMsg("system", "Loading modes...");
 	sendRpc("modes.list", {}).then((listRes) => {
-		if (S.chatMsgBox?.lastChild) S.chatMsgBox.removeChild(S.chatMsgBox.lastChild);
+		removeLastChatItem();
 		if (!listRes?.ok) {
 			chatAddMsg("error", listRes?.error?.message || "Failed to load modes");
 			return;
@@ -368,7 +369,7 @@ const slashHandlers: Record<SlashCommandName, SlashHandler> = {
 	context: () => {
 		chatAddMsg("system", "Loading context\u2026");
 		sendRpc("chat.context", {}).then((res) => {
-			if (S.chatMsgBox?.lastChild) S.chatMsgBox.removeChild(S.chatMsgBox.lastChild);
+			removeLastChatItem();
 			if (res.ok && res.payload) {
 				try {
 					renderContextCard(res.payload as ContextData);
@@ -413,7 +414,7 @@ const slashHandlers: Record<SlashCommandName, SlashHandler> = {
 		fetch(`/api/metrics/insights?days=${days}`)
 			.then((resp) => (resp.ok ? resp.json() : Promise.reject(new Error(`HTTP ${resp.status}`))))
 			.then((data: InsightsApiResponse) => {
-				if (S.chatMsgBox?.lastChild) S.chatMsgBox.removeChild(S.chatMsgBox.lastChild);
+				removeLastChatItem();
 				const lines: string[] = [];
 				lines.push(`**Insights** \u2014 last ${data.days} days\n`);
 				lines.push("| Metric | Value |");
@@ -453,7 +454,7 @@ const slashHandlers: Record<SlashCommandName, SlashHandler> = {
 		}
 		chatAddMsg("system", "Thinking\u2026");
 		sendRpc("chat.send_sync", { text: args, _ephemeral: true, _tool_policy: { deny: ["*"] } }).then((res) => {
-			if (S.chatMsgBox?.lastChild) S.chatMsgBox.removeChild(S.chatMsgBox.lastChild);
+			removeLastChatItem();
 			if (res.ok && res.payload) {
 				const text = typeof res.payload === "string" ? res.payload : (res.payload as UnknownRecord).text;
 				chatAddMsg("system", renderMarkdown(String(text || "(no response)")), true);
@@ -465,7 +466,7 @@ const slashHandlers: Record<SlashCommandName, SlashHandler> = {
 		const arg = args.trim().toLowerCase();
 		chatAddMsg("system", `Fast mode: ${arg || "toggle"}\u2026`);
 		sendRpc("chat.send_sync", { text: `/fast ${arg}`.trim() }).then((res) => {
-			if (S.chatMsgBox?.lastChild) S.chatMsgBox.removeChild(S.chatMsgBox.lastChild);
+			removeLastChatItem();
 			if (res.ok && res.payload) {
 				const text = typeof res.payload === "string" ? res.payload : (res.payload as UnknownRecord).text;
 				chatAddMsg("system", String(text || "Done"));
@@ -476,7 +477,7 @@ const slashHandlers: Record<SlashCommandName, SlashHandler> = {
 	fork: (args) => {
 		chatAddMsg("system", "Forking session\u2026");
 		sendRpc("sessions.fork", { key: S.activeSessionKey, label: args.trim() || undefined }).then((res) => {
-			if (S.chatMsgBox?.lastChild) S.chatMsgBox.removeChild(S.chatMsgBox.lastChild);
+			removeLastChatItem();
 			if (res.ok && res.payload) {
 				const key = (res.payload as UnknownRecord).sessionKey as string;
 				const label = (res.payload as UnknownRecord).label as string;

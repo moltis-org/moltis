@@ -34,6 +34,7 @@ import { settingsPath } from "../routes";
 import * as S from "../state";
 import { modelStore } from "../stores/model-store";
 import { sessionStore } from "../stores/session-store";
+import { appendChatElement, appendTimelineItem, classifyToolCategory, lastChatItemElement } from "../timeline";
 import type { HistoryMessage } from "../types";
 
 import { computeHistoryTailIndex, ensureHistoryScrollBinding, syncHistoryState } from "./session-history";
@@ -359,7 +360,7 @@ function renderHistoryToolResult(msg: ToolResultMsg): HTMLElement {
 		appendReasoningDisclosure(card, msg.reasoning);
 	}
 
-	if (S.chatMsgBox) S.chatMsgBox.appendChild(card);
+	if (S.chatMsgBox) appendTimelineItem(card, classifyToolCategory(msg.tool_name));
 	return card;
 }
 
@@ -367,7 +368,7 @@ export function appendLastMessageTimestamp(epochMs: number): void {
 	if (!S.chatMsgBox) return;
 	const old = S.chatMsgBox.querySelector(".msg-footer-time");
 	if (old) old.remove();
-	const lastMsg = S.chatMsgBox.lastElementChild;
+	const lastMsg = lastChatItemElement();
 	if (!lastMsg || lastMsg.classList.contains("user")) return;
 	let footer = lastMsg.querySelector(".msg-model-footer") as HTMLElement | null;
 	if (!footer) {
@@ -449,7 +450,7 @@ export function postHistoryLoadActions(
 		} else {
 			thinkEl.appendChild(makeThinkingDots());
 		}
-		S.chatMsgBox.appendChild(thinkEl);
+		appendChatElement(thinkEl);
 		if (!skipAutoScroll) scrollChatToBottom(true);
 	}
 }
@@ -566,7 +567,7 @@ function showWelcomeCard(): void {
 		const noProvTpl = S.$<HTMLTemplateElement>("tpl-no-providers-card");
 		if (!noProvTpl) return;
 		const noProvCard = (noProvTpl.content.cloneNode(true) as DocumentFragment).firstElementChild as HTMLElement;
-		S.chatMsgBox.appendChild(noProvCard);
+		appendChatElement(noProvCard);
 		return;
 	}
 
@@ -591,7 +592,7 @@ function showWelcomeCard(): void {
 		if (nameEl) nameEl.textContent = activeAgent.name || botName;
 	});
 
-	S.chatMsgBox.appendChild(card);
+	appendChatElement(card);
 }
 
 export function refreshWelcomeCardIfNeeded(): void {
@@ -620,7 +621,7 @@ export function showSessionLoadIndicator(): void {
 	label.className = "session-loading-label";
 	label.textContent = "Loading session\u2026";
 	loading.appendChild(label);
-	S.chatMsgBox.appendChild(loading);
+	appendChatElement(loading);
 }
 
 export function hideSessionLoadIndicator(): void {

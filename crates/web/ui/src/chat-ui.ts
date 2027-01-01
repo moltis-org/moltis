@@ -5,6 +5,7 @@ import { formatTokens, parseErrorMessage, renderDocument, sendRpc, updateCountdo
 import { defaultChatInputPlaceholder } from "./sessions/channel-binding";
 import * as S from "./state";
 import { sessionStore } from "./stores/session-store";
+import { appendChatElement, appendTimelineItem, decorateReasoningDisclosure, expandTimelineItem } from "./timeline";
 
 interface ErrorCardData {
 	icon?: string;
@@ -466,7 +467,8 @@ export function chatAddMsg(cls: MessageRole, content: string, isHtml?: boolean):
 	} else {
 		el.textContent = content;
 	}
-	S.chatMsgBox.appendChild(el);
+	const category = cls === "assistant" ? "commentary" : cls === "system" ? "notices" : null;
+	appendTimelineItem(el, category);
 	if (!S.chatBatchLoading) {
 		if (cls === "user") scrollChatToBottom(true);
 		else smartScrollToBottom();
@@ -530,7 +532,8 @@ export function chatAddMsgWithAttachments(
 	appendHtmlContent(el, htmlContent);
 	appendImageAttachments(el, images);
 	appendDocumentAttachments(el, documents);
-	S.chatMsgBox.appendChild(el);
+	const category = cls === "assistant" ? "commentary" : cls === "system" ? "notices" : null;
+	appendTimelineItem(el, category);
 	if (!S.chatBatchLoading) {
 		if (cls === "user") scrollChatToBottom(true);
 		else smartScrollToBottom();
@@ -593,6 +596,7 @@ export function appendReasoningDisclosure(
 	body.textContent = normalized;
 	details.appendChild(body);
 	messageEl.appendChild(details);
+	decorateReasoningDisclosure(details);
 	return details;
 }
 
@@ -644,7 +648,7 @@ export function chatAddErrorCard(err: ErrorCardData): void {
 		el.appendChild(body);
 	}
 
-	S.chatMsgBox.appendChild(el);
+	appendChatElement(el);
 	smartScrollToBottom();
 }
 
@@ -686,7 +690,7 @@ export function renderApprovalCard(requestId: string, command: string): void {
 	}, 1000);
 	countdown.textContent = `${remaining}s`;
 
-	S.chatMsgBox.appendChild(card);
+	appendChatElement(card);
 	smartScrollToBottom();
 }
 
@@ -720,9 +724,18 @@ export function highlightAndScroll(msgEls: (HTMLElement | null)[], messageIndex:
 		}
 	}
 	if (!target) return;
+	expandTimelineItem(target);
 	msgEls.forEach((el) => {
 		if (el) highlightTermInElement(el, query);
 	});
+	// Reveal any collapsed disclosure containing the matched text.
+	for (const mark of target.querySelectorAll("mark.search-term-highlight")) {
+		let details = mark.closest("details");
+		while (details) {
+			details.open = true;
+			details = details.parentElement?.closest("details") ?? null;
+		}
+	}
 	target.scrollIntoView({ behavior: "smooth", block: "center" });
 	target.classList.add("search-highlight-msg");
 	setTimeout(() => {
