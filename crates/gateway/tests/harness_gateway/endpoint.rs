@@ -83,23 +83,22 @@ pub fn router(case: Case, backup: bool, requests: mpsc::UnboundedSender<Request>
                 }
                 let stream = stream::once(async { Ok::<_, Infallible>(head) }).chain(stream::once(
                     async move {
-                        let mut tail = String::new();
-                        let reason = if followup || plain {
-                            "stop"
+                        let (tail, reason) = if followup || plain {
+                            (String::new(), "stop")
                         } else {
                             if released.await.is_err() {
                                 return Ok(String::new());
                             }
-                            tail += &delta(json!({"tool_calls":[{
+                            let tool = delta(json!({"tool_calls":[{
                                 "index":0,"id":"fixture-1","type":"function","thought_signature":"private-signature","function":{
                                     "name":"exec","arguments":json!({"command":COMMAND}).to_string()
                                 }
                             }]}));
-                            "tool_calls"
+                            (tool, "tool_calls")
                         };
                         let end =
                             json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}]});
-                        Ok(tail + &format!("data: {end}\n\ndata: [DONE]\n\n"))
+                        Ok(format!("{tail}data: {end}\n\ndata: [DONE]\n\n"))
                     },
                 ));
                 (

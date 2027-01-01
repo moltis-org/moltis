@@ -247,7 +247,7 @@ fn verify_events(mode: Mode, sampled: bool, records: Vec<Event>) -> Result<()> {
         if child {
             assert_eq!((usage.input, usage.output), (11, 3));
             assert_eq!(step.output.context("no completion output")?["text"], CHILD);
-        } else if step.metadata.get("tool_calls").is_none() {
+        } else if !step.metadata.contains_key("tool_calls") {
             assert_eq!((usage.input, usage.output, usage.reasoning), (19, 6, 2));
             assert_eq!(step.output.context("no stream output")?["text"], FINAL);
             assert_eq!(step.metadata.get("finish_reason"), Some(&json!("stop")));
