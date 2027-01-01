@@ -160,6 +160,12 @@ pub(crate) async fn run_with_tools(
             persona.config.memory.agent_write_mode,
         );
     }
+    // MCP tools this turn is actually allowed to use after the session
+    // `mcp_disabled` switch, the request tool policy, and every configured
+    // policy layer above. A `spawn_agent` sub-agent must not regain MCP tools
+    // that were filtered out for the parent turn. Captured before the lazy
+    // registry wrapper (which hides the concrete tool entries).
+    let allowed_mcp_tools = filtered_registry.list_mcp_names();
     if tools_enabled
         && matches!(
             persona.config.tools.registry_mode,
@@ -1015,6 +1021,7 @@ pub(crate) async fn run_with_tools(
         prompt_runtime_context,
     );
     tool_context["_trace_correlation_key"] = serde_json::json!(run_id);
+    tool_context["_allowed_mcp_tools"] = serde_json::json!(allowed_mcp_tools);
     if let Some(controls) = tool_controls {
         if let Some(active_tools) = controls.active_tools {
             tool_context["active_tools"] = serde_json::json!(active_tools);

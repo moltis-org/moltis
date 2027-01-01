@@ -252,6 +252,18 @@ impl ToolRegistry {
             .collect()
     }
 
+    /// List the names of MCP-sourced tools registered in this registry.
+    pub fn list_mcp_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .tools
+            .iter()
+            .filter(|(_, entry)| matches!(entry.source, ToolSource::Mcp { .. }))
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
     /// List registered tool names (static + activated).
     pub fn list_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self
