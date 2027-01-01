@@ -9,7 +9,7 @@ use {
     async_trait::async_trait,
     moltis_agents::tool_registry::AgentTool,
     serde_json::{Value, json},
-    std::{io::Write as _, path::Path, sync::Arc},
+    std::{path::Path, sync::Arc},
     tracing::instrument,
 };
 
@@ -444,7 +444,8 @@ impl EditTool {
     }
 }
 
-/// Persist `content` to `path` atomically via a sibling temp file + rename.
+/// Persist `content` to `path` atomically via a sibling temp file + rename,
+/// preserving existing regular-file permissions.
 pub(crate) async fn persist_atomic(path: &Path, content: &str) -> Result<()> {
     let path = path.to_path_buf();
     let parent = path
@@ -453,21 +454,8 @@ pub(crate) async fn persist_atomic(path: &Path, content: &str) -> Result<()> {
         .to_path_buf();
     let bytes = content.as_bytes().to_vec();
 
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut tmp = tempfile::NamedTempFile::new_in(&parent).map_err(|e| {
-            Error::message(format!(
-                "failed to create temp file in '{}': {e}",
-                parent.display()
-            ))
-        })?;
-        tmp.write_all(&bytes)
-            .map_err(|e| Error::message(format!("failed to write temp file: {e}")))?;
-        tmp.as_file()
-            .sync_all()
-            .map_err(|e| Error::message(format!("failed to fsync temp file: {e}")))?;
-        tmp.persist(&path)
-            .map_err(|e| Error::message(format!("failed to persist '{}': {e}", path.display())))?;
-        Ok(())
+    tokio::task::spawn_blocking(move || {
+        crate::file_io::write_atomic_preserving_permissions_blocking(&path, &parent, &bytes)
     })
     .await
     .map_err(|e| Error::message(format!("blocking persist task failed: {e}")))?
@@ -760,5 +748,44 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("symbolic link"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn edit_tool_preserves_file_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tool = EditTool::new();
+
+        for (name, mode) in [
+            ("config.ini", 0o644),
+            ("run.sh", 0o755),
+            ("group.conf", 0o640),
+            ("secret.conf", 0o600),
+            ("readonly.conf", 0o444),
+        ] {
+            let target = dir.path().join(name);
+            tokio::fs::write(&target, "key=old\n").await.unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).unwrap();
+
+            tool.execute(json!({
+                "file_path": target.to_str().unwrap(),
+                "old_string": "key=old",
+                "new_string": "key=new",
+            }))
+            .await
+            .unwrap();
+
+            assert_eq!(
+                tokio::fs::read_to_string(&target).await.unwrap(),
+                "key=new\n"
+            );
+            let actual = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                actual, mode,
+                "EditTool changed permissions on {name}: expected {mode:04o}, got {actual:04o}"
+            );
+        }
     }
 }

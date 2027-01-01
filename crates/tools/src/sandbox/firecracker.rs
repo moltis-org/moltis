@@ -639,6 +639,17 @@ impl FirecrackerSandbox {
             "detail": "firecracker Write rejects symlinks",
         })
     }
+
+    /// Build the remote shell script that restores permissions (failing closed
+    /// to `0600` when `stat` fails or the target is new) and atomically commits
+    /// a staged upload onto `file_path`.
+    fn write_finalize_script(file_path: &str, remote_tmp: &str) -> String {
+        crate::sandbox::file_system::posix_finalize_staged_write_script(
+            file_path,
+            remote_tmp,
+            EXIT_SYMLINK,
+        )
+    }
 }
 
 #[async_trait]
@@ -950,12 +961,7 @@ impl Sandbox for FirecrackerSandbox {
             return Err(e);
         }
 
-        let finalize = format!(
-            "path={quoted_path}; tmp={quoted_tmp}; \
-             if [ -L \"$path\" ]; then rm -f \"$tmp\"; exit {EXIT_SYMLINK}; fi; \
-             sync \"$tmp\" 2>/dev/null || sync; \
-             if ! mv \"$tmp\" \"$path\"; then status=$?; rm -f \"$tmp\"; exit \"$status\"; fi"
-        );
+        let finalize = Self::write_finalize_script(file_path, &remote_tmp);
         let result = match Self::ssh_run(&guest_ip, &ssh_key, &finalize, &opts).await {
             Ok(result) => result,
             Err(e) => {
@@ -1141,6 +1147,204 @@ mod tests {
             return Err(Error::message("expected exec without active VM to fail"));
         };
         assert!(error.to_string().contains("no active VM"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_finalize_script_preserves_modes_and_defaults_new_files_to_0600()
+    -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir()?;
+        for (name, mode) in [
+            ("config.ini", 0o644),
+            ("secret.env", 0o600),
+            ("run.sh", 0o755),
+            ("group.conf", 0o640),
+            ("readonly.conf", 0o444),
+            ("file with spaces.ini", 0o644),
+        ] {
+            let target = dir.path().join(name);
+            let tmp = dir.path().join(format!("{name}.tmp"));
+            std::fs::write(&target, b"old")?;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))?;
+            std::fs::write(&tmp, b"updated")?;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
+
+            let script = FirecrackerSandbox::write_finalize_script(
+                &target.to_string_lossy(),
+                &tmp.to_string_lossy(),
+            );
+            let status = std::process::Command::new("/bin/sh")
+                .args(["-c", &script])
+                .status()?;
+            assert!(status.success(), "finalize script failed for {name}");
+            assert!(!tmp.exists(), "temp file should be moved for {name}");
+            assert_eq!(std::fs::read(&target)?, b"updated");
+            let actual = std::fs::metadata(&target)?.permissions().mode() & 0o777;
+            assert_eq!(actual, mode, "mode mismatch for {name}");
+        }
+
+        // Brand-new target defaults to 0600 even when staged upload was 0644.
+        let new_target = dir.path().join("new-secret.env");
+        let new_tmp = dir.path().join("new-secret.env.tmp");
+        std::fs::write(&new_tmp, b"TOKEN=abc")?;
+        std::fs::set_permissions(&new_tmp, std::fs::Permissions::from_mode(0o644))?;
+        let script = FirecrackerSandbox::write_finalize_script(
+            &new_target.to_string_lossy(),
+            &new_tmp.to_string_lossy(),
+        );
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .status()?;
+        assert!(status.success());
+        assert_eq!(
+            std::fs::metadata(&new_target)?.permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Symlink target returns EXIT_SYMLINK, removes tmp, and leaves target untouched.
+        let real = dir.path().join("real.txt");
+        std::fs::write(&real, b"keep")?;
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&real, &link)?;
+        let link_tmp = dir.path().join("link.txt.tmp");
+        std::fs::write(&link_tmp, b"evil")?;
+        let script = FirecrackerSandbox::write_finalize_script(
+            &link.to_string_lossy(),
+            &link_tmp.to_string_lossy(),
+        );
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .status()?;
+        assert_eq!(status.code(), Some(EXIT_SYMLINK));
+        assert!(!link_tmp.exists());
+        assert_eq!(std::fs::read(&real)?, b"keep");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_finalize_script_strips_special_bits_and_handles_stat_and_chmod_failures()
+    -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir()?;
+        let base_path = std::env::var("PATH").unwrap_or_default();
+
+        // Special-bit removal (4755 -> 755, 2755 -> 755, 1644 -> 644): verify
+        // both the exact mode argument passed to chmod and the resulting mode.
+        let real_chmod = which::which("chmod").unwrap_or_else(|_| PathBuf::from("/bin/chmod"));
+        for (raw_stat, expected_arg, expected_mode) in [
+            ("4755", "755", 0o755u32),
+            ("2755", "755", 0o755u32),
+            ("1644", "644", 0o644u32),
+        ] {
+            let bin_dir = dir.path().join(format!("bin-special-{raw_stat}"));
+            std::fs::create_dir(&bin_dir)?;
+            let chmod_log = dir.path().join(format!("chmod-{raw_stat}.log"));
+            let fake_stat = bin_dir.join("stat");
+            std::fs::write(
+                &fake_stat,
+                format!("#!/bin/sh\nprintf '%s\\n' {raw_stat}\n"),
+            )?;
+            std::fs::set_permissions(&fake_stat, std::fs::Permissions::from_mode(0o755))?;
+            let wrap_chmod = bin_dir.join("chmod");
+            std::fs::write(
+                &wrap_chmod,
+                format!(
+                    "#!/bin/sh\nprintf '%s' \"$1\" > {}\nexec {} \"$@\"\n",
+                    shell_words::quote(&chmod_log.to_string_lossy()),
+                    shell_words::quote(&real_chmod.to_string_lossy()),
+                ),
+            )?;
+            std::fs::set_permissions(&wrap_chmod, std::fs::Permissions::from_mode(0o755))?;
+
+            let target = dir.path().join(format!("special-{raw_stat}.sh"));
+            let tmp = dir.path().join(format!("special-{raw_stat}.sh.tmp"));
+            std::fs::write(&target, b"old")?;
+            std::fs::write(&tmp, b"new")?;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+
+            let script = FirecrackerSandbox::write_finalize_script(
+                &target.to_string_lossy(),
+                &tmp.to_string_lossy(),
+            );
+            let status = std::process::Command::new("/bin/sh")
+                .args(["-c", &script])
+                .env("PATH", format!("{}:{base_path}", bin_dir.display()))
+                .status()?;
+            assert!(status.success());
+            assert_eq!(std::fs::read_to_string(&chmod_log)?, expected_arg);
+            let actual = std::fs::metadata(&target)?.permissions().mode();
+            assert_eq!(actual & 0o777, expected_mode);
+            assert_eq!(actual & 0o7000, 0);
+        }
+
+        // Unreadable/empty stat output on an existing 0600 file fails closed to 0600.
+        for (label, stat_body) in [
+            ("exit1", "#!/bin/sh\nexit 1\n"),
+            ("empty", "#!/bin/sh\nexit 0\n"),
+            ("invalid", "#!/bin/sh\nprintf 'not-octal\\n'\n"),
+        ] {
+            let bin_dir = dir.path().join(format!("bin-stat-{label}"));
+            std::fs::create_dir(&bin_dir)?;
+            let fake_stat = bin_dir.join("stat");
+            std::fs::write(&fake_stat, stat_body)?;
+            std::fs::set_permissions(&fake_stat, std::fs::Permissions::from_mode(0o755))?;
+
+            let target = dir.path().join(format!("secret-{label}.env"));
+            let tmp = dir.path().join(format!("secret-{label}.env.tmp"));
+            std::fs::write(&target, b"old")?;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))?;
+            std::fs::write(&tmp, b"new")?;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
+
+            let script = FirecrackerSandbox::write_finalize_script(
+                &target.to_string_lossy(),
+                &tmp.to_string_lossy(),
+            );
+            let status = std::process::Command::new("/bin/sh")
+                .args(["-c", &script])
+                .env("PATH", format!("{}:{base_path}", bin_dir.display()))
+                .status()?;
+            assert!(status.success());
+            assert_eq!(
+                std::fs::metadata(&target)?.permissions().mode() & 0o777,
+                0o600,
+                "stat case '{label}' must fail closed to 0600"
+            );
+        }
+
+        // Failed chmod exits non-zero, cleans up tmp, and preserves existing target.
+        let fail_chmod_bin = dir.path().join("bin-fail-chmod");
+        std::fs::create_dir(&fail_chmod_bin)?;
+        let fake_chmod = fail_chmod_bin.join("chmod");
+        std::fs::write(&fake_chmod, "#!/bin/sh\necho 'chmod failed' >&2\nexit 1\n")?;
+        std::fs::set_permissions(&fake_chmod, std::fs::Permissions::from_mode(0o755))?;
+
+        let target = dir.path().join("chmod-fail.conf");
+        let tmp = dir.path().join("chmod-fail.conf.tmp");
+        std::fs::write(&target, b"original")?;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644))?;
+        std::fs::write(&tmp, b"replacement")?;
+
+        let script = FirecrackerSandbox::write_finalize_script(
+            &target.to_string_lossy(),
+            &tmp.to_string_lossy(),
+        );
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .env("PATH", format!("{}:{base_path}", fail_chmod_bin.display()))
+            .output()?;
+        assert!(!output.status.success());
+        assert!(!tmp.exists(), "tmp must be cleaned up when chmod fails");
+        assert_eq!(std::fs::read(&target)?, b"original");
+        assert_eq!(
+            std::fs::metadata(&target)?.permissions().mode() & 0o777,
+            0o644
+        );
         Ok(())
     }
 }
