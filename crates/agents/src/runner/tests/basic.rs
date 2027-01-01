@@ -332,7 +332,10 @@ impl LlmProvider for RecordingMessagesProvider {
         _tools: Vec<serde_json::Value>,
     ) -> Pin<Box<dyn Stream<Item = StreamEvent> + Send + '_>> {
         *self.messages.lock().unwrap() = messages;
-        Box::pin(tokio_stream::iter(vec![StreamEvent::Delta("ok".into())]))
+        Box::pin(tokio_stream::iter(vec![
+            StreamEvent::Delta("ok".into()),
+            StreamEvent::Done(Usage::default()),
+        ]))
     }
 }
 

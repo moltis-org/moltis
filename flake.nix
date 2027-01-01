@@ -139,6 +139,7 @@
             lockFile = ./Cargo.lock;
             outputHashes = {
               "moonkit-agents-0.1.0" = "sha256-GvfoionkU+Qz3o/gejUYsDPiDvchJrTZx5/pc/R+15I=";
+              "moonkit-harness-0.1.0" = "sha256-bRlMAFWfs+RqdoTPvuybWMi0iaHCISR40FDXuj0ltBU=";
               "sqlx-core-0.8.6" = "sha256-iZZlJ8YGlM1YUEGitK4aZH68tmg3y+gAVysXS8B+DW8=";
               "wacore-0.6.0" = "sha256-gjb3Lt0hMF5unxT8xTYX282wxi4aik7Vx0blxYzGF4w=";
               "zvec-rust-0.6.0" = "sha256-10JztaOrXQ7yPABMf5rYB3gTelWsYtclnLBW3O29Gns=";
