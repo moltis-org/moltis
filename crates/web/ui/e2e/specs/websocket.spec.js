@@ -504,6 +504,68 @@ test.describe("WebSocket connection lifecycle", () => {
 		expect(pageErrors).toEqual([]);
 	});
 
+	test("conversation mode stops listening during assistant autoplay and resumes after playback", async ({ page }) => {
+		const pageErrors = watchPageErrors(page);
+		await navigateAndWait(page, "/chats/main");
+		await waitForWsConnected(page);
+		await waitForChatSessionReady(page);
+		await clearChatAndWait(page);
+		await mockRpcOkResponse(page, "voice.providers.all", { stt: [{ enabled: true, available: true }] });
+		await page.evaluate(() => {
+			navigator.mediaDevices.getUserMedia = async () => new AudioContext().createMediaStreamDestination().stream;
+			window.dispatchEvent(new Event("voice-config-changed"));
+		});
+
+		const samples = 20 * 8000;
+		const wav = Buffer.alloc(44 + samples, 128);
+		wav.write("RIFF", 0);
+		wav.writeUInt32LE(wav.length - 8, 4);
+		wav.write("WAVEfmt ", 8);
+		wav.writeUInt32LE(16, 16);
+		wav.writeUInt16LE(1, 20);
+		wav.writeUInt16LE(1, 22);
+		wav.writeUInt32LE(8000, 24);
+		wav.writeUInt32LE(8000, 28);
+		wav.writeUInt16LE(1, 32);
+		wav.writeUInt16LE(8, 34);
+		wav.write("data", 36);
+		wav.writeUInt32LE(samples, 40);
+		await page.route("**/media/vad-autoplay.wav", (route) => route.fulfill({ contentType: "audio/wav", body: wav }));
+
+		await page.clock.install();
+		await page.getByRole("button", { name: "Conversation mode (VAD)" }).click();
+		const activeVad = page.getByRole("button", { name: "Click to stop conversation mode" });
+		await expect(activeVad).toHaveClass(/\bvad-listening\b/);
+		await expectRpcOk(page, "system-event", {
+			event: "chat",
+			payload: { sessionKey: "main", state: "voice_pending" },
+		});
+		const playing = page.waitForEvent("console", (message) => message.text() === "[audio] play() succeeded");
+		await expectRpcOk(page, "system-event", {
+			event: "chat",
+			payload: {
+				sessionKey: "main",
+				state: "final",
+				text: "Playing a voice reply",
+				messageIndex: 999904,
+				replyMedium: "voice",
+				audio: "vad-autoplay.wav",
+			},
+		});
+		await playing;
+		await expect(activeVad).not.toHaveClass(/\bvad-listening\b/);
+
+		// Move VAD's watchdog past its timeout without waiting for the audio to end.
+		await page.clock.runFor(11_000);
+		await expect(activeVad).not.toHaveClass(/\bvad-listening\b/);
+		const audio = page.locator(".msg.assistant .waveform-player audio").last();
+		await audio.evaluate((element) => {
+			element.playbackRate = 16;
+		});
+		await expect(activeVad).toHaveClass(/\bvad-listening\b/);
+		expect(pageErrors).toEqual([]);
+	});
+
 	test("voice fallback action shows generated TTS provider", async ({ page }) => {
 		const pageErrors = watchPageErrors(page);
 		await navigateAndWait(page, "/chats/main");
