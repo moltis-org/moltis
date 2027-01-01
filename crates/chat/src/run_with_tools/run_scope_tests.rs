@@ -53,7 +53,7 @@ async fn dropping_run_scoped_delivery_tasks_cancels_late_status_side_effect() {
         let _notice = DropNotice(Some(dropped_tx));
         let _ = started_tx.send(());
         let _ = release_rx.await;
-        leaked_by_task.store(true, std::sync::atomic::Ordering::SeqCst);
+        leaked_by_task.store(true, Ordering::SeqCst);
     });
     assert!(started_rx.await.is_ok());
 
@@ -65,5 +65,5 @@ async fn dropping_run_scoped_delivery_tasks_cancels_late_status_side_effect() {
             .is_ok()
     );
     assert!(release_tx.send(()).is_err());
-    assert!(!leaked.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(!leaked.load(Ordering::SeqCst));
 }
