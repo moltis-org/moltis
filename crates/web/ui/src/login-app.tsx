@@ -1,7 +1,7 @@
 import type { VNode } from "preact";
 import { render } from "preact";
 import { useEffect, useState } from "preact/hooks";
-import { applyIdentityFavicon, formatLoginTitle } from "./branding";
+import { applyIdentityFavicon, formatLoginTitle } from "./app-identity";
 import { init as initI18n, t } from "./i18n";
 import * as S from "./state";
 import { initTheme } from "./theme";
@@ -57,7 +57,7 @@ const i18nReady = initI18n().catch((err: unknown) => {
 const gonData = (window as unknown as { __MOLTIS__?: Record<string, unknown> }).__MOLTIS__ || {};
 const identity = (gonData.identity as IdentityInfo) || null;
 
-// Set page branding from identity.
+// Set page title and favicon from identity.
 document.title = formatLoginTitle(identity);
 applyIdentityFavicon(identity);
 showVaultBanner((gonData.vault_status as VaultStatus) || null);

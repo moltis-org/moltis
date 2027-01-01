@@ -177,6 +177,11 @@
   <a href="{{ routes.settings }}/vault" class="auth-disabled-setup">Unlock vault</a>
 </div>
 
+<!-- Script boot failure banner (shown if dist/main.js or a required chunk fails to load) -->
+<div id="appLoadErrorBanner" class="auth-disabled-banner" style="display:none">
+  <span>Failed to load application scripts. Check your browser extensions or ad blocker and reload.</span>
+</div>
+
 <!-- PWA Install Banner (shown on mobile when not installed) -->
 <div id="installBanner" class="hidden fixed bottom-0 left-0 right-0 z-50 bg-[var(--surface)] border-t border-[var(--border)] p-4 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-lg flex-col gap-3 md:hidden">
   <div class="flex items-start gap-3">
@@ -488,6 +493,7 @@ endpoint = "http://localhost:8080"</code>
   </div>
 </template>
 
-<script nonce="{{ nonce }}" type="module" src="{{ asset_prefix }}dist/main.js"></script>
+<script id="appEntryScript" nonce="{{ nonce }}" type="module" src="{{ asset_prefix }}dist/main.js"></script>
+<script nonce="{{ nonce }}">!function(){function f(){if(window.__moltis_state)return;var b=document.getElementById("appLoadErrorBanner");if(b){b.setAttribute("role","alert");b.style.display=""}var s=document.getElementById("statusText");if(s)s.textContent="script load failed"}var e=document.getElementById("appEntryScript");if(e)e.addEventListener("error",f);document.addEventListener("DOMContentLoaded",function(){if(!window.__moltis_state)f()})}()</script>
 </body>
 </html>

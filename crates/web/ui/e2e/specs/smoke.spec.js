@@ -1,6 +1,9 @@
 const { expect, test } = require("../base-test");
 const { expectPageContentMounted, watchPageErrors } = require("../helpers");
 
+const ADBLOCK_SCRIPT_RE = /\/(?:branding|advert|ads|analytics|tracking|telemetry|promo|metrics)\d*\.m?js(?:[?#]|$)/i;
+const MAIN_BUNDLE_RE = /\/assets\/(?:v\/[^/]+\/)?dist\/main\.js(?:[?#]|$)/;
+
 // This spec covers app layout and routing. Dedicated PWA specs exercise the
 // worker without exposing headless Chromium to native installed-app badging.
 test.use({ serviceWorkers: "block" });
@@ -215,3 +218,34 @@ for (const routeCase of routeCases) {
 		expect(pageErrors).toEqual([]);
 	});
 }
+
+test("app shell boots cleanly when ad-blocker rules block branding.js", async ({ page }) => {
+	const pageErrors = watchPageErrors(page);
+	const scriptUrls = [];
+
+	page.on("request", (req) => {
+		if (req.resourceType() === "script") {
+			scriptUrls.push(req.url());
+		}
+	});
+	await page.route(ADBLOCK_SCRIPT_RE, (route) => route.abort("blockedbyclient"));
+
+	await page.goto("/");
+
+	await expect(page).toHaveURL(/\/chats\/main$/);
+	await expectPageContentMounted(page);
+	await expect(page.locator("#statusDot")).toHaveClass(/connected/, { timeout: 15_000 });
+	await expect(page.locator("#appLoadErrorBanner")).toBeHidden();
+	expect(scriptUrls.filter((url) => ADBLOCK_SCRIPT_RE.test(url))).toEqual([]);
+	expect(pageErrors).toEqual([]);
+});
+
+test("app shell shows actionable error banner when entry script is blocked", async ({ page }) => {
+	await page.route(MAIN_BUNDLE_RE, (route) => route.abort("blockedbyclient"));
+
+	await page.goto("/");
+
+	await expect(page.locator("#appLoadErrorBanner")).toBeVisible();
+	await expect(page.locator("#appLoadErrorBanner")).toContainText("Failed to load application scripts");
+	await expect(page.locator("#statusText")).toHaveText("script load failed");
+});
