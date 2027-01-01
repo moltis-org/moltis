@@ -21,6 +21,7 @@ use {
 use crate::exec::EnvVarProvider;
 
 mod brave;
+mod context;
 
 /// Cached search result with expiry.
 struct CacheEntry {
@@ -28,7 +29,7 @@ struct CacheEntry {
     expires_at: Instant,
 }
 
-/// Web search tool — lets the LLM search the web via Brave Search or Perplexity.
+/// Web search tool — lets the LLM search the web via the configured provider.
 ///
 /// When the configured provider's API key is missing and fallback is enabled,
 /// the tool falls back to DuckDuckGo HTML search.
@@ -51,11 +52,14 @@ pub struct WebSearchTool {
     /// Test-only endpoint override used to exercise the complete Brave HTTP flow.
     #[cfg(test)]
     brave_endpoint_override: Option<String>,
+    #[cfg(test)]
+    context_endpoint_override: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 enum SearchProvider {
     Brave,
+    Context,
     Perplexity {
         base_url_override: Option<String>,
         model: String,
@@ -135,6 +139,23 @@ impl WebSearchTool {
                 }
                 Some(Self::new(
                     SearchProvider::Brave,
+                    Secret::new(api_key),
+                    config.max_results,
+                    Duration::from_secs(config.timeout_seconds),
+                    Duration::from_secs(config.cache_ttl_minutes * 60),
+                    config.duckduckgo_fallback,
+                ))
+            },
+            ConfigSearchProvider::Context => {
+                let api_key = config
+                    .api_key
+                    .as_ref()
+                    .map(|s| s.expose_secret().clone())
+                    .or_else(|| env_value_with_overrides(env_overrides, "CONTEXT_DEV_API_KEY"))
+                    .unwrap_or_default();
+                // Runtime credentials may be supplied after tool registration.
+                Some(Self::new(
+                    SearchProvider::Context,
                     Secret::new(api_key),
                     config.max_results,
                     Duration::from_secs(config.timeout_seconds),
@@ -233,12 +254,20 @@ impl WebSearchTool {
             env_provider: None,
             #[cfg(test)]
             brave_endpoint_override: None,
+            #[cfg(test)]
+            context_endpoint_override: None,
         }
     }
 
     #[cfg(test)]
     fn with_brave_endpoint(mut self, endpoint: String) -> Self {
         self.brave_endpoint_override = Some(endpoint);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_context_endpoint(mut self, endpoint: String) -> Self {
+        self.context_endpoint_override = Some(endpoint);
         self
     }
 
@@ -317,6 +346,7 @@ impl WebSearchTool {
     fn api_key_candidates(&self) -> &'static [&'static str] {
         match &self.provider {
             SearchProvider::Brave => &["BRAVE_API_KEY"],
+            SearchProvider::Context => &["CONTEXT_DEV_API_KEY"],
             SearchProvider::Perplexity { .. } => &["PERPLEXITY_API_KEY", "OPENROUTER_API_KEY"],
             #[cfg(feature = "firecrawl")]
             SearchProvider::Firecrawl { .. } => &["FIRECRAWL_API_KEY"],
@@ -855,6 +885,7 @@ impl AgentTool for WebSearchTool {
                     self.search_brave(query, count, &brave_params, accept_language, &api_key)
                         .await?
                 },
+                SearchProvider::Context => context::search(self, query, count, &api_key).await?,
                 SearchProvider::Perplexity {
                     base_url_override,
                     model,
@@ -886,7 +917,9 @@ impl AgentTool for WebSearchTool {
             }
         };
 
-        self.cache_set(cache_key, result.clone());
+        if result.get("partial").and_then(serde_json::Value::as_bool) != Some(true) {
+            self.cache_set(cache_key, result.clone());
+        }
         Ok(result)
     }
 }
