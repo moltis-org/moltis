@@ -1,7 +1,7 @@
 use {
     moltis_channels::{
         config_view::ChannelConfigView,
-        gating::{DmPolicy, GroupPolicy, MentionMode},
+        gating::{DmPolicy, GroupPolicy, MentionMatch, MentionMode},
     },
     moltis_common::secret_serde,
     secrecy::Secret,
@@ -98,6 +98,14 @@ pub struct MsTeamsAccountConfig {
 
     /// Mention activation mode for group chats.
     pub mention_mode: MentionMode,
+
+    /// Trigger word matched when `mention_mode = "word"` (case-insensitive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention_word: Option<String>,
+
+    /// How `mention_word` is matched (`"start"` or `"contains"`).
+    #[serde(default)]
+    pub mention_match: MentionMatch,
 
     /// User allowlist (AAD object IDs or channel user IDs).
     pub allowlist: Vec<String>,
@@ -201,6 +209,8 @@ impl std::fmt::Debug for MsTeamsAccountConfig {
             .field("dm_policy", &self.dm_policy)
             .field("group_policy", &self.group_policy)
             .field("mention_mode", &self.mention_mode)
+            .field("mention_word", &self.mention_word)
+            .field("mention_match", &self.mention_match)
             .field("allowlist", &self.allowlist)
             .field("operators", &self.operators)
             .field("group_allowlist", &self.group_allowlist)
@@ -226,8 +236,9 @@ pub struct RedactedConfig<'a>(pub &'a MsTeamsAccountConfig);
 impl Serialize for RedactedConfig<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let c = self.0;
-        // Count: 16 always-present + conditional optional fields.
-        let mut count = 17;
+        // Count: 18 always-present + conditional optional fields.
+        let mut count = 18;
+        count += c.mention_word.is_some() as usize;
         count += c.webhook_secret.is_some() as usize;
         count += c.model.is_some() as usize;
         count += c.model_provider.is_some() as usize;
@@ -245,6 +256,10 @@ impl Serialize for RedactedConfig<'_> {
         s.serialize_field("dm_policy", &c.dm_policy)?;
         s.serialize_field("group_policy", &c.group_policy)?;
         s.serialize_field("mention_mode", &c.mention_mode)?;
+        if c.mention_word.is_some() {
+            s.serialize_field("mention_word", &c.mention_word)?;
+        }
+        s.serialize_field("mention_match", &c.mention_match)?;
         s.serialize_field("allowlist", &c.allowlist)?;
         s.serialize_field("operators", &c.operators)?;
         s.serialize_field("group_allowlist", &c.group_allowlist)?;
@@ -350,6 +365,8 @@ impl Default for MsTeamsAccountConfig {
             dm_policy: DmPolicy::Allowlist,
             group_policy: GroupPolicy::Open,
             mention_mode: MentionMode::Mention,
+            mention_word: None,
+            mention_match: MentionMatch::default(),
             allowlist: Vec::new(),
             operators: Vec::new(),
             group_allowlist: Vec::new(),

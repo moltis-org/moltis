@@ -185,6 +185,7 @@ fn checked_chat_type_rejects_unallowlisted_dm_poll_sender() {
         2,
         2,
         true,
+        None,
     );
 
     assert_eq!(result, Err(access::AccessDenied::NotOnAllowlist));
@@ -206,6 +207,7 @@ fn checked_chat_type_allows_group_poll_response_without_fresh_mention() {
         3,
         3,
         true,
+        None,
     );
 
     assert_eq!(result, Ok(ChatType::Group));

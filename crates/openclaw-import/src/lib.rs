@@ -559,6 +559,7 @@ fn map_discord_mention_mode(mode: Option<&str>) -> &'static str {
     match mode {
         Some("always") => "always",
         Some("none") => "none",
+        Some("word") => "word",
         _ => "mention",
     }
 }
